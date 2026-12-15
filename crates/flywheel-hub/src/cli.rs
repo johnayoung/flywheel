@@ -178,6 +178,11 @@ enum HubCommand {
     /// sessions change at once; --replay N derives it at each of the last
     /// N commits.
     Map(crate::map_cli::MapArgs),
+    /// How fast changes land on a workspace repo's default branch and
+    /// whether they stay in: first-parent landings by Conventional Commit
+    /// type, features a later fix reworked (blame of the lines it changed),
+    /// escaped (a fix more than 24h after) or fixed within 24h, by week.
+    Velocity(crate::velocity_cli::VelocityArgs),
     /// Every agent session that waits on you, most urgent first: harness
     /// dialogs (blocked), then turns that ended asking for an answer, a
     /// decision, or a command only you can run (asking), each with what
@@ -898,6 +903,7 @@ fn dispatch_verb(
         HubCommand::Tail(args) => crate::tail_cli::tail(&args, out, err),
         HubCommand::Fleet(args) => crate::fleet_cli::fleet(&args, out, err),
         HubCommand::Map(args) => crate::map_cli::map(&args, out, err),
+        HubCommand::Velocity(args) => crate::velocity_cli::velocity(&args, out, err),
         HubCommand::Inbox(args) => crate::fleet_cli::inbox(&args, out, err),
         HubCommand::Holds(args) => crate::holds_cli::holds(&args, out, err),
         HubCommand::Decisions(args) => crate::holds_cli::decisions(&args, out, err),

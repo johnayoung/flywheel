@@ -263,7 +263,7 @@ Client sends `input` `{"data"}`, `resize` `{"cols","rows"}`, `theme` `{"foregrou
 - `input` may carry `id` (growing per `client`): `{"type":"ack","id"}` once taken (never typed twice); `{"type":"nack","id","retry"}` refused (`retry`: mid-handoff, resend).
 - `{"type":"mode","lite","fps"?,"paused"?}` switches pacing (`paused`: silent until unpaused). `{"type":"ping"}` -> `{"type":"pong"}`.
 
-Close: **4001** token rotated, **4002** logout / login expired, **4003** peer revoked, **4004** share ended, **4005** relaunched, **1012** live handoff (both: reconnect). Machine proxy: **4010** (its 4001-4003), **4011** removed, **1011** link lost.
+Close: **4001** token rotated, **4002** logout/login expired, **4003** peer revoked, **4004** share ended, **4005** relaunched, **1012** live handoff (both: reconnect). Machine proxy: **4010** (its 4001-4003), **4011** removed, **1011** link lost.
 
 ## Telemetry
 
@@ -272,6 +272,7 @@ See [hub-workflows](workflows.md#fleet-and-work).
 | Method | Path | |
 |---|---|---|
 | GET | `/api/map?workspace=&folder=` | `repo`, `head`, `components` (`stage`, `work`), `edges`, `cycles`, `work`, `contested` |
+| GET | `/api/velocity?workspace=&folder=&days=` | `fw hub velocity` |
 | GET | `/api/telemetry/fleet[?status=&label=&host=&hours=&limit=&offset=&rollup=1&batch=]` | `sessions` (urgent first), `total`, `counts`, `hosts`; `hours=0`: any age; `rollup=1`: `batches`; `batch=KEY`: its runs |
 | GET | `/api/telemetry/lanes[?host=&hours=]` | `lanes` (`id`, `count`, `groups` of `cards`), `total`, `placed`, `runs` |
 | GET | `/api/telemetry/insights[?host=&hours=&project=]` | `insights`: `projects`, `time`, `waiting`, `failing`, `rewritten`, `context` |
@@ -280,9 +281,9 @@ See [hub-workflows](workflows.md#fleet-and-work).
 | GET | `/api/telemetry/sessions/{id}[?host=]` | `session`: its snapshot, `work` tree, `plans`; 404 before any event |
 | GET | `/api/telemetry/sessions/{id}/events[?host=&after=&limit=&newest=1]` | `events` by `seq`; calls: `station` |
 | GET | `/api/telemetry/sessions/{id}/turns[?host=&limit=]` | `turns`, newest first, folded |
-| POST | `/api/telemetry/batch` | another hub's events, NDJSON (or `Content-Encoding: deflate`) -> `received`, `accepted` |
+| POST | `/api/telemetry/batch` | another hub's events, NDJSON (or deflate) -> `received`, `accepted` |
 | POST | `/api/telemetry/hook` | a Claude Code hook; no login: `x-flywheel-session`, `x-flywheel-secret` |
-| POST | `/api/telemetry/mcp` | agent tools (MCP over http; [hub-workflows](workflows.md#fleet-and-work)); same headers |
+| POST | `/api/telemetry/mcp` | agent tools (MCP over http); same headers |
 | POST | `/api/telemetry/capture` | an outside run's hook: `x-flywheel-capture`; session, `-batch`, `-budget` headers |
 
 Event: `{"host","session","seq","ts","agent"?,"work"?,"item"?,"kind","body"}` (`work`: turn or subagent; `item`: plan item).

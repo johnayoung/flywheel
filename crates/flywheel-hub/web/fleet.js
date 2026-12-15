@@ -20,11 +20,15 @@ window.FwHubFleet = function (ctx) {
     rows: [],
     batches: [],
     opened: new Map(),
-    view: ["list", "insights", "work", "map"].includes(localStorage.getItem("fw-fleet-view")) ? localStorage.getItem("fw-fleet-view") : "lanes",
+    view: ["list", "insights", "work", "map", "velocity"].includes(localStorage.getItem("fw-fleet-view")) ? localStorage.getItem("fw-fleet-view") : "lanes",
     map: null,
     mapWorkspace: localStorage.getItem("fw-fleet-map-ws") || "",
     insights: null,
     insightHours: 168,
+    velocity: null,
+    velocityDays: 30,
+    velocityFolder: null,
+    velocitySeq: 0,
     lanes: null,
     lanesSeq: 0,
     lanesTimer: 0,
@@ -43,6 +47,7 @@ window.FwHubFleet = function (ctx) {
   const report = $("#fl-insights");
   const work = $("#fl-work");
   const mapEl = $("#fl-map");
+  const velocityEl = $("#fl-velocity");
 
   const keyOf = (machine, snap) => `${machine || ""}|${snap.host}|${snap.session}`;
   const costOf = (snap) => (snap.usage && snap.usage.cost_usd) || 0;
@@ -532,12 +537,24 @@ window.FwHubFleet = function (ctx) {
     const insights = ui.view === "insights";
     const byWork = ui.view === "work";
     const byMap = ui.view === "map";
-    $("#fl-filters").hidden = lanes || insights || byWork || byMap;
-    list.hidden = lanes || insights || byWork || byMap;
+    const byVelocity = ui.view === "velocity";
+    $("#fl-filters").hidden = lanes || insights || byWork || byMap || byVelocity;
+    list.hidden = lanes || insights || byWork || byMap || byVelocity;
     board.hidden = !lanes;
     report.hidden = !insights;
     work.hidden = !byWork;
     mapEl.hidden = !byMap;
+    velocityEl.hidden = !byVelocity;
+    if (byVelocity) {
+      renderStatus();
+      const page = ui.velocity;
+      $("#fl-sum").replaceChildren(...(page ? [
+        el("b", { textContent: `last ${page.days} days` }),
+        ` · ${plural(page.landings, "landing")} on ${page.branch} since ${page.since}`,
+      ] : []));
+      renderVelocity();
+      return;
+    }
     if (byMap) {
       renderStatus();
       const page = ui.map;
@@ -1015,8 +1032,116 @@ window.FwHubFleet = function (ctx) {
     mapEl.replaceChildren(...[picker, grid, notes.length ? el("ul", { className: "fl-map-notes" }, ...notes) : null].filter(Boolean));
   }
 
+  function velocityTarget() {
+    const { spaces, pick } = mapTarget();
+    const folders = pick ? (pick.folders || []).map((f, i) => ({ ...f, index: i })).filter((f) => f.git) : [];
+    const folder = folders.find((f) => f.index === ui.velocityFolder) || folders[0];
+    return { spaces, pick, folders, folder };
+  }
+
+  async function loadVelocity() {
+    const seq = ++ui.velocitySeq;
+    const { pick, folder } = velocityTarget();
+    ui.velocity = null;
+    if (!pick || !folder) {
+      ui.error = "No workspace with a git folder.";
+      if (ui.view === "velocity") render();
+      return;
+    }
+    ui.error = "";
+    if (ui.view === "velocity") render();
+    try {
+      const page = await rawApi("GET", `/api/velocity?workspace=${encodeURIComponent(pick.id)}&folder=${folder.index}&days=${ui.velocityDays}`);
+      if (seq !== ui.velocitySeq || !dialog.open) return;
+      ui.velocity = page;
+    } catch (error) {
+      if (seq !== ui.velocitySeq) return;
+      ui.error = error.message;
+    }
+    if (ui.view === "velocity") render();
+  }
+
+  const shortSha = (sha) => sha.slice(0, 10);
+  const dayOf = (secs) => new Date(secs * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+
+  function renderVelocity() {
+    const { spaces, pick, folders, folder } = velocityTarget();
+    const controls = el(
+      "div",
+      { className: "search-filters fl-filters" },
+      spaces.length > 1 ? el(
+        "select",
+        {
+          className: "fl-map-ws",
+          "aria-label": "Workspace",
+          onchange: (event) => {
+            ui.mapWorkspace = event.target.value;
+            localStorage.setItem("fw-fleet-map-ws", ui.mapWorkspace);
+            ui.velocityFolder = null;
+            loadVelocity();
+          },
+        },
+        ...spaces.map((w) => el("option", { value: w.id, textContent: w.name, selected: pick && w.id === pick.id })),
+      ) : null,
+      folders.length > 1 ? el(
+        "select",
+        {
+          className: "fl-map-ws",
+          "aria-label": "Folder",
+          onchange: (event) => {
+            ui.velocityFolder = Number(event.target.value);
+            loadVelocity();
+          },
+        },
+        ...folders.map((f) => el("option", { value: String(f.index), textContent: f.path.split("/").pop() || f.path, title: f.path, selected: folder && f.index === folder.index })),
+      ) : null,
+      ...[[7, "7 days"], [30, "30 days"], [90, "90 days"]].map(([days, label]) => el("button", {
+        type: "button",
+        className: "chip fl-chip",
+        "aria-pressed": String(ui.velocityDays === days),
+        textContent: label,
+        onclick: () => {
+          if (ui.velocityDays === days) return;
+          ui.velocityDays = days;
+          loadVelocity();
+        },
+      })),
+    );
+    const page = ui.velocity;
+    if (!page) {
+      velocityEl.replaceChildren(controls, el("p", { className: "act-empty", textContent: ui.error ? "" : `Reading ${ui.velocityDays} days of git history (a cold read takes a few seconds)...` }));
+      return;
+    }
+    const shipping = section("Shipping", "Landings: first-parent commits on the default branch (a merge lands what it brought in). Kind from the Conventional Commit type.",
+      [["landings", 1], ["features", 1], ["fixes", 1], ["reverts", 1]],
+      [[[String(page.landings), 1], [String(page.features), 1], [String(page.fixes), 1], [String(page.reverts), 1]]]);
+    if (!page.features && !page.fixes) {
+      velocityEl.replaceChildren(controls, shipping, el("p", { className: "act-empty", textContent: "No feat:/fix: commits in window." }));
+      return;
+    }
+    const m = page.matured;
+    velocityEl.replaceChildren(
+      controls,
+      shipping,
+      section("Staying in", `Features that landed 14+ days ago. Escaped: a fix changed or deleted 3+ of their non-.md lines more than 24h after they landed; fixed within 24h: only sooner. Escaped: ${m.escaped} of ${m.features} matured. Lines a fix only inserts are not traced.`,
+        [["matured features", 1], ["escaped", 1], ["fixed within 24h", 1], ["no fix", 1]],
+        [[[String(m.features), 1], [String(m.escaped), 1, m.escaped ? "fl-warn" : ""], [String(m.within_24h), 1], [String(m.features - m.escaped - m.within_24h), 1]]]),
+      section("By week", "Weeks start Monday. Maturing: features in it are under 14 days old, so more fixes may come.",
+        [["week of"], ["landings", 1], ["features", 1], ["fixes", 1], ["escaped", 1], ["within 24h", 1], [""]],
+        page.weeks.slice().reverse().map((w) => [[w.start], [String(w.landings), 1], [String(w.features), 1], [String(w.fixes), 1], [String(w.escaped), 1, w.escaped ? "fl-warn" : ""], [String(w.within_24h), 1], [w.maturing ? "maturing" : ""]])),
+      section("Reworked features", "Each later fix (or revert) that changed 3+ of the feature's lines within 14 days: its sha, hours after the feature landed, lines. Subjects: fw hub velocity.",
+        [["feature"], ["landed"], [""], ["fixes"]],
+        page.reworked.map((r) => [
+          [`${shortSha(r.sha)} ${r.subject}`],
+          [dayOf(r.landed_at)],
+          [r.escaped ? "escaped" : "within 24h", 0, r.escaped ? "fl-warn" : ""],
+          [r.fixes.map((f) => `${shortSha(f.sha)} +${f.lag_hours}h ${plural(f.lines, "line")}${f.revert ? " revert" : ""}`).join(", ")],
+        ])),
+    );
+  }
+
   function renderViews() {
-    $("#fl-views").replaceChildren(...[["lanes", "Lanes"], ["work", "Work"], ["map", "Map"], ["list", "List"], ["insights", "Insights"]].map(([key, label]) => el(
+    $("#fl-views").replaceChildren(...[["lanes", "Lanes"], ["work", "Work"], ["map", "Map"], ["list", "List"], ["insights", "Insights"], ["velocity", "Velocity"]].map(([key, label]) => el(
       "button",
       {
         type: "button",
@@ -1037,6 +1162,7 @@ window.FwHubFleet = function (ctx) {
     else if (view === "insights") loadInsights();
     else if (view === "work") loadWork();
     else if (view === "map") loadMap();
+    else if (view === "velocity") loadVelocity();
     else load(false);
     render();
   }
@@ -1053,6 +1179,7 @@ window.FwHubFleet = function (ctx) {
     }
     if (ui.view === "map") return;
     if (ui.view === "insights") return;
+    if (ui.view === "velocity") return;
     const source = ui.sources.find((s) => s.machine === (machine || null));
     if (!source) return;
     if (!source.ok) {
@@ -1330,13 +1457,14 @@ window.FwHubFleet = function (ctx) {
     else if (ui.view === "insights") loadInsights();
     else if (ui.view === "work") loadWork();
     else if (ui.view === "map") loadMap();
+    else if (ui.view === "velocity") loadVelocity();
     else load(false);
     loadBudget();
     clearInterval(ui.timer);
     let ticks = 0;
     ui.timer = setInterval(() => {
       if (document.visibilityState !== "visible") return;
-      if (ui.view !== "map") parts.tick(ui.view === "lanes" ? board : ui.view === "work" ? work : list);
+      if (ui.view !== "map" && ui.view !== "velocity") parts.tick(ui.view === "lanes" ? board : ui.view === "work" ? work : list);
       ticks += 1;
       if (ticks % 5 === 0) loadBudget();
       if (ui.view === "lanes" && ticks % 15 === 0) loadLanes();

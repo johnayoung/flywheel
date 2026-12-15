@@ -302,7 +302,7 @@ try {
   });
   await git("init", "-q", "-b", "main");
   await git("add", ".");
-  await git("commit", "-q", "-m", "init");
+  await git("commit", "-q", "-m", "feat: the tool");
   const mapWs = await api("POST", "/api/workspaces", { name: "map", folders: [mapRepo] });
   await page.locator('.rail-tool[data-action="fleet"]').click();
   await page.locator("#fl-views .rv-tab", { hasText: "Map" }).click();
@@ -316,6 +316,15 @@ try {
   check(["(root)", "a", "b"].every((n) => map.names.includes(n)), `desktop: Map lists the repo's modules (${JSON.stringify(map.names)})`);
   check(map.notes.some((n) => /Import cycle: \(root\)\/a <-> \(root\)\/b/.test(n)), `desktop: Map notes the a <-> b cycle (${JSON.stringify(map.notes)})`);
   await page.screenshot({ path: path.join(out, "desktop-map.png") });
+  await page.locator("#fl-views .rv-tab", { hasText: "Velocity" }).click();
+  await page.waitForSelector("#fl-velocity .fl-ins-table", { timeout: 15000 }).catch(() => {});
+  const velocity = await page.evaluate(() => ({
+    heads: [...document.querySelectorAll("#fl-velocity .fl-lane-head")].map((h) => h.textContent),
+    shipping: [...document.querySelectorAll("#fl-velocity .fl-ins-table")][0]?.querySelector("tbody tr")?.textContent,
+    pressed: document.querySelector('#fl-velocity .fl-chip[aria-pressed="true"]')?.textContent,
+  }));
+  check(velocity.heads.includes("Shipping") && velocity.heads.includes("By week") && velocity.shipping === "1100" && velocity.pressed === "30 days", `desktop: Velocity counts the feat landing over 30 days (${JSON.stringify(velocity)})`);
+  await page.screenshot({ path: path.join(out, "desktop-velocity.png") });
   await page.keyboard.press("Escape");
 
   await api("POST", "/api/loops", {

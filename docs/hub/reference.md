@@ -89,8 +89,8 @@ fw hub search QUERY [--regex] [--case] [--session S] [--workspace W] [--kind K].
 fw hub activity [--since AGE|TIME|last-seen] [--until T] [--workspace W] [--session S] [--kind K]... [--limit N] [--json] {where}
 fw hub tail [--session S]... [--ws W]... [--state S]... [--label K[=V]]... [--kind K]... [--after CURSOR|now] [--follow|-f] [--limit N] [--host HUB_ID] [--json] {where}
 fw hub fleet [SESSION [--turns [N]]] [--status STATUS]... [--label K[=V]]... [--hours N] [--host HUB_ID] [--limit N] [--batch KEY | --all | --lanes | --work] [--json] {where}
-fw hub inbox [--hours N] [--host HUB_ID] [--json] {where}  # handoffs, blocked and asking sessions
-fw hub continue SESSION [--handoff ID] [--name NAME] [--prompt TEXT|-] [--another] [--json] {where}  # a linked successor (default: the pending handoff)
+fw hub inbox [--hours N] [--host HUB_ID] [--json] {where}  # handoffs, blocked, asking
+fw hub continue SESSION [--handoff ID] [--name NAME] [--prompt TEXT|-] [--another] [--json] {where}  # a linked successor (default: pending handoff)
 fw hub starts SESSION [--policy ask|allowed|off|default] [--start ID | --decline ID] [--json] {where}
 fw hub ends SESSION [--approve ID | --decline ID | --cancel] [--json] {where}  # --cancel: its own end
 fw hub holds [--kind K] [--answer A HOLD|N... [--except ID[=A]]...] [--snooze MIN HOLD|N...] [--json] {where}  # N: a group's number
@@ -98,6 +98,7 @@ fw hub decisions [--kind K] [--session S] [--since AGE|TIME] [--limit N] [--json
 fw hub map [WORKSPACE] [--folder N] [--all] [--json] {where}
 fw hub map --replay N [--dir DIR] [--json]  # each of the last N commits; 1: off the map
 fw hub map --diff BASE [--dir DIR] [--json]  # since BASE; 1: a new import cycle
+fw hub velocity [--workspace W] [--folder N] [--days N] [--json] {where}
 fw hub insights [--hours N] [--project NAME] [--host HUB_ID] [--json] {where}
 fw hub budget [--json] {where}  # build slots in use, by session; machine pressure; disks; other hubs
 fw hub sweep [--dry-run] [--all] [--json] {where}  # delete idle build output
@@ -214,7 +215,7 @@ fw hub autopilot FOLDER deny RUN [--feedback TEXT] [--gate N] [--attempt N] [--y
 | `import` | VS Code `*.code-workspace` (JSONC) `folders` (non-local skipped, listed); `--update` replaces them |
 | `open` | a one-time code via a 0600 redirect page (never argv); opener `$BROWSER`, else `wslview`, `cmd.exe /c start`, `xdg-open` / `open` |
 | `url` | a fresh code under every URL reaching the hub; `--qr` draws the first remote one; never the token |
-| `report` | the hook entry point: needs the session's env, prints nothing, fails with 1 (2 would stop a Claude `Stop`). `--event statusline`: Claude Code's status line; prints `--chain`'s output (your status line) or a short default, exits 0 |
+| `report` | the hook entry point: needs the session's env, prints nothing, fails with 1 (2 would stop a Claude `Stop`). `--event statusline`: Claude Code's status line; prints `--chain`'s output or a short default, exits 0 |
 
 The rest: [hub-workflows](workflows.md), [hub-internals](internals.md).
 
@@ -243,7 +244,7 @@ Taken by `serve`, `start`, `install-service`; each sets its row's [hub.toml](#hu
 | `--record-dir-cap` | oldest finished go first (part cap..`1TiB`) |
 | `--share-default-expiry` | a link naming none |
 | `--share-max-expiry` | longest accepted (`60s`-`30d`) |
-| `--login-days` | a browser login lasts this long after its last use |
+| `--login-days` | a browser login's life after its last use |
 
 ## hub.toml
 
@@ -425,7 +426,7 @@ Elsewhere: push (`notify.toml`: secrets), detection overrides (`agent-detection/
 url = "https://ntfy.example.com/hub"
 token = "tk_..."  # optional Bearer (or user:pass@ in the URL: Basic)
 events = ["blocked", "done"]  # default both
-debounce_secs = 30  # one push per session and status per window
+debounce_secs = 30  # one push per session+status per window
 settle_secs = 3  # a status holds this long before it pushes (max 60)
 detail = false  # leave out what a blocked agent asks (default true)
 ```
@@ -543,13 +544,13 @@ Also: `F2`/double-click renames, `Delete` closes a focused sidebar row.
 | `FLYWHEEL_PG_DSN`, `DATABASE_URL` | the Flywheel panel's Postgres DSN |
 | `BROWSER` | `fw hub open`'s opener |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | transcripts/rollouts (default `~/.claude`, `~/.codex`) |
-| set in sessions | `FLYWHEEL_HUB_SESSION`, `FLYWHEEL_HUB_WORKSPACE`, `TERM=xterm-256color`; agents `FLYWHEEL_HUB_REPORT_SOCKET`, `FLYWHEEL_HUB_REPORT_SECRET`, `FLYWHEEL_ARTIFACTS`, `FLYWHEEL_SCRATCH`; a Claude session with an account `CLAUDE_CODE_OAUTH_TOKEN`, minus the outranking `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` |
+| set in sessions | `FLYWHEEL_HUB_SESSION`, `FLYWHEEL_HUB_WORKSPACE`, `TERM=xterm-256color`; agents `FLYWHEEL_HUB_REPORT_SOCKET`, `FLYWHEEL_HUB_REPORT_SECRET`, `FLYWHEEL_ARTIFACTS`, `FLYWHEEL_SCRATCH`; a Claude account session `CLAUDE_CODE_OAUTH_TOKEN`, minus outranking `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` |
 
 ## State dir
 
 All files 0600, the dir 0700.
 
-- `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>` (`scratch/` wiped when its process exits, not on hub stop/relaunch; the rest kept until `artifacts rm`).
+- `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>` (`scratch/` wiped at process exit, not hub stop/relaunch; the rest kept until `artifacts rm`).
 - `server.json`, `serve.lock`, `report.sock`, `handoff.sock` (address, lock, sockets); `hub.log[.1..3]`.
 - `machines.json` (plaintext credentials), `peers.json`, `shares.json` (digests); `commands/<id>.json` (blocks, replies, usage), `usage-archive.json` (removed sessions').
 - `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/`, `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `loops.json`, `loops/`; `open-<id>.html`; `claude-accounts/<name>.token`.

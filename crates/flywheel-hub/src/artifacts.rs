@@ -224,8 +224,43 @@ pub fn detach_scratch(artifacts: &Path) -> std::io::Result<Option<PathBuf>> {
 pub fn delete_detached(parked: &Path) -> std::io::Result<u64> {
     let mut freed = Size::default();
     add_tree(parked, 1, &mut freed);
-    std::fs::remove_dir_all(parked)?;
+    remove_tree(parked)?;
     Ok(freed.bytes)
+}
+
+pub fn remove_tree(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            open_up(dir)?;
+            std::fs::remove_dir_all(dir)
+        }
+        other => other,
+    }
+}
+
+fn open_up(root: &Path) -> std::io::Result<()> {
+    real_dir(root)?;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let meta = std::fs::symlink_metadata(&dir)?;
+        if !meta.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700))?;
+            }
+        }
+        for entry in std::fs::read_dir(&dir)?.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn wipe_scratch(artifacts: &Path) -> std::io::Result<u64> {
@@ -247,7 +282,7 @@ pub fn finish_wipes(state_dir: &Path) {
                 .to_string_lossy()
                 .starts_with(WIPING_PREFIX)
                 && entry.file_type().is_ok_and(|t| t.is_dir());
-            if parked && let Err(e) = std::fs::remove_dir_all(entry.path()) {
+            if parked && let Err(e) = remove_tree(&entry.path()) {
                 eprintln!("fw hub: scratch of {id}: not wiped: {e}");
             }
         }
@@ -344,7 +379,7 @@ pub fn delete_path(target: &Path) -> std::io::Result<u64> {
     if meta.is_dir() {
         let mut size = Size::default();
         add_tree(target, 1, &mut size);
-        std::fs::remove_dir_all(target)?;
+        remove_tree(target)?;
         Ok(size.bytes)
     } else {
         std::fs::remove_file(target)?;

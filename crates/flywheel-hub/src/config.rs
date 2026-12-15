@@ -2008,7 +2008,7 @@ enabled = true
 jobs = 30                  # pool size; default threads - 2
 test_threads = 8           # per session; default max(2, threads / 4)
 
-[build_sweep]              # delete idle worktrees' target/ dirs
+[build_sweep]
 enabled = true             # automatic; `fw hub sweep` works either way
 high_watermark = 90        # % used: sweep down to low_watermark
 low_watermark = 85

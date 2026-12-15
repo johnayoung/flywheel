@@ -34,6 +34,7 @@ mod specs;
 mod stalled_readers;
 mod status;
 mod sweep;
+mod sweep_retention;
 mod telemetry;
 mod tls;
 mod watches;

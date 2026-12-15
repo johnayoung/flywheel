@@ -12,8 +12,8 @@ pub(crate) struct SweepArgs {
     /// List what would go and what is kept, and why; delete nothing.
     #[arg(long)]
     dry_run: bool,
-    /// Every eligible worktree, whatever the disk use (default: only on
-    /// a filesystem past the high watermark, down to the low one).
+    /// Every eligible dir, whatever the disk use (default: only on a
+    /// filesystem past the high watermark, down to the low one).
     #[arg(long)]
     all: bool,
     /// Print JSON instead of text.
@@ -129,9 +129,10 @@ fn print_report(out: &mut dyn Write, report: &Value) {
         };
         let _ = writeln!(
             out,
-            "  {mark:<12} {}  {}, {}, untouched since {}",
+            "  {mark:<12} {}  {}, {} {}, untouched since {}",
             str_field(c, "target"),
             human_bytes(num(c, "bytes")),
+            str_field(c, "kind"),
             str_field(c, "why"),
             str_field(c, "newest"),
         );
@@ -166,9 +167,10 @@ fn print_report(out: &mut dyn Write, report: &Value) {
     for d in list("deleted") {
         let _ = writeln!(
             out,
-            "deleted {}  {} ({})",
+            "deleted {}  {} ({} {})",
             str_field(d, "target"),
             human_bytes(num(d, "bytes")),
+            str_field(d, "kind"),
             str_field(d, "why"),
         );
     }
@@ -183,21 +185,33 @@ fn print_report(out: &mut dyn Write, report: &Value) {
         );
     }
     let picked: Vec<&Value> = candidates.iter().filter(|c| c["delete"] == true).collect();
+    let mut by: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     let summary = if dry {
+        for c in &picked {
+            *by.entry(str_field(c, "kind").to_owned()).or_default() += num(c, "bytes");
+        }
         format!(
-            "would delete {} of {} target/ dirs, {}",
+            "would delete {} of {} dirs, {}",
             picked.len(),
             candidates.len(),
             human_bytes(picked.iter().map(|c| num(c, "bytes")).sum())
         )
     } else {
+        if let Some(map) = report["reclaimed_by"].as_object() {
+            for (kind, bytes) in map {
+                by.insert(kind.clone(), bytes.as_u64().unwrap_or(0));
+            }
+        }
         format!(
-            "deleted {} target/ dirs, {}",
+            "deleted {} dirs, {}",
             list("deleted").len(),
             human_bytes(num(report, "reclaimed_bytes"))
         )
     };
     let _ = writeln!(out, "{summary}");
+    for (kind, bytes) in &by {
+        let _ = writeln!(out, "  {kind}: {}", human_bytes(*bytes));
+    }
     if report["short"] == true {
         let _ = writeln!(
             out,

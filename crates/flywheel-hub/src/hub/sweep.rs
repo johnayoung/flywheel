@@ -28,6 +28,25 @@ impl SweepRuntime {
 }
 
 fn swept_row(gone: &sweep::Deleted) -> Draft {
+    let size = crate::util::human_bytes(gone.bytes);
+    let kind = gone.kind.as_str();
+    if gone.kind.in_artifacts() || gone.kind.in_eval_cache() {
+        let place = if gone.kind.in_artifacts() {
+            "an ended session's artifacts"
+        } else {
+            "an eval cache"
+        };
+        return Draft::new(
+            SWEPT_EVENT,
+            format!(
+                "deleted {kind} from {place} ({size}, {})",
+                gone.why.as_str()
+            ),
+        )
+        .with("kind", kind)
+        .with("bytes", gone.bytes)
+        .with("reason", gone.why.as_str());
+    }
     let repo = gone
         .repo
         .file_name()
@@ -35,12 +54,12 @@ fn swept_row(gone: &sweep::Deleted) -> Draft {
     Draft::new(
         SWEPT_EVENT,
         format!(
-            "deleted a {repo} worktree's target/ ({}, {})",
-            crate::util::human_bytes(gone.bytes),
+            "deleted a {repo} worktree's target/ ({size}, {})",
             gone.why.as_str()
         ),
     )
     .with("repo", repo)
+    .with("kind", kind)
     .with("bytes", gone.bytes)
     .with("reason", gone.why.as_str())
 }
@@ -75,6 +94,16 @@ impl Hub {
             }
         }
         (folders, repos)
+    }
+
+    fn live_artifacts_of(&self, dir: &Path) -> Option<String> {
+        let state_dir = self.state_dir();
+        self.store()
+            .sessions()
+            .iter()
+            .filter(|s| !matches!(s.state, SessionState::Exited { .. }))
+            .find(|s| crate::reports::artifacts_dir(state_dir, &s.id) == dir)
+            .map(|s| format!("session {} ({}) is live", s.name, s.id))
     }
 
     pub(crate) fn session_in(&self, dir: &Path) -> Option<String> {
@@ -123,10 +152,15 @@ impl Hub {
             .unwrap_or_else(PoisonError::into_inner);
         let config = self.options.build_sweep;
         let (folders, repos) = self.sweep_roots();
-        let sessions = |dir: &Path| self.session_in(dir);
+        let sessions = |dir: &Path| self.session_in(dir).or_else(|| self.live_artifacts_of(dir));
         let shared = crate::budget::shared::all(&self.options.state_dir);
         let mut caches = sweep::caches(&self.options.build_sweep_roots);
         caches.retain(|c| !shared.contains(c));
+        let artifacts: Vec<PathBuf> = crate::artifacts::session_dirs(&self.options.state_dir)
+            .iter()
+            .map(|id| crate::reports::artifacts_dir(&self.options.state_dir, id))
+            .collect();
+        let eval_caches = sweep::rebuild::eval_caches(&self.options.state_dir);
         let mut report = sweep::survey(&Look {
             repos: &repos,
             folders: &folders,
@@ -134,6 +168,8 @@ impl Hub {
             sessions: &sessions,
             shared: &shared,
             caches: &caches,
+            artifacts: &artifacts,
+            eval_caches: &eval_caches,
             all,
         });
         if dry_run {
@@ -145,6 +181,7 @@ impl Hub {
                 "target": gone.target,
                 "bytes": gone.bytes,
                 "reason": gone.why.as_str(),
+                "kind": gone.kind.as_str(),
                 "by": by,
             });
             self.log_hub_event(SWEPT_EVENT, None, data);
@@ -169,6 +206,7 @@ impl Hub {
             by: by.to_owned(),
             deleted: report.deleted.len(),
             reclaimed_bytes: report.reclaimed_bytes,
+            reclaimed_by: report.reclaimed_by.clone(),
             short: report.short,
         };
         if let Err(e) = sweep::save_last(&self.options.state_dir, &last) {
@@ -184,7 +222,10 @@ impl Hub {
 
     fn sweep_tick(&self) {
         let high = f64::from(self.options.build_sweep.high_watermark);
-        if self.workspace_disks().iter().any(|d| d.used_pct >= high) {
+        let state = sweep::disk::disk_use(&self.options.state_dir);
+        let hot = self.workspace_disks().iter().any(|d| d.used_pct >= high)
+            || state.is_ok_and(|d| d.used_pct >= high);
+        if hot {
             let report = self.sweep(false, false, "auto");
             if !report.deleted.is_empty() {
                 eprintln!("fw hub: build sweep: {}", sweep::summary(&report));
@@ -237,6 +278,7 @@ mod tests {
             target: PathBuf::from("/home/u/code/flywheel.worktrees/task-7/target"),
             bytes: 3 << 30,
             why: sweep::Why::Merged,
+            kind: sweep::Kind::WorktreeTarget,
         };
         for row in [swept_row(&gone), short_row(90, 2)] {
             let all = format!("{} {:?}", row.text, row.data);

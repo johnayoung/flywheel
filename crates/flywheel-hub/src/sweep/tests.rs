@@ -83,6 +83,8 @@ fn look<'a>(
         sessions,
         shared: &[],
         caches: &[],
+        artifacts: &[],
+        eval_caches: &[],
         all,
     }
 }
@@ -197,6 +199,8 @@ fn a_shared_build_dir_no_process_uses_may_go_and_one_in_use_stays() {
         sessions: &nobody,
         shared: &shared,
         caches: &[],
+        artifacts: &[],
+        eval_caches: &[],
         all: true,
     });
     child.kill().unwrap();

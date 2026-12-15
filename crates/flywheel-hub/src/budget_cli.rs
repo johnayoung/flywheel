@@ -132,7 +132,7 @@ pub(crate) fn print_budget(out: &mut dyn Write, view: &Value) {
     if last.is_object() {
         let _ = writeln!(
             out,
-            "last build sweep {} ({}): {} target/ dirs, {} reclaimed{}",
+            "last build sweep {} ({}): {} dirs, {} reclaimed{}",
             str_field(last, "at"),
             str_field(last, "by"),
             num(last, "deleted"),

@@ -533,7 +533,9 @@ async fn a_started_child_reports_by_its_closing_message_and_holds_its_lead() {
     let alt =
         "closing message:\n    Outcome: shipped.\n    branch c1 at abc123\n    Needs: review.";
     loop {
-        let typed = String::from_utf8_lossy(&lead.typed()).to_string();
+        let typed = String::from_utf8_lossy(&lead.typed())
+            .replace("\x1b[200~", "")
+            .replace("\x1b[201~", "");
         if typed.contains(want) || typed.contains(alt) {
             assert!(typed.contains("Mine."), "{typed}");
             break;

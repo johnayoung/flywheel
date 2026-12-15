@@ -348,6 +348,10 @@ fn the_draft_model_follows_typing_editing_and_sending() {
     assert_eq!(d.text(), "one\rtwo");
     d.feed(b"\r");
     assert_eq!(d.chars(), 0);
+    d.feed(&crate::pty::typed_prompt_bytes("1. a\n\n2. b"));
+    assert_eq!(d.text(), "1. a\n\n2. b");
+    d.feed(b"\r");
+    assert_eq!(d.chars(), 0);
 }
 
 #[test]

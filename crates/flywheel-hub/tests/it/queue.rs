@@ -685,6 +685,24 @@ async fn the_hubs_own_pastes_count_as_typing_and_a_draft_is_kept_across_an_answe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_multi_line_message_reaches_claude_typed_and_submits_once() {
+    let hub = TestHub::start().await;
+    let agent = hub.claude().await;
+    agent.fire("UserPromptSubmit", None).await;
+    let long = "word ".repeat(300);
+    let text = format!(
+        "1. Shell: fish\n2. Editor: Neovim (recommended)\n\n```\nfn main() {{}}\n```\n{long}end"
+    );
+    hub.add(&agent.id, &text, None).await;
+    agent.fire("Stop", None).await;
+    let mut want = flywheel_hub::pty::typed_prompt_bytes(&text);
+    want.push(b'\r');
+    agent.typed_becomes(&want).await;
+    assert_eq!(want.iter().filter(|&&b| b == b'\r').count(), 1);
+    assert_eq!(want.iter().filter(|&&b| b == b'\n').count(), 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_item_open_in_an_editor_waits_and_stall_events_carry_the_item() {
     let hub = TestHub::start().await;
     let agent = hub.claude().await;

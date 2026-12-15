@@ -264,6 +264,11 @@ fn pasted(text: &str) -> String {
     )
 }
 
+fn typed_into_claude(text: &str) -> String {
+    let bytes = flywheel_hub::pty::typed_prompt_bytes(text.trim_end_matches('\n'));
+    format!("{}\r", String::from_utf8(bytes).unwrap())
+}
+
 async fn typed(root: &Path, name: &str, sid: &str, want: &str) {
     let path = root.join(format!("log/{name}-{sid}.in"));
     let deadline = Instant::now() + WAIT;
@@ -767,7 +772,7 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
         &hub.root,
         "claude",
         &reviewer,
-        &pasted(again["prompt"].as_str().unwrap()),
+        &typed_into_claude(again["prompt"].as_str().unwrap()),
     )
     .await;
 
@@ -979,7 +984,7 @@ async fn a_handoff_crosses_machines_through_the_proxy() {
         &a.root,
         "claude",
         &source,
-        &pasted(&format!(
+        &typed_into_claude(&format!(
             "From {target_name} on main (machine {host}): selected terminal text\n\n```text\nfrom b\n```\n"
         )),
     )

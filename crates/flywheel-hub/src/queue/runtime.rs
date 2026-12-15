@@ -152,7 +152,8 @@ impl Draft {
                 continue;
             }
             match b {
-                b'\r' | b'\n' | 0x03 | 0x15 => self.bytes.clear(),
+                b'\n' => self.push(b"\n"),
+                b'\r' | 0x03 | 0x15 => self.bytes.clear(),
                 0x7f | 0x08 => self.pop_char(),
                 0x17 => self.pop_word(),
                 0x00..=0x1f => {}

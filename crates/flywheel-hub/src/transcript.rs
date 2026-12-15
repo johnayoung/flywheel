@@ -6,7 +6,7 @@ use crate::commands::{
     Command, CommandSource, MAX_BLOCK_BYTES, bang_spans, copyable, fenced_blocks, is_shell,
 };
 use crate::hub::{Hub, HubError, HubEvent};
-use crate::pty::{ENTER_DELAY, WriteOutcome, paste_bytes};
+use crate::pty::{ENTER_DELAY, WriteOutcome, paste_bytes, typed_prompt_bytes};
 pub use crate::replies::MAX_REPLIES;
 use crate::replies::{AgentReply, ReplyLog, ReplyView};
 use crate::state::{SessionRecord, StateError};
@@ -1348,7 +1348,12 @@ impl Hub {
             ))
             .into());
         }
-        let bytes = paste_bytes(text.trim_end_matches(['\n', '\r']), bracketed);
+        let text = text.trim_end_matches(['\n', '\r']);
+        let bytes = if bracketed && record.kind == SessionKind::Claude && record.runs_agent() {
+            typed_prompt_bytes(text)
+        } else {
+            paste_bytes(text, bracketed)
+        };
         if typing {
             self.note_typing(id, &bytes);
             if let Some(key) = submit {

@@ -34,7 +34,7 @@ fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
 }
 
 fn pasted(text: &str) -> Vec<u8> {
-    let mut bytes = flywheel_hub::pty::paste_bytes(text, true);
+    let mut bytes = flywheel_hub::pty::typed_prompt_bytes(text);
     bytes.push(b'\r');
     bytes
 }

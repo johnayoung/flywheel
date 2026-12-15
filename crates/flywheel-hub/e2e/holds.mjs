@@ -129,9 +129,27 @@ try {
   const sheetShown = await page.evaluate(() => ({ open: document.querySelector("#dlg-successor").open, title: document.querySelector("#sc-title").textContent, from: document.querySelector("#sc-from").textContent }));
   check(!lazyBefore && sheetShown.open && sheetShown.title === "Start the requested session" && /asks to start a claude session/.test(sheetShown.from), `Review opens the start sheet from the lazily loaded module (${JSON.stringify(sheetShown)})`);
   await page.evaluate(() => document.querySelector("#dlg-successor").close());
-  await w3.locator(".attn-dismiss").click();
-  await page.waitForSelector("#dlg-confirm[open]", { timeout: 5000 }).catch(() => {});
-  await page.locator("#confirm-ok").click();
+  const cold = await desk.newPage();
+  const deletes = [];
+  cold.on("request", (r) => {
+    if (r.method() === "DELETE" && /\/starts\//.test(r.url())) deletes.push(r.url());
+  });
+  await cold.route(/\/assets\/needs-flow\./, async (route) => {
+    await sleep(1500);
+    await route.continue();
+  });
+  await cold.goto(`${base}/`);
+  await cold.waitForSelector("#attention .attn-row", { timeout: 15000 }).catch(() => {});
+  await cold.evaluate(() => attention.openQueue());
+  const coldW3 = cold.locator("#dlg-needs li[data-start] .attn-dismiss");
+  await coldW3.waitFor({ timeout: 10000 }).catch(() => {});
+  await coldW3.dblclick();
+  const busy = await cold.evaluate(() => ({ disabled: document.querySelector("#dlg-needs li[data-start] .attn-dismiss")?.disabled, loaded: !!window.FwHubNeedsFlow }));
+  await cold.waitForSelector("#dlg-confirm[open]", { timeout: 10000 }).catch(() => {});
+  await cold.locator("#confirm-ok").click();
+  await sleep(1500);
+  check(busy.disabled && !busy.loaded && deletes.length === 1, `a double click on Decline during a cold module load sends one request (${JSON.stringify({ ...busy, deletes: deletes.length })})`);
+  await cold.close();
   const declined = await page.waitForFunction(() => !document.querySelector("#dlg-needs li[data-start]"), null, { timeout: 15000 }).then(() => true, () => false);
   const after = (await api("GET", "/api/sessions")).sessions.map((x) => x.name);
   check(declined && !after.includes("w3"), `Decline asks, then drops the start request (${after})`);

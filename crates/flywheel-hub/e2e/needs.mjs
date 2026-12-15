@@ -122,6 +122,11 @@ asks.NAME = {
   text: "Which editor should the profile set?",
   questions: [{ theme: "Editor", text: "Which editor?", options: [{ label: "vim" }, { label: "helix" }], recommended: 0 }],
 };
+asks.AGAIN = {
+  kind: "answer",
+  text: "Which branch first?",
+  questions: [{ theme: "Branch", text: "Which branch first?", options: [{ label: "main" }, { label: "next" }], recommended: 0 }],
+};
 asks.FALLBACK = {
   kind: "answer",
   text: "Two facts for the fallback card.",
@@ -132,6 +137,7 @@ asks.FALLBACK = {
 };
 const later = {
   NAME: { kind: "answer", text: "One name for the commit author.", questions: [{ theme: "Name", text: "Which author name?", type: "text", default: "Jordan Lee" }] },
+  AGAIN: { kind: "answer", text: "One more: which tag?", questions: [{ theme: "Tag", text: "Which tag?", options: [{ label: "v1" }, { label: "v2" }], recommended: 0 }] },
 };
 
 const sq = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -518,6 +524,22 @@ try {
   await page.locator("#decide .attn-flow .attn-send").click();
   got = await arrives("NAME", "1. Name: Jordan Lee (recommended)");
   check(got.ok && !received("NAME").includes("STALE-NOTE"), `an unchanged text default is marked (recommended) and an earlier ask's unsent note is not sent (${got.raw})`);
+
+  await visit(sessions.AGAIN.id);
+  await page.waitForSelector("#decide:not([hidden]) .attn-flow .attn-send", { timeout: 15000 }).catch(() => {});
+  await page.evaluate(() => {
+    const real = Date.now;
+    Date.now = () => real() + 600000;
+  });
+  await page.locator("#decide .attn-flow .attn-send").click();
+  got = await arrives("AGAIN", "1. Branch: main (recommended)");
+  await until("the next card opens", () => page.evaluate((from) => (state.attached && state.attached !== from ? true : null), sessions.AGAIN.id), 10000).catch(() => {});
+  await sleep(500);
+  const waitingCount = () => page.evaluate(() => Number((document.querySelector("#decide-next:not([hidden]) .text-btn")?.textContent || "").replace(/\D/g, "")) || 0);
+  const before = await waitingCount();
+  fs.writeFileSync(path.join(raws, "AGAIN.go"), "");
+  const offered = await until("the re-asking session is offered next", async () => ((await waitingCount()) === before + 1 ? before + 1 : null), 15000).catch(() => waitingCount());
+  check(got.ok && before > 1 && offered === before + 1, `a session that asks again right after its answer is offered next, even with the browser clock ahead of the hub (${got.raw}, all ${before} -> ${offered})`);
 
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const pp = await phone.newPage();

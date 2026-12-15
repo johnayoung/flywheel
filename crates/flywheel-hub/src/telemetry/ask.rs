@@ -545,25 +545,30 @@ const REPLY_CUES: [&str; 9] = [
     "your call",
 ];
 
-const NO_REPLY: [&str; 8] = [
-    "no answer",
-    "no reply",
-    "no response",
-    "no action",
-    "no input",
-    "nothing needed",
-    "nothing from you",
-    "not needed",
-];
+const NO_REPLY_HEADS: [&str; 2] = ["no", "nothing"];
+const NO_REPLY_TAILS: [&str; 2] = ["needed", "required"];
+
+fn waives_reply(lower: &str) -> bool {
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        NO_REPLY_HEADS.contains(w)
+            && words[i + 1..]
+                .iter()
+                .take(3)
+                .any(|t| NO_REPLY_TAILS.contains(t))
+    })
+}
 
 fn asks_for_reply(trailer: &[&str]) -> bool {
     let joined = trailer.join(" ");
-    let lower = joined.to_lowercase();
-    if NO_REPLY.iter().any(|w| lower.contains(w)) {
-        return false;
+    if sentences(&joined).last().is_some_and(|s| asks(s)) {
+        return true;
     }
-    sentences(&joined).last().is_some_and(|s| asks(s))
-        || REPLY_CUES.iter().any(|w| lower.contains(w))
+    let lower = joined.to_lowercase();
+    REPLY_CUES.iter().any(|w| lower.contains(w)) && !waives_reply(&lower)
 }
 
 pub fn question(ending: &str) -> Option<Inferred> {
@@ -875,6 +880,8 @@ mod tests {
             "Nothing needed from you; I answered these myself.",
             "No reply needed, these are answered in the doc.",
             "Questions for the retro, not needed now.",
+            "Let me know if it breaks; no answer needed.",
+            "Tell me later, no action required.",
         ] {
             let ending = format!("Done.\n\n1. Should X?\n2. Should Y?\n\n{trailer}");
             assert_eq!(question(&ending), None, "{trailer}");
@@ -884,6 +891,9 @@ mod tests {
             "Reply with the numbers.",
             "Which do you want first.",
             "Once you pick, I finish. Shall I wait?",
+            "Reply with the numbers; no reply by Friday means I take the defaults.",
+            "Let me know. If no answer comes, I will hold.",
+            "Tell me which are not needed and I will drop them.",
         ] {
             let ending = format!("Done.\n\n1. Should X?\n2. Should Y?\n\n{trailer}");
             assert!(question(&ending).is_some(), "{trailer}");

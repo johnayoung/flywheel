@@ -351,7 +351,7 @@ window.FwHubAttention = function (ctx) {
   const branchOf = (session) =>
     session.worktree ? (session.git && session.git.branch) || session.worktree.branch : null;
 
-  async function reply(session, text, form) {
+  async function reply(session, text, form, ask) {
     const prompt = String(text || "").replace(/^(\s*\n)+/, "").replace(/\s+$/, "");
     if (!prompt.trim()) return;
     if (form) form.classList.add("busy");
@@ -364,7 +364,7 @@ window.FwHubAttention = function (ctx) {
       }
       for (const key of drafts.keys()) if (key.startsWith(`${session.id}:`)) drafts.delete(key);
       if (form && form.contains(document.activeElement)) document.activeElement.blur();
-      if (flow) flow.advance(session, form, dockKeys.length, () => closeDock(true));
+      if (flow) flow.advance(session, ask, form, dockKeys.length, () => closeDock(true));
       ctx.toast(result.result === "queued" ? `Queued for ${session.name}` : `Sent to ${session.name}`);
     } catch (error) {
       ctx.toast(`Not sent to ${session.name}: ${error.message}`, { tone: "bad" });
@@ -426,11 +426,22 @@ window.FwHubAttention = function (ctx) {
     }
   }
 
-  const later = (name) => (...args) =>
-    (flow ? Promise.resolve(flow) : window.FwHubLazy.load("needs-flow").then(needsFlow)).then(
-      (module) => module[name](...args),
-      (error) => ctx.toast(`Not done: ${error.message}`, { tone: "bad" }),
-    );
+  const later = (name) => async (...args) => {
+    if (flow) return flow[name](...args);
+    const button = args.find((a) => a instanceof HTMLButtonElement);
+    if (button) button.disabled = true;
+    let module;
+    try {
+      await window.FwHubLazy.load("needs-flow");
+      module = needsFlow();
+    } catch (error) {
+      ctx.toast(`Not done: ${error.message}`, { tone: "bad" });
+      return;
+    } finally {
+      if (button) button.disabled = false;
+    }
+    return module[name](...args);
+  };
   const dismiss = later("dismiss");
   const review = later("review");
   const declineStart = later("declineStart");
@@ -455,14 +466,14 @@ window.FwHubAttention = function (ctx) {
       className: "slab attn-start",
       textContent: "Start",
       title: `Start ${pending.name ? `"${pending.name}"` : "the session"} as ${session.name} asked; it is told`,
-      onclick: () => approveStart(session, pending, null, start),
+      onclick: (event) => approveStart(session, pending, null, event.currentTarget),
     });
     const drop = el("button", {
       type: "button",
       className: "slab ghost attn-dismiss",
       textContent: "Decline",
       title: `Do not start it; ${session.name} is told`,
-      onclick: () => declineStart(session, pending, drop),
+      onclick: (event) => declineStart(session, pending, event.currentTarget),
     });
     return el(
       "li",
@@ -774,14 +785,14 @@ window.FwHubAttention = function (ctx) {
       className: "slab attn-start",
       textContent: "Approve",
       title: `${pending.replace ? "Replace" : "End"} ${target} as ${session.name} asks: once its turn is over and nothing runs; ${session.name} is told`,
-      onclick: () => approveEnd(session, pending, target, approve),
+      onclick: (event) => approveEnd(session, pending, target, event.currentTarget),
     });
     const drop = el("button", {
       type: "button",
       className: "slab ghost attn-dismiss",
       textContent: "Decline",
       title: `${target} keeps running; ${session.name} is told`,
-      onclick: () => declineEnd(session, pending, target, drop),
+      onclick: (event) => declineEnd(session, pending, target, event.currentTarget),
     });
     return el(
       "li",
@@ -843,7 +854,7 @@ window.FwHubAttention = function (ctx) {
       className: "slab ghost attn-dismiss",
       textContent: "Dismiss",
       title: "Drop this handoff without starting it",
-      onclick: () => dismiss(session, pending, drop),
+      onclick: (event) => dismiss(session, pending, event.currentTarget),
     });
     return el(
       "li",
@@ -1012,7 +1023,7 @@ window.FwHubAttention = function (ctx) {
         : null,
       context: ask.context ? contextBox(id, ask.context) : null,
       rec: recommended ? el("p", { className: "attn-rec" }, "Recommended: ", el("b", { textContent: recommended })) : null,
-      previous: previousLine(previous, () => reply(session, previous.answer)),
+      previous: previousLine(previous, () => reply(session, previous.answer, null, ask)),
       handoff: ask.kind === "handoff" && ask.prompt ? handoffBox(session, ask) : null,
       form: (placeholder) => {
         const field = replyArea({
@@ -1030,7 +1041,7 @@ window.FwHubAttention = function (ctx) {
               event.preventDefault();
               const live = event.currentTarget;
               const input = live.querySelector(".attn-reply-input");
-              reply(session, input ? input.value : field.value, live);
+              reply(session, input ? input.value : field.value, live, ask);
             },
           },
           field,
@@ -1044,7 +1055,7 @@ window.FwHubAttention = function (ctx) {
             className: `chip attn-option${recommended && option.trim() === recommended ? " recommended" : ""}`,
             textContent: option,
             title: `Reply "${option}"`,
-            onclick: (event) => reply(session, option, event.currentTarget.closest(".attn-ask")),
+            onclick: (event) => reply(session, option, event.currentTarget.closest(".attn-ask"), ask),
           }),
         ),
       later: laterButton([id]),
@@ -1259,7 +1270,7 @@ window.FwHubAttention = function (ctx) {
   function nextUp(list, passed, starts, ends) {
     const id = state.attached;
     const waiting = [
-      ...list.filter((e) => e.level < 2 && !(flow && e.ask && flow.answered(e.session.id, e.ask.since))).map((e) => ({ session: e.session, what: e.ask ? e.ask.text : needText(e) })),
+      ...list.filter((e) => e.level < 2 && !(flow && e.ask && flow.answered(e.session.id, e.ask))).map((e) => ({ session: e.session, what: e.ask ? e.ask.text : needText(e) })),
       ...passed.map((e) => ({ session: e.session, what: "hand off to a new session" })),
       ...starts.map((e) => ({ session: e.session, what: `start ${e.start.name || "a session"}` })),
       ...ends.map((e) => ({ session: e.session, what: `end ${e.end.name || "a session"}` })),

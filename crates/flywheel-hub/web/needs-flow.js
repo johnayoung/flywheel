@@ -334,7 +334,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       go(ask, f, open, root, ANSWER_OR_SKIP);
       return;
     }
-    reply(session, questionsReply(ask, f, noted(ask) ? drafts.get(f.key) : ""), root);
+    reply(session, questionsReply(ask, f, noted(ask) ? drafts.get(f.key) : ""), root, ask);
   }
 
   function next(session, ask, f, root) {
@@ -805,7 +805,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
         const on = i === pick;
         return el(
           "button",
-          { type: "button", className: `slab attn-big${on ? " picked" : " ghost"}`, title: `Reply "${option}"`, onclick: (event) => reply(session, option, event.currentTarget.closest(".attn-ask")) },
+          { type: "button", className: `slab attn-big${on ? " picked" : " ghost"}`, title: `Reply "${option}"`, onclick: (event) => reply(session, option, event.currentTarget.closest(".attn-ask"), ask) },
           el("b", { textContent: option }),
           on ? el("span", { className: "sp-rec", textContent: "recommended" }) : null,
         );
@@ -855,10 +855,11 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     if (target.classList.contains("attn-flow")) claimed.set(scope, target.dataset.id);
   }
 
-  const sentAt = new Map();
+  const sent = new Set();
+  const askKey = (id, since) => `${id}:${since}`;
 
-  function advance(session, anchor, many, close) {
-    sentAt.set(session.id, Date.now());
+  function advance(session, ask, anchor, many, close) {
+    if (ask) sent.add(askKey(session.id, ask.since));
     if (!anchor || !anchor.isConnected) return;
     if (!anchor.closest("#decide")) return focusNext(anchor);
     if (many > 1) return;
@@ -871,14 +872,13 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     const scope = anchor.closest(".attention");
     const card = anchor.closest(".attn-list > li");
     if (!scope || !card) return;
-    const sent = (li) => {
+    const done = (li) => {
       const stepper = li.querySelector(".attn-flow");
-      const [, id, since] = stepper ? stepper.dataset.id.split(":") : [];
-      return !!stepper && sentAt.get(id) >= Number(since);
+      return !!stepper && sent.has(stepper.dataset.id.replace(/^flow:/, ""));
     };
     const waiting = [...scope.querySelectorAll(".attn-list > li")].filter((li) => li.querySelector(".attn-ask"));
     const at = waiting.indexOf(card);
-    const to = [...waiting.slice(at + 1), ...waiting.slice(0, Math.max(0, at))].find((li) => li !== card && !sent(li));
+    const to = [...waiting.slice(at + 1), ...waiting.slice(0, Math.max(0, at))].find((li) => li !== card && !done(li));
     if (to) focusCard(scope, to);
     else if (anchor.closest("#dlg-needs")) anchor.closest("dialog").close();
   }
@@ -1003,5 +1003,5 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     }
   }
 
-  return { dismiss, review, declineStart, approveEnd, declineEnd, flowBox, markdown, prune, commandBlock, askBox, claim, forget: (container) => claimed.delete(container), focusCard, advance, answered: (id, since) => sentAt.get(id) >= since, hold, openChip };
+  return { dismiss, review, declineStart, approveEnd, declineEnd, flowBox, markdown, prune, commandBlock, askBox, claim, forget: (container) => claimed.delete(container), focusCard, advance, answered: (id, ask) => sent.has(askKey(id, ask.since)), hold, openChip };
 };

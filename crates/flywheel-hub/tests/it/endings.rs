@@ -4338,6 +4338,114 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
     assert!(held.contains("[hook: scripts/guard.sh:3]"), "{held}");
 }
 
+async fn hub_cli(hub: &TestHub, verb: &[&str]) -> (i32, String, String) {
+    let url = format!("http://{}", hub.addr);
+    let token = hub.hub.token().expose().to_owned();
+    let mut args: Vec<String> = verb.iter().map(|s| (*s).to_owned()).collect();
+    args.extend(["--url".to_owned(), url, "--token".to_owned(), token]);
+    tokio::task::spawn_blocking(move || {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = flywheel_hub::cli::run(&args, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rulings_are_listed_with_their_link_and_the_unenforced_counted() {
+    let mut hub = TestHub::start().await;
+    let top = hub.claude("top", None, json!({})).await;
+    hub.policy(&top, "allowed").await;
+    let lead = hub.claude("lead", Some(&top), json!({})).await;
+    for agent in [&top, &lead] {
+        agent.turn().await;
+    }
+    let (code, out, err) = hub_cli(&hub, &["rulings"]).await;
+    assert_eq!((code, out.as_str()), (0, "No rulings held.\n"), "{err}");
+    let ruling = "record_ruling";
+    lead.ok(
+        ruling,
+        json!({"text": "No CARGO_TARGET_DIR.", "topic": "build"}),
+    )
+    .await;
+    lead.ok(ruling, json!({"text": "Recommend and proceed."}))
+        .await;
+    lead.ok(ruling, json!({"text": "No AI trailers."})).await;
+    top.ok(ruling, json!({"text": "Land after one review."}))
+        .await;
+    let scripts = hub.root.join("repo").join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("guard.sh"), "").unwrap();
+    lead.ok(
+        ruling,
+        json!({"link": "build", "enforced_by": "hook", "pointer": "scripts/guard.sh"}),
+    )
+    .await;
+    lead.ok(ruling, json!({"link": "r2", "enforced_by": "judgment"}))
+        .await;
+
+    let (code, out, err) = hub_cli(&hub, &["rulings"]).await;
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 5, "{out}");
+    let line = |id: &str, who: &str| {
+        lines
+            .iter()
+            .find(|l| l.starts_with(&format!("{who}  {id}  ")))
+            .copied()
+            .unwrap_or_else(|| panic!("no {who} {id} in {out}"))
+    };
+    assert!(
+        line("r1", "lead").starts_with("lead  r1  build  hook: scripts/guard.sh  ")
+            && line("r1", "lead").ends_with("\"No CARGO_TARGET_DIR.\""),
+        "{out}"
+    );
+    assert!(line("r2", "lead").contains("  -  judgment  "), "{out}");
+    assert!(line("r3", "lead").contains("  -  unenforced  "), "{out}");
+    assert!(line("r1", "top").contains("  -  unenforced  "), "{out}");
+    assert_eq!(lines[4], "4 rulings, 2 unenforced", "{out}");
+
+    let (code, out, err) = hub_cli(&hub, &["rulings", "--unenforced"]).await;
+    assert_eq!(code, 0, "{err}");
+    let shown: Vec<&str> = out.lines().collect();
+    assert_eq!(shown.len(), 3, "{out}");
+    assert!(
+        shown
+            .iter()
+            .all(|l| !l.contains("judgment") && !l.contains("hook:"))
+    );
+    assert_eq!(shown[2], "4 rulings, 2 unenforced");
+
+    let (code, out, err) = hub_cli(
+        &hub,
+        &["rulings", "--session", "lead", "--unenforced", "--json"],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    let found: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        (found["held"].as_u64(), found["unenforced"].as_u64()),
+        (Some(3), Some(1))
+    );
+    let listed = found["rulings"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{out}");
+    assert_eq!(listed[0]["id"], "r3");
+    assert_eq!(listed[0]["session_name"], "lead");
+    assert_eq!(listed[0]["unenforced"], true);
+
+    let (code, _, err) = hub_cli(&hub, &["rulings", "--session", "nobody"]).await;
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("no session has id or name \"nobody\""),
+        "{err}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited() {
     let mut hub = TestHub::start().await;

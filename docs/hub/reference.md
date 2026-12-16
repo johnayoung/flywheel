@@ -18,9 +18,9 @@ Server and lifecycle:
 
 ```bash
 fw hub start {serve} [--timeout SECS] [--handoff [--relaunch MODE]]  # detached; prints login URLs; --handoff exits as upgrade
-fw hub stop [--timeout SECS] [--force]  # exit 3 none running
-fw hub upgrade [--binary PATH] [--allow-restart] [--timeout SECS] [--relaunch MODE]  # exit 1 failed (hub carries on), 3, 4, 5
-fw hub status [--json]  # exit 3 not running, 1 not answering
+fw hub stop [--timeout SECS] [--force]
+fw hub upgrade [--binary PATH] [--allow-restart] [--timeout SECS] [--relaunch MODE]  # exit 1: failed, hub carries on; 3-5
+fw hub status [--json]  # exit 1 not answering
 fw hub logs [--follow|-f] [--lines|-n N]  # -n 0: all
 fw hub serve {serve} [--handoff]  # foreground
 fw hub install-service {serve} [--name N] [--force] [--print]  # systemd user unit, Type=notify
@@ -97,6 +97,7 @@ fw hub holds [--kind K] [--answer A HOLD|N... [--except ID[=A]]...] [--snooze MI
 fw hub needs [--json] {at}
 fw hub needs answer N|ID [--recommended] [--answer Q=V]... [--note T] [--text T] [--approve|--decline] [--json] {at}
 fw hub decisions [--kind K] [--session S] [--since AGE|TIME] [--limit N] [--json] {at}
+fw hub rulings [--unenforced] [--session S] [--json] {at}
 fw hub map [WORKSPACE] [--folder N] [--all] [--json] {at}
 fw hub map --replay N [--dir DIR] [--json]  # the last N commits; 1: off the map
 fw hub map --diff BASE [--dir DIR] [--json]  # since BASE; 1: a new import cycle

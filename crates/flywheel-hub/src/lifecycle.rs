@@ -378,6 +378,7 @@ pub(crate) fn status(args: &StatusArgs, out: &mut dyn Write, err: &mut dyn Write
         }
     };
     let counts = session_counts(&sessions);
+    let (held, unenforced) = crate::rulings_cli::counts(&sessions);
     #[cfg(unix)]
     let (version, binary) = crate::handoff::describe_within(&dir, PROBE_TIMEOUT)
         .map_or((None, None), |d| (Some(d.version), d.binary));
@@ -401,6 +402,7 @@ pub(crate) fn status(args: &StatusArgs, out: &mut dyn Write, err: &mut dyn Write
             "workspaces": workspaces.len(),
             "sessions": sessions.len(),
             "sessions_by_state": by_state,
+            "rulings": { "held": held, "unenforced": unenforced },
         });
         let _ = writeln!(
             out,
@@ -445,6 +447,12 @@ pub(crate) fn status(args: &StatusArgs, out: &mut dyn Write, err: &mut dyn Write
         )
     };
     let _ = writeln!(out, "  sessions:   {}{detail}", sessions.len());
+    if unenforced > 0 {
+        let _ = writeln!(
+            out,
+            "  rulings:    {unenforced} of {held} unenforced (fw hub rulings --unenforced)"
+        );
+    }
     0
 }
 

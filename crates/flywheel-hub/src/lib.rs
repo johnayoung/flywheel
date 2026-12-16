@@ -92,6 +92,7 @@ pub mod review;
 pub mod review_cli;
 pub mod reviews;
 pub mod rulings;
+mod rulings_cli;
 pub mod script;
 pub mod search;
 pub mod search_cli;

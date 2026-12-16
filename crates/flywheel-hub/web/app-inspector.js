@@ -237,6 +237,25 @@ const inspector = (() => {
     return [...stuck, ...held, ...waits].join(", ");
   }
 
+  const rulingsOpen = new Set();
+  function rulingsLine(session) {
+    const held = session.rulings || [];
+    if (!held.length) return null;
+    const open = held.filter((r) => !r.enforced_by).length;
+    const link = (r) => (r.enforced_by ? `${r.enforced_by.kind}${r.enforced_by.pointer ? `: ${r.enforced_by.pointer}` : ""}` : "unenforced");
+    const items = held.map((r) => el("li", {},
+      el("b", { textContent: r.id }), r.topic ? ` [${r.topic}]` : "", ` ${r.text} `,
+      el("span", { className: r.enforced_by ? "muted" : "hot", textContent: link(r) })));
+    const fold = el("details", {
+      className: "why-rules",
+      open: rulingsOpen.has(session.id),
+      ontoggle: () => (fold.open ? rulingsOpen.add(session.id) : rulingsOpen.delete(session.id)),
+    },
+    el("summary", {}, `${held.length} held`, open ? [", ", el("span", { className: "chip danger hot", textContent: `${open} unenforced` })] : null),
+    el("ol", {}, items));
+    return fold;
+  }
+
   const SHOWN_ELSEWHERE = new Set(["fw.kind", "fw.parent", "fw.change", "fw.pr", "fw.state"]);
   function labelsLine(session) {
     const labels = Object.entries(session.labels || {})
@@ -296,6 +315,7 @@ const inspector = (() => {
       row("artifacts", artifactsLine(session)),
       row("leases", leasesLine(session)),
       row("reviews", reviewsLine(session)),
+      row("rulings", rulingsLine(session)),
       row("pr", pullRequests.rowChip(session)),
       row("relaunch", relaunchLine(session)),
       relaunchNow(session),

@@ -228,9 +228,16 @@ echo 'fake claude'
 printf '> '
 # Typed "e2e-go" / "e2e-stop": a turn starts / finishes (seen-on-view);
 # "e2e-bg": a turn ends leaving a subagent running, "e2e-bgend" ends it;
-# "e2e-give TO OWNER": its give_session tool call.
+# "e2e-give TO OWNER": its give_session tool call; "e2e-mcp TOOL {ARGS}": any.
 while IFS= read -r line; do
   case "$line" in
+  *e2e-mcp*)
+    set -- $line
+    args=$(printf '%s' "$line" | sed 's/^[^{]*//')
+    hub=$(sed -n 's/.*"listen": *"\\([^"]*\\)".*/\\1/p' "$FW_E2E_STATE/server.json")
+    curl -s -o /dev/null "http://$hub/api/telemetry/mcp" -H "x-flywheel-session: $FLYWHEEL_HUB_SESSION" \
+      -H "x-flywheel-secret: $FLYWHEEL_HUB_REPORT_SECRET" -H 'content-type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"'"$2"'","arguments":'"$args"'}}' ;;
   *e2e-give*)
     set -- $line
     hub=$(sed -n 's/.*"listen": *"\\([^"]*\\)".*/\\1/p' "$FW_E2E_STATE/server.json")
@@ -1537,6 +1544,9 @@ try {
     for (const s of [lead, ...kids, fin]) await booted(api, s.id);
     const type = (id, text) => api("POST", `/api/sessions/${id}/input`, { data: `${text}\r` });
     const statusById = async (id) => (await api("GET", `/api/sessions/${id}`)).agent?.status;
+    await type(kids[0].id, 'e2e-mcp record_ruling {"text":"No AI trailers.","topic":"commits"}');
+    await type(kids[0].id, 'e2e-mcp record_ruling {"text":"Recommend and proceed.","enforced_by":"judgment"}');
+    await until("sb-kid-a holds 2 rulings", async () => ((await api("GET", `/api/sessions/${kids[0].id}`)).rulings || []).length === 2).catch(() => {});
     for (const s of [lead, ...kids, fin]) await type(s.id, "e2e-go");
     await until("sb-finished's turn starts", async () => (await statusById(fin.id)) === "working").catch(() => {});
     await type(fin.id, "e2e-stop");
@@ -1605,6 +1615,30 @@ try {
     });
     check(head.countLines > 0 && head.countLines < 18 && head.filterWidth >= 150,
       `sidebar: Needs you's counts keep one line; the filter has the row's width (${JSON.stringify(head)})`);
+    const rulingsRow = async () => sp.evaluate(() => {
+      const r = document.querySelector('#inspector [data-wk="rulings"]');
+      if (!r) return null;
+      const d = r.querySelector("details.why-rules");
+      const chip = r.querySelector("summary .chip.danger");
+      return {
+        summary: (r.querySelector("summary") || {}).textContent,
+        closed: !!d && !d.open,
+        chip: chip ? chip.textContent : null,
+        items: r.querySelectorAll("li").length,
+        boxes: [...document.querySelectorAll("#inspector .why-row")].map((n) => { const b = n.getBoundingClientRect(); return [b.left, b.top, b.width, b.height].map(Math.round).join(); }).join("|"),
+      };
+    });
+    const ruled = await rulingsRow();
+    if (ruled) await sp.locator('#inspector [data-wk="rulings"] .chip.danger').hover();
+    const ruledHover = await rulingsRow();
+    check(ruled && ruled.summary === "2 held, 1 unenforced" && ruled.closed && ruled.chip === "1 unenforced" && ruled.items === 2 && ruledHover && ruledHover.boxes === ruled.boxes,
+      `inspector: a session's rulings are one closed row, "N held, M unenforced" with M as a danger chip; hovering it moves nothing (${JSON.stringify({ ruled, moved: !ruledHover || ruledHover.boxes !== ruled.boxes })})`);
+    await sp.locator('#inspector [data-wk="rulings"] summary').click();
+    const unfolded = await sp.evaluate(() => [...document.querySelectorAll('#inspector [data-wk="rulings"] li')].map((li) => li.textContent));
+    await sp.waitForTimeout(1500);
+    const keptOpen = await sp.evaluate(() => !!document.querySelector('#inspector [data-wk="rulings"] details[open]'));
+    check(unfolded.length === 2 && /r1 \[commits\] No AI trailers\. unenforced/.test(unfolded[0]) && /judgment$/.test(unfolded[1]) && keptOpen,
+      `inspector: the rulings fold lists each with what enforces it and stays open across refreshes (${JSON.stringify({ unfolded, keptOpen })})`);
     const after = await tops();
     await sp.screenshot({ path: path.join(out, "desktop-sidebar-inspector.png") });
     await sp.keyboard.press("Escape");
@@ -1619,10 +1653,11 @@ try {
       shown: !document.querySelector("#inspector").hidden,
       name: (document.querySelector("#inspector .insp-name") || {}).textContent,
       family: (document.querySelector('#inspector [data-wk="family"]') || {}).textContent || "",
+      rulings: !!document.querySelector('#inspector [data-wk="rulings"]'),
     }));
     await sp.keyboard.press("Escape");
-    check(keyed.shown && keyed.name === "sb-lead" && /leads 2 running/.test(keyed.family),
-      `sidebar: I on a focused row opens its inspector (${JSON.stringify(keyed)})`);
+    check(keyed.shown && keyed.name === "sb-lead" && /leads 2 running/.test(keyed.family) && !keyed.rulings,
+      `sidebar: I on a focused row opens its inspector; no rulings row when it holds none (${JSON.stringify(keyed)})`);
     await sp.locator(`#workspaces li.session[data-id="${lead.id}"]`).click();
     await sp.waitForTimeout(300);
     await sp.keyboard.press("Alt+/");

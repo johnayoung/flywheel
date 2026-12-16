@@ -201,6 +201,10 @@ enum HubCommand {
     /// Every hold's answer, kept: the question, the agent's
     /// recommendation, the answer, who gave it, when, for which session.
     Decisions(crate::holds_cli::DecisionsArgs),
+    /// The operator's rulings each session holds, one line each (session,
+    /// id, topic, what enforces it, age), and how many no check enforces;
+    /// `--unenforced` lists only those, the debt to turn into checks.
+    Rulings(crate::rulings_cli::RulingsArgs),
     /// Report runs the hub did not start (`claude -p`, Agent SDK runs, a
     /// session in a plain terminal): `capture install` adds user-level
     /// hooks to Claude Code's settings, `capture uninstall` removes them,
@@ -913,6 +917,7 @@ fn dispatch_verb(
         HubCommand::Holds(args) => crate::holds_cli::holds(&args, out, err),
         HubCommand::Needs(args) => crate::needs_cli::main(&args, out, err),
         HubCommand::Decisions(args) => crate::holds_cli::decisions(&args, out, err),
+        HubCommand::Rulings(args) => crate::rulings_cli::rulings(&args, out, err),
         HubCommand::Digest(args) => crate::digest_cli::run(&args, out, err),
         HubCommand::Review(args) => crate::review_cli::review(&args, out, err),
         HubCommand::Merge(args) => crate::review_cli::merge(&args, out, err),

@@ -18,13 +18,13 @@ fw hub commands "$id" --last > next.sh  # its newest shell block
 
 - **Resume** (`--resume ID`, `--continue`, the dialog's **Conversation**): a new session resumes a folder's Claude Code or Codex conversation (`fw hub conversations WS --kind K`) none has open; relaunch, restarts resume their own.
 - **Accounts** (Claude): `claude setup-token` as the other account, Settings > Agents (or `fw hub account add work`), then `--account work` or the dialog's **Account** (per workspace). Spawns get `CLAUDE_CODE_OAUTH_TOKEN` (rows: `@work`); Claude's `env` setting outranks it.
-- **First prompt** (`--prompt`, 32 KiB): first user turn, create only. **Model**: `claude --model` / `codex -m`.
+- **First prompt** (`--prompt`, 32 KiB): create only. **Model**: `claude --model` / `codex -m`.
 - **Permissions**: Claude `--permission-mode` (`bypassPermissions` warns, marks it `unchecked`); Codex `-a` approval, `-s` sandbox; reapplied on relaunch and restore.
 - **Templates** (per workspace): kind, prompt, model, permissions, worktree; a taken name needs `--replace` or `--edit`. Launch: palette, `new --template NAME` (flags win). Defaults: `[agents.*]`.
 
 ## Suggested commands
 
-Fenced blocks from the agent's record, **exactly as written**.
+Fenced blocks, **exactly as written**.
 
 - Sources: Claude's transcript (or Stop hook's `last_assistant_message`), Codex's rollout, else its `notify` payload; tailed each second and hook report; newest 500 kept.
 - Shell blocks: `bash sh zsh shell console fish ...`, or untagged ones starting like a command; `console` keeps only commands.
@@ -187,9 +187,9 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 - **Compaction**: Claude compacts at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); after, the hub restores children, watches, open ask, rulings, saved state, a reload hint.
 - **Mid-turn**: a lead's message to its working child, or any `priority` one, goes in at once: Claude Enter (next tool call; `priority` or Haiku: Ctrl-X Ctrl-S on CLI 2.1.281+, else after the turn), Codex Enter (steer). Never while ending, compacting, typed into; others wait.
 - **Fencing**: while a successor runs, the old session may only read, message it, hand off, end; messages to it go there.
-- **Rulings** (`record_ruling`: `topic` replaces, `retire` drops, `link`+`enforced_by`+`pointer` names the check) and **saved state** (`save_state`: 6000 chars) pass on handoff.
+- **Rulings** (`record_ruling`: `topic` replaces, `retire` drops, `link`+`enforced_by`+`pointer` names the check; unlinked: debt (inspector, `fw hub rulings`)) and **saved state** (`save_state`: 6000 chars) pass on handoff.
 - **Asks**: `decide`, approvals need `context`, `recommendation`; several: typed `questions` (1-8; `choice` `multi` `confirm` `text` `output`), not numbered prose (refused; a closing message's: `text`).
-- **Agent starts**: `start_session` starts a linked session as the caller (kind, perms; `account`; `top_level`: a root; `folder`: a workspace folder or a git worktree of one; `workspace`: another, by name or id, first folder by default); `session_status`, `list_sessions`. A child does one job, reports via a `children` watch, is ended (idle `close_idle_after`: hub).
+- **Agent starts**: `start_session`: a linked session as the caller (kind, perms; `account`; `top_level`: a root; `folder`: a workspace folder or a git worktree of one; `workspace`: another (name or id; its first folder)); `session_status`, `list_sessions`. A child does one job, reports via a `children` watch, is ended (idle `close_idle_after`: hub).
   Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` in an agent obeys it. Account quota: refused at 95% of a window, noted from 80% (`session_status`).
 - **Agent ends**: `end_session` (`graceful`: `final_prompt` at turn end; `at_rest`; `to` itself: `at_rest` after this turn, its owner told); `replace_session` (successor first; only `model` changes; itself: no `final_prompt`, successor takes owner/children/watches/rulings/state). Never mid-flight or over another's `ask_operator`; past `wait_minutes` (20; 120 max): off.
 - **Close** (`end_session` `dry_run`/`close`, `fw hub close`, Close dialog) checklist (merged?, dirty, untracked, `target/` present, sharers): `remove` if clean and unshared (branch kept unless merged); `clean` own `target/`, `report` kept; `session` remove (default if yours); rechecked.

@@ -689,6 +689,8 @@ fn exchange(socket: &Path, line: &[u8], timeout: Duration) -> Result<Option<Stri
     }
 }
 
+const WRITE_SLICE: usize = 16 * 1024;
+
 struct Deadlined {
     stream: Stream,
     deadline: Instant,
@@ -717,7 +719,7 @@ impl Read for Deadlined {
 impl Write for Deadlined {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(buf)
+        self.stream.write(&buf[..buf.len().min(WRITE_SLICE)])
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1305,7 +1307,7 @@ mod tests {
             let listener = UnixListener::bind(&path).unwrap();
             let done = AtomicBool::new(false);
             let mut big = report("Stop");
-            big.payload = Some(serde_json::json!({ "pad": "x".repeat(MAX_REPORT_BYTES - 4096) }));
+            big.payload = Some(serde_json::json!({ "pad": "x".repeat(16 * 1024 * 1024) }));
             let took = std::thread::scope(|s| {
                 let done = &done;
                 let listener = &listener;
@@ -1325,7 +1327,7 @@ mod tests {
                                     std::thread::sleep(Duration::from_millis(20));
                                 }
                             } else {
-                                let mut chunk = [0u8; 8192];
+                                let mut chunk = vec![0u8; 64 * 1024];
                                 while !done.load(Ordering::SeqCst)
                                     && peer.read(&mut chunk).is_ok_and(|n| n > 0)
                                 {

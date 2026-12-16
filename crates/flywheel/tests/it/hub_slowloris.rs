@@ -13,6 +13,7 @@ const SLOW_HEADS: usize = 100;
 const SLOW_BODIES: usize = 6;
 const FEW_SLOW_HEADS: usize = 8;
 const CHURNERS: usize = 32;
+const CHURN_HOLD: Duration = Duration::from_millis(500);
 const PROMPT: Duration = Duration::from_secs(10);
 
 struct Env {
@@ -184,18 +185,25 @@ fn status_line(port: u16, request: &str, wait: Duration) -> String {
 }
 
 fn status_line_on(host: &str, port: u16, request: &str, wait: Duration) -> String {
-    let Ok(mut stream) = TcpStream::connect((host, port)) else {
-        return String::new();
+    let mut stream = match TcpStream::connect((host, port)) {
+        Ok(stream) => stream,
+        Err(e) => return format!("connect: {e}"),
     };
     let _ = stream.set_read_timeout(Some(wait));
-    if stream.write_all(request.as_bytes()).is_err() {
-        return String::new();
+    if let Err(e) = stream.write_all(request.as_bytes()) {
+        return format!("write: {e}");
     }
+    first_line(&mut stream)
+}
+
+fn first_line(stream: &mut TcpStream) -> String {
     let mut answer = Vec::new();
     let mut buf = [0u8; 4096];
     while !answer.windows(2).any(|w| w == b"\r\n") {
         match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) if answer.is_empty() => return "closed without an answer".into(),
+            Ok(0) => break,
+            Err(e) => return format!("read: {e}"),
             Ok(n) => answer.extend_from_slice(&buf[..n]),
         }
     }
@@ -324,21 +332,32 @@ impl Churn {
                 let stop = Arc::clone(&stop);
                 std::thread::spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
-                        let _ = status_line(
-                            port,
-                            &format!(
-                                "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-                                 X-Forwarded-For: {forwarded_for}\r\n\r\n"
-                            ),
-                            Duration::from_secs(2),
-                        );
+                        churn_once(port, forwarded_for);
                     }
                 })
             })
             .collect();
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(CHURN_HOLD);
         Self { stop, threads }
     }
+}
+
+fn churn_once(port: u16, forwarded_for: &str) {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        std::thread::sleep(CHURN_HOLD);
+        return;
+    };
+    std::thread::sleep(CHURN_HOLD);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let request = format!(
+        "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Forwarded-For: \
+         {forwarded_for}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return;
+    }
+    let mut buf = [0u8; 4096];
+    while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
 }
 
 impl Drop for Churn {
@@ -352,8 +371,9 @@ impl Drop for Churn {
 
 fn slow_login(port: u16, forwarded_for: &str, over: Duration) -> String {
     let body = format!("token={}", "0".repeat(64));
-    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
-        return "connect failed".into();
+    let mut stream = match TcpStream::connect(("127.0.0.1", port)) {
+        Ok(stream) => stream,
+        Err(e) => return format!("connect: {e}"),
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let head = format!(
@@ -373,20 +393,7 @@ fn slow_login(port: u16, forwarded_for: &str, over: Duration) -> String {
             return format!("body: {e}");
         }
     }
-    let mut answer = Vec::new();
-    let mut buf = [0u8; 4096];
-    while !answer.windows(2).any(|w| w == b"\r\n") {
-        match stream.read(&mut buf) {
-            Ok(0) => return "closed without an answer".into(),
-            Err(e) => return format!("read: {e}"),
-            Ok(n) => answer.extend_from_slice(&buf[..n]),
-        }
-    }
-    String::from_utf8_lossy(&answer)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_owned()
+    first_line(&mut stream)
 }
 
 #[test]

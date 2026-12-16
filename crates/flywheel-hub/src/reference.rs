@@ -240,14 +240,11 @@ fn code(text: &str) -> String {
     }
 }
 
+fn table_code(text: &str) -> String {
+    code(text).replace('|', "\\|")
+}
+
 fn value_name(arg: &clap::Arg) -> String {
-    if let Some(names) = arg.get_value_names() {
-        return names
-            .iter()
-            .map(clap::builder::Str::as_str)
-            .collect::<Vec<_>>()
-            .join(" ");
-    }
     let possible: Vec<String> = arg
         .get_possible_values()
         .iter()
@@ -256,6 +253,13 @@ fn value_name(arg: &clap::Arg) -> String {
         .collect();
     if !possible.is_empty() && possible.len() <= 6 {
         return possible.join("|");
+    }
+    if let Some(names) = arg.get_value_names() {
+        return names
+            .iter()
+            .map(clap::builder::Str::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
     }
     arg.get_id().as_str().to_uppercase().replace('-', "_")
 }
@@ -376,27 +380,43 @@ fn about(cmd: &clap::Command) -> String {
     flatten(&text)
 }
 
-pub fn verbs(tree: &clap::Command) -> String {
-    let serve = serve_flags(tree);
-    let mut out = String::new();
-    let mut group = String::new();
-    for (path, cmd) in walk(tree) {
-        let top = path.split(' ').next().unwrap_or_default().to_owned();
-        if top != group {
-            if !group.is_empty() {
-                out.push('\n');
-            }
-            group = top;
+pub fn display_path(tree: &clap::Command, path: &str) -> String {
+    let words: Vec<&str> = path.split(' ').collect();
+    let mut cmd = tree;
+    let mut parts = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        parts.push((*word).to_owned());
+        let Some(sub) = cmd.find_subcommand(word) else {
+            break;
+        };
+        cmd = sub;
+        if i + 1 < words.len() {
+            parts.extend(
+                cmd.get_arguments()
+                    .filter(|arg| arg.is_positional() && !arg.is_hide_set())
+                    .map(positional_syntax),
+            );
         }
+    }
+    parts.join(" ")
+}
+
+pub fn verbs(tree: &clap::Command) -> String {
+    render_verbs(tree, &serve_flags(tree))
+}
+
+fn render_verbs(tree: &clap::Command, serve: &BTreeSet<String>) -> String {
+    let mut out = String::new();
+    for (path, cmd) in walk(tree) {
         if !needs_entry(cmd) {
             continue;
         }
-        let _ = writeln!(
-            out,
-            "- {}: {}",
-            code(&synopsis(&path, cmd, &serve)),
-            about(cmd)
+        let line = synopsis(&path, cmd, serve).replacen(
+            &format!("fw hub {path}"),
+            &format!("fw hub {}", display_path(tree, &path)),
+            1,
         );
+        let _ = writeln!(out, "- {}: {}", code(&line), about(cmd));
     }
     out
 }
@@ -419,7 +439,7 @@ pub fn serve_flag_table(tree: &clap::Command) -> String {
             .or_else(|| arg.get_help())
             .map(ToString::to_string)
             .unwrap_or_default();
-        let _ = writeln!(out, "| {} | {} |", code(&syntax), cell(&help));
+        let _ = writeln!(out, "| {} | {} |", table_code(&syntax), cell(&help));
     }
     out
 }
@@ -436,7 +456,7 @@ pub fn hub_toml(_tree: &clap::Command) -> String {
         let flag = if flag.is_empty() {
             "-".to_owned()
         } else {
-            code(flag)
+            table_code(flag)
         };
         let apply = match apply {
             Apply::Live => "live",
@@ -456,7 +476,7 @@ pub fn key_table() -> String {
             action
                 .defaults
                 .iter()
-                .map(|k| code(k))
+                .map(|k| table_code(k))
                 .collect::<Vec<_>>()
                 .join(", ")
         };
@@ -634,6 +654,23 @@ mod tests {
             synopsis("x", &cmd, &serve),
             "fw hub x WS {serve} [--follow|-f] [--label K=V]... [--turns [N]] {at} [-- ARGV...]"
         );
+        let parent = Command::new("hub").subcommand(
+            Command::new("pilot")
+                .arg(Arg::new("folder").value_name("FOLDER").required(true))
+                .subcommand(
+                    Command::new("start").arg(
+                        valued("kind")
+                            .value_name("KIND")
+                            .value_parser(["shell", "claude"]),
+                    ),
+                ),
+        );
+        assert_eq!(display_path(&parent, "pilot start"), "pilot FOLDER start");
+        assert!(
+            render_verbs(&parent, &BTreeSet::new())
+                .contains("`fw hub pilot FOLDER start [--kind shell|claude]`")
+        );
+        assert_eq!(table_code("a|b"), "`a\\|b`");
         let tree = tree();
         let serve = serve_flags(&tree);
         for (path, cmd) in walk(&tree).into_iter().filter(|(_, c)| needs_entry(c)) {

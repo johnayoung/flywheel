@@ -38,3 +38,6 @@ No emojis anywhere. Checks below name their fix; `scripts/guard-test.sh` verifie
 | Ask before `cargo add/remove/update/clean`, `--release` | `scripts/guard.sh:found_ask` |
 | Conventional Commits; no AI co-author trailer | `scripts/hooks/commit-msg`, `scripts/commits.sh` |
 | New feedback memory only from a repeated correction or operator instruction | `scripts/guard.sh:memory_msg` |
+| Workspace crate edges only from the allow-list | `scripts/layers.sh:ALLOWED` |
+| Licenses, advisories, sources pass cargo-deny | `deny.toml:allow` |
+| Ratchet lints never exceed `scripts/lint-baseline.txt`; deny lints never fire | `scripts/lint-ratchet.sh:baseline` |

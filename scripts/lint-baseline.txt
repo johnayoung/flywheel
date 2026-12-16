@@ -1,0 +1,7 @@
+clippy::allow_attributes_without_reason 57
+clippy::disallowed_methods 707
+clippy::expect_used 282
+clippy::let_underscore_must_use 1601
+clippy::print_stdout 8
+clippy::unwrap_used 2115
+clippy::wildcard_enum_match_arm 341

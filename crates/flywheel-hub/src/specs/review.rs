@@ -394,6 +394,37 @@ impl SpecStore {
 }
 
 impl SpecStore {
+    pub fn author_hold(&self, session: &str) -> Res<Option<(String, String)>> {
+        let Some(spec) = self.bound(session)? else {
+            return Ok(None);
+        };
+        if spec.state.is_locked() {
+            return Ok(None);
+        }
+        let record = self.get(&spec.id)?;
+        let Some(latest) = record.draft.as_ref().map(|d| d.version) else {
+            return Ok(None);
+        };
+        let held = self
+            .draft_reviews(&spec.id)?
+            .into_iter()
+            .find(|r| r.version == latest)
+            .and_then(|r| {
+                if r.active() {
+                    Some(format!(
+                        "the review of its draft v{latest} is still running"
+                    ))
+                } else if r.state == DONE && r.reason.as_deref() == Some(REVISING) {
+                    Some(format!(
+                        "the review of its draft v{latest} found things it owes a revised draft"
+                    ))
+                } else {
+                    None
+                }
+            });
+        Ok(held.map(|why| (spec.name, why)))
+    }
+
     pub fn revise_undelivered(&self, spec: &str, version: i64) -> Res<()> {
         self.transaction(|tx| {
             let marked = tx.execute(

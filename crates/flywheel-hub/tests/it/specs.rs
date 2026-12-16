@@ -4391,7 +4391,8 @@ async fn draft_review_findings_go_back_to_the_spec_session_twice_then_wait_on_th
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn draft_review_findings_stay_beside_approve_when_approved_first_or_no_session_runs() {
+async fn draft_review_findings_stay_beside_approve_when_approved_first_and_start_a_reviser_when_orphaned()
+ {
     let hub = TestHub::start().await;
     hub.git_repo();
     let found = json!({"verdict": "findings",
@@ -4416,8 +4417,10 @@ async fn draft_review_findings_stay_beside_approve_when_approved_first_or_no_ses
     let (failed, said) = hub.tool(&reviewer, "spec_review", found).await;
     assert!(!failed, "{said}");
     let review = hub.wait_review(&id, 1, "done").await;
-    assert_eq!(review["reason"], Value::Null, "{review}");
-    assert_eq!(hub.view(&id).await["spec"]["state"], "ready");
+    assert_eq!(review["reason"], "revising", "{review}");
+    let view = hub.view(&id).await;
+    assert_eq!(view["spec"]["state"], "writing", "{view}");
+    assert_ne!(view["spec"]["session"]["id"], session.as_str(), "{view}");
     hub.shutdown().await;
 }
 

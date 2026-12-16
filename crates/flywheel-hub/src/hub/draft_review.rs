@@ -14,7 +14,7 @@ use std::sync::{Arc, PoisonError};
 
 impl Hub {
     pub(crate) fn agent_spec_review(
-        &self,
+        self: &Arc<Self>,
         session: &str,
         args: &Value,
     ) -> Result<String, HubError> {
@@ -46,14 +46,16 @@ impl Hub {
         });
         let done = self
             .specs
-            .finish_review(session, &report, author.is_some(), now_ms())
+            .finish_review(session, &report, true, now_ms())
             .map_err(spec_err)?
             .map_err(StateError::Conflict)?;
         let revising = done.reason.as_deref() == Some(review::REVISING);
         if revising {
             let sent =
                 self.to_spec_session(author, &review::revise_prompt(&record.spec.name, &done));
-            if sent["delivered"] == Value::Bool(false) {
+            if sent["delivered"] == Value::Bool(false)
+                && (author.is_some() || self.spec_resume(&done.spec_id).is_err())
+            {
                 let _ = self.specs.revise_undelivered(&done.spec_id, done.version);
             }
         }

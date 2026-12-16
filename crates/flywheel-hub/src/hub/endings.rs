@@ -583,6 +583,18 @@ impl Hub {
         }
     }
 
+    fn refuse_spec_author(&self, target: &SessionRecord) -> Result<(), HubError> {
+        match self.specs.author_hold(&target.id) {
+            Ok(Some((spec, why))) => Err(refused(format!(
+                "{name} is the author of spec {spec}, and {why}: its findings must reach it. Do \
+                 not end or replace it; wait with watch session={name} state=done (the hold \
+                 lifts when the review ends clean, fails, or the revise rounds run out)",
+                name = target.name
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     fn final_text(by: &SessionRecord, end: &str, prompt: &str) -> Result<String, HubError> {
         let from = crate::agent_handoff::header(
             &crate::agent_handoff::Provenance {
@@ -620,6 +632,7 @@ impl Hub {
         if !own {
             self.refuse_asking(&target)?;
         }
+        self.refuse_spec_author(&target)?;
         let mut close = end.close;
         let owner = if own {
             self.session_owner(&target.id)?
@@ -684,6 +697,7 @@ impl Hub {
         if !own {
             self.refuse_asking(&target)?;
         }
+        self.refuse_spec_author(&target)?;
         let final_prompt = trimmed(Some(&replace.final_prompt));
         let (mode, final_prompt) = match final_prompt {
             Some(_) if own => {

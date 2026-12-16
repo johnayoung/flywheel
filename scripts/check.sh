@@ -88,10 +88,10 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   fi
   scripts/run_silent.sh "commit hooks self-test" scripts/commits-test.sh
   scripts/run_silent.sh "commit messages" scripts/commits.sh
+  scripts/run_silent.sh "guard rules" scripts/guard-test.sh
 else
-  echo "  ..   comment gate, commit rules: skipped (not a git work tree)"
+  echo "  ..   comment gate, commit rules, guard rules: skipped (not a git work tree)"
 fi
-scripts/run_silent.sh "guard rules" scripts/guard-test.sh
 scripts/run_silent.sh "rustfmt"    cargo fmt --all --check
 scripts/run_silent.sh "clippy"     cargo clippy --workspace --all-targets -- -D warnings
 scripts/run_silent.sh "build tests" cargo test --workspace --no-run

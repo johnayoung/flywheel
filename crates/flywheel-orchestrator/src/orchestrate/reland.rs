@@ -51,6 +51,7 @@ impl RelandContext<'_> {
             control: self.control,
             claims: self.claims,
             strategy: self.strategy,
+            worker_id: self.worker_id,
             held_out_source: self.held_out_source,
             gate_options: self.gate_options,
             lease_seconds: self.lease_seconds,

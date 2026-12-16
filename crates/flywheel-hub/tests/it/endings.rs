@@ -4236,10 +4236,15 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
             json!({"text": "Phase 2 moves to schema v2.", "topic": "Schema"}),
         )
         .await;
-    assert!(said.starts_with("Recorded r3 (replaces r1)."), "{said}");
+    assert!(said.starts_with("Recorded r3 (replaces r1).\nCan it be a check? Land one, then record_ruling link r3 with enforced_by and pointer; if it is judgment only, link r3 enforced_by judgment.\nYour rulings"), "{said}");
     assert!(!said.contains("old schema"), "{said}");
-    lead.ok(ruling, json!({"text": "No deploys after 18:00."}))
+    let said = lead
+        .ok(
+            ruling,
+            json!({"text": "No deploys after 18:00.", "enforced_by": "judgment"}),
+        )
         .await;
+    assert!(said.starts_with("Recorded r4.\nYour rulings"), "{said}");
     let said = lead.ok(ruling, json!({"retire": "r4"})).await;
     assert!(said.starts_with("Retired r4."), "{said}");
     assert!(!said.contains("18:00"), "{said}");
@@ -4359,6 +4364,12 @@ async fn hub_cli(hub: &TestHub, verb: &[&str]) -> (i32, String, String) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rulings_are_listed_with_their_link_and_the_unenforced_counted() {
     let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f"), "0\n").unwrap();
+    git(&repo, &["add", "f"]);
+    git(&repo, &["commit", "-q", "-m", "feat: f"]);
     let top = hub.claude("top", None, json!({})).await;
     hub.policy(&top, "allowed").await;
     let lead = hub.claude("lead", Some(&top), json!({})).await;
@@ -4443,6 +4454,25 @@ async fn rulings_are_listed_with_their_link_and_the_unenforced_counted() {
     assert!(
         err.contains("no session has id or name \"nobody\""),
         "{err}"
+    );
+
+    let (code, out, err) = hub_cli(&hub, &["velocity", "--workspace", "ws", "--json"]).await;
+    assert_eq!(code, 0, "{err}");
+    let page: Value = serde_json::from_str(&out).unwrap();
+    let rules = &page["rules"];
+    assert_eq!(
+        (rules["before"].as_u64(), rules["now"].as_u64()),
+        (Some(0), Some(1)),
+        "{out}"
+    );
+    assert_eq!(rules["steps"][0]["added"], 1, "{out}");
+    let (code, out, err) = hub_cli(&hub, &["velocity", "--workspace", "ws"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains(
+            "enforced rules: 1 rulings linked to a hook, lint, test, or structure check, +1 since"
+        ),
+        "{out}"
     );
 }
 

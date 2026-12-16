@@ -91,6 +91,97 @@ pub struct Velocity {
     pub matured: Matured,
     pub weeks: Vec<Week>,
     pub reworked: Vec<Reworked>,
+    pub rules: Rules,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Rules {
+    pub before: usize,
+    pub now: usize,
+    pub steps: Vec<RuleStep>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleStep {
+    pub date: String,
+    pub total: usize,
+    pub added: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleMark {
+    pub at: i64,
+    pub key: String,
+    pub enforced: bool,
+}
+
+fn rule_key(body: &serde_json::Value, session: &str) -> String {
+    let field = |name: &str| {
+        body.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|v| !v.is_empty())
+    };
+    match (field("topic"), field("text")) {
+        (Some(topic), _) => format!("topic:{}", topic.to_lowercase()),
+        (None, Some(text)) => format!("text:{text}"),
+        (None, None) => format!(
+            "ruling:{session}/{}",
+            body.get("ruling")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+        ),
+    }
+}
+
+pub fn rule_mark(session: &str, ts_ms: i64, body: &serde_json::Value) -> RuleMark {
+    let enforced = body
+        .get("enforced_by")
+        .and_then(|e| e.get("kind"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| kind != crate::rulings::EnforcementKind::Judgment.as_str());
+    RuleMark {
+        at: ts_ms.div_euclid(1000),
+        key: rule_key(body, session),
+        enforced,
+    }
+}
+
+pub fn enforced_rules(marks: &[RuleMark], since: NaiveDate, now: i64) -> Rules {
+    let mut first: HashMap<&str, i64> = HashMap::new();
+    for mark in marks.iter().filter(|m| m.enforced && m.at <= now) {
+        first
+            .entry(mark.key.as_str())
+            .and_modify(|at| *at = (*at).min(mark.at))
+            .or_insert(mark.at);
+    }
+    let mut by_day: BTreeMap<NaiveDate, usize> = BTreeMap::new();
+    let mut before = 0;
+    for at in first.values() {
+        let day = local_date(*at);
+        if day < since {
+            before += 1;
+        } else {
+            *by_day.entry(day).or_default() += 1;
+        }
+    }
+    let mut total = before;
+    let steps = by_day
+        .into_iter()
+        .map(|(day, added)| {
+            total += added;
+            RuleStep {
+                date: day.format("%Y-%m-%d").to_string(),
+                total,
+                added,
+            }
+        })
+        .collect();
+    Rules {
+        before,
+        now: total,
+        steps,
+    }
 }
 
 type Blamed = Arc<HashMap<String, u32>>;
@@ -150,7 +241,29 @@ impl Hub {
             .map_err(invalid)?
             .ok_or_else(|| invalid(format!("{} has no default branch", repo.display())))?;
         let now = crate::telemetry::now_ms() / 1000;
-        velocity(&repo, &branch, days.unwrap_or(DEFAULT_DAYS), now).map_err(invalid)
+        let mut found =
+            velocity(&repo, &branch, days.unwrap_or(DEFAULT_DAYS), now).map_err(invalid)?;
+        let since = NaiveDate::parse_from_str(&found.since, "%Y-%m-%d")
+            .map_err(|e| invalid(e.to_string()))?;
+        found.rules = enforced_rules(&self.rule_marks(&workspace.id)?, since, now);
+        Ok(found)
+    }
+
+    fn rule_marks(&self, workspace: &str) -> Result<Vec<RuleMark>, HubError> {
+        let events = self.telemetry().ruling_events()?;
+        let store = self.store();
+        Ok(events
+            .iter()
+            .filter(|(session, _, body)| {
+                match body.get("workspace").and_then(serde_json::Value::as_str) {
+                    Some(id) => id == workspace,
+                    None => store
+                        .session(session)
+                        .is_ok_and(|r| r.workspace_id == workspace),
+                }
+            })
+            .map(|(session, ts, body)| rule_mark(session, *ts, body))
+            .collect())
     }
 }
 
@@ -637,6 +750,7 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
         matured,
         weeks: weeks.into_values().collect(),
         reworked,
+        rules: Rules::default(),
     })
 }
 
@@ -965,6 +1079,95 @@ mod tests {
         assert_eq!(busy.weeks[0].start, first.format("%Y-%m-%d").to_string());
         assert!(busy.weeks[0].partial);
         assert_eq!(busy.weeks[0].landings, 1);
+    }
+
+    fn mark(session: &str, at: i64, body: serde_json::Value) -> RuleMark {
+        rule_mark(session, at * 1000, &body)
+    }
+
+    #[test]
+    fn enforced_rules_step_up_once_per_rule_and_skip_judgment() {
+        let now = crate::telemetry::now_ms() / 1000;
+        let today = local_date(now);
+        let since = today - chrono::Days::new(10);
+        let hook = serde_json::json!({"kind": "hook", "pointer": "scripts/guard.sh"});
+        let marks = vec![
+            mark(
+                "lead",
+                now - 20 * DAY,
+                serde_json::json!({"ruling": "r1", "text": "No AI trailers.", "enforced_by": hook}),
+            ),
+            mark(
+                "lead",
+                now - 5 * DAY,
+                serde_json::json!({"ruling": "r2", "text": "Recommend and proceed.", "enforced_by": {"kind": "judgment"}}),
+            ),
+            mark(
+                "lead",
+                now - 5 * DAY,
+                serde_json::json!({"ruling": "r3", "text": "Never  pipe check.sh."}),
+            ),
+            mark(
+                "lead",
+                now - 3 * DAY,
+                serde_json::json!({"ruling": "r3", "text": "Never pipe check.sh.", "enforced_by": {"kind": "lint", "pointer": "scripts/guard.sh"}}),
+            ),
+            mark(
+                "successor",
+                now - 2 * DAY,
+                serde_json::json!({"ruling": "r1", "text": "No AI trailers.", "enforced_by": {"kind": "test", "pointer": "tests/it/main.rs"}}),
+            ),
+            mark(
+                "successor",
+                now - 2 * DAY,
+                serde_json::json!({"ruling": "r2", "text": "Never pipe check.sh.", "enforced_by": hook}),
+            ),
+            mark(
+                "other",
+                now - DAY,
+                serde_json::json!({"ruling": "r1", "topic": "Schema", "text": "keep v1", "enforced_by": hook}),
+            ),
+            mark(
+                "other",
+                now - HOUR,
+                serde_json::json!({"ruling": "r2", "topic": "schema", "text": "move to v2", "enforced_by": hook}),
+            ),
+        ];
+        let rules = enforced_rules(&marks, since, now);
+        assert_eq!((rules.before, rules.now), (1, 3), "{rules:?}");
+        let steps: Vec<(String, usize, usize)> = rules
+            .steps
+            .iter()
+            .map(|s| (s.date.clone(), s.added, s.total))
+            .collect();
+        let day = |back: i64| local_date(now - back).format("%Y-%m-%d").to_string();
+        assert_eq!(steps, [(day(3 * DAY), 1, 2), (day(DAY), 1, 3)]);
+    }
+
+    #[test]
+    fn a_ruling_linked_to_judgment_only_is_not_an_enforced_rule() {
+        let now = crate::telemetry::now_ms() / 1000;
+        let marks = vec![mark(
+            "lead",
+            now - HOUR,
+            serde_json::json!({"ruling": "r1", "text": "a", "enforced_by": {"kind": "judgment"}}),
+        )];
+        let rules = enforced_rules(&marks, local_date(now), now);
+        assert_eq!((rules.before, rules.now, rules.steps.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_link_without_text_or_topic_is_keyed_by_its_session_and_id() {
+        let body = serde_json::json!({"ruling": "r4", "enforced_by": {"kind": "structure", "pointer": "src"}});
+        let found = rule_mark("lead", 5_000, &body);
+        assert_eq!(
+            found,
+            RuleMark {
+                at: 5,
+                key: "ruling:lead/r4".into(),
+                enforced: true
+            }
+        );
     }
 
     #[test]

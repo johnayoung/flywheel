@@ -175,11 +175,11 @@ What happened, newest first: palette **Activity**, the header pill, `fw hub acti
 
 ## Fleet and work
 
-Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`telemetry.db`, 30 days; `eval=`/`fw.eval=` labelled, last 20 saves: kept), folded in.
+Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`telemetry.db`, 30 days; `eval=`/`fw.eval=` labelled, last 20 saves, rulings: kept), folded in.
 
 - **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead: headline from commits, reviews), list, **Insights**, **Map**, **Velocity**; header: build slots, bound, disk, last sweep (`fw hub budget`), artifacts (`fw hub artifacts`; an ended dir's **Contents** deletes an entry).
 - **Map** (`fw hub map`): components at HEAD (package, then first module under `src/`), imports, cycles; a session's changed files bind it at its stage (claimed, changing, committed, reviewed); two on one: contested. Its commits' drift: imports added, cycles made.
-- **Velocity** (`fw hub velocity`): first-parent landings, merges too; a feature is reworked when a fix/revert within 14d changes 3+ of its non-.md lines, escaped if >24h after. Rules: `--help`.
+- **Velocity** (`fw hub velocity`): first-parent landings; reworked: a fix/revert within 14d changes 3+ non-.md lines (escaped: >24h); **Enforced rules**: rulings with a non-judgment link.
 - **Needs you** (sidebar, `fw hub inbox`/`holds`/`needs`): blocked, `asking` (closing question, `ask_operator`); cards: session pane, sheet (heading; `J` `K`), start screen. Holds: kind (`needs_input` `awaiting_approval` `permission` `gate` `spec`) + cause; alike ones fold. Kept: `fw hub decisions`.
 - **Pinned answer**: a turn you prompted pins its closing message over the terminal.
 - **Inbox**: an ask answered before (same cause, 7d) offers **Same answer**; **Later** snoozes it an hour hub-wide (`holds --snooze`).

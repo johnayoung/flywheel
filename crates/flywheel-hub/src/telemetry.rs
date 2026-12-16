@@ -277,6 +277,11 @@ impl Telemetry {
         lock(&self.inner.read).hub_events(&self.inner.host, session, kind, limit)
     }
 
+    pub fn ruling_events(&self) -> Result<Vec<(String, i64, serde_json::Value)>, StoreError> {
+        self.flush();
+        lock(&self.inner.read).ruling_events(&self.inner.host)
+    }
+
     pub fn latest_per_host(
         &self,
         kind: &str,

@@ -9,6 +9,13 @@ impl From<RulingError> for HubError {
     }
 }
 
+pub(crate) fn check_prompt(id: &str) -> String {
+    format!(
+        "Can it be a check? Land one, then record_ruling link {id} with enforced_by and \
+         pointer; if it is judgment only, link {id} enforced_by judgment."
+    )
+}
+
 impl Hub {
     pub fn rulings(&self, id: &str) -> Vec<Ruling> {
         self.store()
@@ -18,10 +25,14 @@ impl Hub {
     }
 
     pub fn agent_ruling(&self, caller: &str, action: RulingAction) -> Result<String, HubError> {
-        let (name, folder) = {
+        let (name, folder, workspace) = {
             let store = self.store();
             let record = store.session(caller)?;
-            (record.name.clone(), record.cwd.clone())
+            (
+                record.name.clone(),
+                record.cwd.clone(),
+                record.workspace_id.clone(),
+            )
         };
         let said = match action {
             RulingAction::Record(mut new) => {
@@ -33,7 +44,7 @@ impl Hub {
                     rulings::record(&mut record.rulings, &new, &name, now)
                 })??;
                 self.log_hub_event(
-                    "ruling.recorded",
+                    rulings::RECORDED_EVENT,
                     Some(caller),
                     serde_json::json!({
                         "ruling": ruling.id,
@@ -41,12 +52,18 @@ impl Hub {
                         "text": ruling.text,
                         "replaced": replaced.as_ref().map(|r| &r.id),
                         "enforced_by": ruling.enforced_by,
+                        "workspace": workspace,
                     }),
                 );
                 self.emit(HubEvent::Sessions);
-                match replaced {
+                let recorded = match replaced {
                     Some(old) => format!("Recorded {} (replaces {}).", ruling.id, old.id),
                     None => format!("Recorded {}.", ruling.id),
+                };
+                if ruling.enforced_by.is_some() {
+                    recorded
+                } else {
+                    format!("{recorded}\n{}", check_prompt(&ruling.id))
                 }
             }
             RulingAction::Retire(which) => {
@@ -67,13 +84,15 @@ impl Hub {
                     rulings::link(&mut record.rulings, &which, enforcement)
                 })??;
                 self.log_hub_event(
-                    "ruling.linked",
+                    rulings::LINKED_EVENT,
                     Some(caller),
                     serde_json::json!({
                         "ruling": linked.id,
                         "topic": linked.topic,
+                        "text": linked.text,
                         "enforced_by": linked.enforced_by,
                         "previous": previous,
+                        "workspace": workspace,
                     }),
                 );
                 self.emit(HubEvent::Sessions);

@@ -10,6 +10,8 @@ pub const MAX_TOPIC_CHARS: usize = 64;
 pub const BRIEF_MAX_CHARS: usize = 6000;
 pub const SHORT_CHARS: usize = 100;
 pub const MAX_POINTER_CHARS: usize = 200;
+pub const RECORDED_EVENT: &str = "ruling.recorded";
+pub const LINKED_EVENT: &str = "ruling.linked";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

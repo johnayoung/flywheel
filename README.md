@@ -86,7 +86,7 @@ Each task runs on a `flywheel/<phase>/<task-id>` branch in its own worktree. Whe
 
 ## Writing tasks
 
-`fw init` installs Claude Code skills that turn an idea into verified work: `/fw-spec` (end-state success criteria), `/fw-plan` (right-sized tasks, each spined on a grader), `/fw-verify` (blind held-out oracles), `/fw-retro` and `/fw-improve` (audit a run, propose fixes). Specs and tasks live in the project dir; `fw spec export DIR` copies them out.
+`fw init` installs Claude Code skills that turn an idea into verified work: `/fw-spec` (end-state success criteria), `/fw-plan` (right-sized tasks, each spined on a grader), `/fw-verify` (blind held-out oracles), `/fw-retro` and `/fw-improve` (audit a run, propose fixes), `/fw-parallel-retrofit <guide-url>` (retrofit the repo to a parallel-agentic-work guide). Specs and tasks live in the project dir; `fw spec export DIR` copies them out.
 
 ## Crates
 

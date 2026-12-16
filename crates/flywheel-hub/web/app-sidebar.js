@@ -216,7 +216,10 @@ async function deleteWorkspace(workspace) {
       await api("DELETE", `/api/sessions/${session.id}`);
     }
     await api("DELETE", `/api/workspaces/${workspace.id}`);
-    if (state.view === workspace.id) detach();
+    if (state.view === workspace.id) {
+      state.navSeq++;
+      detach();
+    }
     delete state.layouts[workspace.id];
     delete state.confirmed[workspace.id];
     delete state.wsErrors[workspace.id];

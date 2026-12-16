@@ -1,6 +1,7 @@
 "use strict";
 
 function newTab() {
+  state.navSeq++;
   const layout = viewLayout();
   if (!state.view || !layout || phone()) return;
   if (layout.tabs.length >= L.MAX_TABS) {

@@ -21,6 +21,7 @@ pub const SECTIONS: &[&str] = &[
 
 pub const REMOTE_FLAGS: &[&str] = &["url", "token", "fingerprint"];
 pub const MACHINE_FLAGS: &[&str] = &["machine"];
+pub const TARGET_FLAGS: &[&str] = &["name", "role", "exact", "text", "testid", "attr", "css"];
 pub const IMPLIED_FLAGS: &[&str] = &["state-dir", "help"];
 
 pub const KEY_DOCS: &[(&str, &str, &str)] = &[
@@ -311,6 +312,7 @@ pub fn synopsis(path: &str, cmd: &clap::Command, serve: &BTreeSet<String>) -> St
     let remote = owned(REMOTE_FLAGS).is_subset(&flags);
     let machine = owned(MACHINE_FLAGS).is_subset(&flags);
     let served = !serve.is_empty() && serve.is_subset(&flags);
+    let target = owned(TARGET_FLAGS).is_subset(&flags);
     let mut folded: BTreeSet<String> = owned(IMPLIED_FLAGS);
     if remote {
         folded.extend(owned(REMOTE_FLAGS));
@@ -321,8 +323,15 @@ pub fn synopsis(path: &str, cmd: &clap::Command, serve: &BTreeSet<String>) -> St
     if served {
         folded.extend(serve.iter().cloned());
     }
+    if target {
+        folded.extend(owned(TARGET_FLAGS));
+    }
     let mut parts = vec![format!("fw hub {path}")];
-    let visible = || cmd.get_arguments().filter(|arg| !arg.is_hide_set());
+    let nested = path.contains(' ');
+    let visible = || {
+        cmd.get_arguments()
+            .filter(move |arg| !(arg.is_hide_set() || nested && arg.is_global_set()))
+    };
     parts.extend(
         visible()
             .filter(|arg| arg.is_positional() && !arg.is_last_set())
@@ -330,6 +339,9 @@ pub fn synopsis(path: &str, cmd: &clap::Command, serve: &BTreeSet<String>) -> St
     );
     if served {
         parts.push("{serve}".to_owned());
+    }
+    if target {
+        parts.push("{target}".to_owned());
     }
     parts.extend(
         visible()

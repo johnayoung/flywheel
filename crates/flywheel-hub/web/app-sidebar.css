@@ -506,7 +506,7 @@ body.list-hidden .side-list { display: none; }
 .session:focus-visible .session-actions, .session:has(.session-actions :focus-visible) .session-actions { display: inline-flex; }
 .session:focus-visible .session-state, .session:has(.session-actions :focus-visible) .session-state,
 .session:focus-visible .session-roll, .session:has(.session-actions :focus-visible) .session-roll { display: none; }
-@media (max-width: 760px) {
+@media (max-width: 760px) and (hover: hover) {
   .session:hover .session-actions { display: inline-flex; }
   .session:hover .session-state, .session:hover .session-roll { display: none; }
 }

@@ -344,6 +344,11 @@ enum HubCommand {
     /// the browser opener, systemd --user, the clock, and disk space; each
     /// finding with a fix. Read-only. Exit 0 nothing failed, 1 otherwise.
     Doctor(crate::doctor::DoctorArgs),
+    /// Drive a hub in a persistent headless browser by stable handles and
+    /// capture evidence: launch (isolated hub + Chromium), doctor, open,
+    /// click, type, press, wait, snapshot, screenshot, viewport, eval,
+    /// stop.
+    Drive(crate::drive_cli::DriveArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -964,6 +969,7 @@ fn dispatch_verb(
         HubCommand::Share(args) => crate::share_cli::share(&args, out, err),
         HubCommand::Record(args) => crate::share_cli::record(&args, out, err),
         HubCommand::Doctor(args) => crate::doctor::doctor(&args, out, err),
+        HubCommand::Drive(args) => crate::drive_cli::main(&args, out, err),
         HubCommand::Handoff(args) => crate::agent_handoff_cli::handoff(&args, out, err),
         HubCommand::AskReview(args) => crate::agent_handoff_cli::ask_review(&args, out, err),
         HubCommand::Queue(args) => crate::queue_cli::main(&args, out, err),

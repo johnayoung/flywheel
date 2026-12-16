@@ -7,7 +7,7 @@ id=$(fw hub new demo --kind claude --name fixer)
 fw hub wait "$id" --until idle --timeout 60
 fw hub send "$id" $'Fix the failing test in src/lib.rs\n'
 fw hub wait "$id" --until done --changed --timeout 900 || { fw hub read "$id"; exit 1; }
-fw hub commands "$id" --last > next.sh  # its newest shell block
+fw hub commands "$id" --last > next.sh
 ```
 
 `wait`: 0 met, 124 timeout, 1 error or ended. `--changed`: only statuses begun after it started. `--until idle` accepts `done`; `exit` prints `exited N` / `killed (SIG)`; `--timeout 0`: once; `--until blocked`: a prompt.
@@ -88,7 +88,7 @@ One prompt to 2-6 agents, each in its own sibling worktree from **the same base 
 ```bash
 id=$(fw hub fanout new demo --prompt "Fix the flaky retry test" \
   --agent claude:opus --agent claude:sonnet --agent codex:gpt-5.1-codex \
-  --grader 'unit=cargo test -p retry' --grader ~/oracles/retry-check.sh --permission-mode acceptEdits)
+  --grader 'unit=cargo test -p retry' --grader ~/oracles/retry-check.sh)
 fw hub fanout wait "$id" --timeout 3600; fw hub fanout show "$id" -v
 fw hub fanout fix "$id" c3 --yes  # c3's failing grader output to its agent
 fw hub fanout pick "$id" c1 --yes [--rebase]
@@ -106,8 +106,7 @@ fw hub fanout cleanup "$id" [--force] --yes
 A folder with a flywheel **directory** work source:
 
 ```bash
-fw hub fanout promote "$id" --reference c1  # dry run
-fw hub fanout promote "$id" --reference c1 --yes  # writes <project>/tasks/active/NN-<slug>/<slug>-<tag>.json
+fw hub fanout promote "$id" --reference c1 [--yes]  # --yes writes <project>/tasks/active/NN-<slug>/<slug>-<tag>.json
 fw hub fanout new demo --from-task fix-retry --agent claude:opus --agent claude:sonnet
 ```
 
@@ -175,7 +174,7 @@ What happened, newest first: palette **Activity**, the header pill, `fw hub acti
 
 Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`telemetry.db`, 30 days; `eval=`/`fw.eval=` labelled, last 20 saves, rulings: kept), folded in.
 
-- **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead: headline from commits, reviews), list, **Insights**, **Map**, **Velocity**; header: build slots, bound, disk, last sweep (`fw hub budget`), artifacts (`fw hub artifacts`; an ended dir's **Contents** deletes an entry).
+- **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead: headline from commits, reviews), list, **Insights**, **Map**, **Velocity**; header: build slots, bound, disk, last sweep (`fw hub budget`), artifacts (`fw hub artifacts`).
 - **Map** (`fw hub map`): components at HEAD (package, then first module under `src/`), imports, cycles; a session's changed files bind it at its stage (claimed, changing, committed, reviewed); two on one: contested. Its commits' drift: imports added, cycles made.
 - **Velocity** (`fw hub velocity`): first-parent landings; reworked: a fix/revert within 14d changes 3+ non-.md lines (escaped: >24h); **Enforced rules**: rulings with a non-judgment link, until retired.
 - **Needs you** (sidebar, `fw hub inbox`/`holds`/`needs`): blocked, `asking` (closing question, `ask_operator`); cards: session pane, sheet (heading; `J` `K`), start screen. Holds: kind (`needs_input` `awaiting_approval` `permission` `gate` `spec`) + cause; alike ones fold. Kept: `fw hub decisions`.

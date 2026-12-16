@@ -1,6 +1,6 @@
 # Hub
 
-`fw hub` is a web workspace for AI coding agents (Claude Code, Codex, shells) whose server owns every terminal: browsers, phones, `fw hub attach` come and go. Workspaces group folders; agents run there or in sibling worktrees, with live status, exact-copy commands, review, verified fan-outs. Crate: `crates/flywheel-hub`.
+`fw hub` is a web workspace for AI coding agents (Claude Code, Codex, shells) whose server owns every terminal: browsers, phones, `fw hub attach` come and go. Workspaces group folders; agents run there or in sibling worktrees, with live status, exact-copy commands, review, verified fan-outs.
 
 ## Security first
 
@@ -9,14 +9,14 @@
 ## 60-second quickstart
 
 ```bash
-cargo install --path crates/flywheel  # fw + flywheel on PATH (~/.cargo/bin)
+cargo install --path crates/flywheel  # fw + flywheel
 fw hub doctor  # optional: PATH, agents, hooks, port
 fw hub start  # detached on 127.0.0.1:7420; prints one-time login URLs
 fw hub open  # this machine's browser, signed in
 fw hub import ~/code/*.code-workspace  # VS Code workspaces -> hub workspaces
 id=$(fw hub new myrepo --create --folder ~/code/myrepo --kind claude --prompt "Fix the failing test")  # or the UI (Alt N)
 fw hub wait "$id" --until done --timeout 900
-fw hub commands "$id" --last --copy  # newest suggested shell block, exact, to clipboard
+fw hub commands "$id" --last --copy  # newest suggested shell block to clipboard
 ```
 
 Phone or another machine: `tailscale serve --bg http://127.0.0.1:7420`, then `fw hub url --qr` and scan; without Tailscale see [hub-security](hub/security.md#https-without-tailscale). After a rebuild: `fw hub upgrade` (live handoff, sessions kept), not stop/start.
@@ -41,7 +41,7 @@ Syntax, flags, files: [hub-reference](hub/reference.md); `fw hub <verb> --help` 
 
 | Group | Verbs |
 |---|---|
-| Server | `start` `stop` `upgrade` `status` `logs` `serve` `install-service` `doctor` |
+| Server | `start` `stop` `upgrade` `status` `logs` `serve` `install-service` `doctor` `drive` |
 | Sign-in and access | `open` `url` `token` `tls` `peer` `machine` `share` |
 | Sessions | `ls` `new` `send` `read` `wait` `attach` `kill` `close` `change` `relaunch` `continue` `starts` `ends` `explain` `import` `template` `queue` `broadcast` `label` `watch` `loop` `lease` `budget` `sweep` `artifacts` `verdict` `conversations` `account` |
 | Agent output | `commands` `search` `activity` `tail` `fleet` `inbox` `holds` `needs` `decisions` `rulings` `insights` `map` `velocity` `capture` `digest` `record` |

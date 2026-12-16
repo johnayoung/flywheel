@@ -11,6 +11,7 @@ Every `fw hub` verb, flag, and file. `<!-- generated -->` sections are rendered 
 - `{remote}` = `[--url URL] [--token T] [--fingerprint SHA256]`: a hub elsewhere; prefer `FW_HUB_TOKEN` (argv is world-readable).
 - `{machine}` = `[--machine NAME]`: a machine registered on that hub, via its proxy; `{at}` = `{remote} {machine}`.
 - `{serve}` = the [serve flags](#serve-flags).
+- `{target}` = `--name N [--role R] [--exact]|--text S|--testid I|--attr K=V|--css S`: the element a `drive` verb acts on.
 
 ## Verbs
 

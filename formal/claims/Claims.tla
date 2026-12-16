@@ -133,7 +133,19 @@ BadLand(t, owner, a) ==
     ELSE IF claim[t].h = owner /\ claim[t].exp > now THEN {"stale"}
     ELSE {"lost"}
 
-Idle(p) == pc' = [pc EXCEPT ![p] = IF p \in Sweepers THEN "s_idle" ELSE "idle"]
+\* A pass ends: every process-local is reset, so nothing from this pass is
+\* carried into the next (each pass re-selects, re-acquires, re-seeds).
+Idle(p) ==
+    /\ pc' = [pc EXCEPT ![p] = IF p \in Sweepers THEN "s_idle" ELSE "idle"]
+    /\ tk' = [tk EXCEPT ![p] = NoTask]
+    /\ rn' = [rn EXCEPT ![p] = 0]
+    /\ tok' = [tok EXCEPT ![p] = 0]
+    /\ aid' = [aid EXCEPT ![p] = 0]
+    /\ lv' = [lv EXCEPT ![p] = 0]
+    /\ hb' = [hb EXCEPT ![p] = FALSE]
+    /\ lost' = [lost EXCEPT ![p] = FALSE]
+    /\ drained' = [drained EXCEPT ![p] = {}]
+    /\ cur' = [cur EXCEPT ![p] = NoEntry]
 
 Init ==
     /\ now = 0
@@ -177,12 +189,11 @@ Acquire(w) ==
     /\ IF CanAcquire(tk[w], w, Keys(tk[w]))
        THEN /\ DoAcquire(w, tk[w], Keys(tk[w]))
             /\ pc' = [pc EXCEPT ![w] = "claimed"]
-            /\ tk' = tk
+            /\ UNCHANGED <<tk, rn, lv, hb, lost, drained, cur>>
        ELSE /\ Idle(w)
-            /\ tk' = [tk EXCEPT ![w] = NoTask]
-            /\ UNCHANGED <<claim, tok, aid, nextAid>>
-    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, rn, lv, hb, lost,
-                   drained, cur, crashes, badStart, badLand, concurrent>>
+            /\ UNCHANGED <<claim, nextAid>>
+    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, crashes, badStart,
+                   badLand, concurrent>>
 
 \* mod.rs:965-978: refreshed = task_state(..); still_ready or release + skip.
 \* mod.rs:980-986: an interrupted task resumes its latest run.
@@ -191,17 +202,15 @@ Recheck(w) ==
     /\ pc[w] = "claimed"
     /\ IF ~PostClaimRecheck
        THEN /\ pc' = [pc EXCEPT ![w] = "prepared"]
-            /\ UNCHANGED <<claim, rn, tk>>
+            /\ UNCHANGED <<claim, tk, rn, tok, aid, lv, hb, lost, drained, cur>>
        ELSE IF Eligible(tk[w])
        THEN /\ pc' = [pc EXCEPT ![w] = "prepared"]
             /\ rn' = [rn EXCEPT ![w] = ResumeRun(tk[w])]
-            /\ UNCHANGED <<claim, tk>>
+            /\ UNCHANGED <<claim, tk, tok, aid, lv, hb, lost, drained, cur>>
        ELSE /\ ReleaseClaim(w)
             /\ Idle(w)
-            /\ tk' = [tk EXCEPT ![w] = NoTask]
-            /\ rn' = rn
-    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, tok, aid, nextAid,
-                   lv, hb, lost, drained, cur, crashes, badStart, badLand, concurrent>>
+    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, nextAid, crashes,
+                   badStart, badLand, concurrent>>
 
 \* Between Recheck and Start: mod.rs:993 prepare_sandbox_guarded (no heartbeat
 \* yet), drive.rs:228 ClaimHeartbeat::start, drive.rs:279 run_task.run.
@@ -239,20 +248,20 @@ StartResume(w) ==
               /\ hb' = [hb EXCEPT ![w] = TRUE]
               /\ lost' = [lost EXCEPT ![w] = FALSE]
               /\ pc' = [pc EXCEPT ![w] = "running"]
-              /\ UNCHANGED claim
+              /\ UNCHANGED <<claim, tk, rn, tok, aid, drained, cur>>
          [] runs[r].st = "done" ->
               /\ hb' = [hb EXCEPT ![w] = TRUE]
               /\ lost' = [lost EXCEPT ![w] = FALSE]
               /\ pc' = [pc EXCEPT ![w] = "ran"]
-              /\ UNCHANGED <<runs, lv, badStart, concurrent, claim>>
+              /\ UNCHANGED <<runs, lv, badStart, concurrent, claim, tk, rn, tok, aid,
+                             drained, cur>>
          [] OTHER ->
               \* another worker is running it: the OCC append fails,
               \* drive_or_relinquish (drive.rs:424-431) relinquishes
               /\ ReleaseClaim(w)
               /\ Idle(w)
-              /\ UNCHANGED <<runs, lv, badStart, concurrent, hb, lost>>
-    /\ UNCHANGED <<now, nRuns, landed, parked, queue, lock, tk, rn, tok, aid, nextAid,
-                   drained, cur, crashes, badLand>>
+              /\ UNCHANGED <<runs, badStart, concurrent>>
+    /\ UNCHANGED <<now, nRuns, landed, parked, queue, lock, nextAid, crashes, badLand>>
 
 \* The agent attempt ends with a DONE append under OCC (state.rs:180-186).
 \* If the stranded sweep or a resumer changed the run, the append fails and
@@ -263,14 +272,12 @@ Complete(w) ==
        IF runs[r].st = "running" /\ runs[r].lv = lv[w]
        THEN /\ runs' = [runs EXCEPT ![r].st = "done", ![r].lv = @ + 1]
             /\ pc' = [pc EXCEPT ![w] = "ran"]
-            /\ UNCHANGED <<claim, hb, lost>>
+            /\ UNCHANGED <<claim, tk, rn, tok, aid, lv, hb, lost, drained, cur>>
        ELSE /\ runs' = runs
             /\ ReleaseClaim(w)
-            /\ hb' = [hb EXCEPT ![w] = FALSE]
-            /\ lost' = [lost EXCEPT ![w] = FALSE]
             /\ Idle(w)
-    /\ UNCHANGED <<now, nRuns, landed, parked, queue, lock, tk, rn, tok, aid, nextAid,
-                   lv, drained, cur, crashes, badStart, badLand, concurrent>>
+    /\ UNCHANGED <<now, nRuns, landed, parked, queue, lock, nextAid, crashes, badStart,
+                   badLand, concurrent>>
 
 \* ClaimHeartbeat::confirm (heartbeat.rs:99-118): lost -> false; else
 \* renew_claim; ClaimLost -> false.  On false RunGuard::finish releases the
@@ -280,20 +287,17 @@ ConfirmStep(w, from, to) ==
     /\ pc[w] = from
     /\ IF ~ConfirmBeforeLand
        THEN /\ pc' = [pc EXCEPT ![w] = to]
-            /\ UNCHANGED <<claim, tok, hb, lost>>
+            /\ UNCHANGED <<claim, tk, rn, tok, aid, lv, hb, lost, drained, cur>>
        ELSE IF ~lost[w] /\ CanRenew(w)
        THEN /\ DoRenew(w)
             /\ pc' = [pc EXCEPT ![w] = to]
-            /\ UNCHANGED <<hb, lost>>
+            /\ UNCHANGED <<tk, rn, aid, lv, hb, lost, drained, cur>>
        ELSE IF ~lost[w] /\ Matches(tk[w], w)
        THEN FALSE \* version bound reached: truncate
        ELSE /\ ReleaseClaim(w)
-            /\ tok' = tok
-            /\ hb' = [hb EXCEPT ![w] = FALSE]
-            /\ lost' = [lost EXCEPT ![w] = FALSE]
             /\ Idle(w)
-    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, tk, rn, aid, nextAid,
-                   lv, drained, cur, crashes, badStart, badLand, concurrent>>
+    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, nextAid, crashes,
+                   badStart, badLand, concurrent>>
 
 \* drive.rs:314 confirm after the run; drive.rs:337-352 held-out gate (time
 \* passes while in "gating"); drive.rs:365 confirm after the gate.
@@ -329,12 +333,9 @@ LockTimeout(w) ==
     /\ pc[w] = "queued" /\ lock # NoOne
     /\ parked' = parked \cup {rn[w]}
     /\ ReleaseClaim(w)
-    /\ hb' = [hb EXCEPT ![w] = FALSE]
-    /\ lost' = [lost EXCEPT ![w] = FALSE]
     /\ Idle(w)
-    /\ tk' = [tk EXCEPT ![w] = NoTask]
-    /\ UNCHANGED <<now, runs, nRuns, landed, queue, lock, rn, tok, aid, nextAid,
-                   lv, drained, cur, crashes, badStart, badLand, concurrent>>
+    /\ UNCHANGED <<now, runs, nRuns, landed, queue, lock, nextAid, crashes, badStart,
+                   badLand, concurrent>>
 
 \* wt/submitter/batch.rs:26-55 drain_queue: every entry is checked with
 \* owner_is_live (orch/landing_queue.rs:95-104: worker_id and expiry, not the
@@ -391,12 +392,9 @@ Finish(w) ==
     /\ pc[w] = "landing" /\ drained[w] = {}
     /\ lock' = NoOne
     /\ ReleaseClaim(w)
-    /\ hb' = [hb EXCEPT ![w] = FALSE]
-    /\ lost' = [lost EXCEPT ![w] = FALSE]
     /\ Idle(w)
-    /\ tk' = [tk EXCEPT ![w] = NoTask]
-    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, rn, tok, aid, nextAid,
-                   lv, drained, cur, crashes, badStart, badLand, concurrent>>
+    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, nextAid, crashes, badStart,
+                   badLand, concurrent>>
 
 \* ===================== landing re-drive / reland ======================
 
@@ -424,12 +422,11 @@ RedriveAcquire(w) ==
             /\ pc' = [pc EXCEPT ![w] = "rd_gate"]
             /\ hb' = [hb EXCEPT ![w] = TRUE]
             /\ lost' = [lost EXCEPT ![w] = FALSE]
-            /\ tk' = tk
+            /\ UNCHANGED <<tk, rn, lv, drained, cur>>
        ELSE /\ Idle(w)
-            /\ tk' = [tk EXCEPT ![w] = NoTask]
-            /\ UNCHANGED <<claim, tok, aid, nextAid, hb, lost>>
-    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, rn, lv, drained,
-                   cur, crashes, badStart, badLand, concurrent>>
+            /\ UNCHANGED <<claim, nextAid>>
+    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, crashes, badStart,
+                   badLand, concurrent>>
 
 \* redrive.rs:213-238 gate, then heartbeat.confirm(); lost -> release, LeaseLost.
 RedriveConfirm(w) == ConfirmStep(w, "rd_gate", "rd_lock")
@@ -459,12 +456,8 @@ RedriveLand(w) ==
           /\ UNCHANGED <<landed, parked, badLand>>
     /\ lock' = NoOne
     /\ ReleaseClaim(w)
-    /\ hb' = [hb EXCEPT ![w] = FALSE]
-    /\ lost' = [lost EXCEPT ![w] = FALSE]
     /\ Idle(w)
-    /\ tk' = [tk EXCEPT ![w] = NoTask]
-    /\ UNCHANGED <<now, runs, nRuns, queue, rn, tok, aid, nextAid, lv, drained, cur,
-                   crashes, badStart, concurrent>>
+    /\ UNCHANGED <<now, runs, nRuns, queue, nextAid, crashes, badStart, concurrent>>
 
 \* ===================== heartbeat thread ================================
 
@@ -491,15 +484,10 @@ Heartbeat(w) ==
 Crash(w) ==
     /\ crashes < MaxCrashes /\ pc[w] # "idle"
     /\ crashes' = crashes + 1
-    /\ pc' = [pc EXCEPT ![w] = "idle"]
-    /\ tk' = [tk EXCEPT ![w] = NoTask]
-    /\ hb' = [hb EXCEPT ![w] = FALSE]
-    /\ lost' = [lost EXCEPT ![w] = FALSE]
-    /\ drained' = [drained EXCEPT ![w] = {}]
-    /\ cur' = [cur EXCEPT ![w] = NoEntry]
+    /\ Idle(w)
     /\ lock' = IF lock = w THEN NoOne ELSE lock
-    /\ UNCHANGED <<now, claim, runs, nRuns, landed, parked, queue, rn, tok, aid,
-                   nextAid, lv, badStart, badLand, concurrent>>
+    /\ UNCHANGED <<now, claim, runs, nRuns, landed, parked, queue, nextAid, badStart,
+                   badLand, concurrent>>
 
 \* ===================== lease sweep =====================================
 
@@ -519,12 +507,11 @@ SweepAcquire(s) ==
     /\ IF CanAcquire(tk[s], s, {})
        THEN /\ DoAcquire(s, tk[s], {})
             /\ pc' = [pc EXCEPT ![s] = "s_claimed"]
-            /\ tk' = tk
+            /\ UNCHANGED <<tk, rn, lv, hb, lost, drained, cur>>
        ELSE /\ Idle(s)
-            /\ tk' = [tk EXCEPT ![s] = NoTask]
-            /\ UNCHANGED <<claim, tok, aid, nextAid>>
-    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, rn, lv, hb, lost,
-                   drained, cur, crashes, badStart, badLand, concurrent>>
+            /\ UNCHANGED <<claim, nextAid>>
+    /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, crashes, badStart,
+                   badLand, concurrent>>
 
 \* core/harness/ops.rs:84-140 finalize_stranded_lifecycle: status re-read,
 \* RUNNING -> INTERRUPTED under OCC; then sweep.rs:254 release.
@@ -536,9 +523,8 @@ SweepFinalize(s) ==
                ELSE runs
     /\ ReleaseClaim(s)
     /\ Idle(s)
-    /\ tk' = [tk EXCEPT ![s] = NoTask]
-    /\ UNCHANGED <<now, nRuns, landed, parked, queue, lock, rn, tok, aid, nextAid, lv,
-                   hb, lost, drained, cur, crashes, badStart, badLand, concurrent>>
+    /\ UNCHANGED <<now, nRuns, landed, parked, queue, lock, nextAid, crashes, badStart,
+                   badLand, concurrent>>
 
 \* sweep.rs:283 -> claims.rs:831-853 sweep_expired_claims, one transaction.
 SweepExpired(s) ==
@@ -579,12 +565,6 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 WorkerSymmetry == Permutations(Workers)
-
-\* Fingerprint view: an idle process's leftover locals are never read again.
-Locals(p) == IF pc[p] \in {"idle", "s_idle"} THEN <<>>
-             ELSE <<tk[p], rn[p], tok[p], aid[p], lv[p], hb[p], lost[p], drained[p], cur[p]>>
-View == <<now, claim, runs, nRuns, landed, parked, queue, lock, pc,
-          [p \in Procs |-> Locals(p)], nextAid, crashes, badStart, badLand, concurrent>>
 
 \* ===================== invariants ======================================
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TLA_VERSION=1.8.0
-TLA_SHA256=b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+TLA_VERSION=1.7.4
+TLA_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/v${TLA_VERSION}/tla2tools.jar"
 IMAGE=docker.io/library/eclipse-temurin@sha256:29a28010cbba870b62ada5c495c258393aef8476c9ba886059de4901024bbd6b
 TLC_WORKERS=4
@@ -18,6 +18,7 @@ CHECKS=(
   "real/assume-crash-only|MC_crash.cfg|pass"
   "finding/F1-run-after-done|MC_F1.cfg|fail:NoRunAfterDone"
   "finding/F2-lost-claim-lands|MC_F2.cfg|fail:LostClaimNeverLands"
+  "finding/F2-lock-wait-release|MC_F2_lockwait.cfg|fail:LostClaimNeverLands"
   "finding/F3-conflict-keys|MC_F3.cfg|fail:ConflictKeysExclusive"
   "finding/F4-stale-entry-lands|MC_F4.cfg|fail:StaleEntryNeverLands"
   "finding/F4-stale-entry-crash-only|MC_F4_crash.cfg|fail:StaleEntryNeverLands"
@@ -25,6 +26,7 @@ CHECKS=(
   "broken/no-post-claim-recheck|broken_no_recheck.cfg|fail:NoRunAfterDone"
   "broken/acquire-ignores-lease|broken_steal_live.cfg|fail:LostClaimNeverLands"
   "broken/no-conflict-check|broken_no_conflict.cfg|fail:ConflictKeysExclusive"
+  "broken/drain-ignores-owner|broken_no_drain_check.cfg|fail:ConflictKeysExclusive"
 )
 
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
@@ -75,8 +77,8 @@ for check in "${CHECKS[@]}"; do
   timeout "$TLC_TIMEOUT" podman run --rm --network none \
     -v "$SPEC_DIR":/spec:ro -v "$CACHE_DIR":/tla:ro -v "$work":/work -w /work \
     "$IMAGE" java -XX:+UseParallelGC -cp /tla/tla2tools.jar tlc2.TLC \
-    -workers "$TLC_WORKERS" -noGenerateSpecTE -metadir /work/meta \
-    -config "/spec/$cfg" /spec/Claims.tla 2>&1 | grep -v -i 'cni' >"$log"
+    -workers "$TLC_WORKERS" -metadir /work/meta \
+    -config "/spec/$cfg" /spec/Claims.tla 2>&1 | grep -v -E '^time="[^"]*" level=warning ' >"$log"
   set -e
   secs=$(( $(date +%s) - t0 ))
   got="error"

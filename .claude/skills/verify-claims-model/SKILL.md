@@ -10,23 +10,25 @@ Promise: a task's work runs and lands at most once, and a worker that lost its c
 ## Run
 
 ```bash
-formal/claims/run.sh            # all checks, ~8 min, exit 0 = every outcome as expected
+formal/claims/run.sh            # all checks, ~3.5 min, exit 0 = every outcome as expected
 formal/claims/run.sh broken F3  # substring filter on check names
 ```
 
-Needs podman. Fetches `tla2tools.jar` v1.8.0 (sha256-pinned) into `${FLYWHEEL_HOME:-~/.flywheel}/cache/tla/1.8.0/`; TLC runs in a digest-pinned JRE with `--network none`, 4 workers, spec mounted read-only. Logs: `$TLC_OUT` (default a temp dir).
+Needs podman. Fetches `tla2tools.jar` v1.7.4 (TLC 2.19, rev 5a47802; sha256-pinned; upstream's v1.8.0 is a rebuilt nightly, never pin it) into `${FLYWHEEL_HOME:-~/.flywheel}/cache/tla/1.7.4/`; TLC runs in a digest-pinned JRE with `--network none`, 4 workers (never more), spec mounted read-only. No `VIEW`: every process-local resets when a pass ends (`Idle`), so only `SYMMETRY` reduces. Logs: `$TLC_OUT` (default a temp dir).
 
 ## Read the output
 
 One line per check: `ok|FAIL name outcome secs states depth trace`.
 - `real/*` must pass. `real/at-most-one-landing` is the full model (stalls, crashes); `assume-no-lapse` / `assume-crash-only` restrict the clock so a live worker's lease never lapses (scenarios, not the code).
 - `finding/*` are known bugs, expected to FAIL. If one passes, it may be fixed: confirm the model still describes the code, then flip its expectation in `run.sh` and the list below.
-- `broken/*` flip one code switch (CONSTANT) and must violate the named invariant; this proves each check can fail.
+- `broken/*` flip one code switch (CONSTANT) and must violate the named invariant; this proves each check can fail. `drain-ignores-owner` uses crash-only bounds: a crashed worker's entry lands beside an overlapping task.
 - On a mismatch the script prints TLC's counterexample: `State N: <Action(proc)>` then the variables.
 
 ## Real bug or model drift
 
 Replay the counterexample against the code, one action at a time, using the citations in `Claims.tla`. Ask of each step: can the code do exactly this, atomically, in this order? If every step is possible, it is a bug: write a deterministic Rust test that forces that interleaving. If a step is impossible (a check the model lacks, wrong atomicity), it is a model error: fix the model, never weaken the invariant.
+
+A complete passing run must report the same distinct-state count every time (any worker count); if it does not, a reduction (VIEW, SYMMETRY) is unsound.
 
 ## Update the model for an intended change
 
@@ -52,9 +54,10 @@ Each reproduces as a failing Rust test on branch `claims-repro-failing` (never l
 
 - F1 `NoRunAfterDone`: lease lapses between the post-claim recheck and the run's first lifecycle append (prepare has no heartbeat); a peer steals, both pass the recheck while the task is fresh, both run; the second starts after the first is DONE.
 - F2 `LostClaimNeverLands`: drain checks liveness once (batch.rs:46), then verify, then merge with no re-check.
+- F2 lock-wait (`MC_F2_lockwait.cfg`, no lapse, disjoint keys): w1 holds the merge lock and drains w2's live entry; w2's merge_lock wait times out (submitter.rs:1212, `FLYWHEEL_MERGE_LOCK_WAIT`, default 6h), contain parks it submit-error (1776-1803), drive releases (drive.rs:393); w1 lands it. Same fix as F2. No Rust test yet.
 - F3 `ConflictKeysExclusive`: renew ignores expiry, so a lapsed-but-unswept claim revives after an overlapping task was claimed; both land. Under `flywheel worker` the 15s sweeper narrows this to the gap between lapse and the next sweep.
 - F4 `StaleEntryNeverLands`: an entry left in the queue (submit error after enqueue, or crash between park record and settle) lands once the same worker id holds a new claim (owner_is_live ignores the version). Crash alone suffices.
 
 ## Not covered
 
-Approval, blocked-resume, ready-resume and retry-escalation paths (the escalation double-run, `redrive.rs` count read before the claim and never re-read, is a failing test on the same branch, outside the model); gate parks; failed/retryable outcomes; prerequisites; clock skew (one global clock); steal grace > 0; per-entry drain reads merged into one step; batch fallback re-check path; worktree content (runs are ids); liveness. Bounds: 2 workers, 1 sweeper, 2 tasks sharing a conflict key, lease 2, time 0..3, versions <= 4, acquisitions <= 4, runs <= 3, crashes <= 1.
+Store errors: e.g. a claim read error in drain leaves the entry queued (batch.rs:73-78), then submit_queued lands its own entry with no liveness check (submitter.rs:1221-1225). Approval, blocked-resume, ready-resume and retry-escalation paths (the escalation double-run, `redrive.rs` count read before the claim and never re-read, is a failing test on the same branch, outside the model); gate parks; failed/retryable outcomes; prerequisites; clock skew (one global clock); steal grace > 0; per-entry drain reads merged into one step; batch fallback re-check path; worktree content (runs are ids); liveness. Bounds: 2 workers, 1 sweeper, 2 tasks sharing a conflict key (disjoint keys in `MC_F2_lockwait`), lease 2, time 0..3, versions <= 4, acquisitions <= 4, runs <= 3, crashes <= 1.

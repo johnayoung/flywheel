@@ -57,6 +57,8 @@ pub struct Week {
     pub within_24h: usize,
     pub maturing: bool,
     pub partial: bool,
+    pub tokens: Option<u64>,
+    pub verify_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,6 +94,12 @@ pub struct Velocity {
     pub weeks: Vec<Week>,
     pub reworked: Vec<Reworked>,
     pub rules: Rules,
+    pub tokens: Option<crate::velocity_perf::TokenShare>,
+    pub scorecard: Option<crate::velocity_perf::Scorecard>,
+    #[serde(skip)]
+    pub landed: Vec<i64>,
+    #[serde(skip)]
+    pub escapes: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -295,6 +303,7 @@ impl Hub {
             .map_err(|e| invalid(e.to_string()))?;
         let (marks, lineage) = self.rule_marks(&workspace.id)?;
         found.rules = enforced_rules(&marks, &lineage, since, now);
+        self.add_perf(&workspace.id, &mut found, now)?;
         Ok(found)
     }
 
@@ -622,7 +631,7 @@ fn landings(repo: &Path, branch: &str, since: i64) -> Result<Vec<(Landing, Arc<S
     Ok(found)
 }
 
-fn local_date(t: i64) -> NaiveDate {
+pub(crate) fn local_date(t: i64) -> NaiveDate {
     Local
         .timestamp_opt(t, 0)
         .earliest()
@@ -630,11 +639,11 @@ fn local_date(t: i64) -> NaiveDate {
         .unwrap_or_default()
 }
 
-fn monday(date: NaiveDate) -> NaiveDate {
+pub(crate) fn monday(date: NaiveDate) -> NaiveDate {
     date - chrono::Days::new(u64::from(date.weekday().num_days_from_monday()))
 }
 
-fn local_midnight(date: NaiveDate) -> i64 {
+pub(crate) fn local_midnight(date: NaiveDate) -> i64 {
     Local
         .from_local_datetime(&date.and_time(chrono::NaiveTime::MIN))
         .earliest()
@@ -737,6 +746,8 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
                 within_24h: 0,
                 maturing: start + chrono::Days::new(7) > maturing_after,
                 partial: start == last || (start == first && first < since_date),
+                tokens: None,
+                verify_tokens: None,
             },
         );
         start = start + chrono::Days::new(7);
@@ -792,6 +803,16 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
             }
         })
         .collect();
+    let mut escapes: Vec<usize> = touches
+        .iter()
+        .flat_map(|(f, ts)| {
+            ts.iter()
+                .filter(|(l, _, _)| found[*l].0.time - found[*f].0.time > ESCAPE_AFTER)
+                .map(|(l, _, _)| *l)
+        })
+        .collect();
+    escapes.sort_unstable();
+    escapes.dedup();
     reworked.sort_by(|a, b| {
         b.fixes
             .len()
@@ -817,6 +838,10 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
         weeks: weeks.into_values().collect(),
         reworked,
         rules: Rules::default(),
+        tokens: None,
+        scorecard: None,
+        landed: found.iter().map(|(l, _)| l.time).collect(),
+        escapes: escapes.into_iter().map(|l| found[l].0.time).collect(),
     })
 }
 

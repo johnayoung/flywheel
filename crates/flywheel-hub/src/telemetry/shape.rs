@@ -49,6 +49,10 @@ pub fn of(tool: &str, summary: Option<&str>) -> String {
     String::new()
 }
 
+pub fn is_shell(tool: &str) -> bool {
+    SHELLS.contains(&tool)
+}
+
 pub fn is_poll(shape: &str) -> bool {
     shape == POLL || shape.starts_with("poll ")
 }

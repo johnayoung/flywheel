@@ -454,6 +454,95 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn kind_events(
+        &self,
+        host: &str,
+        kinds: &[&str],
+        since: i64,
+    ) -> Result<Vec<crate::rulings::RulingEvent>, StoreError> {
+        let marks = vec!["?"; kinds.len().max(1)].join(", ");
+        let mut query = self.conn.prepare(&format!(
+            "SELECT kind, session, ts, body FROM events
+             WHERE kind IN ({marks}) AND +host = ? AND ts >= ?
+             ORDER BY ts, id"
+        ))?;
+        let mut values: Vec<&dyn rusqlite::ToSql> = Vec::new();
+        let none = "";
+        if kinds.is_empty() {
+            values.push(&none);
+        }
+        for kind in kinds {
+            values.push(kind);
+        }
+        values.push(&host);
+        values.push(&since);
+        let rows = query
+            .query_map(values.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .filter_map(Result::ok)
+            .filter_map(|(kind, session, ts, body)| {
+                serde_json::from_str(&body)
+                    .ok()
+                    .map(|body| crate::rulings::RulingEvent {
+                        kind,
+                        session,
+                        ts,
+                        body,
+                    })
+            })
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn token_events(
+        &self,
+        host: &str,
+        sessions: &[&str],
+        since: i64,
+    ) -> Result<Vec<crate::velocity_perf::TokenEvent>, StoreError> {
+        use crate::velocity_perf::{TokenEvent, TokenKind};
+        let mut query = self.conn.prepare_cached(
+            "SELECT session, ts, kind,
+                 CASE kind WHEN 'usage' THEN COALESCE(json_extract(body, '$.input'), 0)
+                     + COALESCE(json_extract(body, '$.output'), 0) END,
+                 CASE kind WHEN 'tool.started' THEN json_extract(body, '$.name') END,
+                 CASE kind WHEN 'tool.started' THEN substr(json_extract(body, '$.summary'), 1, 240) END
+             FROM events
+             WHERE session IN (SELECT value FROM json_each(?3))
+                 AND +kind IN ('usage', 'tool.started', 'turn.started') AND +host = ?1 AND +ts >= ?2
+             ORDER BY session, ts, seq",
+        )?;
+        let sessions = serde_json::to_string(sessions).unwrap_or_else(|_| "[]".to_owned());
+        let rows = query
+            .query_map(params![host, since, sessions], |row| {
+                let kind = row.get::<_, String>(2)?;
+                let kind = match kind.as_str() {
+                    "usage" => {
+                        TokenKind::Usage(row.get::<_, Option<i64>>(3)?.unwrap_or(0).max(0) as u64)
+                    }
+                    "tool.started" => TokenKind::Tool {
+                        name: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        summary: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    },
+                    _ => TokenKind::Turn,
+                };
+                Ok(TokenEvent {
+                    session: row.get(0)?,
+                    ts: row.get(1)?,
+                    kind,
+                })
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
     pub fn lease_holds(&self, limit: usize) -> Result<Vec<(String, i64)>, StoreError> {
         let mut query = self.conn.prepare_cached(
             "SELECT json_extract(body, '$.resource'), ts - json_extract(body, '$.granted_at')

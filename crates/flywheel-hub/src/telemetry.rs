@@ -282,6 +282,24 @@ impl Telemetry {
         lock(&self.inner.read).ruling_events(&self.inner.host)
     }
 
+    pub fn kind_events(
+        &self,
+        kinds: &[&str],
+        since: i64,
+    ) -> Result<Vec<crate::rulings::RulingEvent>, StoreError> {
+        self.flush();
+        lock(&self.inner.read).kind_events(&self.inner.host, kinds, since)
+    }
+
+    pub fn token_events(
+        &self,
+        sessions: &[&str],
+        since: i64,
+    ) -> Result<Vec<crate::velocity_perf::TokenEvent>, StoreError> {
+        self.flush();
+        lock(&self.inner.read).token_events(&self.inner.host, sessions, since)
+    }
+
     pub fn latest_per_host(
         &self,
         kind: &str,

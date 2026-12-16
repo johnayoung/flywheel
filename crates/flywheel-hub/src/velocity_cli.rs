@@ -99,6 +99,8 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
         }
     );
     print_rules(out, page);
+    print_tokens(out, page);
+    print_scorecard(out, page);
     if num(page, "features") == 0 && num(page, "fixes") == 0 {
         let _ = writeln!(out, "no feat:/fix: commits in window");
         return;
@@ -113,8 +115,8 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
     );
     let _ = writeln!(
         out,
-        "\n{:<12} {:>8} {:>8} {:>6} {:>7} {:>10}",
-        "week of", "landings", "features", "fixes", "escaped", "within-24h"
+        "\n{:<12} {:>8} {:>8} {:>6} {:>7} {:>10} {:>9}",
+        "week of", "landings", "features", "fixes", "escaped", "within-24h", "verifying"
     );
     for week in page["weeks"].as_array().map_or(&[][..], Vec::as_slice) {
         let flags: Vec<&str> = [("partial", "partial"), ("maturing", "maturing")]
@@ -124,13 +126,14 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
             .collect();
         let _ = writeln!(
             out,
-            "{:<12} {:>8} {:>8} {:>6} {:>7} {:>10}{}",
+            "{:<12} {:>8} {:>8} {:>6} {:>7} {:>10} {:>9}{}",
             str_field(week, "start"),
             num(week, "landings"),
             num(week, "features"),
             num(week, "fixes"),
             num(week, "escaped"),
             num(week, "within_24h"),
+            share(&week["verify_tokens"], &week["tokens"]),
             if flags.is_empty() {
                 String::new()
             } else {
@@ -174,6 +177,93 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
         out,
         "\nA fix reworks a feature when it changes or deletes 3+ of its non-.md lines within 14 days (pure insertions are not traced); a revert counts for the commit it names. Matured: landed 14+ days ago."
     );
+}
+
+fn share(part: &Value, whole: &Value) -> String {
+    match (part.as_u64(), whole.as_u64()) {
+        (Some(part), Some(whole)) if whole > 0 => format!("{}%", part * 100 / whole),
+        _ => "-".to_owned(),
+    }
+}
+
+fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{}k", n / 1_000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+fn print_tokens(out: &mut dyn Write, page: &Value) {
+    let share_of = &page["tokens"];
+    if !share_of.is_object() {
+        return;
+    }
+    let reviewers = num(share_of, "reviewer_sessions");
+    let _ = writeln!(
+        out,
+        "verifying tokens: {} ({} of {} since {}; {reviewers} reviewer {})\n  {}",
+        share(&share_of["verifying"], &share_of["total"]),
+        tokens(num(share_of, "verifying")),
+        tokens(num(share_of, "total")),
+        str_field(share_of, "from"),
+        if reviewers == 1 {
+            "session"
+        } else {
+            "sessions"
+        },
+        str_field(share_of, "rule")
+    );
+}
+
+fn figure(value: &Value) -> String {
+    match value.as_f64() {
+        Some(v) if v.fract() == 0.0 => format!("{v:.0}"),
+        Some(v) => format!("{v:.1}"),
+        None => "-".to_owned(),
+    }
+}
+
+fn print_scorecard(out: &mut dyn Write, page: &Value) {
+    let card = &page["scorecard"];
+    let rows = card["rows"].as_array().map_or(&[][..], Vec::as_slice);
+    if rows.is_empty() {
+        return;
+    }
+    let regressed = num(card, "regressed");
+    let _ = writeln!(
+        out,
+        "scorecard: last {} days vs the {} before, {regressed} regressed",
+        num(card, "days"),
+        num(card, "days")
+    );
+    let _ = writeln!(
+        out,
+        "  {:<30} {:>7} {:>7} {:>6}",
+        "", "now", "before", "change"
+    );
+    for row in rows {
+        let unit = str_field(row, "unit");
+        let label = if unit.is_empty() {
+            str_field(row, "label").to_owned()
+        } else {
+            format!("{} ({unit})", str_field(row, "label"))
+        };
+        let change = row["change"].as_f64().map_or_else(String::new, |c| {
+            format!("{:+}%", (c * 100.0).round() as i64)
+        });
+        let verdict = match str_field(row, "verdict") {
+            "regressed" => "  REGRESSED",
+            "improved" => "  improved",
+            _ => "",
+        };
+        let line = format!(
+            "  {label:<30} {:>7} {:>7} {change:>6}{verdict}",
+            figure(&row["now"]),
+            figure(&row["before"])
+        );
+        let _ = writeln!(out, "{}", line.trim_end());
+    }
 }
 
 fn print_rules(out: &mut dyn Write, page: &Value) {
@@ -263,6 +353,53 @@ mod tests {
             text.contains(
                 "structure check, -1 since 2026-11-15\n  2026-11-20  +0   2  (1 retired)\n"
             ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn text_shows_the_verifying_share_and_marks_regressions() {
+        let page = serde_json::json!({"repo": "/r", "branch": "main", "days": 30, "since": "2026-11-15",
+            "landings": 3, "features": 1, "fixes": 0, "reverts": 0,
+            "matured": {"features": 0, "escaped": 0, "within_24h": 0},
+            "weeks": [
+                {"start": "2026-11-09", "landings": 1, "features": 1, "fixes": 0, "escaped": 0, "within_24h": 0, "tokens": null, "verify_tokens": null},
+                {"start": "2026-11-16", "landings": 2, "features": 0, "fixes": 0, "escaped": 0, "within_24h": 0, "tokens": 4000, "verify_tokens": 1000}],
+            "reworked": [],
+            "tokens": {"from": "2026-11-16", "total": 2_500_000, "verifying": 500_000, "reviewer_sessions": 1, "rule": "verifying = R"},
+            "scorecard": {"days": 7, "regressed": 1, "rows": [
+                {"key": "gate", "label": "gate median", "unit": "min", "better": "lower", "now": 9.5, "before": 7.0, "change": 0.357, "verdict": "regressed"},
+                {"key": "landings", "label": "landings", "unit": "", "better": "higher", "now": 4.0, "before": 2.0, "change": 1.0, "verdict": "improved"},
+                {"key": "escaped", "label": "escaped fixes", "unit": "", "better": "lower", "now": null, "before": null, "change": null, "verdict": null}]}});
+        let mut out = Vec::new();
+        print_velocity(&mut out, &page);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("verifying tokens: 20% (500k of 2.5M since 2026-11-16; 1 reviewer session)\n  verifying = R\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("scorecard: last 7 days vs the 7 before, 1 regressed\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  gate median (min)                  9.5       7   +36%  REGRESSED\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  landings                             4       2  +100%  improved\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  escaped fixes                        -       -\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2026-11-09          1        1      0       0          0         -"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2026-11-16          2        0      0       0          0       25%"),
             "{text}"
         );
     }

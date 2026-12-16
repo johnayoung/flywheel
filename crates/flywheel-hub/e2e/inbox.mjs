@@ -301,7 +301,16 @@ try {
     shipping: [...document.querySelectorAll("#fl-velocity .fl-ins-table")][0]?.querySelector("tbody tr")?.textContent,
     pressed: document.querySelector('#fl-velocity .fl-chip[aria-pressed="true"]')?.textContent,
     rules: document.querySelector("#fl-velocity svg[aria-label^='Enforced rules'] path")?.getAttribute("d"),
+    tables: Object.fromEntries([...document.querySelectorAll("#fl-velocity section.fl-ins")].map((s) => [s.querySelector(".fl-lane-head").textContent, [...s.querySelectorAll("tbody tr")].map((tr) => [...tr.children].map((td) => td.textContent))])),
+    weekHead: [...document.querySelectorAll("#fl-velocity section.fl-ins")].find((s) => s.querySelector(".fl-lane-head").textContent === "By week")?.querySelector("thead")?.textContent,
+    chips: [...document.querySelectorAll("#fl-velocity .fl-ins-table .chip")].map((c) => `${c.className}:${c.textContent}`),
+    stray: [...document.querySelector("#fl-velocity").childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent),
   }));
+  check(!velocity.stray.length, `desktop: Velocity leaves no stray text where a section is empty (${JSON.stringify(velocity.stray)})`);
+  const score = velocity.tables.Scorecard || [];
+  check(JSON.stringify(velocity.tables.Verifying) === JSON.stringify([["-", "0", "0", "0"]]) && /verifying/.test(velocity.weekHead || ""), `desktop: Velocity shows the verifying token share, per week too (${JSON.stringify(velocity.tables.Verifying)} ${velocity.weekHead})`);
+  check(score.map((r) => r[0]).join("|") === "landings|escaped fixes|gate median (min)|wait median (s)|review pass (%)|tokens/landing (k)" && score[0][1] === "1" && score[0][2] === "0", `desktop: Velocity scores the last 7 days against the 7 before (${JSON.stringify(score)})`);
+  check(JSON.stringify(velocity.chips) === JSON.stringify(["chip:improved"]), `desktop: the scorecard marks only the moved metric (${JSON.stringify(velocity.chips)})`);
   check(velocity.heads.includes("Enforced rules") && /^M0 [\d.]+ H31$/.test(velocity.rules || ""), `desktop: Velocity draws the enforced-rule staircase (${JSON.stringify(velocity)})`);
   check(velocity.heads.includes("Shipping") && velocity.heads.includes("By week") && velocity.shipping === "1100" && velocity.pressed === "30 days", `desktop: Velocity counts the feat landing over 30 days (${JSON.stringify(velocity)})`);
   await page.screenshot({ path: path.join(out, "desktop-velocity.png") });

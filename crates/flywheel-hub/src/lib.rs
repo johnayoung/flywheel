@@ -83,6 +83,7 @@ pub mod pty;
 pub mod queue;
 pub mod queue_cli;
 pub mod record;
+pub mod reference;
 pub mod remote;
 pub mod replies;
 pub mod report;

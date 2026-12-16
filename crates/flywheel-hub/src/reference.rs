@@ -1,0 +1,615 @@
+use crate::config::{Apply, EXAMPLE, KEYS};
+use crate::settings::keys::ACTIONS;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+const SERVER_RS: &str = include_str!("server.rs");
+
+pub const MARKER_PREFIX: &str = "<!-- generated: ";
+pub const MARKER_SUFFIX: &str = " -->";
+
+pub const SECTIONS: &[&str] = &[
+    "verbs",
+    "serve-flags",
+    "hub-toml",
+    "keys",
+    "routes",
+    "plugin-events",
+    "activity-kinds",
+    "telemetry-kinds",
+];
+
+pub const REMOTE_FLAGS: &[&str] = &["url", "token", "fingerprint"];
+pub const MACHINE_FLAGS: &[&str] = &["machine"];
+pub const IMPLIED_FLAGS: &[&str] = &["state-dir", "help"];
+
+pub const KEY_DOCS: &[(&str, &str, &str)] = &[
+    ("server.bind", "--bind", "`127.0.0.1`"),
+    ("server.port", "--port", "`7420`"),
+    ("server.public_urls", "--public-url", "`[]`"),
+    ("server.allow_origins", "--allow-origin", "`[]`"),
+    ("server.trusted_proxies", "--trusted-proxy", "`[]`"),
+    ("server.tls", "--tls", "`\"off\"` (CERT,KEY absolute)"),
+    ("server.tls_names", "--tls-name", "`[]` (private only)"),
+    ("server.tls_public_names", "--tls-allow-public-name", "`[]`"),
+    (
+        "server.login_days",
+        "--login-days",
+        "`30` (1-365; new logins, and each at its next use)",
+    ),
+    (
+        "sessions.scrollback_lines",
+        "--scrollback-lines",
+        "`5000` (new sessions)",
+    ),
+    ("sessions.restore", "--no-restore", "`true`"),
+    ("sessions.agent_resume", "--no-agent-resume", "`true`"),
+    (
+        "sessions.relaunch_on_upgrade",
+        "",
+        "`\"safe-points\"`, `idle`, `off`",
+    ),
+    (
+        "sessions.lead_instructions",
+        "",
+        "none (top-level sessions' system prompt)",
+    ),
+    (
+        "sessions.worker_model",
+        "",
+        "none (agent-started Claude workers, no `model`)",
+    ),
+    (
+        "worktrees.branch_prefix",
+        "--worktree-branch-prefix",
+        "`\"\"`",
+    ),
+    ("import.root", "--import-root", "`\"~/code\"`"),
+    ("flywheel.enabled", "--no-flywheel", "`true`"),
+    (
+        "agents.claude.model",
+        "",
+        "none (fills launches naming none)",
+    ),
+    ("agents.claude.permission_mode", "", "none"),
+    ("agents.codex.model", "", "none"),
+    ("agents.codex.approval", "", "none"),
+    ("agents.codex.sandbox", "", "none"),
+    ("plugins.enabled", "", "`true`"),
+    ("plugins.max_concurrent", "", "`4` (1-16)"),
+    (
+        "recordings.part_cap",
+        "--record-part-cap",
+        "`\"64MiB\"` (running ones too)",
+    ),
+    ("recordings.dir_cap", "--record-dir-cap", "`\"1GiB\"`"),
+    (
+        "shares.default_expiry",
+        "--share-default-expiry",
+        "`\"1h\"` (new links)",
+    ),
+    ("shares.max_expiry", "--share-max-expiry", "`\"30d\"`"),
+    ("review.reviewer", "", "`\"other\"`"),
+    ("queue.typing_quiet", "", "`\"8s\"` (1s-10m)"),
+    ("leases.stuck_margin", "", "`\"10m\"` (1s-24h)"),
+    ("leases.stuck_after", "", "`\"1h\"` (1s-24h)"),
+    ("agent_starts.policy", "", "`\"ask\"`"),
+    ("agent_starts.max_running", "", "`10` (1-1000)"),
+    ("agent_starts.max_total", "", "`40` (1-1000)"),
+    ("agent_starts.max_depth", "", "`3` (1-20)"),
+    ("agent_starts.max_hub", "", "`40` (1-1000)"),
+    ("agent_starts.close_idle_after", "", "`\"1h\"` (`\"off\"`)"),
+    ("specs.models.spec", "", "`\"opus\"`"),
+    ("specs.models.review", "", "`\"fable\"`"),
+    ("specs.models.build", "", "`\"sonnet\"`"),
+    ("digest.times", "", "`[]` (off; at most 8)"),
+    ("digest.timezone", "", "the system's, else UTC"),
+    ("digest.channels", "", "all three"),
+    ("digest.quiet_if_empty", "", "`true`"),
+    ("telemetry.upstream", "", "none"),
+    ("build_budget.enabled", "", "`true`"),
+    ("build_budget.jobs", "", "threads - 2 (1-4096)"),
+    (
+        "build_budget.test_threads",
+        "",
+        "max(2, threads / 4) (1-4096)",
+    ),
+    ("build_sweep.enabled", "", "`true`"),
+    ("build_sweep.high_watermark", "", "`90` (1-100)"),
+    ("build_sweep.low_watermark", "", "`85` (at most high)"),
+    ("build_sweep.merged_idle", "", "`1d`"),
+    ("build_sweep.stale_idle", "", "`14d`"),
+    ("build_sweep.roots", "", "`[]` (absolute or `~/`)"),
+    ("artifacts.warn_size", "", "`5GiB`"),
+];
+
+pub fn tree() -> clap::Command {
+    let mut tree = crate::cli::command();
+    tree.build();
+    tree
+}
+
+pub fn marker(name: &str) -> String {
+    format!("{MARKER_PREFIX}{name}{MARKER_SUFFIX}")
+}
+
+pub fn marker_name(line: &str) -> Option<&str> {
+    line.trim_end()
+        .strip_prefix(MARKER_PREFIX)?
+        .strip_suffix(MARKER_SUFFIX)
+}
+
+pub fn markers(prose: &str) -> Vec<&str> {
+    prose.lines().filter_map(marker_name).collect()
+}
+
+pub fn expand(prose: &str) -> String {
+    let tree = tree();
+    let mut out = String::with_capacity(prose.len() * 2);
+    for line in prose.split_inclusive('\n') {
+        match marker_name(line).and_then(|name| render_with(name, &tree)) {
+            Some(section) => out.push_str(&section),
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+pub fn render(name: &str) -> Option<String> {
+    render_with(name, &tree())
+}
+
+fn render_with(name: &str, tree: &clap::Command) -> Option<String> {
+    Some(match name {
+        "verbs" => verbs(tree),
+        "serve-flags" => serve_flag_table(tree),
+        "hub-toml" => hub_toml(tree),
+        "keys" => key_table(),
+        "routes" => route_table(),
+        "plugin-events" => code_list(crate::plugins::EVENTS),
+        "activity-kinds" => code_list(crate::activity::EXTRA_KINDS),
+        "telemetry-kinds" => code_list(crate::telemetry::event::KINDS),
+        _ => return None,
+    })
+}
+
+pub fn walk(tree: &clap::Command) -> Vec<(String, &clap::Command)> {
+    let mut out = Vec::new();
+    walk_into(tree, "", &mut out);
+    out
+}
+
+fn walk_into<'a>(cmd: &'a clap::Command, path: &str, out: &mut Vec<(String, &'a clap::Command)>) {
+    for sub in cmd.get_subcommands() {
+        if sub.get_name() == "help" || sub.is_hide_set() {
+            continue;
+        }
+        let sub_path = if path.is_empty() {
+            sub.get_name().to_owned()
+        } else {
+            format!("{path} {}", sub.get_name())
+        };
+        out.push((sub_path.clone(), sub));
+        walk_into(sub, &sub_path, out);
+    }
+}
+
+pub fn needs_entry(cmd: &clap::Command) -> bool {
+    cmd.get_subcommands().next().is_none()
+        || cmd.get_arguments().any(|arg| {
+            !arg.is_hide_set() && !arg.is_positional() && arg.get_id().as_str() != "help"
+        })
+}
+
+pub fn long_flags(cmd: &clap::Command) -> BTreeSet<String> {
+    let mut flags: BTreeSet<String> = cmd
+        .get_arguments()
+        .filter(|arg| !arg.is_hide_set())
+        .filter_map(|arg| arg.get_long().map(str::to_owned))
+        .collect();
+    flags.remove("help");
+    flags
+}
+
+pub fn serve_flags(tree: &clap::Command) -> BTreeSet<String> {
+    let serve = tree.find_subcommand("serve").expect("fw hub serve");
+    let mut flags = long_flags(serve);
+    flags.remove("state-dir");
+    flags.remove("handoff");
+    flags
+}
+
+fn owned(set: &[&str]) -> BTreeSet<String> {
+    set.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn flatten(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn cell(text: &str) -> String {
+    flatten(text).replace('|', "\\|")
+}
+
+fn code(text: &str) -> String {
+    if text.contains('`') {
+        format!("`` {text} ``")
+    } else {
+        format!("`{text}`")
+    }
+}
+
+fn value_name(arg: &clap::Arg) -> String {
+    if let Some(names) = arg.get_value_names() {
+        return names
+            .iter()
+            .map(clap::builder::Str::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let possible: Vec<String> = arg
+        .get_possible_values()
+        .iter()
+        .filter(|value| !value.is_hide_set())
+        .map(|value| value.get_name().to_owned())
+        .collect();
+    if !possible.is_empty() && possible.len() <= 6 {
+        return possible.join("|");
+    }
+    arg.get_id().as_str().to_uppercase().replace('-', "_")
+}
+
+fn repeats(arg: &clap::Arg) -> bool {
+    matches!(
+        arg.get_action(),
+        clap::ArgAction::Append | clap::ArgAction::Count
+    ) || arg.get_num_args().is_some_and(|n| n.max_values() > 1)
+}
+
+fn option_syntax(arg: &clap::Arg) -> String {
+    let long = arg.get_long().unwrap_or_default();
+    let mut text = format!("--{long}");
+    if let Some(short) = arg.get_short() {
+        let _ = write!(text, "|-{short}");
+    }
+    if arg.get_action().takes_values() {
+        let value = value_name(arg);
+        if arg.get_num_args().is_some_and(|n| n.min_values() == 0) {
+            let _ = write!(text, " [{value}]");
+        } else {
+            let _ = write!(text, " {value}");
+        }
+    }
+    let mut text = if arg.is_required_set() {
+        text
+    } else {
+        format!("[{text}]")
+    };
+    if repeats(arg) {
+        text.push_str("...");
+    }
+    text
+}
+
+fn positional_syntax(arg: &clap::Arg) -> String {
+    let mut text = value_name(arg);
+    if repeats(arg) {
+        text.push_str("...");
+    }
+    if arg.is_last_set() {
+        text = format!("-- {text}");
+    }
+    if arg.is_required_set() {
+        text
+    } else {
+        format!("[{text}]")
+    }
+}
+
+pub fn synopsis(path: &str, cmd: &clap::Command, serve: &BTreeSet<String>) -> String {
+    let flags = long_flags(cmd);
+    let remote = owned(REMOTE_FLAGS).is_subset(&flags);
+    let machine = owned(MACHINE_FLAGS).is_subset(&flags);
+    let served = !serve.is_empty() && serve.is_subset(&flags);
+    let mut folded: BTreeSet<String> = owned(IMPLIED_FLAGS);
+    if remote {
+        folded.extend(owned(REMOTE_FLAGS));
+    }
+    if machine {
+        folded.extend(owned(MACHINE_FLAGS));
+    }
+    if served {
+        folded.extend(serve.iter().cloned());
+    }
+    let mut parts = vec![format!("fw hub {path}")];
+    let visible = || cmd.get_arguments().filter(|arg| !arg.is_hide_set());
+    parts.extend(
+        visible()
+            .filter(|arg| arg.is_positional() && !arg.is_last_set())
+            .map(positional_syntax),
+    );
+    if served {
+        parts.push("{serve}".to_owned());
+    }
+    parts.extend(
+        visible()
+            .filter(|arg| !arg.is_positional())
+            .filter(|arg| arg.get_long().is_some_and(|long| !folded.contains(long)))
+            .map(option_syntax),
+    );
+    match (remote, machine) {
+        (true, true) => parts.push("{at}".to_owned()),
+        (true, false) => parts.push("{remote}".to_owned()),
+        (false, true) => parts.push("{machine}".to_owned()),
+        (false, false) => {}
+    }
+    parts.extend(
+        visible()
+            .filter(|arg| arg.is_positional() && arg.is_last_set())
+            .map(positional_syntax),
+    );
+    parts.join(" ")
+}
+
+fn about(cmd: &clap::Command) -> String {
+    let mut text = cmd
+        .get_long_about()
+        .or_else(|| cmd.get_about())
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    if let Some(after) = cmd.get_after_long_help().or_else(|| cmd.get_after_help()) {
+        text.push(' ');
+        text.push_str(&after.to_string());
+    }
+    flatten(&text)
+}
+
+pub fn verbs(tree: &clap::Command) -> String {
+    let serve = serve_flags(tree);
+    let mut out = String::new();
+    let mut group = String::new();
+    for (path, cmd) in walk(tree) {
+        let top = path.split(' ').next().unwrap_or_default().to_owned();
+        if top != group {
+            if !group.is_empty() {
+                out.push('\n');
+            }
+            group = top;
+        }
+        if !needs_entry(cmd) {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "- {}: {}",
+            code(&synopsis(&path, cmd, &serve)),
+            about(cmd)
+        );
+    }
+    out
+}
+
+pub fn serve_flag_table(tree: &clap::Command) -> String {
+    let serve = serve_flags(tree);
+    let cmd = tree.find_subcommand("serve").expect("fw hub serve");
+    let mut out = String::from("| Flag | |\n|---|---|\n");
+    for arg in cmd.get_arguments() {
+        let Some(long) = arg.get_long() else { continue };
+        if !serve.contains(long) || arg.is_hide_set() {
+            continue;
+        }
+        let mut syntax = format!("--{long}");
+        if arg.get_action().takes_values() {
+            let _ = write!(syntax, " {}", value_name(arg));
+        }
+        let help = arg
+            .get_long_help()
+            .or_else(|| arg.get_help())
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let _ = writeln!(out, "| {} | {} |", code(&syntax), cell(&help));
+    }
+    out
+}
+
+pub fn hub_toml(_tree: &clap::Command) -> String {
+    let docs: BTreeMap<&str, (&str, &str)> = KEY_DOCS
+        .iter()
+        .map(|(key, flag, default)| (*key, (*flag, *default)))
+        .collect();
+    let mut out =
+        format!("```toml\n{EXAMPLE}```\n\n| Key | Flag | Default | Applies |\n|---|---|---|---|\n");
+    for (key, apply) in KEYS {
+        let (flag, default) = docs.get(key).copied().unwrap_or(("", "-"));
+        let flag = if flag.is_empty() {
+            "-".to_owned()
+        } else {
+            code(flag)
+        };
+        let apply = match apply {
+            Apply::Live => "live",
+            Apply::Restart => "restart",
+        };
+        let _ = writeln!(out, "| `{key}` | {flag} | {default} | {apply} |");
+    }
+    out
+}
+
+pub fn key_table() -> String {
+    let mut table = String::from("| Action | Default | Does |\n|---|---|---|\n");
+    for action in ACTIONS {
+        let defaults = if action.defaults.is_empty() {
+            "-".to_owned()
+        } else {
+            action
+                .defaults
+                .iter()
+                .map(|k| code(k))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let _ = writeln!(
+            table,
+            "| `{}` | {defaults} | {} |",
+            action.id,
+            cell(action.label)
+        );
+    }
+    table
+}
+
+const METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "any"];
+
+fn methods_in(expr: &str) -> Vec<String> {
+    let bytes = expr.as_bytes();
+    let mut found = Vec::new();
+    for method in METHODS {
+        let needle = format!("{method}(");
+        let mut from = 0;
+        while let Some(at) = expr[from..].find(&needle) {
+            let start = from + at;
+            let boundary = start == 0 || {
+                let before = bytes[start - 1];
+                !(before.is_ascii_alphanumeric() || before == b'_')
+            };
+            if boundary {
+                let label = method.to_uppercase();
+                if !found.contains(&label) {
+                    found.push(label);
+                }
+            }
+            from = start + needle.len();
+        }
+    }
+    let order: Vec<String> = METHODS.iter().map(|m| m.to_uppercase()).collect();
+    found.sort_by_key(|m| order.iter().position(|o| o == m));
+    found
+}
+
+fn route_expr(rest: &str) -> &str {
+    let mut depth = 1usize;
+    let mut quoted = false;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return &rest[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    rest
+}
+
+pub fn routes() -> BTreeMap<String, Vec<String>> {
+    let start = SERVER_RS.find("pub fn router(").expect("router()");
+    let body = &SERVER_RS[start..];
+    let body = &body[..body.find("\n}\n").expect("router() ends")];
+    let mut routes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut rest = body;
+    while let Some(at) = rest.find(".route(") {
+        rest = &rest[at + ".route(".len()..];
+        let expr = route_expr(rest);
+        let open = expr.find('"').expect("a path literal");
+        let literal = &expr[open + 1..];
+        let close = literal.find('"').expect("closing quote");
+        let path = &literal[..close];
+        if path != "/api" && path != "/api/{*rest}" {
+            let entry = routes.entry(path.to_owned()).or_default();
+            for method in methods_in(&literal[close + 1..]) {
+                if !entry.contains(&method) {
+                    entry.push(method);
+                }
+            }
+        }
+        rest = &rest[expr.len()..];
+    }
+    routes
+}
+
+pub fn route_table() -> String {
+    let mut out = String::from("| Method | Path |\n|---|---|\n");
+    for (path, methods) in routes() {
+        let _ = writeln!(out, "| {} | {} |", methods.join(" "), code(&path));
+    }
+    out
+}
+
+fn code_list(items: &[&str]) -> String {
+    let mut out = items
+        .iter()
+        .map(|item| code(item))
+        .collect::<Vec<_>>()
+        .join(", ");
+    out.push('\n');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers_parse_and_expand() {
+        assert_eq!(marker_name("<!-- generated: verbs -->"), Some("verbs"));
+        assert_eq!(marker_name("<!-- generated: verbs -->\n"), Some("verbs"));
+        assert_eq!(marker_name("text <!-- generated: verbs -->"), None);
+        let page = format!("a\n{}\nb\n", marker("activity-kinds"));
+        let expanded = expand(&page);
+        assert!(expanded.starts_with("a\n`turn.finished`, "));
+        assert!(expanded.ends_with("\nb\n"));
+        assert_eq!(
+            expand("x\n<!-- generated: nope -->\n"),
+            "x\n<!-- generated: nope -->\n"
+        );
+        for name in SECTIONS {
+            assert!(render(name).is_some_and(|s| s.ends_with('\n')), "{name}");
+        }
+    }
+
+    #[test]
+    fn route_parser_reads_methods() {
+        assert_eq!(
+            methods_in("get(list).post(axum::routing::post(x)).delete(d)"),
+            vec!["GET", "POST", "DELETE"]
+        );
+        assert_eq!(
+            methods_in("get(get_workspace).patch(update)"),
+            vec!["GET", "PATCH"]
+        );
+        assert_eq!(route_expr("\"/a(\", get(x))\n.route(").len(), 13);
+        let routes = routes();
+        assert!(routes.len() > 80, "{routes:?}");
+        assert_eq!(routes["/api/workspaces"], vec!["GET", "POST"]);
+        assert_eq!(routes["/m/{name}/{*rest}"], vec!["ANY"]);
+        assert!(routes.values().all(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn synopsis_folds_the_conventions() {
+        let tree = tree();
+        let serve = serve_flags(&tree);
+        let start = tree.find_subcommand("start").unwrap();
+        let line = synopsis("start", start, &serve);
+        assert!(line.starts_with("fw hub start {serve}"), "{line}");
+        assert!(
+            !line.contains("--state-dir") && !line.contains("--bind"),
+            "{line}"
+        );
+        let logs = tree.find_subcommand("logs").unwrap();
+        let line = synopsis("logs", logs, &serve);
+        assert!(line.contains("[--follow|-f]"), "{line}");
+        let new = tree.find_subcommand("new").unwrap();
+        let line = synopsis("new", new, &serve);
+        assert!(line.starts_with("fw hub new WORKSPACE "), "{line}");
+        assert!(
+            line.contains("{at}") && line.ends_with("[-- COMMAND...]"),
+            "{line}"
+        );
+        assert!(line.contains("[--label KEY=VALUE]..."), "{line}");
+    }
+}

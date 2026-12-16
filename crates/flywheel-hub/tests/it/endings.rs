@@ -4211,6 +4211,57 @@ async fn like_holds_are_answered_as_one_and_every_answer_is_kept() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_ruling_change_tells_the_board_and_a_dropped_link_is_named() {
+    use flywheel_hub::rulings::{Enforcement, EnforcementKind, NewRuling, RulingAction};
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    let scripts = hub.root.join("repo").join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("guard.sh"), "").unwrap();
+    let new = |text: &str, enforced_by: Option<Enforcement>| {
+        RulingAction::Record(NewRuling {
+            text: text.into(),
+            topic: Some("build".into()),
+            note: None,
+            enforced_by,
+        })
+    };
+    let hook = Enforcement {
+        kind: EnforcementKind::Hook,
+        pointer: Some("scripts/guard.sh".into()),
+    };
+    let mut events = hub.hub.subscribe();
+    let mut said = Vec::new();
+    for action in [
+        new("cargo check only", Some(hook.clone())),
+        RulingAction::Link("build".into(), hook),
+        new("cargo build is fine", None),
+        RulingAction::Retire("build".into()),
+    ] {
+        while events.try_recv().is_ok() {}
+        said.push(hub.hub.agent_ruling(&lead.id, action).unwrap());
+        let told = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(flywheel_hub::HubEvent::Sessions) = events.recv().await {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(told.is_ok(), "no Sessions event after {:?}", said.last());
+    }
+    assert!(
+        said[2].starts_with(
+            "Recorded r2 (replaces r1; its link [hook: scripts/guard.sh] is dropped: link r2 again if it still enforces this)."
+        ),
+        "{}",
+        said[2]
+    );
+    assert!(said[3].starts_with("Retired r2."), "{}", said[3]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
     let mut hub = TestHub::start().await;
     let top = hub.claude("top", None, json!({})).await;

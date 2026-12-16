@@ -2596,6 +2596,16 @@ fn saved_state_history_up_to_its_bound_and_ruling_events_outlive_the_retention_w
             json!({"ruling": "r1", "text": "a"}),
             old + 104,
         ));
+        drafts.push(hub_event(
+            crate::rulings::RETIRED_EVENT,
+            json!({"ruling": "r1", "text": "a"}),
+            old + 105,
+        ));
+        drafts.push(hub_event(
+            crate::rulings::INHERITED_EVENT,
+            json!({"from": "a", "count": 1}),
+            old + 106,
+        ));
         telemetry.record("lead", drafts);
         telemetry.flush();
     }
@@ -2621,13 +2631,15 @@ fn saved_state_history_up_to_its_bound_and_ruling_events_outlive_the_retention_w
         .ruling_events()
         .unwrap()
         .into_iter()
-        .map(|(session, ts, _)| (session, ts))
+        .map(|e| (e.kind, e.ts))
         .collect();
     assert_eq!(
         rulings,
         [
-            ("lead".to_owned(), old + 103),
-            ("lead".to_owned(), old + 104)
+            (crate::rulings::RECORDED_EVENT.to_owned(), old + 103),
+            (crate::rulings::LINKED_EVENT.to_owned(), old + 104),
+            (crate::rulings::RETIRED_EVENT.to_owned(), old + 105),
+            (crate::rulings::INHERITED_EVENT.to_owned(), old + 106)
         ]
     );
 }

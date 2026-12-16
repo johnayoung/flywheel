@@ -785,9 +785,13 @@ fn ruling_action<'a>(
             note: given("note").map(str::to_owned),
             enforced_by,
         })),
-        (None, Some(which), None) if enforced_by.is_none() => {
-            Ok(RulingAction::Retire(which.to_owned()))
-        }
+        (None, Some(which), None) => match enforced_by {
+            None => Ok(RulingAction::Retire(which.to_owned())),
+            Some(_) => Err(
+                "retire takes no enforced_by or pointer: to change what enforces a ruling, link it"
+                    .into(),
+            ),
+        },
         (None, None, Some(which)) => match enforced_by {
             Some(enforcement) => Ok(RulingAction::Link(which.to_owned(), enforcement)),
             None => Err(format!(
@@ -2137,6 +2141,46 @@ mod tests {
         assert_eq!(
             crate::telemetry::claude::PROGRESS_TOOL,
             format!("mcp__{SERVER_NAME}__{TOOL}")
+        );
+    }
+
+    fn ruling_from(
+        args: &[(&'static str, &'static str)],
+    ) -> Result<crate::rulings::RulingAction, String> {
+        let given = |name: &str| args.iter().find(|(k, _)| *k == name).map(|(_, v)| *v);
+        ruling_action(&given)
+    }
+
+    #[test]
+    fn record_ruling_refuses_enforcement_arguments_out_of_place() {
+        let cases: [(&[(&str, &str)], &str); 4] = [
+            (
+                &[("text", "x"), ("pointer", "scripts/guard.sh")],
+                "pointer goes with enforced_by",
+            ),
+            (
+                &[("link", "r1"), ("pointer", "scripts/guard.sh")],
+                "pointer goes with enforced_by",
+            ),
+            (
+                &[("enforced_by", "hook")],
+                "enforced_by goes with text or link",
+            ),
+            (
+                &[("retire", "r1"), ("enforced_by", "judgment")],
+                "retire takes no enforced_by or pointer: to change what enforces a ruling, link it",
+            ),
+        ];
+        for (args, why) in cases {
+            assert_eq!(ruling_from(args).unwrap_err(), why, "{args:?}");
+        }
+        assert!(matches!(
+            ruling_from(&[("retire", "r1")]),
+            Ok(crate::rulings::RulingAction::Retire(which)) if which == "r1"
+        ));
+        assert_eq!(
+            ruling_from(&[("text", "x"), ("retire", "r1")]).unwrap_err(),
+            "give one of text, retire, or link"
         );
     }
 }

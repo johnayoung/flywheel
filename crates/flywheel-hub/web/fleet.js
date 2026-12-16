@@ -1068,7 +1068,7 @@ window.FwHubFleet = function (ctx) {
     const rules = page.rules || { before: 0, now: 0, steps: [] };
     const dayNo = (date) => Date.parse(`${date}T00:00:00Z`) / 86400000;
     const width = page.days + 1;
-    const top = Math.max(rules.now, 1);
+    const top = Math.max(rules.before, ...rules.steps.map((step) => step.total), 1);
     const y = (total) => (1 - total / top) * 9 + 0.5;
     let line = `M0 ${y(rules.before)}`;
     for (const step of rules.steps) {
@@ -1084,9 +1084,9 @@ window.FwHubFleet = function (ctx) {
     };
     const chart = svg("svg", { viewBox: `0 0 ${width} 10`, preserveAspectRatio: "none", style: "width: 100%; height: 40px", role: "img", "aria-label": `Enforced rules: ${rules.before} on ${page.since}, ${rules.now} now` },
       svg("path", { d: line, fill: "none", style: "stroke: var(--signal); stroke-width: 1.5", "vector-effect": "non-scaling-stroke" }));
-    const found = section("Enforced rules", "Rulings linked to a hook, lint, test, or structure check (record_ruling link), counted once each from the day first linked. Each correction that becomes a check is one less thing to review.",
-      [["enforced now", 1], [`on ${page.since}`, 1], ["added", 1]],
-      [[[String(rules.now), 1], [String(rules.before), 1], [String(rules.now - rules.before), 1]]]);
+    const found = section("Enforced rules", "Rulings linked to a hook, lint, test, or structure check (record_ruling link), counted once per session lineage from the day linked until retired or replaced unlinked. Each correction that becomes a check is one less thing to review.",
+      [["enforced now", 1], [`on ${page.since}`, 1], ["change", 1]],
+      [[[String(rules.now), 1], [String(rules.before), 1], [`${rules.now >= rules.before ? "+" : ""}${rules.now - rules.before}`, 1]]]);
     found.querySelector("table").before(chart);
     return found;
   }

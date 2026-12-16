@@ -424,29 +424,31 @@ impl Store {
     pub fn ruling_events(
         &self,
         host: &str,
-    ) -> Result<Vec<(String, i64, serde_json::Value)>, StoreError> {
+    ) -> Result<Vec<crate::rulings::RulingEvent>, StoreError> {
+        let [recorded, linked, retired, inherited] = crate::rulings::EVENT_KINDS;
         let mut query = self.conn.prepare_cached(
-            "SELECT session, ts, body FROM events WHERE kind IN (?2, ?3) AND host = ?1
+            "SELECT kind, session, ts, body FROM events WHERE kind IN (?2, ?3, ?4, ?5) AND host = ?1
              ORDER BY ts, id",
         )?;
         let rows = query
-            .query_map(
-                params![
-                    host,
-                    crate::rulings::RECORDED_EVENT,
-                    crate::rulings::LINKED_EVENT
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                },
-            )?
+            .query_map(params![host, recorded, linked, retired, inherited], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
             .filter_map(Result::ok)
-            .filter_map(|(session, ts, body)| {
-                serde_json::from_str(&body).ok().map(|b| (session, ts, b))
+            .filter_map(|(kind, session, ts, body)| {
+                serde_json::from_str(&body)
+                    .ok()
+                    .map(|body| crate::rulings::RulingEvent {
+                        kind,
+                        session,
+                        ts,
+                        body,
+                    })
             })
             .collect();
         Ok(rows)
@@ -744,7 +746,7 @@ impl Store {
         };
         let events = tx.execute(
             &format!(
-                "DELETE FROM events WHERE ts < ?1 AND {} AND kind NOT IN (?5, ?6) AND id NOT IN (
+                "DELETE FROM events WHERE ts < ?1 AND {} AND kind NOT IN (?5, ?6, ?7, ?8) AND id NOT IN (
                      SELECT id FROM (SELECT id, kind, ROW_NUMBER() OVER
                          (PARTITION BY host, session, kind ORDER BY seq DESC) AS n
                          FROM events WHERE kind IN (?2, ?3))
@@ -757,7 +759,9 @@ impl Store {
                 crate::workstate::INHERITED_EVENT,
                 crate::workstate::HISTORY_MAX as i64,
                 crate::rulings::RECORDED_EVENT,
-                crate::rulings::LINKED_EVENT
+                crate::rulings::LINKED_EVENT,
+                crate::rulings::RETIRED_EVENT,
+                crate::rulings::INHERITED_EVENT
             ],
         )?;
         tx.execute(

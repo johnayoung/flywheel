@@ -57,7 +57,17 @@ impl Hub {
                 );
                 self.emit(HubEvent::Sessions);
                 let recorded = match replaced {
-                    Some(old) => format!("Recorded {} (replaces {}).", ruling.id, old.id),
+                    Some(old) => match (&old.enforced_by, &ruling.enforced_by) {
+                        (Some(link), None) => format!(
+                            "Recorded {} (replaces {}; its link {} is dropped: link {} again if it \
+                             still enforces this).",
+                            ruling.id,
+                            old.id,
+                            link.tag(),
+                            ruling.id
+                        ),
+                        _ => format!("Recorded {} (replaces {}).", ruling.id, old.id),
+                    },
                     None => format!("Recorded {}.", ruling.id),
                 };
                 if ruling.enforced_by.is_some() {
@@ -71,9 +81,14 @@ impl Hub {
                     rulings::retire(&mut record.rulings, &which)
                 })??;
                 self.log_hub_event(
-                    "ruling.retired",
+                    rulings::RETIRED_EVENT,
                     Some(caller),
-                    serde_json::json!({ "ruling": gone.id, "topic": gone.topic, "text": gone.text }),
+                    serde_json::json!({
+                        "ruling": gone.id,
+                        "topic": gone.topic,
+                        "text": gone.text,
+                        "workspace": workspace,
+                    }),
                 );
                 self.emit(HubEvent::Sessions);
                 format!("Retired {}.", gone.id)
@@ -144,7 +159,7 @@ impl Hub {
             rulings::inherit(&mut record.rulings, &inherited)
         }) {
             Ok(added) if added > 0 => self.log_hub_event(
-                "ruling.inherited",
+                rulings::INHERITED_EVENT,
                 Some(to),
                 serde_json::json!({ "from": from, "count": added }),
             ),

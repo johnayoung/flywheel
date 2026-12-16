@@ -186,17 +186,23 @@ fn print_rules(out: &mut dyn Write, page: &Value) {
         if steps.is_empty() {
             "none new".to_owned()
         } else {
-            format!("+{}", now - num(rules, "before"))
+            format!("{:+}", now as i64 - num(rules, "before") as i64)
         },
         str_field(page, "since")
     );
     for step in steps {
+        let retired = num(step, "retired");
         let _ = writeln!(
             out,
-            "  {}  +{:<3} {}",
+            "  {}  +{:<3} {}{}",
             str_field(step, "date"),
             num(step, "added"),
-            num(step, "total")
+            num(step, "total"),
+            if retired > 0 {
+                format!("  ({retired} retired)")
+            } else {
+                String::new()
+            }
         );
     }
 }
@@ -236,12 +242,29 @@ mod tests {
             "landings": 0, "features": 0, "fixes": 0, "reverts": 0,
             "rules": {"before": 7, "now": 17, "steps": [
                 {"date": "2026-11-20", "added": 4, "total": 11},
-                {"date": "2026-12-01", "added": 6, "total": 17}]}});
+                {"date": "2026-12-01", "added": 6, "retired": 0, "total": 17}]}});
         let mut out = Vec::new();
         print_velocity(&mut out, &page);
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("enforced rules: 17 rulings linked to a hook, lint, test, or structure check, +10 since 2026-11-15\n  2026-11-20  +4   11\n  2026-12-01  +6   17\n"), "{text}");
         assert!(text.contains("no feat:/fix: commits in window"), "{text}");
+    }
+
+    #[test]
+    fn text_shows_retired_rules_stepping_down() {
+        let page = serde_json::json!({"repo": "/r", "branch": "main", "days": 30, "since": "2026-11-15",
+            "landings": 0, "features": 0, "fixes": 0, "reverts": 0,
+            "rules": {"before": 3, "now": 2, "steps": [
+                {"date": "2026-11-20", "added": 0, "retired": 1, "total": 2}]}});
+        let mut out = Vec::new();
+        print_velocity(&mut out, &page);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains(
+                "structure check, -1 since 2026-11-15\n  2026-11-20  +0   2  (1 retired)\n"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

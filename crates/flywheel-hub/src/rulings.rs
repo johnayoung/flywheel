@@ -12,6 +12,9 @@ pub const SHORT_CHARS: usize = 100;
 pub const MAX_POINTER_CHARS: usize = 200;
 pub const RECORDED_EVENT: &str = "ruling.recorded";
 pub const LINKED_EVENT: &str = "ruling.linked";
+pub const RETIRED_EVENT: &str = "ruling.retired";
+pub const INHERITED_EVENT: &str = "ruling.inherited";
+pub const EVENT_KINDS: [&str; 4] = [RECORDED_EVENT, LINKED_EVENT, RETIRED_EVENT, INHERITED_EVENT];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -137,6 +140,14 @@ pub struct Ruling {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct RulingError(pub String);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RulingEvent {
+    pub kind: String,
+    pub session: String,
+    pub ts: i64,
+    pub body: serde_json::Value,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewRuling {

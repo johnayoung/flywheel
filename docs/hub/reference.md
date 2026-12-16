@@ -18,9 +18,9 @@ Server and lifecycle:
 
 ```bash
 fw hub start {serve} [--timeout SECS] [--handoff [--relaunch MODE]]  # detached; prints login URLs; --handoff exits as upgrade
-fw hub stop [--timeout SECS] [--force]
+fw hub stop [--timeout SECS] [--force]  # exit 3 none running
 fw hub upgrade [--binary PATH] [--allow-restart] [--timeout SECS] [--relaunch MODE]  # exit 1: failed, hub carries on; 3-5
-fw hub status [--json]  # exit 1 not answering
+fw hub status [--json]  # exit 3 not running, 1 not answering
 fw hub logs [--follow|-f] [--lines|-n N]  # -n 0: all
 fw hub serve {serve} [--handoff]  # foreground
 fw hub install-service {serve} [--name N] [--force] [--print]  # systemd user unit, Type=notify
@@ -419,8 +419,6 @@ The hub's own values win (jobserver pair together). Unheld: refilled.
 ended sessions' Cargo targets, `node_modules`, venvs, Go modules, `.scratch-wiped-*`; eval `target/*`, `validate/*/*` unless `validate.lock` held; in all/folders' `target/incremental/`: units' older sessions, idle ones whole.
 Kept: what a live session/process uses (cwd, files, maps, mounts; `incremental/`: cargo/rustc), a root `.fw-keep-build` (line 1: RFC 3339 expiry), idle under `merged_idle` (`stale_idle`: unmerged worktrees, units), anything unsure. Rechecked per delete, oldest first, every 10m.
 
-Also: `agent-detection/` (detection overrides); push, plugins, UI settings below.
-
 ## notify.toml
 
 `<state-dir>/notify.toml`, `chmod 600`. Behaviour: [hub-internals](internals.md#push-notifications).
@@ -556,4 +554,4 @@ All files 0600, the dir 0700.
 - `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>` (`scratch/` wiped at its process's exit, not hub stop/relaunch; the rest kept to `artifacts rm`).
 - `server.json`, `serve.lock`, `report.sock`, `handoff.sock` (address, lock, sockets); `hub.log[.1..3]`.
 - `machines.json` (plaintext credentials), `peers.json`, `shares.json` (digests); `commands/<id>.json` (blocks, replies, usage), `usage-archive.json` (removed sessions').
-- `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/`, `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `loops.json`, `loops/`; `open-<id>.html`; `claude-accounts/<name>.token`.
+- `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/` (detection overrides), `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `loops.json`, `loops/`; `open-<id>.html`; `claude-accounts/<name>.token`.

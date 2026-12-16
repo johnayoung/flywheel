@@ -26,8 +26,10 @@ pub const MAX_REPORT_BYTES: usize = 256 * 1024;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 #[cfg(unix)]
 const MAX_SOCKET_PATH: usize = 100;
-pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
-const KEPT_ATTEMPTS: usize = 256;
+pub const IO_TIMEOUT: Duration = Duration::from_secs(4);
+const KEEP_ANSWERED: Duration = IO_TIMEOUT.saturating_mul(2);
+const REPLY_MARGIN: Duration = Duration::from_millis(500);
+const MAX_ANSWERED: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Report {
@@ -58,9 +60,11 @@ struct Incoming {
 
 type Answer = Result<Option<String>, String>;
 
+type ReportDigest = [u8; 32];
+
 #[derive(Debug)]
 struct Attempt {
-    report: Report,
+    report: ReportDigest,
     answer: Mutex<Option<Answer>>,
     done: Condvar,
 }
@@ -68,7 +72,68 @@ struct Attempt {
 #[derive(Debug, Default)]
 struct Attempts {
     by_id: HashMap<String, Arc<Attempt>>,
-    order: VecDeque<String>,
+    answered: VecDeque<(Instant, String)>,
+}
+
+impl Attempts {
+    fn prune(&mut self, now: Instant) {
+        while let Some((at, _)) = self.answered.front()
+            && (now.saturating_duration_since(*at) >= KEEP_ANSWERED
+                || self.answered.len() > MAX_ANSWERED)
+        {
+            if let Some((_, id)) = self.answered.pop_front() {
+                self.by_id.remove(&id);
+            }
+        }
+    }
+}
+
+fn digest(report: &Report) -> ReportDigest {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(report).unwrap_or_else(|e| e.to_string().into_bytes());
+    Sha256::digest(bytes).into()
+}
+
+struct Settle<'a> {
+    control: &'a Control,
+    id: String,
+    attempt: Arc<Attempt>,
+    settled: bool,
+}
+
+impl Settle<'_> {
+    fn settle(mut self, answer: Answer) -> Answer {
+        self.record(answer.clone());
+        answer
+    }
+
+    fn record(&mut self, answer: Answer) {
+        self.settled = true;
+        *self
+            .attempt
+            .answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(answer);
+        self.attempt.done.notify_all();
+        let now = Instant::now();
+        let mut attempts = self
+            .control
+            .attempts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        attempts
+            .answered
+            .push_back((now, std::mem::take(&mut self.id)));
+        attempts.prune(now);
+    }
+}
+
+impl Drop for Settle<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.record(Err("the report handler failed".into()));
+        }
+    }
 }
 
 impl std::fmt::Display for Report {
@@ -468,38 +533,34 @@ impl Control {
         let Some(id) = incoming.attempt else {
             return handler(incoming.report);
         };
+        let report = digest(&incoming.report);
         let (attempt, first) = {
             let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+            attempts.prune(Instant::now());
             match attempts.by_id.get(&id) {
-                Some(seen) if seen.report == incoming.report => (Arc::clone(seen), false),
+                Some(seen) if seen.report == report => (Arc::clone(seen), false),
                 Some(_) => return Err("this report attempt id belongs to another report".into()),
                 None => {
                     let attempt = Arc::new(Attempt {
-                        report: incoming.report.clone(),
+                        report,
                         answer: Mutex::new(None),
                         done: Condvar::new(),
                     });
                     attempts.by_id.insert(id.clone(), Arc::clone(&attempt));
-                    attempts.order.push_back(id);
-                    if attempts.order.len() > KEPT_ATTEMPTS
-                        && let Some(oldest) = attempts.order.pop_front()
-                    {
-                        attempts.by_id.remove(&oldest);
-                    }
                     (attempt, true)
                 }
             }
         };
         if first {
-            let answer = handler(incoming.report);
-            *attempt
-                .answer
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(answer.clone());
-            attempt.done.notify_all();
-            return answer;
+            let settle = Settle {
+                control: self,
+                id,
+                attempt,
+                settled: false,
+            };
+            return settle.settle(handler(incoming.report));
         }
-        let deadline = Instant::now() + IO_TIMEOUT;
+        let deadline = Instant::now() + IO_TIMEOUT.saturating_sub(REPLY_MARGIN);
         let mut answer = attempt
             .answer
             .lock()
@@ -1040,6 +1101,80 @@ mod tests {
         other.push(b'\n');
         assert!(ask(&other).contains("another report"));
         assert_eq!(calls.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn both_tries_fit_inside_the_claude_hook_timeout() {
+        let hook = Duration::from_secs(crate::agent::CLAUDE_HOOK_TIMEOUT_SECS);
+        assert!(IO_TIMEOUT * 2 < hook, "{IO_TIMEOUT:?} x2 vs {hook:?}");
+        assert!(KEEP_ANSWERED >= IO_TIMEOUT * 2);
+        assert!(REPLY_MARGIN < IO_TIMEOUT);
+    }
+
+    #[test]
+    fn an_unanswered_attempt_outlives_any_number_of_newer_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = ReportServer::bind(dir.path(), Arc::new(|_| Ok(None))).unwrap();
+        let control = Arc::clone(&server.control);
+        let held_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::clone(&held_calls);
+        let (entered, entering) = std::sync::mpsc::channel::<()>();
+        let entered = Mutex::new(entered);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let handler = move |r: Report| {
+            if r.event == "Held" {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                entered.lock().unwrap().send(()).unwrap();
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+                return Ok(Some(format!("held {n}")));
+            }
+            Ok(Some(r.event))
+        };
+        let ask = |event: &str, id: &str| {
+            control.answer(
+                Incoming {
+                    report: report(event),
+                    attempt: Some(id.to_owned()),
+                },
+                &handler,
+            )
+        };
+        let (first, retry) = std::thread::scope(|s| {
+            let first = s.spawn(|| ask("Held", "held"));
+            entering.recv_timeout(Duration::from_secs(30)).unwrap();
+            for i in 0..MAX_ANSWERED + 300 {
+                assert_eq!(
+                    ask("Stop", &format!("n{i}")).unwrap().as_deref(),
+                    Some("Stop")
+                );
+            }
+            {
+                let mut attempts = control.attempts.lock().unwrap();
+                assert!(attempts.answered.len() <= MAX_ANSWERED);
+                assert!(attempts.by_id.contains_key("held"));
+                attempts.prune(Instant::now() + KEEP_ANSWERED);
+                assert!(attempts.answered.is_empty());
+                assert_eq!(attempts.by_id.len(), 1);
+                assert!(attempts.by_id.contains_key("held"));
+            }
+            let retry = s.spawn(|| ask("Held", "held"));
+            release.send(()).unwrap();
+            (first.join().unwrap(), retry.join().unwrap())
+        });
+        assert_eq!(first.unwrap().as_deref(), Some("held 1"));
+        assert_eq!(retry.unwrap().as_deref(), Some("held 1"));
+        assert_eq!(held_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ask("Held", "held").unwrap().as_deref(),
+            Some("held 1"),
+            "an answered attempt is kept for its retry window"
+        );
+        assert_eq!(held_calls.load(Ordering::SeqCst), 1);
     }
 
     #[cfg(unix)]

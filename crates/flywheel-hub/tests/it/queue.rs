@@ -18,6 +18,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const WAIT: Duration = Duration::from_secs(60);
 const QUIET: Duration = Duration::from_secs(2);
+const LONG_QUIET: Duration = Duration::from_secs(8);
 const WOULD_HAVE: Duration = Duration::from_millis(3000);
 
 fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
@@ -83,19 +84,32 @@ impl TestHub {
     }
 
     async fn open(dir: tempfile::TempDir, root: PathBuf) -> Self {
-        Self::open_with(dir, root, flywheel_hub::queue::ACK_TIMEOUT).await
+        Self::open_with(dir, root, flywheel_hub::queue::ACK_TIMEOUT, QUIET).await
     }
 
     async fn start_with(ack: Duration) -> Self {
+        Self::start_tuned(ack, QUIET).await
+    }
+
+    async fn start_quiet(quiet: Duration) -> Self {
+        Self::start_tuned(flywheel_hub::queue::ACK_TIMEOUT, quiet).await
+    }
+
+    async fn start_tuned(ack: Duration, quiet: Duration) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         for sub in ["repo/.git", "bin", "log"] {
             std::fs::create_dir_all(root.join(sub)).unwrap();
         }
-        Self::open_with(dir, root, ack).await
+        Self::open_with(dir, root, ack, quiet).await
     }
 
-    async fn open_with(dir: tempfile::TempDir, root: PathBuf, ack: Duration) -> Self {
+    async fn open_with(
+        dir: tempfile::TempDir,
+        root: PathBuf,
+        ack: Duration,
+        quiet: Duration,
+    ) -> Self {
         flywheel_hub::install_crypto_provider();
         let mut options = HubOptions::new(root.join("state"));
         options.default_shell = vec!["/bin/sh".into()];
@@ -105,7 +119,7 @@ impl TestHub {
         options.agents.codex = root.join("bin/no-codex").to_string_lossy().into_owned();
         options.report_command = Some(vec!["/opt/flywheel/bin/fw".into(), "hub".into()]);
         options.claude_config_dir = Some(root.join("claude-config"));
-        options.queue_typing_quiet = QUIET;
+        options.queue_typing_quiet = quiet;
         options.queue_ack_timeout = ack;
         let hub = support::open_hub(options);
         hub.restore_sessions();
@@ -610,7 +624,7 @@ async fn never_while_someone_types_and_idle_waits_for_a_look() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_hubs_own_pastes_count_as_typing_and_a_draft_is_kept_across_an_answer() {
-    let hub = TestHub::start().await;
+    let hub = TestHub::start_quiet(LONG_QUIET).await;
     let agent = hub.claude().await;
     agent.fire("SessionStart", None).await;
     support::status_is(&hub, &agent.id, "idle").await;
@@ -636,12 +650,19 @@ async fn the_hubs_own_pastes_count_as_typing_and_a_draft_is_kept_across_an_answe
         )
         .await;
     assert!(
-        resumed["waiting"].as_str().unwrap().contains("typed"),
+        resumed["waiting"]
+            .as_str()
+            .unwrap()
+            .contains("someone typed"),
         "{resumed}"
     );
     want.extend(pasted("queued meanwhile"));
     agent.typed_becomes(&want).await;
-    assert!(pasted_at.elapsed() >= QUIET, "{:?}", pasted_at.elapsed());
+    assert!(
+        pasted_at.elapsed() >= LONG_QUIET,
+        "{:?}",
+        pasted_at.elapsed()
+    );
 
     agent.turn().await;
     hub.add(&agent.id, "not onto a draft", None).await;
@@ -653,12 +674,22 @@ async fn the_hubs_own_pastes_count_as_typing_and_a_draft_is_kept_across_an_answe
     want.extend(flywheel_hub::pty::paste_bytes("half", true));
     agent.typed_becomes(&want).await;
     agent.stays(&want).await;
-    assert!(
-        hub.queue(&agent.id).await["waiting"]
+    let deadline = Instant::now() + LONG_QUIET + WAIT;
+    loop {
+        let waiting = hub.queue(&agent.id).await["waiting"]
             .as_str()
             .unwrap()
-            .contains("4 characters"),
-    );
+            .to_owned();
+        if waiting.contains("4 characters") {
+            break;
+        }
+        assert!(
+            waiting.contains("someone typed") && Instant::now() < deadline,
+            "{waiting}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+    agent.stays(&want).await;
     let mut term = hub.ws(&format!("/api/sessions/{}/ws", agent.id)).await;
     term.send(Message::Binary(b"\x15".to_vec().into()))
         .await

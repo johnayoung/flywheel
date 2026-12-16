@@ -526,7 +526,8 @@ impl Inner {
     }
 
     fn run(&self) {
-        let mut pruned: Option<std::time::Instant> = None;
+        let mut pruned = std::time::Instant::now();
+        let mut evicted: Option<std::time::Instant> = None;
         let mut swept: Option<std::time::Instant> = None;
         while !self.stop.load(Ordering::SeqCst) {
             {
@@ -546,9 +547,12 @@ impl Inner {
                     }
                 }
             }
-            if pruned.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
-                pruned = Some(std::time::Instant::now());
+            if pruned.elapsed() >= PRUNE_EVERY {
+                pruned = std::time::Instant::now();
                 prune(&mut lock(&self.db));
+            }
+            if evicted.is_none_or(|at| at.elapsed() >= PRUNE_EVERY) {
+                evicted = Some(std::time::Instant::now());
                 self.evict(now_ms() - EVICT_AFTER_MS);
             }
         }

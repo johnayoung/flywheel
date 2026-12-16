@@ -13,20 +13,22 @@ CACHE_DIR="${FLYWHEEL_HOME:-$HOME/.flywheel}/cache/tla/${TLA_VERSION}"
 JAR="$CACHE_DIR/tla2tools.jar"
 
 CHECKS=(
-  "real/at-most-one-landing|MC.cfg|pass"
+  "real/full-model|MC.cfg|pass"
   "real/assume-no-lapse|MC_nolapse.cfg|pass"
   "real/assume-crash-only|MC_crash.cfg|pass"
-  "finding/F1-run-after-done|MC_F1.cfg|fail:NoRunAfterDone"
-  "finding/F2-lost-claim-lands|MC_F2.cfg|fail:LostClaimNeverLands"
-  "finding/F2-lock-wait-release|MC_F2_lockwait.cfg|fail:LostClaimNeverLands"
-  "finding/F3-conflict-keys|MC_F3.cfg|fail:ConflictKeysExclusive"
-  "finding/F4-stale-entry-lands|MC_F4.cfg|fail:StaleEntryNeverLands"
-  "finding/F4-stale-entry-crash-only|MC_F4_crash.cfg|fail:StaleEntryNeverLands"
+  "real/lock-wait-release|MC_lockwait.cfg|pass"
+  "finding/F5-lapse-recovery-lands-overlapping-work|MC_F5.cfg|fail:ConflictKeysExclusive"
   "broken/no-confirm-before-land|broken_no_confirm.cfg|fail:AtMostOneLandingPerTask"
   "broken/no-post-claim-recheck|broken_no_recheck.cfg|fail:NoRunAfterDone"
   "broken/acquire-ignores-lease|broken_steal_live.cfg|fail:LostClaimNeverLands"
   "broken/no-conflict-check|broken_no_conflict.cfg|fail:ConflictKeysExclusive"
   "broken/drain-ignores-owner|broken_no_drain_check.cfg|fail:ConflictKeysExclusive"
+  "broken/F1-start-without-confirm|broken_no_start_confirm.cfg|fail:NoRunAfterDone"
+  "broken/F2-no-merge-fence|broken_no_fence.cfg|fail:LostClaimNeverLands"
+  "broken/F2-no-merge-fence-lock-wait|broken_no_fence_lockwait.cfg|fail:LostClaimNeverLands"
+  "broken/F3-renew-lapsed|broken_renew_lapsed.cfg|fail:LiveKeysExclusive"
+  "broken/F4-owner-ignores-acquisition|broken_stale_entry.cfg|fail:StaleEntryNeverLands"
+  "broken/F4-owner-ignores-acquisition-crash|broken_stale_entry_crash.cfg|fail:StaleEntryNeverLands"
 )
 
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
@@ -95,12 +97,7 @@ for check in "${CHECKS[@]}"; do
   else
     failures=$((failures + 1))
     printf 'FAIL  %-40s expected %s, got %s (%ss)\n' "$name" "$expect" "$got" "$secs"
-    case "$name" in
-      finding/*)
-        [[ "$got" == "pass" ]] && echo "      known finding no longer reproduces: it may be fixed; re-confirm the model matches the code, then update the expectation in run.sh and the skill"
-        ;;
-    esac
-    sed -n '/^Error:/,$p' "$log" | head -400
+    sed -n '/^Error:/,$p' "$log" | head -400 || true
     [[ "$got" == "error" ]] && tail -40 "$log"
   fi
 done

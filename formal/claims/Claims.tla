@@ -31,6 +31,10 @@ CONSTANTS
     AcquireHonorsLease, \* orch/claims.rs:727-729 lease_expires_at <= now || same worker
     ConflictCheck,      \* orch/claims.rs:733-737 has_conflicting_live_claim
     DrainChecksOwner,   \* wt/submitter/batch.rs:46,63 entry_is_landable_by_us
+    RenewHonorsExpiry,  \* orch/claims.rs renew_claim refuses a lapsed lease (F3 fix)
+    ConfirmBeforeStart, \* orch/orchestrate/drive.rs seed, then confirm, then run_task (F1 fix)
+    OwnerSameAcquisition, \* orch/landing_queue.rs owner_is_live claimed_at <= queued_at (F4 fix)
+    FenceBeforeMerge,   \* wt/submitter batch.rs, land_locked: fence before the ref update (F2 fix)
     \* Scenario assumption (not a code switch): when TRUE, the clock only
     \* advances while every live holder's lease stays live, i.e. a running
     \* worker's heartbeat never misses (no stalls, no store errors).
@@ -75,10 +79,14 @@ RunsOf(t) == {r \in 1..nRuns : runs[r].task = t}
 TaskDone(t) == \E r \in RunsOf(t) : runs[r].st = "done"
 Latest(t) == CHOOSE r \in RunsOf(t) : \A r2 \in RunsOf(t) : r2 <= r
 
-\* orch/rollup.rs:118-135 classify_lifecycles; any DONE lifecycle makes the task done
+\* orch/rollup.rs classify_lifecycles: any DONE lifecycle makes the task done;
+\* else any live lifecycle (Pending/Ready/Running/Validating) makes it in
+\* progress, whichever run is latest; else the latest run decides.
+LiveRun(t) == \E r \in RunsOf(t) : runs[r].st \in {"pending", "running"}
 State(t) ==
     IF TaskDone(t) THEN "done"
     ELSE IF RunsOf(t) = {} THEN "fresh"
+    ELSE IF LiveRun(t) THEN "inprogress"
     ELSE IF runs[Latest(t)].st = "interrupted" THEN "interrupted"
     ELSE "inprogress"
 
@@ -113,8 +121,10 @@ ReleaseClaim(p) ==
     claim' = IF tk[p] # NoTask /\ Matches(tk[p], p)
              THEN [claim EXCEPT ![tk[p]] = NoClaim] ELSE claim
 
-\* renew_claim: (version, worker) must match; expiry is NOT checked (claims.rs:767-802)
-CanRenew(p) == Matches(tk[p], p) /\ claim[tk[p]].ver + 1 <= MaxVer
+\* renew_claim: (version, worker) must match and the lease must be unexpired
+\* (claims.rs renew_claim, Sqlite and Postgres UPDATE ... AND lease_expires_at > now).
+RenewRefused(p) == ~Matches(tk[p], p) \/ (RenewHonorsExpiry /\ claim[tk[p]].exp <= now)
+CanRenew(p) == ~RenewRefused(p) /\ claim[tk[p]].ver + 1 <= MaxVer
 DoRenew(p) ==
     /\ claim' = [claim EXCEPT ![tk[p]].ver = @ + 1, ![tk[p]].exp = now + Lease]
     /\ tok' = [tok EXCEPT ![p] = @ + 1]
@@ -225,17 +235,48 @@ Recheck(w) ==
 StartFresh(w) ==
     /\ pc[w] = "prepared" /\ rn[w] = 0 /\ nRuns < MaxRuns
     /\ LET r == nRuns + 1 IN
-       /\ runs' = [runs EXCEPT ![r] = [task |-> tk[w], st |-> "running", lv |-> 1]]
-       /\ nRuns' = r
-       /\ rn' = [rn EXCEPT ![w] = r]
-       /\ lv' = [lv EXCEPT ![w] = 1]
-       /\ badStart' = (badStart \/ TaskDone(tk[w]))
-       /\ concurrent' = concurrent \cup NewPairs(r, tk[w])
+       IF ConfirmBeforeStart
+       THEN /\ runs' = [runs EXCEPT ![r] = [task |-> tk[w], st |-> "pending", lv |-> 1]]
+            /\ nRuns' = r
+            /\ rn' = [rn EXCEPT ![w] = r]
+            /\ lv' = [lv EXCEPT ![w] = 1]
+            /\ pc' = [pc EXCEPT ![w] = "seeded"]
+            /\ UNCHANGED <<badStart, concurrent>>
+       ELSE /\ runs' = [runs EXCEPT ![r] = [task |-> tk[w], st |-> "running", lv |-> 1]]
+            /\ nRuns' = r
+            /\ rn' = [rn EXCEPT ![w] = r]
+            /\ lv' = [lv EXCEPT ![w] = 1]
+            /\ badStart' = (badStart \/ TaskDone(tk[w]))
+            /\ concurrent' = concurrent \cup NewPairs(r, tk[w])
+            /\ pc' = [pc EXCEPT ![w] = "running"]
     /\ hb' = [hb EXCEPT ![w] = TRUE]
     /\ lost' = [lost EXCEPT ![w] = FALSE]
-    /\ pc' = [pc EXCEPT ![w] = "running"]
     /\ UNCHANGED <<now, claim, landed, parked, queue, lock, tk, tok, aid, nextAid,
                    drained, cur, crashes, badLand>>
+
+\* drive.rs: guard.confirm() after the seed, before run_task.  Success: the
+\* agent starts (the harness's Pending -> Ready -> Running appends are merged
+\* in: no other process acts on a Pending run, sweep picks only RUNNING).
+\* Failure: the seeded run is finalized INTERRUPTED and the claim released
+\* (RunGuard settle) without invoking the agent.
+ConfirmStart(w) ==
+    /\ pc[w] = "seeded"
+    /\ LET r == rn[w] IN
+       IF ~lost[w] /\ CanRenew(w)
+       THEN /\ DoRenew(w)
+            /\ runs' = [runs EXCEPT ![r].st = "running", ![r].lv = @ + 1]
+            /\ lv' = [lv EXCEPT ![w] = runs[r].lv + 1]
+            /\ badStart' = (badStart \/ TaskDone(tk[w]))
+            /\ concurrent' = concurrent \cup NewPairs(r, tk[w])
+            /\ pc' = [pc EXCEPT ![w] = "running"]
+            /\ UNCHANGED <<tk, rn, aid, hb, lost, drained, cur>>
+       ELSE IF ~lost[w] /\ ~RenewRefused(w)
+       THEN FALSE \* version bound reached: truncate
+       ELSE /\ runs' = [runs EXCEPT ![r].st = "interrupted", ![r].lv = @ + 1]
+            /\ ReleaseClaim(w)
+            /\ Idle(w)
+            /\ UNCHANGED <<badStart, concurrent>>
+    /\ UNCHANGED <<now, nRuns, landed, parked, queue, lock, nextAid, crashes, badLand>>
 
 StartResume(w) ==
     /\ pc[w] = "prepared" /\ rn[w] # 0
@@ -292,7 +333,7 @@ ConfirmStep(w, from, to) ==
        THEN /\ DoRenew(w)
             /\ pc' = [pc EXCEPT ![w] = to]
             /\ UNCHANGED <<tk, rn, aid, lv, hb, lost, drained, cur>>
-       ELSE IF ~lost[w] /\ Matches(tk[w], w)
+       ELSE IF ~lost[w] /\ ~RenewRefused(w)
        THEN FALSE \* version bound reached: truncate
        ELSE /\ ReleaseClaim(w)
             /\ Idle(w)
@@ -306,7 +347,10 @@ Confirm2(w) == ConfirmStep(w, "gating", "confirmed")
 
 \* drive.rs:369-375 submit_guarded(queued_by(LandingTicket)) ->
 \* wt/submitter.rs:1201-1207 queue.enqueue (landing_queue.rs:210-229,
-\* replaces any entry of the same run).  aid is ghost, not on disk.
+\* replaces any entry of the same run).  aid stands for the entry's queued_at:
+\* owner_is_live accepts it only while claim.claimed_at <= queued_at, i.e. the
+\* claim row is the acquisition the entry was enqueued under (every acquire
+\* sets claimed_at = now, renew keeps it).
 Enqueue(w) ==
     /\ pc[w] = "confirmed"
     /\ queue' = {e \in queue : e.run # rn[w]}
@@ -338,11 +382,12 @@ LockTimeout(w) ==
                    badLand, concurrent>>
 
 \* wt/submitter/batch.rs:26-55 drain_queue: every entry is checked with
-\* owner_is_live (orch/landing_queue.rs:95-104: worker_id and expiry, not the
-\* version); a dead owner's entry is dropped (batch.rs:65-71).  The per-entry
+\* owner_is_live (orch/landing_queue.rs: worker_id, expiry and acquisition);
+\* a dead or stale owner's entry is dropped (batch.rs).  The per-entry
 \* load_claim reads are merged into one step.
 OwnerLiveByCode(e) == ~DrainChecksOwner
-                      \/ (claim[e.task].h = e.owner /\ claim[e.task].exp > now)
+                      \/ (/\ claim[e.task].h = e.owner /\ claim[e.task].exp > now
+                          /\ (~OwnerSameAcquisition \/ claim[e.task].aid = e.aid))
 Drain(w) ==
     /\ pc[w] = "drain"
     /\ LET live == {e \in queue : OwnerLiveByCode(e)} IN
@@ -356,15 +401,23 @@ Drain(w) ==
 \* re-check) or batch.rs:93-125 stack_and_verify -> standing_verify
 \* (batch.rs:211, minutes) -> ff_merge (batch.rs:254) -> settle_batch;
 \* submitter.rs:1237-1252 land_entry -> land_locked runs its own verify.
-\* No liveness check between Drain and the merge; time may pass ("landing").
-\* Outcome: merge, or park (verify failure, conflict...).  Re-landing an
+\* Time may pass ("landing").  Before the land-ref update the lock holder
+\* re-checks the fence (entry still queued, owner live under the same
+\* acquisition); a failed fence drops the entry unlanded.  The fence read and
+\* the ref update are merged into Land: they are adjacent local steps under
+\* the merge lock (assumption: the holder does not stall past the owner's
+\* remaining lease between them).
+\* Outcome: merge, drop, or park (verify failure, conflict...).  Re-landing an
 \* already-landed run is a no-op in git (land_locked commit_count == 0).
+Fenced(e) == ~FenceBeforeMerge \/ (e \in queue /\ OwnerLiveByCode(e))
 Land(w, e) ==
     /\ pc[w] = "landing" /\ e \in drained[w]
-    /\ \/ /\ e.run \notin landed
+    /\ \/ /\ e.run \notin landed /\ Fenced(e)
           /\ landed' = landed \cup {e.run}
           /\ badLand' = badLand \cup BadLand(e.task, e.owner, e.aid)
           /\ UNCHANGED parked
+       \/ /\ e.run \notin landed /\ ~Fenced(e)
+          /\ UNCHANGED <<landed, parked, badLand>>
        \/ /\ e.run \notin landed
           /\ parked' = parked \cup {e.run}
           /\ UNCHANGED <<landed, badLand>>
@@ -428,36 +481,10 @@ RedriveAcquire(w) ==
     /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, crashes, badStart,
                    badLand, concurrent>>
 
-\* redrive.rs:213-238 gate, then heartbeat.confirm(); lost -> release, LeaseLost.
-RedriveConfirm(w) == ConfirmStep(w, "rd_gate", "rd_lock")
-
-\* redrive.rs:241 submit_guarded(request) without a ticket ->
-\* submitter.rs:1196-1197 merge_lock + land_locked (its verify runs here).
-RedriveLock(w) ==
-    /\ pc[w] = "rd_lock" /\ lock = NoOne
-    /\ lock' = w
-    /\ pc' = [pc EXCEPT ![w] = "rd_land"]
-    /\ UNCHANGED <<now, claim, runs, nRuns, landed, parked, queue, tk, rn, tok, aid,
-                   nextAid, lv, hb, lost, drained, cur, crashes, badStart, badLand,
-                   concurrent>>
-
-\* land_locked merges or parks; lock dropped; redrive.rs:245-246 release.
-RedriveLand(w) ==
-    /\ pc[w] = "rd_land"
-    /\ LET r == rn[w] IN
-       \/ /\ r \notin landed
-          /\ landed' = landed \cup {r}
-          /\ badLand' = badLand \cup BadLand(tk[w], w, aid[w])
-          /\ UNCHANGED parked
-       \/ /\ r \notin landed
-          /\ parked' = parked \cup {r}
-          /\ UNCHANGED <<landed, badLand>>
-       \/ /\ r \in landed
-          /\ UNCHANGED <<landed, parked, badLand>>
-    /\ lock' = NoOne
-    /\ ReleaseClaim(w)
-    /\ Idle(w)
-    /\ UNCHANGED <<now, runs, nRuns, queue, nextAid, crashes, badStart, concurrent>>
+\* redrive.rs land_once: gate, then heartbeat.confirm(); lost -> release,
+\* LeaseLost.  Then submit_guarded(request.queued_by(LandingTicket)): the
+\* same Enqueue / TakeLock / Drain / Land / Finish path as a drive.
+RedriveConfirm(w) == ConfirmStep(w, "rd_gate", "confirmed")
 
 \* ===================== heartbeat thread ================================
 
@@ -469,7 +496,7 @@ Heartbeat(w) ==
     /\ IF CanRenew(w)
        THEN /\ DoRenew(w)
             /\ UNCHANGED <<hb, lost>>
-       ELSE /\ ~Matches(tk[w], w)
+       ELSE /\ RenewRefused(w)
             /\ lost' = [lost EXCEPT ![w] = TRUE]
             /\ hb' = [hb EXCEPT ![w] = FALSE]
             /\ UNCHANGED <<claim, tok>>
@@ -552,11 +579,11 @@ Next ==
     \/ Tick
     \/ \E w \in Workers :
          \/ \E t \in Tasks : Select(w, t) \/ RedriveSelect(w, t)
-         \/ Acquire(w) \/ Recheck(w) \/ StartFresh(w) \/ StartResume(w)
+         \/ Acquire(w) \/ Recheck(w) \/ StartFresh(w) \/ ConfirmStart(w) \/ StartResume(w)
          \/ Complete(w) \/ Confirm1(w) \/ Confirm2(w) \/ Enqueue(w)
          \/ TakeLock(w) \/ LockTimeout(w) \/ Drain(w) \/ \E e \in drained[w] : Land(w, e)
          \/ Settle(w) \/ Finish(w)
-         \/ RedriveAcquire(w) \/ RedriveConfirm(w) \/ RedriveLock(w) \/ RedriveLand(w)
+         \/ RedriveAcquire(w) \/ RedriveConfirm(w)
          \/ Heartbeat(w) \/ Crash(w)
     \/ \E s \in Sweepers :
          \/ \E t \in Tasks : SweepSelect(s, t)
@@ -582,6 +609,12 @@ LostClaimNeverLands == badLand = {}
 \* Narrower: a queue entry never lands under a later claim of the same
 \* worker id than the one it was confirmed under (owner_is_live ignores the version).
 StaleEntryNeverLands == "stale" \notin badLand
+
+\* Two live claims never hold overlapping conflict keys (docs/orchestration.md
+\* "Conflict keys": lapsed claims do not block, and a lapsed claim stays dead).
+LiveKeysExclusive ==
+    \A t1, t2 \in Tasks :
+        (t1 # t2 /\ Live(t1) /\ Live(t2)) => claim[t1].keys \cap claim[t2].keys = {}
 
 \* Two tasks with overlapping conflict keys never both land work whose
 \* edit-to-land windows overlapped (docs/orchestration.md "Conflict keys").

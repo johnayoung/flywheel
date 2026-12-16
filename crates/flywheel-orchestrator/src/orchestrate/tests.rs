@@ -3955,11 +3955,8 @@ fn missing_prerequisite_redriver_bounds_each_edge_independently() {
     assert_eq!(witnesses, 6, "three per edge, none past the routing");
 }
 
-#[tokio::test]
-async fn retry_escalation_escalates_once_then_queues() {
-    let f = Fixture::new();
-    let clock = fixed(t0());
-    let mut lc = Lifecycle::new("hard").with_run_id("run-1");
+fn seed_retry_exhausted(f: &Fixture, task_id: &str, run_id: &str) {
+    let mut lc = Lifecycle::new(task_id).with_run_id(run_id);
     walk(
         &mut lc,
         &[
@@ -3973,10 +3970,17 @@ async fn retry_escalation_escalates_once_then_queues() {
     );
     lc.retries = 1;
     f.control.create_lifecycle(&lc).unwrap();
-    let mut attempt = Attempt::new(1, t0(), "run-1");
+    let mut attempt = Attempt::new(1, t0(), run_id);
     attempt.outcome = Some(Outcome::ValidationFailed);
     attempt.ended_at = Some(t0());
-    f.control.save_attempt("run-1", &attempt, None).unwrap();
+    f.control.save_attempt(run_id, &attempt, None).unwrap();
+}
+
+#[tokio::test]
+async fn retry_escalation_escalates_once_then_queues() {
+    let f = Fixture::new();
+    let clock = fixed(t0());
+    seed_retry_exhausted(&f, "hard", "run-1");
     assert!(is_retry_exhausted(&f.lifecycle("run-1"), 1));
     assert!(!is_retry_exhausted(&f.lifecycle("run-1"), 2));
 
@@ -4025,6 +4029,97 @@ async fn retry_escalation_escalates_once_then_queues() {
     let queue = f.claims.list_human_review_queue().unwrap();
     assert_eq!(queue.len(), 1);
     assert_eq!(queue[0].reason, "retries-exhausted-after-escalation");
+}
+
+#[tokio::test]
+async fn retry_escalation_runs_once_when_a_peer_escalates_between_the_snapshot_and_the_claim() {
+    let f = Fixture::new();
+    seed_retry_exhausted(&f, "hard", "run-1");
+    let driven = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drive_as = |worker: &'static str| -> EscalationDriver {
+        let seen = driven.clone();
+        Arc::new(move |_req, _model| {
+            seen.lock().unwrap().push(worker.to_owned());
+            Box::pin(async move { Some(format!("run-escalated-by-{worker}")) })
+        })
+    };
+    let request = EscalationRequest {
+        task_id: "hard".into(),
+        task: task("hard"),
+        run_id: "run-1".into(),
+    };
+    let peer_outcome: Arc<Mutex<Vec<EscalationOutcome>>> = Arc::new(Mutex::new(Vec::new()));
+    let clock_a: Clock = {
+        let control = f.control.clone();
+        let claims = f.claims.clone();
+        let drive_b = drive_as("worker-b");
+        let request = request.clone();
+        let peer_outcome = peer_outcome.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        Arc::new(move || {
+            if !fired.swap(true, Ordering::SeqCst) {
+                let clock_b = fixed(t0());
+                let ctx_b = EscalationContext {
+                    control: control.as_ref(),
+                    claims: claims.as_ref(),
+                    worker_id: "worker-b",
+                    drive: &drive_b,
+                    escalation_model: None,
+                    max_retries: 1,
+                    bound: DEFAULT_ESCALATION_BOUND,
+                    lease_seconds: 60.0,
+                    steal_grace_seconds: 0.0,
+                    now: &clock_b,
+                    log: None,
+                };
+                let peer = std::pin::pin!(redrive_exhausted_retries(
+                    &ctx_b,
+                    std::slice::from_ref(&request)
+                ));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                match peer.poll(&mut cx) {
+                    std::task::Poll::Ready(out) => *peer_outcome.lock().unwrap() = out.unwrap(),
+                    std::task::Poll::Pending => panic!("the peer escalation did not complete"),
+                }
+            }
+            t0()
+        })
+    };
+    let drive_a = drive_as("worker-a");
+    let ctx_a = EscalationContext {
+        control: f.control.as_ref(),
+        claims: f.claims.as_ref(),
+        worker_id: "worker-a",
+        drive: &drive_a,
+        escalation_model: None,
+        max_retries: 1,
+        bound: DEFAULT_ESCALATION_BOUND,
+        lease_seconds: 60.0,
+        steal_grace_seconds: 0.0,
+        now: &clock_a,
+        log: None,
+    };
+
+    let out_a = redrive_exhausted_retries(&ctx_a, std::slice::from_ref(&request))
+        .await
+        .unwrap();
+
+    let peer = peer_outcome.lock().unwrap().clone();
+    assert_eq!(
+        peer.iter().map(|o| o.result).collect::<Vec<_>>(),
+        vec![EscalationResult::Escalated],
+        "worker-b escalated while worker-a was parked between its snapshot and its claim"
+    );
+    let escalated_runs = driven.lock().unwrap().clone();
+    assert_eq!(
+        escalated_runs,
+        vec!["worker-b".to_owned()],
+        "PROMISE VIOLATED: the bound-{DEFAULT_ESCALATION_BOUND} escalation of task hard (run-1) \
+         ran {} times ({escalated_runs:?}): worker-a read the escalation count before claiming \
+         and never re-read it after its claim, so it escalated again after worker-b had escalated \
+         and released (worker-a outcome {out_a:?})",
+        escalated_runs.len()
+    );
 }
 
 #[test]

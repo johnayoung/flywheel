@@ -569,3 +569,67 @@ impl Fixture {
         }
     }
 }
+
+#[test]
+fn landing_batch_never_lands_an_entry_whose_owner_lost_its_claim_during_the_standing_verify() {
+    let ids = ["a", "b"];
+    let mut fx = fixture(&ids, &[]);
+    let entries: Vec<Entry> = ids.iter().map(|id| fx.task(id, &["true"])).collect();
+    let started = fx.dir.path().join("verify-started.fifo");
+    let release = fx.dir.path().join("verify-release.fifo");
+    let once = fx.dir.path().join("verify-parked-once");
+    for fifo in [&started, &release] {
+        let made = std::process::Command::new("mkfifo")
+            .arg(fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo {}", fifo.display());
+    }
+    fx.s.verify_command = Some(format!(
+        "if [ ! -e {once} ]; then : > {once}; echo verifying > {started}; cat {release} > /dev/null; fi",
+        once = once.display(),
+        started = started.display(),
+        release = release.display()
+    ));
+    let a_lease = fx.claims.load_claim("a").unwrap().unwrap();
+    let thief_claims = Arc::clone(&fx.claims);
+    let thief = std::thread::spawn(move || {
+        let signal = fs::read_to_string(&started).unwrap();
+        assert_eq!(signal.trim(), "verifying");
+        let stolen = thief_claims
+            .acquire_claim(
+                "a",
+                "w-thief",
+                a_lease.lease_expires_at + chrono::Duration::seconds(1),
+                LEASE_SECONDS,
+                &conflict_keys::<_, String>([]),
+            )
+            .unwrap()
+            .expect("w-a's lapsed lease is taken over while the batch verifies");
+        fs::write(&release, "go\n").unwrap();
+        stolen
+    });
+
+    fx.land_all(&entries);
+    assert!(
+        once.exists(),
+        "the batch never reached its standing verify; the interleaving did not run"
+    );
+    let stolen = thief.join().unwrap();
+
+    assert_eq!(
+        fx.claims.load_claim("a").unwrap(),
+        Some(stolen.clone()),
+        "w-thief holds task a after the takeover"
+    );
+    let lost_owner_lands = fx.landed(&entries[0]);
+    assert!(
+        lost_owner_lands.is_empty(),
+        "PROMISE VIOLATED: worker {} lost its claim on task a during the batch's standing verify \
+         (taken over by {} at version {}), yet its run {} landed: {lost_owner_lands:?}",
+        entries[0].owner(),
+        stolen.worker_id,
+        stolen.version,
+        entries[0].run()
+    );
+}

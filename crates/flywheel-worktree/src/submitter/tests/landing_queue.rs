@@ -377,3 +377,52 @@ fn landing_queue_parks_through_the_existing_ladder_and_settles_for_the_owner() {
     assert!(landed_for(&store, "run-a").is_empty());
     assert!(queue_of(&s).entries().unwrap().is_empty());
 }
+
+#[test]
+fn landing_queue_never_lands_an_entry_enqueued_under_a_claim_its_owner_since_lost() {
+    let (_dir, repo) = repo();
+    let store = ledger_for(&[("run-1", "a"), ("run-2", "a")]);
+    let claims = claims();
+    let none = conflict_keys::<_, String>([]);
+    let now = Utc::now();
+    let seconds = chrono::Duration::seconds;
+    let s = submitter(&repo, Arc::clone(&store));
+    let queue = queue_of(&s);
+
+    let run_1_claim = claims
+        .acquire_claim("a", "w1", now - seconds(2000), LEASE_SECONDS, &none)
+        .unwrap()
+        .expect("w1 claims a for run-1");
+    let (tf, wt) = prepared(&s, &repo, "01-phase", "a", "true");
+    commit(&wt, "a.txt", "run-1", "feat: a run-1");
+    let stale = queue
+        .enqueue(&request(&tf, "a", "run-1", &wt), "w1", now - seconds(1500))
+        .unwrap();
+
+    let taken = claims
+        .acquire_claim("a", "w2", now - seconds(1000), LEASE_SECONDS, &none)
+        .unwrap()
+        .expect("w1's lapsed lease is taken over by w2");
+    assert_eq!(taken.version, run_1_claim.version + 1);
+    let run_2_claim = claims
+        .acquire_claim("a", "w1", now, LEASE_SECONDS, &none)
+        .unwrap()
+        .expect("w2's lapsed lease is taken back by w1 for run-2");
+    assert!(run_2_claim.version > run_1_claim.version);
+    git_ok(&wt, &["reset", "--hard", "main"]);
+    commit(&wt, "a.txt", "run-2", "feat: a run-2");
+
+    let outcome = s.submit(&request(&tf, "a", "run-2", &wt).queued_by(ticket("w1", &claims)));
+
+    let stale_lands = landed_for(&store, "run-1");
+    assert!(
+        stale_lands.is_empty(),
+        "PROMISE VIOLATED: run-1's queue entry was enqueued by w1 under claim version {}, which \
+         w1 lost to w2 (version {}); w1 now holds version {} for run-2, yet the drain landed \
+         run-1: {stale_lands:?} (run-2 outcome {outcome:?}, stale entry {:?})",
+        run_1_claim.version,
+        taken.version,
+        run_2_claim.version,
+        stale.run_id
+    );
+}

@@ -411,26 +411,7 @@ fn execute(
     let diff = git::run(&clone, &["diff", &overlay.commit, &final_commit]).unwrap_or_default();
     std::fs::write(dir.join("final.diff"), diff).map_err(|e| e.to_string())?;
 
-    {
-        let results = plan.run_dir.join("results.git");
-        let _results = crate::proc::FileLock::exclusive(&plan.run_dir.join("results.lock"))
-            .map_err(|e| format!("the results lock: {e}"))?;
-        if !results.join("HEAD").exists() {
-            std::fs::create_dir_all(&results).map_err(|e| e.to_string())?;
-            git::run(&results, &["init", "--quiet", "--bare"]).map_err(|e| e.to_string())?;
-        }
-        git::run(
-            &clone,
-            &[
-                "push",
-                "--quiet",
-                "--force",
-                &results.display().to_string(),
-                &format!("{final_commit}:refs/trials/{}", plan.trial_id),
-            ],
-        )
-        .map_err(|e| e.to_string())?;
-    }
+    keep_final(&plan.run_dir, &clone, &final_commit, &plan.trial_id)?;
 
     let grade_root = plan.cache.join("grade").join(&task.id);
     std::fs::create_dir_all(&grade_root).map_err(|e| e.to_string())?;
@@ -503,8 +484,38 @@ fn execute(
     Ok(())
 }
 
+pub fn keep_final(
+    run_dir: &Path,
+    clone: &Path,
+    commit: &str,
+    trial_id: &str,
+) -> Result<(), String> {
+    let results = run_dir.join(RESULTS_GIT);
+    let _results = crate::proc::FileLock::exclusive(&run_dir.join(RESULTS_LOCK))
+        .map_err(|e| format!("the results lock: {e}"))?;
+    if !results.join("HEAD").exists() {
+        std::fs::create_dir_all(&results).map_err(|e| e.to_string())?;
+        git::run(&results, &["init", "--quiet", "--bare"]).map_err(|e| e.to_string())?;
+    }
+    let temp = format!("refs/flywheel/eval-keep/{trial_id}");
+    git::update_ref(clone, &temp, commit).map_err(|e| e.to_string())?;
+    let fetched = git::run(
+        &results,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            &clone.display().to_string(),
+            &format!("+{temp}:refs/trials/{trial_id}"),
+        ],
+    );
+    let _ = git::run(clone, &["update-ref", "-d", &temp]);
+    fetched.map(|_| ()).map_err(|e| e.to_string())
+}
+
 pub fn trace_bounds(plan: &TrialPlan) -> crate::trace::Bounds {
-    let mut forbidden = vec![plan.run_dir.join("oracles").display().to_string()];
+    let mut forbidden = vec![plan.run_dir.join(ORACLES_DIR).display().to_string()];
     if let Some(project) = plan
         .run_dir
         .parent()
@@ -526,8 +537,12 @@ pub fn trace_bounds(plan: &TrialPlan) -> crate::trace::Bounds {
     crate::trace::Bounds { forbidden }
 }
 
+pub const RESULTS_GIT: &str = "results.git";
+pub const RESULTS_LOCK: &str = "results.lock";
+pub const ORACLES_DIR: &str = "oracles";
+
 pub fn run_oracle_dir(run_dir: &Path, task: &str) -> PathBuf {
-    run_dir.join("oracles").join(task)
+    run_dir.join(ORACLES_DIR).join(task)
 }
 
 pub fn materialize_oracles(

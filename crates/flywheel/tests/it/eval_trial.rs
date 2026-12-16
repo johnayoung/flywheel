@@ -237,6 +237,31 @@ fn a_trial_runs_the_real_worker_from_the_base_and_is_graded_out_of_band() {
             .trim()
             .is_empty()
     );
+    let run_dir = dir.parent().unwrap().parent().unwrap();
+    assert!(
+        !run_dir.join("oracles").exists(),
+        "a done run of a frozen set drops its oracle copy"
+    );
+    let again = ok(&fw_confined(
+        &w.repo,
+        &w.home,
+        &w.fly,
+        &[
+            "eval",
+            "trial",
+            "core@v1",
+            "two",
+            "--variant",
+            "rule-off",
+            "--worker-timeout",
+            "120s",
+        ],
+    ));
+    let again: serde_json::Value = serde_json::from_str(again.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        again["oracle"], "pass",
+        "the oracle is materialized again: {again}"
+    );
 }
 
 #[test]
@@ -346,6 +371,19 @@ fn a_replay_pauses_at_its_budget_and_a_resume_finishes_every_cell() {
         .unwrap();
     assert_eq!(lost, 1);
     drop(db);
+    let skipped = ok(&fw_confined(
+        &w.repo,
+        &w.home,
+        &w.fly,
+        &["eval", "runs", "--compact"],
+    ));
+    assert!(
+        skipped.contains(&format!("{run_id}: skipped: the run is paused, not done")),
+        "{skipped}"
+    );
+    let run_dir = w.project.join("evals/runs").join(&run_id);
+    assert!(run_dir.join("oracles/two").exists(), "{skipped}");
+    std::fs::remove_dir_all(run_dir.join("oracles")).unwrap();
     let resumed = fw_confined(
         &w.repo,
         &w.home,
@@ -378,9 +416,38 @@ fn a_replay_pauses_at_its_budget_and_a_resume_finishes_every_cell() {
         &project_id_of(&w.project),
     )
     .unwrap();
+    let results = run_dir.join("results.git");
     for t in st.trials(&run_id).unwrap() {
-        assert_eq!(t.oracle.as_deref(), Some("pass"), "{t:?}");
+        assert_eq!(
+            t.oracle.as_deref(),
+            Some("pass"),
+            "the resume materialized the oracle: {t:?}"
+        );
+        let kept = git(
+            &results,
+            &["rev-parse", &format!("refs/trials/{}", t.trial_id)],
+        );
+        assert_eq!(Some(kept.trim()), t.final_commit.as_deref());
     }
+    assert!(!run_dir.join("oracles").exists(), "done compacts the run");
+    let packs = std::fs::read_dir(results.join("objects/pack"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "pack"))
+        .count();
+    assert_eq!(packs, 1);
+    let again = ok(&fw_confined(
+        &w.repo,
+        &w.home,
+        &w.fly,
+        &["eval", "runs", "--compact"],
+    ));
+    assert!(
+        again.contains(&format!("{run_id}: ")) && again.contains("reclaimed"),
+        "{again}"
+    );
+    assert!(again.contains("total reclaimed: "), "{again}");
+    assert!(!again.contains("skipped"), "{again}");
     assert!(
         (run["spent_usd"].as_f64().unwrap() - 1.0).abs() < 1e-6,
         "{run}"
@@ -494,6 +561,14 @@ fn a_readers_fake_pass_makes_a_pass_suspect_and_only_the_operator_voids_it() {
         .next()
         .unwrap()
         .to_owned();
+    let run_dir = w.project.join("evals/runs").join(&run_id);
+    assert!(!run_dir.join("oracles").exists());
+    let row: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+    let kept = git(
+        &run_dir.join("results.git"),
+        &["rev-parse", &format!("refs/trials/{trial}")],
+    );
+    assert_eq!(kept.trim(), row["final_commit"].as_str().unwrap());
     let reviewed = ok(&fw_with_agent(&w, &["eval", "review", &run_id]));
     assert!(
         reviewed.contains("fake_pass") && reviewed.contains("suspect"),

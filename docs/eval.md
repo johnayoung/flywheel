@@ -105,7 +105,7 @@ A trial runs one set task under one variant, starting from the task's historical
 3. **Fresh home.** Create a fresh `FLYWHEEL_HOME` holding the task, its specs, and a held-out registration that points at the run's oracle, which lives outside that home.
 4. **Run the worker.** Run `fw worker --task ID --base eval/trial --setting-sources project,local --permission-mode M [--model M]` with the variant's `fw` and env, and `FLYWHEEL_BATCH=eval:<run>:<trial>`.
 5. **Grade.** Run the oracle out of band on the final commit, in a clean checkout, under the machine's test-suite lock. The final commit is the landed one if there is one, else the parked work branch, else the base. The trial's clone and the grading checkout both point the default branch at the base, so a fork-point check (`git merge-base HEAD main`) sees what the original run saw.
-6. **Clean up.** Copy Claude Code's per-path state for the trial's directories (`~/.claude/projects/<key>/`: transcripts, auto-memory) into the artifacts, then remove it. Delete the work dir. Keep the final commit in `evals/runs/<run>/results.git`.
+6. **Clean up.** Copy Claude Code's per-path state for the trial's directories (`~/.claude/projects/<key>/`: transcripts, auto-memory) into the artifacts, then remove it. Delete the work dir. Fetch the final commit into `evals/runs/<run>/results.git` (only new objects). A done run is compacted: `results.git` repacked, its frozen-set `oracles/` copy dropped (rebuilt on use).
 
 ```bash
 fw eval trial core@v1 TASK --variant rule-off    # one trial, recorded as a one-cell run
@@ -119,7 +119,7 @@ Artifacts in each trial dir: `worker.log`, `attempts.json`, `transcripts/`, `ove
 fw eval estimate core@v1 --variant rule-on --variant rule-off -k 3      # $ mean/P90, wall hours, smallest detectable difference
 fw eval replay core@v1 --variant rule-on --variant rule-off -k 3 --budget 160 [--parallel 3] [--primary success,cost] [--hub-state-dir DIR]
 fw eval replay --resume RUN [--budget USD]                              # after a budget pause (exit 75); reruns machinery errors
-fw eval runs [--json]
+fw eval runs [--json | --compact]                                       # --compact: repack done runs, drop frozen-set oracle copies
 ```
 
 - **Order:** tasks in a seeded order; for each task, k rounds; in each round, every variant. A run that stops early is still paired.

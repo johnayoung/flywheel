@@ -1,4 +1,5 @@
 pub mod canary;
+pub mod compact;
 pub mod db;
 pub mod dont_act;
 pub mod estimate;

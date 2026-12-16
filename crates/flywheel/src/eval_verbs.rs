@@ -43,7 +43,7 @@ enum EvalCommand {
     /// Replay SET under every --variant, k times each (or --resume RUN).
     Replay(crate::eval_replay::ReplayArgs),
     /// Every run: set, variants, progress, spend.
-    Runs(JsonArg),
+    Runs(crate::eval_replay::RunsArgs),
     /// A run's numbers: per task and overall, and each variant against the
     /// baseline with its interval, smallest detectable difference, and
     /// verdict (better, worse, tie, no information).
@@ -1106,6 +1106,9 @@ fn one_trial(ctx: &Ctx, args: &TrialArgs, out: &mut dyn Write) -> Result<i32, St
     store
         .set_run_status(&run_id, RunStatus::Done, Some(Utc::now()))
         .map_err(|e| e.to_string())?;
+    if let Err(e) = crate::eval_replay::compact(ctx, &store, &run_id) {
+        let _ = writeln!(out, "run {run_id}: cannot compact: {e}");
+    }
     let _ = writeln!(
         out,
         "trial {trial_id} of run {run_id}: {} ({}), {} turns, ${:.2}; artifacts in {}",
@@ -1174,7 +1177,7 @@ pub fn run_eval(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
         EvalCommand::Trial(a) => one_trial(&ctx, a, out),
         EvalCommand::Estimate(a) => crate::eval_replay::estimate(&ctx, a, out),
         EvalCommand::Replay(a) => crate::eval_replay::replay(&ctx, a, out, err),
-        EvalCommand::Runs(a) => crate::eval_replay::runs(&ctx, a.json, out),
+        EvalCommand::Runs(a) => crate::eval_replay::runs(&ctx, a, out),
         EvalCommand::Report(a) => crate::eval_replay::report(&ctx, a, out),
         EvalCommand::Review(a) => crate::eval_replay::review(&ctx, a, out),
         EvalCommand::Decide(a) => crate::eval_replay::decide(&ctx, a, out),

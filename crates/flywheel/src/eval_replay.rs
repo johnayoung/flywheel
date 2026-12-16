@@ -569,6 +569,9 @@ fn replay_run(
     .map_err(|e| e.to_string())?;
     match stopped {
         Stopped::Done => {
+            if let Err(e) = compact(ctx, &store, &run.run_id) {
+                let _ = writeln!(err, "run {}: cannot compact: {e}", run.run_id);
+            }
             let _ = writeln!(
                 out,
                 "run {} done. Next: fw eval report {}",
@@ -606,8 +609,56 @@ fn hostname() -> String {
         .unwrap_or_else(|_| "host".into())
 }
 
-pub(crate) fn runs(ctx: &Ctx, json: bool, out: &mut dyn Write) -> Result<i32, String> {
+#[derive(Debug, Args)]
+pub(crate) struct RunsArgs {
+    /// Print JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Shrink every done run's dir: repack `results.git` (every final commit
+    /// stays) and drop the run's copy of a frozen set's oracles. Prints the
+    /// bytes reclaimed per run and in total.
+    #[arg(long, conflicts_with = "json")]
+    pub compact: bool,
+}
+
+pub(crate) fn compact(
+    ctx: &Ctx,
+    store: &EvalStore,
+    run_id: &str,
+) -> Result<flywheel_eval::compact::Compaction, String> {
+    let run = store.run(run_id).map_err(|e| e.to_string())?;
+    flywheel_eval::compact::compact_run(&run, &ctx.evals.join("runs").join(run_id))
+}
+
+fn compact_all(ctx: &Ctx, store: &EvalStore, out: &mut dyn Write) -> Result<i32, String> {
+    let mut total = 0;
+    let mut failed = false;
+    for run in store.runs().map_err(|e| e.to_string())? {
+        match compact(ctx, store, &run.run_id) {
+            Ok(done) => {
+                total += done.reclaimed();
+                let _ = writeln!(out, "{}: {}", run.run_id, done.describe());
+            }
+            Err(e) => {
+                failed = true;
+                let _ = writeln!(out, "{}: cannot compact: {e}", run.run_id);
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "total reclaimed: {}",
+        flywheel_eval::compact::human(total)
+    );
+    Ok(i32::from(failed))
+}
+
+pub(crate) fn runs(ctx: &Ctx, a: &RunsArgs, out: &mut dyn Write) -> Result<i32, String> {
     let store = ctx.store()?;
+    if a.compact {
+        return compact_all(ctx, &store, out);
+    }
+    let json = a.json;
     let rows = crate::hub_eval::runs(&store)?;
     if json {
         let _ = writeln!(out, "{}", serde_json::json!({"runs": rows}));

@@ -98,6 +98,7 @@ window.FwHubAttention = function (ctx) {
     if (sig === holdsSig && Date.now() - holdsAt < 20000) return;
     holdsBusy = true;
     holdsSig = sig;
+    holdsAt = Date.now();
     ctx
       .api("GET", "/api/holds")
       .then((listed) => {

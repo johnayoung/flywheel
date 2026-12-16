@@ -235,11 +235,29 @@ check_edit() {
   decide deny "$p is in the control checkout $root (the main worktree); never edit it. Create a worktree and edit there: git -C $root worktree add -b <branch> ../$repo.worktrees/<task> (git-ignored paths such as tmp/ stay writable)."
 }
 
+memory_msg="A new feedback memory needs a repeated correction or an explicit operator instruction, not one correction. Add a line '**Seen:** <YYYY-MM-DD> <pointer>; <YYYY-MM-DD> <pointer>' naming two dated occurrences, or '**Instructed:** <YYYY-MM-DD> <the operator's words>'. With only one occurrence, write no memory: note it in your report instead."
+
+check_memory() {
+  local p=$1 content dates
+  [[ "$p" == */.claude/projects/*/memory/*.md ]] || return 0
+  [[ -e "$p" ]] && return 0
+  content=$(jq -r '.tool_input.content // empty' <<<"$input")
+  grep -qE '^[[:space:]]*type:[[:space:]]*feedback[[:space:]]*$' <<<"$content" || return 0
+  grep -qE '^\*\*Instructed:\*\*[[:space:]]*[0-9]{4}-[0-9]{2}-[0-9]{2}' <<<"$content" && return 0
+  dates=$(grep -E '^\*\*Seen:\*\*' <<<"$content" | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}' | wc -l)
+  ((dates >= 2)) && return 0
+  decide deny "$memory_msg"
+}
+
 case "$tool" in
   Bash)
     check_bash "$(jq -r '.tool_input.command // empty' <<<"$input")"
     ;;
-  Edit | Write | MultiEdit | NotebookEdit)
+  Write)
+    check_memory "$(jq -r '.tool_input.file_path // empty' <<<"$input")"
+    check_edit "$(jq -r '.tool_input.file_path // empty' <<<"$input")"
+    ;;
+  Edit | MultiEdit | NotebookEdit)
     check_edit "$(jq -r '.tool_input.file_path // .tool_input.notebook_path // empty' <<<"$input")"
     ;;
 esac

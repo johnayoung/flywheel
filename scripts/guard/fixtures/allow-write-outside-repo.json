@@ -8,7 +8,7 @@
     "cwd": "/home/johnayoung/code/flywheel.worktrees/ruling-to-check",
     "tool_input": {
       "file_path": "/home/johnayoung/.claude/projects/-home-johnayoung-code-flywheel/memory/feedback_concise_skills_pstack_style.md",
-      "content": "---\nname: feedback-concise-skills-pstack-style\ndescription: Skills we design, develop, or modify must be concise like pstack's (tens of lines), never long skill text\nmetadata:\n  type: feedback\n---\n\nOn"
+      "content": "---\nname: feedback-concise-skills-pstack-style\ndescription: Skills we design, develop, or modify must be concise like pstack's (tens of lines), never long skill text\nmetadata:\n  type: feedback\n---\n\nOn\n**Instructed:** 2026-12-16 skills must be concise like pstack's"
     }
   }
 }

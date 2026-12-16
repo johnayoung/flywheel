@@ -52,8 +52,14 @@ check() {
 for f in "$fixtures"/*.json; do
   name=$(basename "$f" .json)
   expect=$(jq -r .expect "$f")
+  if [[ "$(jq -r '.exists // false' "$f")" == true ]]; then
+    p=$(jq -r "$rewrite | .input.tool_input.file_path" "$f")
+    mkdir -p "$(dirname -- "$p")"
+    : >"$p"
+  fi
   out=$(jq -c "$rewrite | .input" "$f" | (cd "$T" && "$guard"))
   check "$name" "$expect" "$out"
+  if [[ "$(jq -r '.exists // false' "$f")" == true ]]; then rm -f -- "$p"; fi
 done
 
 empty="$T/empty-path"

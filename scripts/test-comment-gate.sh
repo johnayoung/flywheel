@@ -87,5 +87,5 @@ rc=$?
 set -e
 rm -rf "$scratch"
 [[ "$rc" -eq 0 ]] || fail "gate step failed outside a git work tree: $out"
-grep -q 'comment gate: skipped (not a git work tree)' <<<"$out" || fail "gate step did not print the skip line outside a git work tree: $out"
+grep -q 'comment gate.*: skipped (not a git work tree)' <<<"$out" || fail "gate step did not print the skip line outside a git work tree: $out"
 echo "ok   gate step skips outside a git work tree"

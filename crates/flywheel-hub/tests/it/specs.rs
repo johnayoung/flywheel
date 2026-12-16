@@ -1,3 +1,4 @@
+mod author_loop;
 mod interleave;
 
 use crate::support;

@@ -33,7 +33,7 @@ Desktop:
 Phone (`fw hub drive viewport phone`, `fw hub drive open /`):
 
 - **Open drawer.** `fw hub drive click --name "Show sessions"`; `fw hub drive wait --name "sh1, shell" --role button`; screenshot `sidebar-phone-open.png`.
-- **Pick closes.** `fw hub drive click --name "sh1, shell" --role button` (a touch tap). Known defect: the tap hovers the row, its `Details` / `Stop` / `Close` actions appear under the finger, and the tap lands on `Details` (the inspector opens, drawer stays): screenshot `sidebar-phone-row-tap-opens-details.png`. Until fixed, pick with `fw hub drive type sh1 --name "Filter sessions" --role searchbox --submit`; `fw hub drive eval document.title` reads `sh1 · flywheel hub` and `sidebar-phone-attached.png` shows the terminal, not the list.
+- **Pick closes.** `fw hub drive click --name "sh1, shell" --role button` (a touch tap) attaches sh1 and closes the drawer; `fw hub drive eval document.title` reads `sh1 · flywheel hub` and `sidebar-phone-attached.png` shows the terminal, not the list. A tap that opens `Details` instead is the regression `layout.mjs` checks (hover-revealed actions under the finger).
 
 ## Gotchas
 

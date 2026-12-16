@@ -1311,6 +1311,25 @@ try {
     await dp.screenshot({ path: path.join(out, "desktop-ws-tools.png") });
     await dc.close();
   }
+  {
+    const tc = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    const tp = await tc.newPage();
+    await tp.goto(`${base}/login?token=${token}#session=${comp.id}`);
+    await tp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
+    await tp.locator(".menu-toggle").tap();
+    await tp.waitForFunction(() => document.body.classList.contains("side-open"), null, { timeout: SETTLE_MS });
+    await tp.waitForTimeout(300);
+    const other = tp.locator("#workspaces .session:not(.active):visible").first();
+    const otherId = await other.getAttribute("data-id");
+    await other.scrollIntoViewIfNeeded();
+    const box = await other.boundingBox();
+    await tp.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    await tp.waitForFunction((id) => state.attached === id, otherId, { timeout: 3000 }).catch(() => {});
+    const picked = await tp.evaluate(() => ({ attached: state.attached, inspector: !document.querySelector("#inspector").hidden }));
+    check(picked.attached === otherId && !picked.inspector,
+      `phone: a tap on a non-active row's centre attaches it, not its Details (${JSON.stringify(picked)})`);
+    await tc.close();
+  }
   await api("DELETE", `/api/sessions/${comp.id}`);
   await api("DELETE", `/api/sessions/${compAgent.id}`);
 

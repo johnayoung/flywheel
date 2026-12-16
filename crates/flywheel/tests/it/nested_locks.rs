@@ -21,15 +21,28 @@ fn scratch() -> Scratch {
     let repo = root.join("repo");
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
     std::fs::create_dir_all(repo.join("scripts")).unwrap();
-    for name in ["check.sh", "run_silent.sh"] {
-        std::fs::copy(scripts.join(name), repo.join("scripts").join(name)).unwrap();
+    let passing_gate = Some("#!/bin/sh\nexit 0\n");
+    for (name, body) in [
+        ("check.sh", None),
+        ("run_silent.sh", None),
+        ("layers.sh", passing_gate),
+        ("lint-ratchet.sh", passing_gate),
+    ] {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let to = repo.join("scripts").join(name);
+        match body {
+            None => std::fs::copy(scripts.join(name), &to).map(drop),
+            Some(body) => std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o755)
+                .open(&to)
+                .and_then(|mut f| f.write_all(body.as_bytes())),
+        }
+        .unwrap();
     }
     use std::os::unix::fs::PermissionsExt;
-    for name in ["layers.sh", "lint-ratchet.sh"] {
-        let gate = repo.join("scripts").join(name);
-        std::fs::write(&gate, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let cargo = bin.join("cargo");

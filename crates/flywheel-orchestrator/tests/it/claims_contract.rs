@@ -1815,3 +1815,147 @@ fn pause_account_sqlite_v10_store_upgrades_in_place_keeping_every_row() {
     drop(store);
     assert!(SqliteClaimStore::upgrade(&path, "proj").unwrap().is_noop());
 }
+
+#[test]
+fn a_taken_over_holder_can_neither_renew_release_nor_prepare_skip_the_new_owners_claim() {
+    each(|store| {
+        let stale = store
+            .acquire_claim("task-a", "worker-1", t(0), 30.0, &conflict_keys(["k"]))
+            .unwrap()
+            .unwrap();
+        let owner = store
+            .acquire_claim("task-a", "worker-2", t(31), 30.0, &conflict_keys(["k"]))
+            .unwrap()
+            .expect("lapsed lease is taken over");
+
+        let err = store.renew_claim(&stale, t(32), 30.0).err().unwrap();
+        assert!(err.is_claim_lost(), "stale renew must be lost, got {err:?}");
+        store.release_claim(&stale, Some(t(33))).unwrap();
+        store
+            .record_prepare_skip(&stale, "stale holder dead-end", t(34))
+            .unwrap();
+
+        assert_eq!(
+            store.load_claim("task-a").unwrap(),
+            Some(owner.clone()),
+            "the new owner's row is untouched: same worker, version and lease"
+        );
+        assert_eq!(types(store, "task-a"), vec![EVENT_ACQUIRED, EVENT_STOLEN]);
+        assert!(
+            store
+                .acquire_claim("task-b", "worker-3", t(35), 30.0, &conflict_keys(["k"]))
+                .unwrap()
+                .is_none(),
+            "the new owner still holds its conflict key"
+        );
+        let renewed = store.renew_claim(&owner, t(36), 30.0).unwrap();
+        assert_eq!(renewed.version, owner.version + 1);
+    });
+}
+
+#[test]
+fn claim_versions_rise_while_the_row_lives_and_restart_at_one_once_it_is_deleted() {
+    each(|store| {
+        let v1 = store
+            .acquire_claim("task-a", "worker-1", t(0), 30.0, &none())
+            .unwrap()
+            .unwrap();
+        let v2 = store.renew_claim(&v1, t(10), 30.0).unwrap();
+        let v3 = store
+            .acquire_claim("task-a", "worker-2", t(40), 30.0, &none())
+            .unwrap()
+            .expect("lapsed lease is taken over");
+        let v4 = store.renew_claim(&v3, t(41), 30.0).unwrap();
+        let v5 = store
+            .acquire_claim("task-a", "worker-2", t(42), 30.0, &none())
+            .unwrap()
+            .expect("the holder re-acquires its own live claim");
+        let versions: Vec<i64> = [&v1, &v2, &v3, &v4, &v5]
+            .iter()
+            .map(|c| c.version)
+            .collect();
+        assert_eq!(versions, vec![1, 2, 3, 4, 5]);
+        for earlier in [&v1, &v2, &v3, &v4] {
+            let err = store.renew_claim(earlier, t(43), 30.0).err().unwrap();
+            assert!(
+                err.is_claim_lost(),
+                "superseded token v{} must be lost, got {err:?}",
+                earlier.version
+            );
+        }
+        assert_eq!(store.load_claim("task-a").unwrap(), Some(v5.clone()));
+
+        store.release_claim(&v5, Some(t(44))).unwrap();
+        let fresh = store
+            .acquire_claim("task-a", "worker-1", t(45), 30.0, &none())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fresh.version, 1,
+            "a deleted row restarts its version: versions order one row's lifetime only"
+        );
+        assert_eq!(
+            types(store, "task-a"),
+            vec![
+                EVENT_ACQUIRED,
+                EVENT_RENEWED,
+                EVENT_STOLEN,
+                EVENT_RENEWED,
+                EVENT_ACQUIRED,
+                EVENT_RELEASED,
+                EVENT_ACQUIRED
+            ]
+        );
+    });
+}
+
+#[test]
+fn conflict_keys_taken_over_or_reacquired_after_a_sweep_keep_excluding_overlaps() {
+    each(|store| {
+        store
+            .acquire_claim("task-a", "worker-1", t(0), 10.0, &conflict_keys(["k"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.sweep_expired_claims(t(10)).unwrap(), vec!["task-a"]);
+        let after_sweep = store
+            .acquire_claim("task-a", "worker-2", t(11), 10.0, &conflict_keys(["k"]))
+            .unwrap()
+            .expect("the swept task is free");
+        assert!(
+            store
+                .acquire_claim("task-b", "worker-3", t(12), 10.0, &conflict_keys(["k"]))
+                .unwrap()
+                .is_none(),
+            "the claim taken after the sweep holds k"
+        );
+
+        let taken_over = store
+            .acquire_claim(
+                "task-a",
+                "worker-4",
+                t(21),
+                10.0,
+                &conflict_keys(["k", "j"]),
+            )
+            .unwrap()
+            .expect("lapsed lease is taken over");
+        assert_eq!(taken_over.version, after_sweep.version + 1);
+        for (task, key) in [("task-b", "k"), ("task-c", "j")] {
+            assert!(
+                store
+                    .acquire_claim(task, "worker-3", t(22), 10.0, &conflict_keys([key]))
+                    .unwrap()
+                    .is_none(),
+                "the taken-over claim holds {key}"
+            );
+            assert!(store.load_claim(task).unwrap().is_none());
+        }
+        assert!(
+            store
+                .acquire_claim("task-b", "worker-3", t(31), 10.0, &conflict_keys(["k"]))
+                .unwrap()
+                .is_some(),
+            "k frees once the taken-over lease lapses"
+        );
+    });
+}

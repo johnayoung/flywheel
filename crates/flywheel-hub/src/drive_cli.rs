@@ -88,6 +88,10 @@ enum DriveCommand {
     /// Fill TEXT into TARGET (or type it key by key where it cannot be
     /// filled); without a TARGET, type into the focused element.
     Type(TypeArgs),
+    /// Choose OPTION in the <select> TARGET by its visible label (the
+    /// value attribute also matches): `select Folder --name "Velocity
+    /// Workspace"`. A missing option lists the ones on offer.
+    Select(SelectArgs),
     /// Press a key or chord (Playwright names: Escape, Enter, Control+k,
     /// Shift+Tab).
     Press(PressArgs),
@@ -143,12 +147,21 @@ struct ActArgs {
 #[derive(Debug, clap::Args)]
 struct TypeArgs {
     /// The text to enter.
-    text: String,
+    #[arg(value_name = "TEXT")]
+    input: String,
     #[command(flatten)]
     target: TargetArgs,
     /// Press Enter afterwards.
     #[arg(long)]
     submit: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct SelectArgs {
+    /// The option's visible label (or its value).
+    option: String,
+    #[command(flatten)]
+    target: TargetArgs,
 }
 
 #[derive(Debug, clap::Args)]
@@ -568,8 +581,14 @@ fn act(
             DriveCommand::Type(a) => {
                 let mut r = request(&record, dir, "type");
                 r["target"] = target_of(&a.target)?.unwrap_or(Value::Null);
-                r["text"] = json!(a.text);
+                r["text"] = json!(a.input);
                 r["submit"] = json!(a.submit);
+                r
+            }
+            DriveCommand::Select(a) => {
+                let mut r = request(&record, dir, "select");
+                r["target"] = require_target(&a.target, "select")?;
+                r["option"] = json!(a.option);
                 r
             }
             DriveCommand::Press(a) => {
@@ -654,6 +673,11 @@ fn act(
             } else {
                 ""
             }
+        ),
+        DriveCommand::Select(_) => format!(
+            "selected {} in {}",
+            reply["selected"].as_str().unwrap_or(""),
+            reply["in"].as_str().unwrap_or("")
         ),
         DriveCommand::Press(_) => format!("pressed {}", reply["pressed"].as_str().unwrap_or("")),
         DriveCommand::Wait(_) => format!("visible matches: {}", reply["visible"]),
@@ -1319,6 +1343,75 @@ mod tests {
     fn drive_click_without_target_names_the_handles() {
         let e = require_target(&TargetArgs::default(), "click").unwrap_err();
         assert!(e.starts_with("click needs a TARGET: --name NAME"), "{e}");
+    }
+
+    #[test]
+    fn drive_verbs_are_a_valid_clap_definition() {
+        use clap::CommandFactory;
+        Probe::command().debug_assert();
+    }
+
+    #[test]
+    fn drive_type_takes_text_then_a_text_target() {
+        let args = parse(&["type", "phone hello", "--text", "Prompt", "--submit"]).unwrap();
+        let DriveCommand::Type(a) = args.command else {
+            panic!("not type");
+        };
+        assert_eq!(a.input, "phone hello");
+        assert!(a.submit);
+        assert_eq!(
+            target_of(&a.target).unwrap(),
+            Some(json!({"kind": "text", "value": "Prompt", "exact": false}))
+        );
+    }
+
+    #[test]
+    fn drive_select_takes_option_then_target() {
+        let args = parse(&["select", "Folder", "--name", "Velocity Workspace"]).unwrap();
+        match args.command {
+            DriveCommand::Select(a) => {
+                assert_eq!(a.option, "Folder");
+                assert_eq!(
+                    target_of(&a.target).unwrap(),
+                    Some(json!({"kind": "name", "value": "Velocity Workspace", "exact": false}))
+                );
+            }
+            other => panic!("parsed {other:?}"),
+        }
+        let bare = parse(&["select", "Folder"]).unwrap();
+        let DriveCommand::Select(a) = bare.command else {
+            panic!("not select");
+        };
+        let e = require_target(&a.target, "select").unwrap_err();
+        assert!(e.starts_with("select needs a TARGET"), "{e}");
+        assert!(parse(&["select"]).is_err());
+    }
+
+    #[test]
+    fn drive_launched_hub_inherits_the_callers_environment() {
+        let dir = std::env::temp_dir().join(format!("fw-drive-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("env.log");
+        let mut child =
+            crate::daemon::spawn_detached(Path::new("/usr/bin/env"), &[], &log).unwrap();
+        assert!(child.wait().unwrap().success());
+        let seen = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut checked = 0;
+        for name in ["PATH", "HOME", "SHELL", "CLAUDE_CONFIG_DIR", "FW_SEED_DIR"] {
+            if let Ok(value) = std::env::var(name) {
+                let line = format!("{name}={value}");
+                assert!(
+                    seen.lines().any(|l| l == line),
+                    "{line} not inherited:\n{seen}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 2,
+            "PATH and HOME must be set to check inheritance"
+        );
     }
 
     #[test]

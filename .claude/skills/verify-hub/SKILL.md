@@ -22,8 +22,8 @@ PATH="$PWD/$SKILL/bin:$PATH" FW_SEED_DIR="$FLYWHEEL_SCRATCH/seed" \
 
 - Empty state, `--no-flywheel`, port 0. The JSON gives the hub URL, token path, state dir (`$FW_HUB_DRIVE_DIR/state`).
 - Ready = launch returned 0: logged in and the app shell is usable. A listening port alone is not ready.
-- The env prefix is for [seeding](#seeding-state): the hub and its sessions inherit it, so `claude` resolves to the fake in `bin/`. Omit it to pilot real agents.
-- Testing a branch: `cargo build -p flywheel --bin fw` in the worktree and run that `target/debug/fw` for every command; the installed `fw` is the last upgrade, not your change.
+- `launch` starts the hub with the caller's whole environment (`PATH`, `CLAUDE_CONFIG_DIR`, `SHELL`, `FW_SEED_DIR`) and its sessions inherit it, so `claude` resolves to the fake in `bin/` ([seeding](#seeding-state)). Omit the prefix to pilot real agents.
+- Testing a branch: `cargo build -p flywheel --bin fw` in the worktree, then `export PATH="$PWD/target/debug:$PATH"` before launch so every `fw` (yours, the hub's, the fake's `fw hub report`) is your change, not the last upgrade.
 
 ## Doctor
 
@@ -35,6 +35,7 @@ PATH="$PWD/$SKILL/bin:$PATH" FW_SEED_DIR="$FLYWHEEL_SCRATCH/seed" \
 |---|---|
 | `open ROUTE` | `/`, `#session=ID` |
 | `click TARGET` / `type TEXT TARGET [--submit]` / `press KEY` | user actions (`Escape`, `Control+k`, `Alt+n`) |
+| `select OPTION TARGET` | pick a `<select>` option by label |
 | `wait TARGET [--gone] [--timeout MS]` | wait on state, never sleep |
 | `snapshot [TARGET]` | aria tree as text: assert on it |
 | `viewport desktop\|phone\|WxH` | 1440x900 / 390x844 touch |
@@ -84,5 +85,4 @@ fw_mcp() { read -r SID SEC < "$FW_SEED_DIR/$1.id"; curl -fsS -H 'content-type: a
 - A hub UI change that lands updates its feature file (handles, routes, sequence) in the same branch; a new user-facing feature gets a file and an index row.
 - Gotchas found while driving go in that feature's `Gotchas`, not in memory.
 - Behavior the map describes that the app no longer does: fix the map if the change was intended, otherwise report a regression; never weaken a journey to pass.
-- `.claude/*` is gitignored: commit new files here with `git add -f`.
 - Not provable headless: Android Gboard typing into xterm, native selection handles. Ask the operator for on-device feedback.

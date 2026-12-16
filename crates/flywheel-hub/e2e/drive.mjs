@@ -67,6 +67,20 @@ try {
   const selected = drive("eval", "document.querySelector('[role=tab][aria-selected=true]')?.textContent || ''");
   check(selected.code === 0 && /Specs/.test(selected.body?.value || ""), `the click selected the Specs tab: ${JSON.stringify(selected.body?.value)}`);
 
+  drive("click", "--role", "tab", "--name", "Sessions");
+  const typed = drive("type", "drive-probe", "--name", "Filter sessions", "--role", "searchbox");
+  const filter = drive("eval", "document.getElementById('list-filter').value");
+  check(typed.code === 0 && filter.body?.value === "drive-probe", `type fills a field by accessible name: ${typed.stderr.trim() || filter.body?.value}`);
+  drive("press", "Escape");
+
+  drive("eval", `(() => { const s = document.createElement("select"); s.id = "drive-probe"; s.setAttribute("aria-label", "Drive probe"); for (const [v, t] of [["a", "Alpha"], ["b", "Bravo"]]) s.append(new Option(t, v)); document.body.prepend(s); return true; })()`);
+  const picked = drive("select", "Bravo", "--name", "Drive probe", "--role", "combobox");
+  const value = drive("eval", "document.getElementById('drive-probe').value");
+  check(picked.code === 0 && picked.body?.selected === "Bravo" && value.body?.value === "b", `select picks an option by label: ${picked.stderr.trim() || value.body?.value}`);
+  const missing = drive("select", "Charlie", "--name", "Drive probe", "--role", "combobox");
+  check(missing.code === 1 && missing.body?.options?.join() === "Alpha,Bravo", `select of a missing option lists the offer: ${JSON.stringify(missing.body?.options)}`);
+  drive("eval", "document.getElementById('drive-probe').remove()");
+
   const deskPath = path.join(out, "drive", "desktop.png");
   const desk = drive("screenshot", deskPath);
   check(desk.code === 0 && fs.existsSync(deskPath), `desktop screenshot written: ${desk.stderr.trim() || deskPath}`);

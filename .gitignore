@@ -19,6 +19,7 @@ Thumbs.db
 # Claude Code local config (workflows + shared settings.json are tracked; the rest is local)
 .claude/*
 !.claude/workflows/
+!.claude/skills/
 !.claude/settings.json
 
 # Serena MCP (symbol retrieval) per-project cache/config/memories

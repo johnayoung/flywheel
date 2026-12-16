@@ -244,6 +244,23 @@ async function act(req, page, pw) {
       }
       return { typed: req.text.length, submitted: !!req.submit };
     }
+    case "select": {
+      const el = await resolveOne(page, req.target, timeout);
+      const what = await label(el);
+      const options = await el
+        .evaluate((n) => (n.tagName === "SELECT" ? [...n.options].map((o) => ({ label: o.label.trim(), value: o.value })) : null))
+        .catch(() => null);
+      if (!options) throw new Failure(`${describe(req.target)} (${what}) is not a <select>; target the dropdown itself`);
+      const hit = options.find((o) => o.label === req.option) || options.find((o) => o.value === req.option);
+      if (!hit) {
+        throw new Failure(
+          `${what} has no option ${JSON.stringify(req.option)}; it offers:\n  ${options.map((o) => o.label).join("\n  ")}`,
+          { options: options.map((o) => o.label) },
+        );
+      }
+      await el.selectOption({ value: hit.value }, { timeout });
+      return { selected: hit.label, value: hit.value, in: what };
+    }
     case "press": {
       await page.keyboard.press(req.key);
       return { pressed: req.key };

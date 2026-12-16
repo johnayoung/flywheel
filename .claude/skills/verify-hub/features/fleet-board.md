@@ -29,7 +29,7 @@ Desktop:
 
 - **Lanes.** `fw hub drive open /`; `fw hub drive click --name "Fleet board" --role button`; `fw hub drive wait --name "Every agent session"`; `fw hub drive snapshot --css "#fl-lanes"` shows `Needs you: 1` with `gate` and `idle` in another lane; screenshot `fleet-board-desktop-lanes.png`.
 - **List.** `fw hub drive click --name List --role tab`; screenshot `fleet-board-desktop-list.png`.
-- **Velocity.** `fw hub drive press Escape`; `fw hub drive click --name "velo-sh, shell" --role button` (Velocity follows the attached session's workspace); `fw hub drive click --name "Fleet board" --role button`; `fw hub drive click --name Velocity --role tab`; `fw hub drive wait --text "Reworked features" --timeout 30000`; `fw hub drive snapshot --css "#fl-velocity"`: `landings` / `features` / `fixes` equal the CLI's `shipping:` line; screenshot `fleet-board-desktop-velocity-30d.png`.
+- **Velocity.** `fw hub drive click --name Velocity --role tab`; `fw hub drive select velo --name Workspace --role combobox` (Velocity starts on the attached session's workspace, else the first git one); `fw hub drive wait --text "Reworked features" --timeout 30000`; `fw hub drive snapshot --css "#fl-velocity"`: `landings` / `features` / `fixes` equal the CLI's `shipping:` line; screenshot `fleet-board-desktop-velocity-30d.png`.
 - **Window.** `fw hub drive click --name "7 days" --role button`; numbers match `fw hub velocity --workspace velo --days 7`; screenshot `fleet-board-desktop-velocity-7d.png`.
 
 Phone (`fw hub drive viewport phone`): `fw hub drive click --name "Show sessions"`, then `fw hub drive click --name "Fleet board" --role button` (opening closes the drawer); repeat Lanes and Velocity; screenshots `fleet-board-phone-lanes.png`, `fleet-board-phone-velocity.png`.
@@ -40,4 +40,4 @@ Phone (`fw hub drive viewport phone`): `fw hub drive click --name "Show sessions
 - Velocity with no git workspace says `No workspace with a git folder.`; a repo with no `feat:`/`fix:` commits in window shows only `Shipping` and `No feat:/fix: commits in window.` The baseline `verify` repo has no commits.
 - A clone of a worktree points `origin/HEAD` at the worktree's branch, not main; clone the control checkout.
 - A cold Velocity read takes seconds (`Reading N days of git history...`); wait on `Reworked features`, never sleep.
-- No `select` verb: with several git workspaces, attach a session in the one you want instead of using the `Workspace` select.
+- `Workspace` / `Folder` are `<select>`s: pick with `fw hub drive select LABEL --name Workspace --role combobox`; a wrong label lists the options.

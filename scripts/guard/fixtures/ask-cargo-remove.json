@@ -1,0 +1,13 @@
+{
+  "source": "synthetic: no matching real call in ~/.claude/projects/*flywheel*/ transcripts",
+  "rule": "cargo-without-asking",
+  "expect": "ask",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/dev/code/flywheel.worktrees/guard-hook",
+    "tool_input": {
+      "command": "cd crates/flywheel-hub && cargo remove serde_yaml"
+    }
+  }
+}

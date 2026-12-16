@@ -85,6 +85,7 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 else
   echo "  ..   comment gate: skipped (not a git work tree)"
 fi
+scripts/run_silent.sh "guard rules" scripts/guard-test.sh
 scripts/run_silent.sh "rustfmt"    cargo fmt --all --check
 scripts/run_silent.sh "clippy"     cargo clippy --workspace --all-targets -- -D warnings
 scripts/run_silent.sh "build tests" cargo test --workspace --no-run

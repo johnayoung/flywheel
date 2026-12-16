@@ -1,0 +1,16 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/e6330e1a-060e-4c53-88d4-4f9a34c00dee.jsonl @ 2026-11-12T21:24:55.355Z",
+  "rule": "control-checkout-edit",
+  "expect": "deny",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Edit",
+    "cwd": "/home/johnayoung/code/flywheel/crates/flywheel-hub",
+    "tool_input": {
+      "replace_all": false,
+      "file_path": "/home/johnayoung/code/flywheel/crates/flywheel-hub/src/hub/links.rs",
+      "old_string": "            name: self.default_session_name(&from.workspace_id, &command),",
+      "new_string": "            name: {\n                let store = self.store();\n                let taken: Vec<&str> = store.sessions().iter().map(|s| s.name.as_str()).collect();\n                successor_name(&from.name, &taken)\n            },"
+    }
+  }
+}

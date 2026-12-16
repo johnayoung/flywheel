@@ -1,0 +1,15 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/f335fde0-1c7d-4b8b-beb7-c59d0f8f7449.jsonl @ 2026-11-20T20:30:47.035Z",
+  "rule": "cargo-without-asking",
+  "expect": "ask",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/johnayoung/code/flywheel",
+    "tool_input": {
+      "command": "cd ~/code/flywheel.worktrees/fw-eval && sed -n 1,40p docs/eval.md; cargo build --release -p flywheel 2>&1 | tail -1 && cp target/release/fw ~/.cache/fw-eval-cutover/fw && ~/.cache/fw-eval-cutover/fw eval set --help | head -30",
+      "description": "Read eval workflow and build binary",
+      "timeout": 1200000
+    }
+  }
+}

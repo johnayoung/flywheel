@@ -1,0 +1,14 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/5e962a7f-fecb-4c30-9c6e-95fc0b72115b/subagents/agent-ad647700e6999a211.jsonl @ 2026-11-20T16:32:40.958Z",
+  "rule": "cargo-target-dir",
+  "expect": "deny",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/johnayoung/code/flywheel",
+    "tool_input": {
+      "command": "cd /home/johnayoung/code/flywheel.worktrees/lock-deadlocks && git log --oneline -1 && CARGO_TARGET_DIR=$HOME/code/flywheel/target cargo build -p flywheel 2>&1 | tail -3",
+      "timeout": 600000
+    }
+  }
+}

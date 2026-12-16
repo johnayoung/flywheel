@@ -1,0 +1,16 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel-worktrees-needs-cli-answer/4125a1c1-5b0c-4ae7-b131-4f841746db16.jsonl @ 2026-12-15T17:20:43.977Z",
+  "rule": "look-alike",
+  "expect": "allow",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Edit",
+    "cwd": "/home/johnayoung/code/flywheel.worktrees/needs-cli-answer",
+    "tool_input": {
+      "replace_all": false,
+      "file_path": "/home/johnayoung/code/flywheel.worktrees/needs-cli-answer/crates/flywheel-hub/src/hub/holds.rs",
+      "old_string": "    pub fn answer_session_hold(",
+      "new_string": "    pub fn answer_ask(\n        &self,\n        session: &str,\n        request: &crate::needs::AskAnswer,\n    ) -> Result<serde_json::Value, HubError> {\n        let record = self.store().session(session)?.clone();\n        let gone = || -> HubError {\n            StateError::NotFound(format!(\n                \"an open ask from {} (answered already, or gone)\",\n                record.name\n            ))\n            .into()\n        };\n        let hold = running_agent(&record)\n            .then(|| self.ask_hold(&record))\n            .flatten()\n            .ok_or_else(gone)?;\n        let ask = self\n            .telemetry()\n            .snapshot(&record.id)\n            .and_then(|s| s.ask)\n            .filter(|a| a.since == hold.since)\n            .ok_or_else(gone)?;\n        if request.since.is_some_and(|since| since != ask.since) {\n            return Err(StateError::Conflict(format!(\n                \"{} asks something newer now ({}): answer that one\",\n                record.name, hold.id\n            ))\n            .into());\n        }\n        let text = crate::needs::reply(&ask.questions, request)\n            .map_err(|p| HubError::from(StateError::Invalid(p.to_string())))?;\n        if request.preview {\n            return Ok(serde_json::json!({ \"hold\": hold.id, \"text\": text, \"preview\": true }));\n        }\n        let sent = self.broadcast(&crate::broadcast::BroadcastRequest {\n            targets: vec![record.id.clone()],\n            text: text.clone(),\n            ..crate::broadcast::BroadcastRequest::default()\n        })?;\n        let mut body = serde_json::to_value(&sent).unwrap_or_default();\n        body[\"hold\"] = serde_json::Value::String(hold.id);\n        body[\"text\"] = serde_json::Value::String(text);\n        Ok(body)\n    }\n\n    pub fn answer_session_hold("
+    }
+  }
+}

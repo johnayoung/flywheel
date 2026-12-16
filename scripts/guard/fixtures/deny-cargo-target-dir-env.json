@@ -1,0 +1,13 @@
+{
+  "source": "synthetic: no matching real call in ~/.claude/projects/*flywheel*/ transcripts",
+  "rule": "cargo-target-dir",
+  "expect": "deny",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/dev/code/flywheel.worktrees/guard-hook",
+    "tool_input": {
+      "command": "env CARGO_TARGET_DIR=/tmp/t cargo test -p flywheel-core"
+    }
+  }
+}

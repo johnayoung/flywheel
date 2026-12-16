@@ -1,0 +1,14 @@
+{
+  "source": "synthetic: no matching real call in ~/.claude/projects/*flywheel*/ transcripts",
+  "rule": "control-checkout-edit",
+  "expect": "deny",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "NotebookEdit",
+    "cwd": "/home/dev/code/flywheel.worktrees/guard-hook",
+    "tool_input": {
+      "notebook_path": "/home/dev/code/flywheel/docs/analysis.ipynb",
+      "new_source": "x"
+    }
+  }
+}

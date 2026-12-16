@@ -1,0 +1,15 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/c7b17d25-5daf-44ca-97af-9112c2839c9d.jsonl @ 2026-12-10T19:13:10.785Z",
+  "rule": "cargo-jobs",
+  "expect": "deny",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/johnayoung/code/flywheel",
+    "tool_input": {
+      "command": "cd /home/johnayoung/code/flywheel.worktrees/background-mutants && A=/home/johnayoung/.flywheel/hub/artifacts/44789dfa4bfb4460b5f474205fac8434/scratch && cargo mutants -p flywheel-hub --in-diff $A/bg2.diff -j 4 --iterate --output $A/mutants-bg --timeout 600 -f crates/flywheel-hub/src/telemetry/claude.rs -f crates/flywheel-hub/src/telemetry/reduce.rs -f crates/flywheel-hub/src/transcript.rs -- --lib > $A/mutants-bg4.log 2>&1; echo \"EXIT $?\"; grep -E \"Found|mutants tested\" $A/mutants-bg4.log; grep MISSED $A/mutants-bg4.log",
+      "description": "Rerun targeted surviving mutants against new tests",
+      "timeout": 1200000
+    }
+  }
+}

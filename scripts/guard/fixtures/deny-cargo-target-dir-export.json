@@ -1,0 +1,13 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/f335fde0-1c7d-4b8b-beb7-c59d0f8f7449.jsonl @ 2026-11-20T18:28:01.306Z",
+  "rule": "cargo-target-dir",
+  "expect": "deny",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/johnayoung/code/flywheel",
+    "tool_input": {
+      "command": "cd ~/code/flywheel.worktrees/fw-eval && grep -c \"node_modules/lib/index.js\" crates/flywheel-eval/src/mine/tests.rs; export CARGO_TARGET_DIR=~/.cache/fw-eval-target && cargo clippy -p flywheel-eval --all-targets -- -D warnings 2>&1 | grep -E \"^(warning|error)\" -A6 | head; git add -A crates/flywheel-eval && git commit -q -m \"fix(eval): an oracle's whole directory comes into the set, symlinks followed\n\nThe cutover's drawer-account-pauses and reland-board-action oracles\nfailed at their references: 'Cannot find module .../node_modules/\nplaywright'. The miner copied only the files an oracle names and their\nsibling files, so a symlinked node_modules beside the oracle stayed\nbehind. Each oracle's directory under verification/ is now its package\nand is copied whole, symlinks followed (64 levels at most).\" && git log --oneline -1; cargo build -p flywheel 2>&1 | tail -1; cp ~/.cache/fw-eval-target/debug/fw ~/.cache/fw-eval-cutover/fw; tail -3 /tmp/fw-eval-cutover-validate3.log"
+    }
+  }
+}

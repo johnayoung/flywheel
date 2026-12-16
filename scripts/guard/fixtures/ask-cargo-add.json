@@ -1,0 +1,14 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/e6330e1a-060e-4c53-88d4-4f9a34c00dee.jsonl @ 2026-11-19T17:17:52.442Z",
+  "rule": "cargo-without-asking",
+  "expect": "ask",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/johnayoung/code/flywheel",
+    "tool_input": {
+      "command": "cd /tmp && rm -rf sccprobe && cargo new -q sccprobe && cd sccprobe && cargo add -q itoa >/dev/null 2>&1; cargo build -q 2>&1 | tail -2; sccache --show-stats | sed -n 1,4p; cd /tmp && rm -rf sccprobe",
+      "description": "Verify sccache handles a build"
+    }
+  }
+}

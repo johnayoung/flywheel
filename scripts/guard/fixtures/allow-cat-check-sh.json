@@ -1,0 +1,13 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/c7b17d25-5daf-44ca-97af-9112c2839c9d/subagents/agent-a2c06ebf559124bf5.jsonl @ 2026-12-08T19:56:17.903Z",
+  "rule": "look-alike",
+  "expect": "allow",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/johnayoung/code/flywheel/crates/flywheel-hub/src",
+    "tool_input": {
+      "command": "cd /home/johnayoung/code/flywheel; cat scripts/check.sh | head -120; ls clippy.toml .clippy.toml 2>/dev/null; grep -n -A30 '\\[workspace.lints' Cargo.toml | head -40; grep -rn 'lints' crates/*/Cargo.toml | head"
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "source": "synthetic: no matching real call in ~/.claude/projects/*flywheel*/ transcripts",
+  "rule": "look-alike",
+  "expect": "allow",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/dev/code/flywheel.worktrees/guard-hook",
+    "tool_input": {
+      "command": "cargo check -p flywheel-agents 2>&1 | tail -20"
+    }
+  }
+}

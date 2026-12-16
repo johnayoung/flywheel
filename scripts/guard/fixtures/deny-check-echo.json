@@ -1,0 +1,15 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/c7b17d25-5daf-44ca-97af-9112c2839c9d.jsonl @ 2026-12-08T22:17:00.245Z",
+  "rule": "check-echo",
+  "expect": "deny",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/johnayoung/code/flywheel",
+    "tool_input": {
+      "command": "cd /home/johnayoung/code/flywheel.worktrees/merge-lock-stop && { CHECK_FULL=1 scripts/check.sh; echo \"GATE EXIT $?\"; } > /home/johnayoung/.flywheel/hub/artifacts/44789dfa4bfb4460b5f474205fac8434/check-full-11.log 2>&1",
+      "description": "Run full gate for merge-lock stop fix",
+      "run_in_background": true
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/990e3e23-78c7-43d5-bb59-a1e5cde6cd74.jsonl @ 2026-11-22T16:41:47.176Z",
+  "rule": "look-alike",
+  "expect": "allow",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/johnayoung/code/flywheel",
+    "tool_input": {
+      "command": "cd ~/code/infrared-filler.worktrees/build-agent-rules && python3 -I - CLAUDE.md <<'PY'\nimport sys;p=sys.argv[1];t=open(p).read()\na=\"- `cargo build --release` only when the task asks (`scripts/bench.sh` builds its own).\\n\"\nb=\"- `cargo build --release` only when the task asks; `scripts/bench.sh` (check.sh's bench step) and `cargo asm` build their own.\\n\"\nc=\"- No added, removed, or upgraded dependencies (or `Cargo.lock` changes) without asking; never `cargo clean`, `cargo update`, or Cargo/rustc config changes.\\n\"\nd=\"- No added, removed, or upgraded dependencies, `Cargo.lock` changes, or Cargo/rustc config changes without asking (a RUSTSEC fix is `cargo update -p <crate> --precise <ver>`); never `cargo clean` or a bare `cargo update`.\\n\"\nassert t.count(a)==1 and t.count(c)==1; t=t.replace(a,b).replace(c,d); open(p,'w').write(t)\nPY\nsed -n '/^## Building/,/^## Repo/p' CLAUDE.md && git commit -qam \"CLAUDE.md build rules: review wording fixes (analysis/REVIEW-build-agent-rules.txt)\n\nbench.sh and cargo asm build their own release artifacts, so 'release only when asked' does not forbid them.\nA targeted cargo update -p <crate> --precise (RUSTSEC fixes) is allowed after asking; only cargo clean and a bare\ncargo update are forbidden, and Cargo/rustc config changes move under 'ask first'.\" && git log --oneline -1",
+      "description": "Apply review wording fixes and commit on top"
+    }
+  }
+}

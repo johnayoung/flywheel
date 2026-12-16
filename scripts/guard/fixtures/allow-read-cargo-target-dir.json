@@ -1,0 +1,14 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/42c0a0df-d2d9-4bf4-87cc-870f6cb12b0c/subagents/agent-aa7a70cd7d06c5679.jsonl @ 2026-12-14T17:43:12.357Z",
+  "rule": "look-alike",
+  "expect": "allow",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/johnayoung/code/flywheel",
+    "tool_input": {
+      "command": "cat .cargo/config.toml 2>/dev/null; echo \"CTD=$CARGO_TARGET_DIR\"; cat ~/.cargo/config.toml 2>/dev/null | head -20; ls -d target* 2>/dev/null; git worktree list | head; uptime",
+      "description": "Check cargo target dir config and load"
+    }
+  }
+}

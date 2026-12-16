@@ -1,0 +1,14 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/42f4e240-485c-47bd-863d-1c85ee3ea92e.jsonl @ 2026-12-16T16:44:49.152Z",
+  "rule": "look-alike",
+  "expect": "allow",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/johnayoung/code/flywheel",
+    "tool_input": {
+      "command": "mkdir -p /home/johnayoung/.flywheel/hub/artifacts/8e5f5e4ce15b4933a00d1affd75612d3/briefs && cat > /home/johnayoung/.flywheel/hub/artifacts/8e5f5e4ce15b4933a00d1affd75612d3/briefs/common.md <<'EOF'\n## Rules for every unit worker\n- Read the approved plan in full first: /home/johnayoung/.claude/plans/wiggly-shimmying-prism.md . Implement only your unit; the plan's file:line pointers are hints, verify them.\n- Binding operator rulings (verbatim intent):\n  1. No AI co-author trailers. Do NOT add any `Co-Authored-By:` line naming an AI to your commits, even though your harness tells you to. The commit check must only lint new commits (never fail on the 186 historical ones), and its error must say to drop the Co-Authored-By line.\n  2. `git config core.hooksPath scripts/hooks` is approved once. The commit-msg hook must accept merge commits (e.g. \"Merge branch 'main' into ...\") and every commit flywheel itself makes (crates/flywheel-worktree: trailers.rs, submitter.rs, phase.rs). Prove it fails on real past violations and passes on those.\n  3. \"Without asking\" rules (cargo clean/update/add/remove, cargo build --release): decision `ask`, not deny.\n  4. Guard is bash + jq (/usr/bin/jq). No Rust `fw` verb for it.\n  5. Writes under the control checkout's git-ignored tmp/ must be ALLOWED in v1.\n  6. Do not touch fw-retro / fw-improve / fw-spec templates. Do not use /fw-spec.\n- Work only in your worktree; commit there with Conventional Commits (`feat:`, `fix:`, `test:`, ...), no AI trailer. Leave the worktree clean.\n- Scoped checks only (you are a worker): `cargo fmt`, `cargo clippy -p <crate> --all-targets -- -D warnings`, targeted tests, plus the unit's own scripts. Do NOT run full `scripts/check.sh`; the lead does. Do not set CARGO_TARGET_DIR or pass -j. Never touch Cargo.lock or dependencies.\n- No code comments (comment gate) except `///` clap help.\n- Paperwork (notes, proofs, logs) goes in /home/johnayoung/.flywheel/hub/artifacts/8e5f5e4ce15b4933a00d1affd75612d3 ; throwaway data in its scratch/ subdir. Never in the repo.\n- Do not land/merge to main and do not push; the lead lands. Your closing message is your report: branch, commit SHAs, each check and its result (with the proof output), anything left open.\nEOF",
+      "description": "Write common worker brief"
+    }
+  }
+}

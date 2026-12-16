@@ -1,0 +1,14 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/f898bd06-8aa7-44aa-bae3-82cd3cf4750f.jsonl @ 2026-12-13T16:40:16.625Z",
+  "rule": "look-alike",
+  "expect": "allow",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "cwd": "/home/johnayoung/code/flywheel",
+    "tool_input": {
+      "command": "git merge --ff-only feat/self-end 2>&1 | tail -2 && git push origin main 2>&1 | tail -2",
+      "description": "Fast-forward main and push"
+    }
+  }
+}

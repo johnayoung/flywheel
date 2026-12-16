@@ -1,0 +1,14 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/8f413432-5aa4-48de-961c-18904bee6f49.jsonl @ 2026-11-30T04:51:42.106Z",
+  "rule": "control-checkout-edit",
+  "expect": "deny",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Write",
+    "cwd": "/home/johnayoung/code/flywheel/crates/flywheel-hub",
+    "tool_input": {
+      "file_path": "/home/johnayoung/code/flywheel/crates/flywheel-hub/src/hub/map.rs",
+      "content": "//! The living map (vision M6, see [`crate::map`]): a repo's components and\n//! imports at its main checkout's HEAD, with the work in flight bound to\n//! the components it changed. Work is every agent"
+    }
+  }
+}

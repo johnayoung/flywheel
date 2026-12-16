@@ -1,0 +1,14 @@
+{
+  "source": "~/.claude/projects/-home-johnayoung-code-flywheel/f335fde0-1c7d-4b8b-beb7-c59d0f8f7449.jsonl @ 2026-11-20T14:59:53.211Z",
+  "rule": "look-alike",
+  "expect": "allow",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Write",
+    "cwd": "/home/johnayoung/code/flywheel",
+    "tool_input": {
+      "file_path": "/home/johnayoung/code/flywheel/tmp/eval-replay/design.md",
+      "content": "# `fw eval`: design (no code yet)\n\nStatus: proposal, 2026-11-20. It replaces the hand-built noise-floor harness (`tmp/noise-floor/scripts/`). Inputs: `tmp/agent-evals/report.md` and `tmp/noise-floor/r"
+    }
+  }
+}

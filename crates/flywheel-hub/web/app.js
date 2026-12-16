@@ -72,7 +72,7 @@ async function boot() {
     await restoreWorkspace().catch(() => {});
   }
   let hashSeq = 0;
-  window.addEventListener("hashchange", async (event) => {
+  const followHash = async (event) => {
     const seq = ++hashSeq;
     const target = /^#session=([0-9a-f]+)$/.exec(new URL(event.newURL).hash);
     if (!target) {
@@ -81,15 +81,17 @@ async function boot() {
     }
     if (target[1] === state.attached) return;
     const before = state.attached;
+    const nav = state.navSeq;
     if (!sessionById(target[1])) await refresh().catch(() => {});
-    if (seq !== hashSeq) return;
+    if (seq !== hashSeq || nav !== state.navSeq) return;
     if (state.attached && state.attached !== before) return;
     const hash = window.location.hash;
     if (hash && hash !== target[0] && hash !== `#session=${before}`) return;
-    if (sessionById(target[1])) openSession(target[1]);
+    if (sessionById(target[1])) await openSession(target[1]);
     else if (state.attached) history.replaceState(null, "", `#session=${state.attached}`);
     else detach(STALE_LINK, "Session removed.");
-  });
+  };
+  window.addEventListener("hashchange", (event) => followHash(event).finally(() => { state.hashSettled++; }));
   startPolling();
   connectEvents();
   if (!panelLink) digests.start();

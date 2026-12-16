@@ -1,7 +1,5 @@
 # Hub security
 
-Front door: [hub](../hub.md).
-
 ## Trust model
 
 - **The hub is a shell over HTTP.** Its token, a login cookie, a peer credential: each is a shell as you.
@@ -38,10 +36,10 @@ fw hub tls ca  # fingerprint, constraints, file
 fw hub tls rotate  # new CA, old key deleted; every device re-installs
 ```
 
-- **The local CA is name-constrained** (critical `nameConstraints`: this hub's names and addresses only): a stolen key cannot impersonate other sites. Bare hosts become `<host>.local`. Check the fingerprint (`fw hub tls ca`) before installing.
+- **The local CA is name-constrained** (critical `nameConstraints`: this hub's names and addresses only). Bare hosts become `<host>.local`. Check the fingerprint (`fw hub tls ca`) before installing.
 - `--tls-name`: private names (`.local` `.lan` `.home.arpa` `.internal` `.localhost` `<tailnet>.ts.net`) and addresses only; one you own: `--tls-allow-public-name NAME`, warned.
 - One port, both schemes: with TLS on, plain http from the network reaches only `/ca` (else 308 to https); local and `--trusted-proxy` peers keep http.
-- `<state-dir>/tls/`: `ca-key.pem` (never leaves it), `ca-cert.pem`; ECDSA P-256; CA 10 years; leaf 14 days, re-issued 5 days before expiry or on a name change. A name outside the constraints (new DHCP lease) is left out, warned: add it to `tls_names`, `tls rotate`.
+- `<state-dir>/tls/`: `ca-key.pem` (never leaves it), `ca-cert.pem`; ECDSA P-256; CA 10 years; leaf 14 days, re-issued 5 days before expiry or on a name change. A name outside the constraints is left out, warned: add it to `tls_names`, `tls rotate`.
 - `/ca` (public, plain http): the CA files, per-OS steps, a trust probe; the login code only goes to https.
 - **Rotation is revocation**: the old key is deleted, its connections close, session resumption is off, so old-CA devices fail their next request.
 - CLI: local verbs use http to loopback; `--url https://...` trusts system roots plus this state dir's CA, or `--fingerprint <CA SHA-256>`. `--tls CERT,KEY`: your PEM chain + key, re-read on change; no `/ca`.

@@ -7,6 +7,7 @@ function newTab() {
     commands.toast(`At most ${L.MAX_TABS} tabs per workspace.`, { timeout: 3000 });
     return;
   }
+  state.navSeq++;
   const fresh = L.tab(L.nextTabName(layout), null);
   const view = viewOf(state.view);
   view.tab = fresh.id;
@@ -19,6 +20,7 @@ function newTab() {
 }
 
 function closeTab(tabId) {
+  state.navSeq++;
   const layout = viewLayout();
   if (!layout) return;
   const at = layout.tabs.findIndex((t) => t.id === tabId);

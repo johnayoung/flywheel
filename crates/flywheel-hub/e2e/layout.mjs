@@ -721,6 +721,7 @@ try {
     await route.continue();
   });
   const late = await api("POST", "/api/sessions", { workspace_id: wsSeen.id, kind: "shell", name: "late-link" });
+  const settledAt = await rp.evaluate(() => state.hashSettled);
   await rp.evaluate((id) => new Promise((r) => {
     addEventListener("hashchange", () => r(), { once: true });
     location.hash = `#session=${id}`;
@@ -729,13 +730,107 @@ try {
   await rp.locator(`.session[data-id="${sids[0]}"] .session-name`).click();
   await rp.waitForFunction((id) => state.attached === id, sids[0], { timeout: SETTLE_MS });
   releaseList();
-  await rp.waitForFunction((id) => !!sessionById(id), late.id, { timeout: SETTLE_MS });
-  await rp.waitForTimeout(500);
+  await rp.waitForFunction((n) => state.hashSettled > n, settledAt, { timeout: SETTLE_MS });
   const raced = await rp.evaluate(() => ({ attached: state.attached, hash: location.hash }));
   check(raced.attached === sids[0] && raced.hash === `#session=${sids[0]}`,
     `desktop: a session clicked while an older link still loads stays open (${JSON.stringify(raced)}, clicked ${sids[0]}, link ${late.id})`);
   await race.close();
+
+  const shutWs = (await api("GET", `/api/sessions/${sids[0]}`)).workspace_id;
+  const keptLayout = await api("GET", `/api/workspaces/${shutWs}/layout`);
+  const hex = () => Array.from({ length: 12 }, () => "0123456789abcdef"[Math.floor(Math.random() * 16)]).join("");
+  const leaf = (session) => ({ type: "pane", id: `p${hex()}`, session });
+  const putShut = async (tabs) => {
+    const rev = (await api("GET", `/api/workspaces/${shutWs}/layout`)).rev;
+    await api("PUT", `/api/workspaces/${shutWs}/layout`, { rev, tabs });
+  };
+  const linkRace = async (what, tabs, act) => {
+    await putShut(tabs);
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const xp = await ctx.newPage();
+    await xp.goto(`${base}/login?token=${token}#session=${sids[0]}`);
+    await xp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
+    await xp.waitForFunction((id) => state.attached === id && location.hash === `#session=${id}`, sids[0], { timeout: SETTLE_MS });
+    let release;
+    const held = new Promise((r) => { release = r; });
+    let asked;
+    const waiting = new Promise((r) => { asked = r; });
+    await xp.route((url) => url.pathname === "/api/sessions", async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      asked();
+      await held;
+      await route.continue();
+    });
+    const link = await api("POST", "/api/sessions", { workspace_id: wsSeen.id, kind: "shell", name: "later-link" });
+    const at = await xp.evaluate(() => state.hashSettled);
+    await xp.evaluate((id) => new Promise((r) => {
+      addEventListener("hashchange", () => r(), { once: true });
+      location.hash = `#session=${id}`;
+    }), link.id);
+    await waiting;
+    await act(xp, tabs);
+    await xp.waitForFunction(() => !state.attached && !location.hash, null, { timeout: SETTLE_MS });
+    release();
+    await xp.waitForFunction((n) => state.hashSettled > n, at, { timeout: SETTLE_MS });
+    const seen = await xp.evaluate(() => ({ attached: state.attached, hash: location.hash }));
+    check(!seen.attached && !seen.hash,
+      `desktop: ${what} while an older link still loads leaves the link unopened (${JSON.stringify(seen)}, link ${link.id})`);
+    await ctx.close();
+    await api("DELETE", `/api/sessions/${link.id}`);
+  };
+  const one = () => [{ id: `t${hex()}`, name: "main", root: leaf(sids[0]) }];
+  const two = () => [...one(), { id: `t${hex()}`, name: "empty", root: leaf(null) }];
+  await linkRace("closing the last pane", one(), (xp) =>
+    xp.locator('#terminal .pane.focused .pane-tools button[aria-label^="Close pane"]').first().click());
+  await linkRace("closing the open tab", two(), (xp, tabs) =>
+    xp.locator(`.tab[data-tab="${tabs[0].id}"] button[aria-label^="Close tab"]`).click());
+  await linkRace("palette Detach", one(), async (xp) => {
+    await xp.evaluate(() => openPalette("Detach"));
+    await xp.locator("#palette-list .palette-item").filter({ has: xp.locator(".label", { hasText: /^Detach$/ }) }).click();
+  });
+  await linkRace("switching to an empty tab", two(), (xp, tabs) =>
+    xp.locator(`.tab[data-tab="${tabs[1].id}"] .tab-pick`).click());
+  await linkRace("opening a new tab", one(), (xp) =>
+    xp.locator('#tabs button[aria-label^="New tab"]').click());
+  await putShut(keptLayout.tabs);
   await api("DELETE", `/api/sessions/${late.id}`);
+
+  const doomedDir = path.join(tmp, "code", "doomed");
+  fs.mkdirSync(path.join(doomedDir, ".git"), { recursive: true });
+  const doomedWs = await api("POST", "/api/workspaces", { name: "doomed", folders: [doomedDir] });
+  const doomed = await api("POST", "/api/sessions", { workspace_id: doomedWs.id, kind: "shell", name: "doomed" });
+  const gctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const gp = await gctx.newPage();
+  await gp.goto(`${base}/login?token=${token}#session=${doomed.id}`);
+  await gp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
+  await gp.waitForFunction((id) => state.attached === id && location.hash === `#session=${id}`, doomed.id, { timeout: SETTLE_MS });
+  let releaseDoomed;
+  const doomedHeld = new Promise((r) => { releaseDoomed = r; });
+  let doomedAsked;
+  const doomedWaiting = new Promise((r) => { doomedAsked = r; });
+  await gp.route((url) => url.pathname === "/api/sessions", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    doomedAsked();
+    await doomedHeld;
+    await route.continue();
+  });
+  const doomedLink = await api("POST", "/api/sessions", { workspace_id: wsSeen.id, kind: "shell", name: "doomed-link" });
+  const doomedAt = await gp.evaluate(() => state.hashSettled);
+  await gp.evaluate((id) => new Promise((r) => {
+    addEventListener("hashchange", () => r(), { once: true });
+    location.hash = `#session=${id}`;
+  }), doomedLink.id);
+  await doomedWaiting;
+  await gp.evaluate((id) => { deleteWorkspace(state.workspaces.find((w) => w.id === id)); }, doomedWs.id);
+  await gp.locator("#confirm-ok").click();
+  await gp.waitForFunction(() => !state.attached && !location.hash, null, { timeout: SETTLE_MS });
+  releaseDoomed();
+  await gp.waitForFunction((n) => state.hashSettled > n, doomedAt, { timeout: SETTLE_MS });
+  const afterDelete = await gp.evaluate(() => ({ attached: state.attached, hash: location.hash }));
+  check(!afterDelete.attached && !afterDelete.hash,
+    `desktop: deleting the workspace on screen while an older link still loads leaves the link unopened (${JSON.stringify(afterDelete)}, link ${doomedLink.id})`);
+  await gctx.close();
+  await api("DELETE", `/api/sessions/${doomedLink.id}`);
 
   await api("PATCH", `/api/sessions/${sids[0]}/labels`, { labels: { team: "web", area: "db", tier: "a-long-label-value-to-truncate" } });
   await api("PATCH", `/api/sessions/${sids[1]}/labels`, { labels: { team: "api" } });

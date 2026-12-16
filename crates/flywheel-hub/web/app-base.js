@@ -203,6 +203,8 @@ const state = {
   dividerHeld: new Set(),
   attachedMeta: null,
   closing: new Set(),
+  navSeq: 0,
+  hashSettled: 0,
   refreshSeq: 0,
   refreshApplied: 0,
   agent: {},

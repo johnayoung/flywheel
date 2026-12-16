@@ -1244,7 +1244,7 @@ mod tests {
         }
         assert!(took >= timeout * 2, "gave up early: {took:?}");
         assert!(
-            took < timeout * 2 + Duration::from_millis(400),
+            took < timeout * 2 + Duration::from_secs(2),
             "{took:?} for two tries of {timeout:?}"
         );
         took

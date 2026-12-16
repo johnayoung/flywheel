@@ -48,11 +48,13 @@ Edit the action that cites the changed code, keep one code-atomic step = one act
 
 ## Known findings (expected FAIL)
 
+Each reproduces as a failing Rust test on branch `claims-repro-failing` (never landed). When one is fixed, land its test with the fix and flip the expectation here and in `run.sh`.
+
 - F1 `NoRunAfterDone`: lease lapses between the post-claim recheck and the run's first lifecycle append (prepare has no heartbeat); a peer steals, both pass the recheck while the task is fresh, both run; the second starts after the first is DONE.
 - F2 `LostClaimNeverLands`: drain checks liveness once (batch.rs:46), then verify, then merge with no re-check.
-- F3 `ConflictKeysExclusive`: renew ignores expiry, so a lapsed-but-unswept claim revives after an overlapping task was claimed; both land.
+- F3 `ConflictKeysExclusive`: renew ignores expiry, so a lapsed-but-unswept claim revives after an overlapping task was claimed; both land. Under `flywheel worker` the 15s sweeper narrows this to the gap between lapse and the next sweep.
 - F4 `StaleEntryNeverLands`: an entry left in the queue (submit error after enqueue, or crash between park record and settle) lands once the same worker id holds a new claim (owner_is_live ignores the version). Crash alone suffices.
 
 ## Not covered
 
-Approval, blocked-resume, ready-resume and retry-escalation paths (escalation double-run is a separate repro); gate parks; failed/retryable outcomes; prerequisites; clock skew (one global clock); steal grace > 0; per-entry drain reads merged into one step; batch fallback re-check path; worktree content (runs are ids); liveness. Bounds: 2 workers, 1 sweeper, 2 tasks sharing a conflict key, lease 2, time 0..3, versions <= 4, acquisitions <= 4, runs <= 3, crashes <= 1.
+Approval, blocked-resume, ready-resume and retry-escalation paths (the escalation double-run, `redrive.rs` count read before the claim and never re-read, is a failing test on the same branch, outside the model); gate parks; failed/retryable outcomes; prerequisites; clock skew (one global clock); steal grace > 0; per-entry drain reads merged into one step; batch fallback re-check path; worktree content (runs are ids); liveness. Bounds: 2 workers, 1 sweeper, 2 tasks sharing a conflict key, lease 2, time 0..3, versions <= 4, acquisitions <= 4, runs <= 3, crashes <= 1.

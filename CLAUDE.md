@@ -12,7 +12,7 @@ Eight crates under `crates/<name>/src/`. Dependencies point one way; core import
 - **`flywheel-worktree`**: git-worktree submit strategy + daemon (`flywheel worker`).
 - **`flywheel-container`**: Docker sandbox backend (`fw worker --sandbox container --image IMAGE`).
 - **`flywheel-eval`**: `fw eval` (frozen task sets replayed under pinned variants, held-out oracles). Owns `eval_*` tables.
-- **`flywheel-hub`**: `fw hub` web workspace (axum, one PTY per session, REST + WebSocket, plain-JS UI in `web/`, telemetry in `src/telemetry/`). Depends on no flywheel crate. Docs: `docs/hub.md` + `docs/hub/*.md`; `src/docs_drift.rs` fails the build when they drift from the CLI, `hub.toml` keys, keymap, routes, or plugin events.
+- **`flywheel-hub`**: `fw hub` web workspace (axum, one PTY per session, REST + WebSocket, plain-JS UI in `web/`, telemetry in `src/telemetry/`). Depends on no flywheel crate. Docs: `docs/hub.md` + `docs/hub/*.md` (drift-checked).
 - **`flywheel`**: top of stack; routes every operator verb.
 
 Cross-task concepts (DAG, scheduling, claims) live in the orchestrator, never core. Test: would one `run_task(task, lifecycle, store)` call need it? If not, it goes above the line.
@@ -39,33 +39,37 @@ cargo install --path crates/flywheel                 # install flywheel + fw
 
 Stable Rust 1.91, edition 2024. Unit tests in-module; integration tests as modules of one `tests/it/main.rs` per crate (add a `mod`, not a new file). Docker-backed tests skip without a daemon.
 
-Run the suite through `scripts/check.sh`, not bare `cargo test`: it is quiet on success and dumps output only on failure. Wrap other long commands the same way: `scripts/run_silent.sh "<desc>" <command>`.
+Run the suite via `scripts/check.sh`, not bare `cargo test`: quiet on success, dumps output on failure. Wrap other long commands: `scripts/run_silent.sh "<desc>" <command>`.
 
-Many agents share this machine's CPU:
-- Iterate with `cargo check -p <crate>` / `cargo clippy -p <crate> --all-targets` and filtered tests; `cargo build` only for a binary you need, never `--release` unless asked.
-- Never add/remove/upgrade dependencies or touch `Cargo.lock` without asking; never `cargo clean`, `cargo update`, or change Cargo/rustc config.
+Many agents share this CPU: iterate with `cargo check -p <crate>` / `cargo clippy -p <crate> --all-targets` and filtered tests; `cargo build` only for a binary you need. Never touch `Cargo.lock` or Cargo/rustc config without asking.
 
-For files over ~800 lines (`autopilot.rs`, `workflow.rs`, `submitter.rs`, `daemon.rs`, `policy.rs`, `claims.rs`), use serena `get_symbols_overview` / `find_symbol` / `find_referencing_symbols` instead of reading the whole file.
+For files over ~800 lines (`autopilot.rs`, `workflow.rs`, `submitter.rs`, `daemon.rs`, `policy.rs`, `claims.rs`), use serena `get_symbols_overview` / `find_symbol`, not a whole-file read.
 
 ## Non-negotiable invariants
 
-- **`task.rs`, `lifecycle.rs`, `envelope.rs` in `flywheel-core` are pure**: no `std::fs/io/env/process/net`, `tokio::`, `File::`, `read_to_string`. Enforced by `tests/it/module_purity.rs`; never weaken it, move I/O into `loaders.rs`.
 - **`Task` is input-source agnostic.** `Task::new` is first-class; no field may name a path/file/payload/raw/source.
 - **Agent claims are untrusted.** Agent status feeds verification; the harness owns transitions.
 - **The original task definition is immutable.** Clarifications go in lifecycle records.
 - **Agents are external CLIs** (`claude` stream-json, `codex`) driven through `flywheel-agents`; no in-process SDK.
 - **The worker never commits to the operator's branch.** Landing is the `SubmitStrategy`'s job; phase bookkeeping lives in `refs/flywheel/loop-base/<phase>`. Nothing lands unverified against the exact base it lands on.
 
-## Conventions
+## Rules
 
-Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`, `test:`). No emojis anywhere.
+No emojis anywhere. Checks below name their fix; `scripts/guard-test.sh` verifies the pointers.
+
+| Rule | Enforced by |
+|---|---|
+| No comments but `// SAFETY:`, shebangs, clap `///` help | `scripts/comments.sh` |
+| Core `task.rs`, `lifecycle.rs`, `envelope.rs` pure; I/O in `loaders.rs` | `crates/flywheel-core/tests/it/module_purity.rs:assert_pure` |
+| Hub docs match CLI, config, keymap, routes, events | `crates/flywheel-hub/src/docs_drift.rs` |
+| Never edit or commit in the control checkout | `scripts/guard.sh:control checkout`, `scripts/hooks/pre-commit` |
+| No `CARGO_TARGET_DIR`, `-j`/`--jobs` | `scripts/guard.sh:ctd_msg`, `scripts/guard.sh:jobs_msg` |
+| `scripts/check.sh` bare, never piped or `; echo` | `scripts/guard.sh:pipe_msg`, `scripts/guard.sh:echo_msg` |
+| Ask before `cargo add/remove/update/clean`, `--release` | `scripts/guard.sh:found_ask` |
+| Conventional Commits; no AI co-author trailer | `scripts/hooks/commit-msg`, `scripts/commits.sh` |
 
 ## After editing Rust
 
 - **Default:** run `scripts/check.sh` and confirm green before reporting done; clippy warnings are failures.
 - **Hub session started by another session:** `cargo fmt`, `cargo clippy -p <crate> --all-targets -- -D warnings`, targeted tests; the lead runs `check.sh` and one review per milestone before landing.
 - **Flywheel worker run** (prompt asks for a `<!-- LOOP_STATUS -->` envelope): same scoped checks plus the task's graders; never `check.sh` (the landing runs it).
-
-## Comments
-
-Do not write comments in code. The only allowed kinds: `// SAFETY:` notes on unsafe code, shebang lines, and `///` help on clap-derived CLI items (it is `fw --help` text). `scripts/check.sh` runs a comment gate that fails on any other comment, naming file:line; `scripts/comments.sh --base <rev>` reports counts.

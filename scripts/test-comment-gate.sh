@@ -49,6 +49,7 @@ expect_fail() {
   [[ "$rc" -ne 0 ]] || fail "gate passed with $what in $file"
   grep -q "FAIL comment gate" <<<"$out" || fail "gate step did not report FAIL for $what: $out"
   grep -q "$file:$n:" <<<"$out" || fail "gate did not print $file:$n for $what: $out"
+  grep -q "fix: .*scripts/comments.sh --strip" <<<"$out" || fail "gate did not name the fix for $what: $out"
   echo "ok   $what in $file fails the gate at $file:$n"
   reset
 }

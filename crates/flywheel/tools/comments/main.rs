@@ -2176,6 +2176,9 @@ fn main() {
             );
         }
         if !now.disallowed.is_empty() {
+            println!(
+                "fix: delete each comment above, or run scripts/comments.sh --strip <path>... (it keeps // SAFETY: notes and clap /// help)"
+            );
             failed = true;
         }
         if let (Some(min), Some(bt)) = (min_removed, base_total) {

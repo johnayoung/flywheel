@@ -19,6 +19,7 @@ function newTab() {
 }
 
 function closeTab(tabId) {
+  state.navSeq++;
   const layout = viewLayout();
   if (!layout) return;
   const at = layout.tabs.findIndex((t) => t.id === tabId);

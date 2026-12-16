@@ -721,6 +721,7 @@ try {
     await route.continue();
   });
   const late = await api("POST", "/api/sessions", { workspace_id: wsSeen.id, kind: "shell", name: "late-link" });
+  const settledAt = await rp.evaluate(() => state.hashSettled);
   await rp.evaluate((id) => new Promise((r) => {
     addEventListener("hashchange", () => r(), { once: true });
     location.hash = `#session=${id}`;
@@ -729,13 +730,58 @@ try {
   await rp.locator(`.session[data-id="${sids[0]}"] .session-name`).click();
   await rp.waitForFunction((id) => state.attached === id, sids[0], { timeout: SETTLE_MS });
   releaseList();
-  await rp.waitForFunction((id) => !!sessionById(id), late.id, { timeout: SETTLE_MS });
-  await rp.waitForTimeout(500);
+  await rp.waitForFunction((n) => state.hashSettled > n, settledAt, { timeout: SETTLE_MS });
   const raced = await rp.evaluate(() => ({ attached: state.attached, hash: location.hash }));
   check(raced.attached === sids[0] && raced.hash === `#session=${sids[0]}`,
     `desktop: a session clicked while an older link still loads stays open (${JSON.stringify(raced)}, clicked ${sids[0]}, link ${late.id})`);
   await race.close();
+
+  const shutWs = (await api("GET", `/api/sessions/${sids[0]}`)).workspace_id;
+  const keptLayout = await api("GET", `/api/workspaces/${shutWs}/layout`);
+  const shut = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const xp = await shut.newPage();
+  await xp.goto(`${base}/login?token=${token}#session=${agent.id}`);
+  await xp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
+  await xp.waitForSelector("#rail-all", { timeout: SETTLE_MS });
+  if (!(await xp.evaluate(() => document.querySelector("#rail-all").classList.contains("on")))) await xp.click("#rail-all");
+  const shutFold = xp.locator(".list-group.fold:not(.open)");
+  if (await shutFold.count()) await shutFold.first().click();
+  await xp.waitForSelector(`.session[data-id="${sids[0]}"]`, { timeout: SETTLE_MS });
+  await xp.evaluate(() => detach());
+  await xp.waitForFunction(() => !state.attached && !location.hash, null, { timeout: SETTLE_MS });
+  let releaseShut;
+  const shutHeld = new Promise((r) => { releaseShut = r; });
+  let shutAsked;
+  const shutWaiting = new Promise((r) => { shutAsked = r; });
+  await xp.route((url) => url.pathname === "/api/sessions", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    shutAsked();
+    await shutHeld;
+    await route.continue();
+  });
+  const later = await api("POST", "/api/sessions", { workspace_id: wsSeen.id, kind: "shell", name: "later-link" });
+  const shutAt = await xp.evaluate(() => state.hashSettled);
+  await xp.evaluate((id) => new Promise((r) => {
+    addEventListener("hashchange", () => r(), { once: true });
+    location.hash = `#session=${id}`;
+  }), later.id);
+  await shutWaiting;
+  await xp.locator(`.session[data-id="${sids[0]}"] .session-name`).click();
+  await xp.waitForFunction((id) => state.attached === id, sids[0], { timeout: SETTLE_MS });
+  for (let i = 0; i < 20 && await xp.evaluate(() => !!state.attached); i++) {
+    await xp.locator('#terminal .pane.focused .pane-tools button[aria-label^="Close pane"]').first().click();
+  }
+  await xp.waitForFunction(() => !state.attached && !location.hash, null, { timeout: SETTLE_MS });
+  releaseShut();
+  await xp.waitForFunction((n) => state.hashSettled > n, shutAt, { timeout: SETTLE_MS });
+  const shutState = await xp.evaluate(() => ({ attached: state.attached, hash: location.hash }));
+  check(!shutState.attached && !shutState.hash,
+    `desktop: a session opened and closed while an older link still loads leaves the link unopened (${JSON.stringify(shutState)}, link ${later.id})`);
+  await shut.close();
+  const shutRev = (await api("GET", `/api/workspaces/${shutWs}/layout`)).rev;
+  await api("PUT", `/api/workspaces/${shutWs}/layout`, { rev: shutRev, tabs: keptLayout.tabs });
   await api("DELETE", `/api/sessions/${late.id}`);
+  await api("DELETE", `/api/sessions/${later.id}`);
 
   await api("PATCH", `/api/sessions/${sids[0]}/labels`, { labels: { team: "web", area: "db", tier: "a-long-label-value-to-truncate" } });
   await api("PATCH", `/api/sessions/${sids[1]}/labels`, { labels: { team: "api" } });

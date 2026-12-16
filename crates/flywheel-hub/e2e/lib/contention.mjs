@@ -23,8 +23,9 @@ export function window() {
 
 export function timedChecks(check) {
   const slow = [];
-  function timed(ms, limit, busyShare, what) {
+  function timed(ms, limit, busyShare, what, ceiling = Infinity) {
     const share = `${Math.round(busyShare * 100)}% CPU busy`;
+    if (ms > ceiling) return check(false, `${what} in ${ms} ms (over the ${ceiling} ms ceiling that holds under any load; ${share})`);
     if (ms <= limit) return check(true, `${what} in ${ms} ms (<= ${limit}; ${share})`);
     if (busyShare < QUIET_BUSY_SHARE) return check(false, `${what} in ${ms} ms (<= ${limit}; machine quiet, ${share})`);
     const line = `${what} in ${ms} ms (<= ${limit}), not failed: machine busy (${share} >= ${Math.round(QUIET_BUSY_SHARE * 100)}%)`;

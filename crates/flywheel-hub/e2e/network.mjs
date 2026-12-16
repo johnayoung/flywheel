@@ -19,6 +19,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fw-hub-net-"));
 
 const LIMITS = {
   cold_load_over_wire_ms: 2500,
+  cold_load_over_wire_ceiling_ms: 10000,
   cold_load_bytes: 1000000,
   reload_first_screen_ms: 6000,
   first_screen_ms: 1500,
@@ -404,7 +405,7 @@ try {
 console.log(JSON.stringify(metrics, null, 2));
 const { timed, slow } = timedChecks(check);
 if (!baseline) {
-  timed(metrics.cold_load_ms - metrics.cold_load_wire_ms, LIMITS.cold_load_over_wire_ms, metrics.cold_load_busy, `cold load (${metrics.cold_load_ms} ms total, ${metrics.cold_load_wire_ms} ms of it the link floor) beyond the wire`);
+  timed(metrics.cold_load_ms - metrics.cold_load_wire_ms, LIMITS.cold_load_over_wire_ms, metrics.cold_load_busy, `cold load (${metrics.cold_load_ms} ms total, ${metrics.cold_load_wire_ms} ms of it the link floor) beyond the wire`, LIMITS.cold_load_over_wire_ceiling_ms);
   check(!metrics.cold_load_paths.includes("/api/code-workspaces"), "a hub with a workspace loads without the first-run folder scan");
   check(metrics.cold_load_bytes <= LIMITS.cold_load_bytes, `cold load sends ${metrics.cold_load_bytes} B (<= ${LIMITS.cold_load_bytes})`);
   timed(metrics.reload_first_screen_ms, LIMITS.reload_first_screen_ms, metrics.reload_busy, `reload to a busy agent's screen (${metrics.reload_bytes} B)`);

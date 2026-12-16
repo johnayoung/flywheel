@@ -662,10 +662,11 @@ fn exchange(socket: &Path, line: &[u8], timeout: Duration) -> Result<Option<Stri
         path: socket.to_path_buf(),
         source,
     };
+    let deadline = Instant::now() + timeout;
     #[cfg(unix)]
-    let mut stream = Stream::connect(socket).map_err(io)?;
+    let stream = connect_within(socket, timeout).map_err(io)?;
     #[cfg(windows)]
-    let mut stream = {
+    let stream = {
         let addr: std::net::SocketAddr = std::fs::read_to_string(socket)
             .map_err(io)?
             .trim()
@@ -673,8 +674,7 @@ fn exchange(socket: &Path, line: &[u8], timeout: Duration) -> Result<Option<Stri
             .map_err(|e| io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
         Stream::connect_timeout(&addr, timeout).map_err(io)?
     };
-    stream.set_read_timeout(Some(timeout)).map_err(io)?;
-    stream.set_write_timeout(Some(timeout)).map_err(io)?;
+    let mut stream = Deadlined { stream, deadline };
     stream.write_all(line).map_err(io)?;
     let mut answer = String::new();
     BufReader::new(stream.take(64 * 1024))
@@ -687,6 +687,115 @@ fn exchange(socket: &Path, line: &[u8], timeout: Duration) -> Result<Option<Stri
     } else {
         Err(ReportError::Refused(reply.error.unwrap_or_default()))
     }
+}
+
+struct Deadlined {
+    stream: Stream,
+    deadline: Instant,
+}
+
+impl Deadlined {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "report deadline passed",
+            ));
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Deadlined {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Deadlined {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+#[cfg(unix)]
+fn connect_within(socket: &Path, timeout: Duration) -> std::io::Result<Stream> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    if timeout.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "report deadline passed",
+        ));
+    }
+    let path = socket.as_os_str().as_bytes();
+    // SAFETY: an all-zero sockaddr_un is a valid empty address.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path.len() >= addr.sun_path.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "socket path too long",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in addr.sun_path.iter_mut().zip(path) {
+        *slot = *byte as libc::c_char;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let kind = libc::SOCK_STREAM;
+    // SAFETY: plain socket(2); the result is checked before use.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: raw is a fresh descriptor this function alone owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    // SAFETY: fd is a valid open descriptor.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let micros = timeout
+        .subsec_micros()
+        .max(u32::from(timeout.as_secs() == 0));
+    let limit = libc::timeval {
+        tv_sec: timeout.as_secs().try_into().unwrap_or(libc::time_t::MAX),
+        tv_usec: micros as libc::suseconds_t,
+    };
+    // SAFETY: fd is valid and limit is a timeval of the size passed.
+    let set = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&raw const limit).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if set < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is valid and addr is a sockaddr_un of the size passed.
+    let connected = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const addr).cast(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if connected < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Stream::from(fd))
 }
 
 pub fn fit_payload(mut payload: serde_json::Value, budget: usize) -> serde_json::Value {
@@ -1109,6 +1218,131 @@ mod tests {
         assert!(IO_TIMEOUT * 2 < hook, "{IO_TIMEOUT:?} x2 vs {hook:?}");
         assert!(KEEP_ANSWERED >= IO_TIMEOUT * 2);
         assert!(REPLY_MARGIN < IO_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    fn assert_send_gives_up_within(path: &Path, report: &Report, timeout: Duration) -> Duration {
+        let (path, report) = (path.to_path_buf(), report.clone());
+        let (sent, result) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = sent.send(send_within(&path, &report, timeout));
+        });
+        let result = result
+            .recv_timeout(timeout * 2 + Duration::from_secs(5))
+            .expect("send hung past its deadline");
+        let took = started.elapsed();
+        match result {
+            Err(ReportError::Io { source, .. }) => assert!(
+                matches!(
+                    source.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ),
+                "{source}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(took >= timeout * 2, "gave up early: {took:?}");
+        assert!(
+            took < timeout * 2 + Duration::from_millis(400),
+            "{took:?} for two tries of {timeout:?}"
+        );
+        took
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_backlog_bounds_the_connect() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        // SAFETY: listener is a valid listening socket.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        // SAFETY: an all-zero sockaddr_un is a valid empty address.
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (slot, byte) in addr.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
+            *slot = *byte as libc::c_char;
+        }
+        let mut queued = Vec::new();
+        loop {
+            assert!(queued.len() < 4096, "the backlog never filled");
+            // SAFETY: plain socket(2); the result is checked before use.
+            let raw =
+                unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
+            assert!(raw >= 0);
+            // SAFETY: raw is a fresh descriptor owned here.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            // SAFETY: fd is valid and addr is a sockaddr_un of the size passed.
+            let connected = unsafe {
+                libc::connect(
+                    fd.as_raw_fd(),
+                    (&raw const addr).cast(),
+                    std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+                )
+            };
+            if connected < 0 {
+                let error = std::io::Error::last_os_error();
+                assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+                break;
+            }
+            queued.push(fd);
+        }
+        let took = assert_send_gives_up_within(&path, &report("Stop"), Duration::from_millis(300));
+        eprintln!("full backlog: {took:?}");
+        drop(queued);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_peer_cannot_stretch_a_try_past_its_deadline() {
+        let timeout = Duration::from_millis(300);
+        let dir = tempfile::tempdir().unwrap();
+        let drip = |slow_reply: bool| {
+            let path = dir.path().join(format!("drip-{slow_reply}.sock"));
+            let listener = UnixListener::bind(&path).unwrap();
+            let done = AtomicBool::new(false);
+            let mut big = report("Stop");
+            big.payload = Some(serde_json::json!({ "pad": "x".repeat(MAX_REPORT_BYTES - 4096) }));
+            let took = std::thread::scope(|s| {
+                let done = &done;
+                let listener = &listener;
+                s.spawn(move || {
+                    for _ in 0..2 {
+                        let (mut peer, _) = listener.accept().unwrap();
+                        s.spawn(move || {
+                            if slow_reply {
+                                let mut line = String::new();
+                                BufReader::new(&peer).read_line(&mut line).unwrap();
+                                for byte in b"{\"ok\":true,\"context\":\"".iter().cycle() {
+                                    if done.load(Ordering::SeqCst)
+                                        || peer.write_all(&[*byte]).is_err()
+                                    {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                            } else {
+                                let mut chunk = [0u8; 8192];
+                                while !done.load(Ordering::SeqCst)
+                                    && peer.read(&mut chunk).is_ok_and(|n| n > 0)
+                                {
+                                    std::thread::sleep(Duration::from_millis(20));
+                                }
+                            }
+                        });
+                    }
+                });
+                let took = assert_send_gives_up_within(&path, &big, timeout);
+                done.store(true, Ordering::SeqCst);
+                took
+            });
+            eprintln!("slow reply {slow_reply}: {took:?}");
+        };
+        drip(false);
+        drip(true);
     }
 
     #[test]

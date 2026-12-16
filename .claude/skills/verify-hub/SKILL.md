@@ -64,7 +64,7 @@ fw hub drive snapshot > "$E/needs-you-desktop-card.aria.txt"
 The isolated hub starts empty. `ST="$FW_HUB_DRIVE_DIR/state"`; every `fw hub` verb takes `--state-dir "$ST"`.
 
 - Workspace + shell session: `git init -q -b main "$FLYWHEEL_SCRATCH/repo"; fw hub new verify --create --folder "$FLYWHEEL_SCRATCH/repo" --kind shell --name sh1 --state-dir "$ST"`.
-- Fake agent session (the e2e pattern, `bin/claude`): the prompt `seed:NAME` makes it write `$FW_SEED_DIR/NAME.id` (session id, report secret) and capture what it receives in `NAME.raw`. With `NAME.ask.json` present it raises that ask (an `ask_operator` body, as in `crates/flywheel-hub/e2e/needs.mjs`) as a needs-you card.
+- Fake agent session (the e2e pattern, `bin/claude`): the prompt `seed:NAME` makes it write `$FW_SEED_DIR/NAME.id` (session id, report secret) and capture what it receives in `NAME.raw`. With `NAME.ask.json` present it raises that ask (an `ask_operator` body, as in `crates/flywheel-hub/e2e/needs.mjs`) as a needs-you card. With `NAME.turn` present it reports one finished turn (status `done`); without either it never reports, so it has no status and no fleet lane.
 
 ```bash
 HUB="http://$(jq -r .listen "$ST/server.json")"; TOK=$(cat "$ST/token")

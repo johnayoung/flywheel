@@ -24,21 +24,21 @@ Preconditions: baseline; a second workspace `other` (`git init -q -b main "$FLYW
 
 Desktop:
 
-- **Everything.** `fw hub drive click --name Everything --role button`; `fw hub drive snapshot --name "Workspaces and sessions"` lists `Moving` or `Resting` with `idle`, `sh1`, `sh2`; screenshot `sidebar-desktop-everything.png`.
-- **Resting fold.** `fw hub drive click --name Resting --role button`; the group toggles `aria-expanded`; screenshot `sidebar-desktop-resting-open.png`.
-- **Workspace scope.** `fw hub drive click --name other --role button --exact`; list title reads `other`, only `sh2` listed; screenshot `sidebar-desktop-workspace.png`. Click it again: the list hides; again: it returns.
-- **Filter.** `fw hub drive type "ws:verify" --name "Filter sessions" --role searchbox`; only `verify` rows remain; screenshot `sidebar-desktop-filter.png`; `fw hub drive press Escape`.
+- **Everything.** `fw hub drive snapshot --name Sessions --role navigation`; no rows means the list is hidden: `fw hub drive click --name Everything --role button` (clicking the picked tile toggles the list). It lists `Resting N` with `idle`, `sh1`, `sh2`; screenshot `sidebar-desktop-everything.png`.
+- **Resting fold.** `fw hub drive click --name Resting --role button`; folded it reads `Resting 3 sh2, idle, sh1` (no `[expanded]`), the attached row stays listed; screenshot `sidebar-desktop-resting-folded.png`; click again to open.
+- **Workspace scope.** `fw hub drive click --name other --role button --exact`; heading `other`, `1/1 session`, only `sh2` listed; screenshot `sidebar-desktop-workspace.png`. Click it again: the list hides (`sidebar-desktop-list-hidden.png`); again: it returns.
+- **Filter.** `fw hub drive click --name Everything --role button` (back to all), `fw hub drive type "ws:verify" --name "Filter sessions" --role searchbox`; `Matches 2`, only `sh1` and `idle`; screenshot `sidebar-desktop-filter.png`; `fw hub drive press Escape`.
 - **Attach.** `fw hub drive click --name "sh1, shell" --role button`; header crumb reads `sh1`.
 
 Phone (`fw hub drive viewport phone`, `fw hub drive open /`):
 
 - **Open drawer.** `fw hub drive click --name "Show sessions"`; `fw hub drive wait --name "sh1, shell" --role button`; screenshot `sidebar-phone-open.png`.
-- **Pick closes.** `fw hub drive click --name "sh1, shell" --role button`; the header crumb reads `sh1` (`fw hub drive snapshot --css "#term-header"`) and the screenshot `sidebar-phone-attached.png` shows the terminal, not the list.
+- **Pick closes.** `fw hub drive click --name "sh1, shell" --role button` (a touch tap). Known defect: the tap hovers the row, its `Details` / `Stop` / `Close` actions appear under the finger, and the tap lands on `Details` (the inspector opens, drawer stays): screenshot `sidebar-phone-row-tap-opens-details.png`. Until fixed, pick with `fw hub drive type sh1 --name "Filter sessions" --role searchbox --submit`; `fw hub drive eval document.title` reads `sh1 · flywheel hub` and `sidebar-phone-attached.png` shows the terminal, not the list.
 
 ## Gotchas
 
 - Names match by substring. A tile's name gains its needs (`verify: 1 needs you`, `Everything: 1 needs you`), so `--exact` on a tile fails while anything asks; pick workspace names that are not prefixes of each other. Rows: `"NAME, KIND"`.
-- The phone drawer slides off-canvas but stays in the aria tree: prove it closed by screenshot and the header, never `wait --gone` on a row.
+- The phone drawer slides off-canvas but stays in the aria tree: prove it closed by screenshot and `document.title` / `body` lacking `side-open`, never `wait --gone` on a row. `#term-header` on a phone holds only `Show sessions`, not the crumb.
 - `Show sessions` gains a suffix (`Show sessions (1 done elsewhere)`): never `--exact`.
 - Scope, `Resting` open, list hidden, and dense rows persist in the browser profile: a later recipe starts where this one left. `Resting` defaults open on a phone, folded on desktop.
 - `--side` must stay 18.5rem on desktop (16.5rem at 761-1100px): wider squeezes the header path meter. Layout regressions: `scripts/hub-e2e.sh layout`.

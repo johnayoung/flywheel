@@ -16,6 +16,11 @@ if [ -f "$seed/$name.ask.json" ]; then
   rep PostToolUse "$call"
   rep Stop "{\"last_assistant_message\":\"Asked $name.\"}"
 fi
+if [ -f "$seed/$name.turn" ]; then
+  msg=$(tr -d '\n"\\' < "$seed/$name.turn")
+  rep UserPromptSubmit '{"prompt":"go"}'
+  rep Stop "{\"last_assistant_message\":\"$msg\"}"
+fi
 printf '\033[?2004h> '
 stty raw -echo
 exec cat > "$seed/$name.raw"

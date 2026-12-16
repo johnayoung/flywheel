@@ -202,6 +202,35 @@ async function appReady(page, base, timeout) {
   await page.waitForLoadState("load", { timeout });
 }
 
+async function touchScreen(page) {
+  return page.evaluate(() => navigator.maxTouchPoints > 0 && matchMedia("(pointer: coarse)").matches).catch(() => false);
+}
+
+async function tap(page, el, what, timeout) {
+  await el.scrollIntoViewIfNeeded({ timeout });
+  const box = await el.boundingBox();
+  if (!box) throw new Failure(`${what} has no box to tap`);
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  const cover = await el.evaluate(
+    (node, [px, py]) => {
+      const hit = document.elementFromPoint(px, py);
+      if (!hit || node === hit || node.contains(hit)) return null;
+      return hit.getAttribute("aria-label") || hit.textContent.trim().slice(0, 60) || hit.tagName.toLowerCase();
+    },
+    [x, y],
+  );
+  if (cover) throw new Failure(`${what} is covered by ${JSON.stringify(cover)} where a finger would tap; close what is on top first`);
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+  await page.waitForTimeout(100);
+}
+
 async function act(req, page, pw) {
   const timeout = req.timeout || 10000;
   switch (req.action) {
@@ -225,6 +254,10 @@ async function act(req, page, pw) {
     case "click": {
       const el = await resolveOne(page, req.target, timeout);
       const what = await label(el);
+      if (await touchScreen(page)) {
+        await tap(page, el, what, timeout);
+        return { clicked: what, tapped: true, url: page.url() };
+      }
       await el.click({ timeout });
       return { clicked: what, url: page.url() };
     }

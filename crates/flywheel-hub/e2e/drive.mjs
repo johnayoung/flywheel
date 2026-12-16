@@ -87,6 +87,8 @@ try {
 
   const phone = drive("viewport", "phone");
   check(phone.code === 0 && phone.body?.width === 390 && phone.body?.touch > 0, `phone viewport: ${JSON.stringify(phone.body)}`);
+  const tapped = drive("click", "--role", "tab", "--name", "Sessions");
+  check(tapped.code === 0 && tapped.body?.tapped === true, `a click on the phone viewport is a touch tap: ${JSON.stringify(tapped.body)}`);
   const phonePath = path.join(out, "drive", "phone.png");
   const shot = drive("screenshot", phonePath);
   check(shot.code === 0 && fs.existsSync(phonePath), `phone screenshot written: ${shot.stderr.trim() || phonePath}`);

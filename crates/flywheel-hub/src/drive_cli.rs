@@ -83,7 +83,8 @@ enum DriveCommand {
     /// (`#session=ID`), or a full URL on the driven hub.
     Open(OpenArgs),
     /// Click TARGET (exactly one visible match; an ambiguous one lists the
-    /// candidates as role + name).
+    /// candidates as role + name). On a touch viewport (phone) it is a
+    /// finger tap at the element's centre: no hover first, like a phone.
     Click(ActArgs),
     /// Fill TEXT into TARGET (or type it key by key where it cannot be
     /// filled); without a TARGET, type into the focused element.

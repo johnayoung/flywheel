@@ -588,3 +588,82 @@ fn a_background_command_holds_the_session_until_it_ends_or_its_deadline_passes()
     assert_eq!(status("b:b3"), WorkStatus::Cancelled);
     assert!(state.work.iter().all(|i| i.id != "b:b2"));
 }
+
+#[test]
+fn a_subagents_background_command_ends_with_the_subagent() {
+    let mut state = SessionState::new("h", "s");
+    let mut seq = 0;
+    let mut feed = |state: &mut SessionState, ts: i64, agent: Option<&str>, what: What| {
+        seq += 1;
+        let mut event = Event {
+            host: "h".into(),
+            session: "s".into(),
+            seq,
+            ts,
+            agent: agent.map(str::to_owned),
+            work: None,
+            item: None,
+            what,
+            moved: None,
+        };
+        state.apply(&mut event);
+        event.work
+    };
+    feed(
+        &mut state,
+        1_000,
+        None,
+        What::TurnStarted {
+            title: "plan".into(),
+            relayed: false,
+            from: None,
+            fyi: false,
+        },
+    );
+    feed(
+        &mut state,
+        1_100,
+        None,
+        What::SubagentStarted {
+            id: "sub1".into(),
+            kind: Some("Explore".into()),
+        },
+    );
+    let shell = feed(
+        &mut state,
+        1_200,
+        Some("sub1"),
+        What::BackgroundStarted {
+            task: "bj1".into(),
+            tool: "Bash".into(),
+            summary: Some("find /".into()),
+            timeout_ms: None,
+        },
+    );
+    assert_eq!(shell.as_deref(), Some("b:bj1"));
+    assert_eq!(state.snapshot().shells, 1);
+    feed(
+        &mut state,
+        5_000,
+        None,
+        What::SubagentFinished {
+            id: "sub1".into(),
+            stopped: false,
+        },
+    );
+    feed(
+        &mut state,
+        5_100,
+        None,
+        What::TurnFinished {
+            ending: None,
+            quiet_for: None,
+        },
+    );
+    assert_eq!(state.snapshot().shells, 0);
+    assert_eq!(state.status().0, "done");
+    assert!(state.overdue(5_000 + BACKGROUND_MAX_MS).is_empty());
+    let item = state.work.iter().find(|i| i.id == "b:bj1").unwrap();
+    assert_eq!(item.status, WorkStatus::Cancelled);
+    assert_eq!(item.finished, Some(5_000));
+}

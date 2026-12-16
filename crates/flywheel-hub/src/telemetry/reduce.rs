@@ -850,7 +850,9 @@ impl SessionState {
                         item.finished = Some(ts);
                     }
                     item.doing = None;
-                    event.work = Some(item.id.clone());
+                    let work = item.id.clone();
+                    self.close_shells_of(&work, ts);
+                    event.work = Some(work);
                 }
                 self.open.retain(|o| o.agent.as_deref() != Some(id));
             }
@@ -1172,6 +1174,23 @@ impl SessionState {
             item.doing = None;
         }
         Some(id)
+    }
+
+    fn close_shells_of(&mut self, parent: &str, ts: i64) {
+        let mut closed = Vec::new();
+        for item in self.work.iter_mut().filter(|item| {
+            item.source == WorkSource::Shell
+                && item.status == WorkStatus::Active
+                && item.parent.as_deref() == Some(parent)
+        }) {
+            item.status = WorkStatus::Cancelled;
+            item.finished = Some(ts.max(item.started));
+            item.doing = None;
+            if let Some(task) = item.id.strip_prefix("b:") {
+                closed.push(task.to_owned());
+            }
+        }
+        self.deadlines.retain(|d| !closed.contains(&d.task));
     }
 
     fn delivered_later(&self, ts: i64) -> bool {

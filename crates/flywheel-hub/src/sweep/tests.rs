@@ -376,7 +376,7 @@ fn a_session_resumed_while_its_artifacts_are_rechecked_keeps_its_build_output() 
     use std::sync::atomic::{AtomicBool, Ordering};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonical().unwrap();
-    let artifacts = root.join("artifacts");
+    let artifacts = root.join("artifacts").join("s1");
     std::fs::create_dir_all(artifacts.join("web/node_modules/a")).unwrap();
     std::fs::write(artifacts.join("web/node_modules/a/index.js"), b"x").unwrap();
     age(&artifacts, 3 * DAY);
@@ -394,7 +394,7 @@ fn a_session_resumed_while_its_artifacts_are_rechecked_keeps_its_build_output() 
     let (held, release) = std::sync::mpsc::channel();
     std::thread::scope(|s| {
         s.spawn(|| {
-            let restart = hold_artifacts();
+            let restart = hold_artifacts("s1");
             held.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(300));
             live.store(true, Ordering::SeqCst);

@@ -18,6 +18,7 @@ git clone https://github.com/johnayoung/flywheel
 cd flywheel
 cargo build                          # all eight crates under crates/
 cargo install --path crates/flywheel # optional: put flywheel + fw on PATH
+scripts/bootstrap.sh                 # pinned gate tools (cargo-nextest, cargo-deny, sccache); checks jq
 ```
 
 ## Running tests

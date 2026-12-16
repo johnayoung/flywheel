@@ -185,13 +185,13 @@ check_bash() {
         done
         case "$sub" in
           clean | update | add | remove)
-            found_ask="'cargo $sub' needs the operator's OK first (CLAUDE.md: never add/remove/upgrade dependencies, touch Cargo.lock, or cargo clean without asking). Ask the operator; run it only after they approve."
+            found_ask="'cargo $sub' needs the operator's OK first (AGENTS.md: never add/remove/upgrade dependencies, touch Cargo.lock, or cargo clean without asking). Ask the operator; run it only after they approve."
             ;;
           build | b)
             for w in "${ws[@]:k+1}"; do
               [[ "$w" == -- ]] && break
               if [[ "$w" == --release || "$w" == -r ]]; then
-                found_ask="'cargo build --release' needs the operator's OK first (CLAUDE.md: never --release unless asked). Use a debug build or cargo check, or ask the operator."
+                found_ask="'cargo build --release' needs the operator's OK first (AGENTS.md: never --release unless asked). Use a debug build or cargo check, or ask the operator."
               fi
             done
             ;;

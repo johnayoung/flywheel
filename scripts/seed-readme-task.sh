@@ -16,7 +16,7 @@ cat > "$PHASE_DIR/readme-rewrite.json" <<EOF
   "tags": ["docs", "smoke"],
   "context": {
     "relevant": [
-      "CLAUDE.md",
+      "AGENTS.md",
       "Cargo.toml",
       "docs/vision.md",
       "docs/task-schema.md",

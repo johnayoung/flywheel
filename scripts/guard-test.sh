@@ -68,7 +68,7 @@ out=$(printf '{}' | PATH="$empty" "$BASH" "$guard")
 check no-jq deny "$out"
 grep -q 'install jq' <<<"$out" || { echo "FAIL no-jq: reason does not say install jq"; fail=1; }
 
-rules_table=$(awk '/^## Rules$/ { on = 1; next } on && /^## / { exit } on && /^\|/' "$REPO_ROOT/CLAUDE.md" | tail -n +3)
+rules_table=$(awk '/^## Rules$/ { on = 1; next } on && /^## / { exit } on && /^\|/' "$REPO_ROOT/AGENTS.md" | tail -n +3)
 pointers=0 broken=0
 while IFS= read -r row; do
   cell=$(awk -F'|' '{ print $3 }' <<<"$row")
@@ -79,22 +79,22 @@ while IFS= read -r row; do
     sym=""
     [[ "$ptr" == *:* ]] && sym=${ptr#*:}
     if [[ ! -f "$REPO_ROOT/$path" ]]; then
-      echo "FAIL rule table: CLAUDE.md points at $ptr but $path does not exist; fix the Rules table row or restore the file"
+      echo "FAIL rule table: AGENTS.md points at $ptr but $path does not exist; fix the Rules table row or restore the file"
       broken=1
     elif [[ -n "$sym" ]] && ! grep -qF -- "$sym" "$REPO_ROOT/$path"; then
-      echo "FAIL rule table: CLAUDE.md points at $ptr but $path has no '$sym'; fix the Rules table row"
+      echo "FAIL rule table: AGENTS.md points at $ptr but $path has no '$sym'; fix the Rules table row"
       broken=1
     fi
   done < <(grep -o '`[^`]*`' <<<"$cell" | tr -d '`')
 done <<<"$rules_table"
 n=$((n + 1))
 if [[ "$pointers" == 0 ]]; then
-  echo "FAIL rule table: no pointers found under '## Rules' in CLAUDE.md"
+  echo "FAIL rule table: no pointers found under '## Rules' in AGENTS.md"
   fail=1
 elif [[ "$broken" == 1 ]]; then
   fail=1
 else
-  echo "ok   rule table: $pointers pointers in CLAUDE.md exist"
+  echo "ok   rule table: $pointers pointers in AGENTS.md exist"
 fi
 
 echo "$n cases, $([[ $fail == 0 ]] && echo all passed || echo FAILURES)"

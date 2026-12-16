@@ -390,7 +390,7 @@ pub fn display_path(tree: &clap::Command, path: &str) -> String {
             break;
         };
         cmd = sub;
-        if i + 1 < words.len() {
+        if i + 1 < words.len() && !cmd.is_args_conflicts_with_subcommands_set() {
             parts.extend(
                 cmd.get_arguments()
                     .filter(|arg| arg.is_positional() && !arg.is_hide_set())
@@ -666,6 +666,13 @@ mod tests {
                 ),
         );
         assert_eq!(display_path(&parent, "pilot start"), "pilot FOLDER start");
+        let either = Command::new("hub").subcommand(
+            Command::new("pr")
+                .args_conflicts_with_subcommands(true)
+                .arg(Arg::new("session").value_name("SESSION"))
+                .subcommand(Command::new("log")),
+        );
+        assert_eq!(display_path(&either, "pr log"), "pr log");
         assert!(
             render_verbs(&parent, &BTreeSet::new())
                 .contains("`fw hub pilot FOLDER start [--kind shell|claude]`")

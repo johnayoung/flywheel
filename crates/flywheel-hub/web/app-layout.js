@@ -280,6 +280,7 @@ function onLayoutEvent(message) {
 }
 
 async function openSession(id, place = {}) {
+  state.navSeq++;
   const session = sessionById(id);
   if (!session) return;
   state.notice = "";

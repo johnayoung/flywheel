@@ -53,7 +53,7 @@ function paletteCommands() {
     if (attached.live) {
       cmd(`Reference another session in ${attached.name}…`, [k("session.reference"), "a live pointer its agent reads, or that session's output"].filter(Boolean).join(": "), () => referenceSession(), "send");
     }
-    cmd("Detach", "close every pane here; the sessions keep running", () => detach(), "chev");
+    cmd("Detach", "close every pane here; the sessions keep running", () => { state.navSeq++; detach(); }, "chev");
   }
   if (state.view && !phone()) {
     const tab = activeTab();

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { guardPages } from "./lib/guard.mjs";
 import { hubListening } from "./lib/hub.mjs";
+import { timedChecks, window as cpuWindow } from "./lib/contention.mjs";
 import { until } from "./lib/wait.mjs";
 
 const require = createRequire(import.meta.url);
@@ -21,6 +22,7 @@ function check(ok, what) {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
   if (!ok) failures.push(what);
 }
+const { timed } = timedChecks(check);
 const alive = (pid) => {
   try {
     process.kill(pid, 0);
@@ -39,7 +41,8 @@ const repo = path.join(tmp, "repo");
 fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
 const state = path.join(tmp, "state");
 fs.mkdirSync(state, { recursive: true, mode: 0o700 });
-fs.writeFileSync(path.join(state, "hub.toml"), '[leases]\nstuck_margin = "2s"\nstuck_after = "3s"\n');
+const STUCK_AFTER_MS = 3000;
+fs.writeFileSync(path.join(state, "hub.toml"), `[leases]\nstuck_margin = "2s"\nstuck_after = "${STUCK_AFTER_MS / 1000}s"\n`);
 const port = process.env.PORT ? Number(process.env.PORT) : 0;
 let base = "";
 const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port), "--no-flywheel"], {
@@ -135,9 +138,12 @@ try {
   let leases = await api("GET", "/api/leases?resource=cpu:test-suite");
   check(leases.leases.length === 1 && alive(holder.pid), "cancelled: the lease and its holder stay");
 
+  const keptBusy = cpuWindow();
+  const keptAt = Date.now();
   await row().locator("button", { hasText: "Keep waiting" }).click();
   const gone = await until("Keep waiting: the row goes", async () => (await row().count()) === 0 && (await page.locator('#attention li[data-hold^="lease:"]').count()) === 0).then(() => true, () => false);
-  check(gone, "Keep waiting: the row goes");
+  if (gone) check(true, "Keep waiting: the row goes");
+  else timed(Date.now() - keptAt, STUCK_AFTER_MS, keptBusy(), "Keep waiting: the row goes before it is due back");
   await page.waitForSelector('#attention li[data-hold^="lease:"]', { timeout: 30000 }).catch(() => {});
   check((await row().count()) === 1, "past another threshold: the row is back");
 

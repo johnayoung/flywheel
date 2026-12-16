@@ -15,6 +15,13 @@ struct StackMember {
     rebased: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct LandingFence<'a> {
+    pub(super) queue: &'a LandingQueue,
+    pub(super) ticket: &'a LandingTicket,
+    pub(super) entry: &'a QueueEntry,
+}
+
 #[derive(Default)]
 struct Stack {
     base: Option<(String, String)>,
@@ -23,6 +30,65 @@ struct Stack {
 }
 
 impl GitWorktreeSubmitter {
+    pub(super) fn check_fence(&self, fence: Option<&LandingFence<'_>>) -> Result<(), SubmitError> {
+        let Some(LandingFence {
+            queue,
+            ticket,
+            entry,
+        }) = fence
+        else {
+            return Ok(());
+        };
+        if !queue.contains(entry)? {
+            return Err(SubmitError::Fenced {
+                reason: format!(
+                    "{} (run {}) is no longer in the landing queue",
+                    entry.task_id, entry.run_id
+                ),
+                dead: true,
+            });
+        }
+        match ticket.entry_is_live(entry) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(SubmitError::Fenced {
+                reason: format!(
+                    "owner {} no longer holds the live lease {} (run {}) was queued under",
+                    entry.owner, entry.task_id, entry.run_id
+                ),
+                dead: true,
+            }),
+            Err(err) => Err(SubmitError::Fenced {
+                reason: format!("cannot read the claim of {} ({err})", entry.task_id),
+                dead: false,
+            }),
+        }
+    }
+
+    pub(super) fn fenced_off(
+        &self,
+        queue: &LandingQueue,
+        entry: &QueueEntry,
+        reason: &str,
+        dead: bool,
+    ) -> Result<(), SubmitError> {
+        if dead {
+            self.log(format!(
+                "landing queue: dropping {} (run {}) before landing: {reason}",
+                entry.task_id, entry.run_id
+            ));
+            queue.drop_entry(entry)?;
+        } else {
+            self.log(format!(
+                "landing queue: not landing {} (run {}): {reason}; leaving it queued",
+                entry.task_id, entry.run_id
+            ));
+            if queue.contains(entry)? {
+                queue.unmark(entry)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn drain_queue(
         &self,
         queue: &LandingQueue,
@@ -91,7 +157,7 @@ impl GitWorktreeSubmitter {
         }
         let mut stack = Stack::default();
         let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.stack_and_verify(queue, &drained, &mut stack)
+            self.stack_and_verify(queue, ticket, &drained, &mut stack)
         }));
         let landed = match attempt {
             Ok(Ok(landed)) => landed,
@@ -138,8 +204,9 @@ impl GitWorktreeSubmitter {
             if !fresh && !self.entry_is_landable_by_us(queue, ticket, entry)? {
                 continue;
             }
-            let outcome = self.land_entry(queue, entry)?;
-            self.log_settled(entry, &outcome);
+            if let Some(outcome) = self.land_entry(queue, ticket, entry)? {
+                self.log_settled(entry, &outcome);
+            }
         }
         Ok(())
     }
@@ -159,6 +226,7 @@ impl GitWorktreeSubmitter {
     fn stack_and_verify(
         &self,
         queue: &LandingQueue,
+        ticket: &LandingTicket,
         drained: &[QueueEntry],
         stack: &mut Stack,
     ) -> Result<Option<StackLanded>, SubmitError> {
@@ -227,6 +295,19 @@ impl GitWorktreeSubmitter {
                  {land_sha}); landing its entries one at a time"
             ));
             return Ok(None);
+        }
+        for member in &stack.members {
+            let fence = LandingFence {
+                queue,
+                ticket,
+                entry: &member.entry,
+            };
+            if let Err(err) = self.check_fence(Some(&fence)) {
+                self.log(format!(
+                    "landing batch {id}: {err}; landing its entries one at a time"
+                ));
+                return Ok(None);
+            }
         }
 
         let mut remap = BTreeMap::new();
@@ -397,6 +478,7 @@ impl GitWorktreeSubmitter {
         for member in members {
             self.restore_tip(&member.worktree, &member.pre_tip);
             if member.entry.is_verifying()
+                && queue.contains(&member.entry).unwrap_or(false)
                 && let Err(err) = queue.unmark(&member.entry)
             {
                 self.log(format!(

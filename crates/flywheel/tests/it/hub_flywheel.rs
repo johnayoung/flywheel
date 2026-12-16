@@ -2641,7 +2641,7 @@ fn panel_landing_enqueue(
 ) -> flywheel_orchestrator::landing_queue::QueueEntry {
     let claims = SqliteClaimStore::open_partition(fx.project.db(), &fx.project.id).unwrap();
     claims
-        .acquire_claim(task_id, owner, Utc::now(), 3_600.0, &BTreeSet::new())
+        .acquire_claim(task_id, owner, queued_at, 3_600.0, &BTreeSet::new())
         .unwrap()
         .expect("claimed");
     panel_landing_enqueue_unclaimed(fx, task_id, owner, queued_at)

@@ -1733,7 +1733,7 @@ mod tests {
                 .acquire_claim(
                     task_id,
                     worker,
-                    now,
+                    now - chrono::Duration::seconds(60),
                     3_600.0,
                     &conflict_keys::<_, String>([]),
                 )

@@ -1064,6 +1064,33 @@ window.FwHubFleet = function (ctx) {
   const shortSha = (sha) => sha.slice(0, 10);
   const dayOf = (secs) => new Date(secs * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
+  function rulesSection(page) {
+    const rules = page.rules || { before: 0, now: 0, steps: [] };
+    const dayNo = (date) => Date.parse(`${date}T00:00:00Z`) / 86400000;
+    const width = page.days + 1;
+    const top = Math.max(rules.before, ...rules.steps.map((step) => step.total), 1);
+    const y = (total) => (1 - total / top) * 9 + 0.5;
+    let line = `M0 ${y(rules.before)}`;
+    for (const step of rules.steps) {
+      const x = Math.min(Math.max(dayNo(step.date) - dayNo(page.since), 0), width);
+      line += ` H${x} V${y(step.total)}`;
+    }
+    line += ` H${width}`;
+    const svg = (tag, attrs, ...kids) => {
+      const node = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+      node.append(...kids);
+      return node;
+    };
+    const chart = svg("svg", { viewBox: `0 0 ${width} 10`, preserveAspectRatio: "none", style: "width: 100%; height: 40px", role: "img", "aria-label": `Enforced rules: ${rules.before} on ${page.since}, ${rules.now} now` },
+      svg("path", { d: line, fill: "none", style: "stroke: var(--signal); stroke-width: 1.5", "vector-effect": "non-scaling-stroke" }));
+    const found = section("Enforced rules", "Rulings linked to a hook, lint, test, or structure check (record_ruling link), counted once per session lineage from the day linked until retired or replaced unlinked. Each correction that becomes a check is one less thing to review.",
+      [["enforced now", 1], [`on ${page.since}`, 1], ["change", 1]],
+      [[[String(rules.now), 1], [String(rules.before), 1], [`${rules.now >= rules.before ? "+" : ""}${rules.now - rules.before}`, 1]]]);
+    found.querySelector("table").before(chart);
+    return found;
+  }
+
   function renderVelocity() {
     const { spaces, pick, folders, folder } = velocityTarget();
     const controls = el(
@@ -1115,14 +1142,16 @@ window.FwHubFleet = function (ctx) {
     const shipping = section("Shipping", "Landings: first-parent commits on the default branch (a merge lands what it brought in; with both feat and fix sides it counts as both). Kind from the Conventional Commit type.",
       [["landings", 1], ["features", 1], ["fixes", 1], ["reverts", 1]],
       [[[String(page.landings), 1], [String(page.features), 1], [String(page.fixes), 1], [String(page.reverts), 1]]]);
+    const rules = rulesSection(page);
     if (!page.features && !page.fixes) {
-      velocityEl.replaceChildren(controls, shipping, el("p", { className: "act-empty", textContent: "No feat:/fix: commits in window." }));
+      velocityEl.replaceChildren(controls, shipping, rules, el("p", { className: "act-empty", textContent: "No feat:/fix: commits in window." }));
       return;
     }
     const m = page.matured;
     velocityEl.replaceChildren(
       controls,
       shipping,
+      rules,
       section("Staying in", `Features that landed 14+ days ago. Escaped: a fix changed or deleted 3+ of their non-.md lines more than 24h after they landed; fixed within 24h: only sooner. Escaped: ${m.escaped} of ${m.features} matured. Lines a fix only inserts are not traced.`,
         [["matured features", 1], ["escaped", 1], ["fixed within 24h", 1], ["no fix", 1]],
         [[[String(m.features), 1], [String(m.escaped), 1, m.escaped ? "fl-warn" : ""], [String(m.within_24h), 1], [String(m.features - m.escaped - m.within_24h), 1]]]),

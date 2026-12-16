@@ -300,7 +300,9 @@ try {
     heads: [...document.querySelectorAll("#fl-velocity .fl-lane-head")].map((h) => h.textContent),
     shipping: [...document.querySelectorAll("#fl-velocity .fl-ins-table")][0]?.querySelector("tbody tr")?.textContent,
     pressed: document.querySelector('#fl-velocity .fl-chip[aria-pressed="true"]')?.textContent,
+    rules: document.querySelector("#fl-velocity svg[aria-label^='Enforced rules'] path")?.getAttribute("d"),
   }));
+  check(velocity.heads.includes("Enforced rules") && /^M0 [\d.]+ H31$/.test(velocity.rules || ""), `desktop: Velocity draws the enforced-rule staircase (${JSON.stringify(velocity)})`);
   check(velocity.heads.includes("Shipping") && velocity.heads.includes("By week") && velocity.shipping === "1100" && velocity.pressed === "30 days", `desktop: Velocity counts the feat landing over 30 days (${JSON.stringify(velocity)})`);
   await page.screenshot({ path: path.join(out, "desktop-velocity.png") });
   await page.keyboard.press("Escape");

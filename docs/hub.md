@@ -13,7 +13,7 @@ cargo install --path crates/flywheel  # fw + flywheel on PATH (~/.cargo/bin)
 fw hub doctor  # optional: PATH, agents, hooks, port
 fw hub start  # detached on 127.0.0.1:7420; prints one-time login URLs
 fw hub open  # this machine's browser, signed in
-fw hub import ~/code/*.code-workspace  # VS Code multi-root workspaces -> hub workspaces
+fw hub import ~/code/*.code-workspace  # VS Code workspaces -> hub workspaces
 id=$(fw hub new myrepo --create --folder ~/code/myrepo --kind claude --prompt "Fix the failing test")  # or the UI (Alt N)
 fw hub wait "$id" --until done --timeout 900
 fw hub commands "$id" --last --copy  # newest suggested shell block, exact, to clipboard
@@ -44,7 +44,7 @@ Syntax, flags, files: [hub-reference](hub/reference.md); `fw hub <verb> --help` 
 | Server | `start` `stop` `upgrade` `status` `logs` `serve` `install-service` `doctor` |
 | Sign-in and access | `open` `url` `token` `tls` `peer` `machine` `share` |
 | Sessions | `ls` `new` `send` `read` `wait` `attach` `kill` `close` `change` `relaunch` `continue` `starts` `ends` `explain` `import` `template` `queue` `broadcast` `label` `watch` `loop` `lease` `budget` `sweep` `artifacts` `verdict` `conversations` `account` |
-| Agent output | `commands` `search` `activity` `tail` `fleet` `inbox` `holds` `needs` `decisions` `insights` `map` `velocity` `capture` `digest` `record` |
+| Agent output | `commands` `search` `activity` `tail` `fleet` `inbox` `holds` `needs` `decisions` `rulings` `insights` `map` `velocity` `capture` `digest` `record` |
 | Git and agents together | `review` `merge` `pr` `handoff` `ask-review` `fanout` `autopilot` |
 | Settings | `config` `plugin` `perms` |
 | Hooks | `report`, `role` |

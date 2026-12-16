@@ -569,6 +569,7 @@ mod tests {
         let (code, out, _) = run(InitArgs::default(), &mut host);
         assert_eq!(code, 0);
         assert!(claude.join("skills/flywheel-ops/SKILL.md").is_file());
+        assert!(claude.join("skills/fw-correct/SKILL.md").is_file());
         assert!(out.contains("(user level, shared by every repo)"));
 
         let (tmp, mut host) = setup();

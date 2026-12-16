@@ -135,12 +135,17 @@ pub fn stale(incremental: &Path, merged: SystemTime, idle: SystemTime) -> Result
                 sessions.push(part(session, far)?.0);
             }
         }
-        let Some(newest) = sessions.iter().map(|s| s.newest).max() else {
+        let Some(newest) = sessions
+            .iter()
+            .filter(|s| !working(&s.path))
+            .map(|s| s.newest)
+            .max()
+        else {
             continue;
         };
         let mut spared = false;
         for s in sessions {
-            if !spared && s.newest == newest {
+            if !spared && !working(&s.path) && s.newest == newest {
                 spared = true;
                 continue;
             }
@@ -248,6 +253,12 @@ pub fn held(
 fn is_session(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with("s-"))
+}
+
+fn working(session: &Path) -> bool {
+    session
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().ends_with("-working"))
 }
 
 fn lock_of(session: &Path) -> Option<PathBuf> {

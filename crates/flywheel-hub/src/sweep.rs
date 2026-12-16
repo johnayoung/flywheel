@@ -7,8 +7,9 @@ use crate::util::Canonical;
 use chrono::{DateTime, Utc};
 use disk::DiskUse;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 pub const KEEP_FILE: &str = ".fw-keep-build";
@@ -17,6 +18,34 @@ pub const SWEPT_EVENT: &str = "build.swept";
 pub const SHORT_EVENT: &str = "build.sweep_short";
 pub const CACHE_IDLE: Duration = Duration::from_secs(3600);
 pub const LAST_FILE: &str = "build-sweep.json";
+
+static ARTIFACTS_REMOVAL: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static ARTIFACTS_RELEASED: Condvar = Condvar::new();
+
+pub(crate) struct ArtifactsHold(String);
+
+pub(crate) fn hold_artifacts(id: &str) -> ArtifactsHold {
+    let mut held = ARTIFACTS_REMOVAL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    while held.contains(id) {
+        held = ARTIFACTS_RELEASED
+            .wait(held)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    held.insert(id.to_owned());
+    ArtifactsHold(id.to_owned())
+}
+
+impl Drop for ArtifactsHold {
+    fn drop(&mut self) {
+        ARTIFACTS_REMOVAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+        ARTIFACTS_RELEASED.notify_all();
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SweepConfig {
@@ -885,6 +914,12 @@ pub fn execute(
         } else {
             c.path.clone()
         };
+        let _ended = c
+            .kind
+            .in_artifacts()
+            .then(|| c.path.file_name())
+            .flatten()
+            .map(|id| hold_artifacts(&id.to_string_lossy()));
         if let Some((reason, detail)) = recheck(&c, sessions) {
             report.skipped.push(Kept {
                 path: named,

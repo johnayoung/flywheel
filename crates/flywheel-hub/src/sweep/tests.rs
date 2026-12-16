@@ -370,3 +370,41 @@ fn watermark_on_a_small_tmpfs() {
     assert!(report.short && report.deleted.is_empty());
     let _ = Command::new("umount").arg(&root).status();
 }
+
+#[test]
+fn a_session_resumed_while_its_artifacts_are_rechecked_keeps_its_build_output() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonical().unwrap();
+    let artifacts = root.join("artifacts").join("s1");
+    std::fs::create_dir_all(artifacts.join("web/node_modules/a")).unwrap();
+    std::fs::write(artifacts.join("web/node_modules/a/index.js"), b"x").unwrap();
+    age(&artifacts, 3 * DAY);
+    let live = AtomicBool::new(false);
+    let sessions = |_: &Path| {
+        live.load(Ordering::SeqCst)
+            .then(|| "session s (1) is live".to_owned())
+    };
+    let roots = [artifacts.clone()];
+    let mut report = survey(&Look {
+        artifacts: &roots,
+        ..look(&[], &sessions, true)
+    });
+    assert_eq!(report.candidates.len(), 1, "{report:#?}");
+    let (held, release) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let restart = hold_artifacts("s1");
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            live.store(true, Ordering::SeqCst);
+            drop(restart);
+        });
+        release.recv().unwrap();
+        execute(&mut report, SweepConfig::default(), &sessions, &mut |_| {});
+    });
+    assert!(report.deleted.is_empty(), "{report:#?}");
+    assert_eq!(report.skipped.len(), 1, "{report:#?}");
+    assert_eq!(report.skipped[0].reason, Reason::Session);
+    assert!(artifacts.join("web/node_modules/a/index.js").exists());
+}

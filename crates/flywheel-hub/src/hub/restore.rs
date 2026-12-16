@@ -23,6 +23,7 @@ impl Hub {
         rows: Option<u16>,
         resume: bool,
     ) -> Result<SessionView, HubError> {
+        let _sweep = crate::sweep::hold_artifacts(id);
         let mut store = self.store();
         let record = store.session(id)?.clone();
         if record.state.is_running() {
@@ -189,5 +190,78 @@ impl Hub {
             forget(&previous);
         }
         Ok((plan.how, cwd, note))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::state::SessionState;
+    use crate::{CreateSession, Hub, HubOptions};
+    use std::sync::Arc;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::{Duration, Instant};
+
+    fn ended(hub: &Arc<Hub>, workspace: &str) -> String {
+        let request: CreateSession = serde_json::from_value(serde_json::json!({
+            "workspace_id": workspace,
+            "command": ["/bin/sh", "-c", "exit 0"],
+        }))
+        .unwrap();
+        let id = hub.create_session(request).unwrap().record.id;
+        wait_ended(hub, &id);
+        id
+    }
+
+    fn wait_ended(hub: &Arc<Hub>, id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(
+            hub.store().session(id).unwrap().state,
+            SessionState::Exited { .. }
+        ) {
+            assert!(Instant::now() < deadline, "session {id} never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_restart_waits_only_for_the_sweep_removing_its_own_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("repo");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut options = HubOptions::new(dir.path().join("state"));
+        options.default_shell = vec!["/bin/sh".into()];
+        options.claude_config_dir = Some(dir.path().join("claude-config"));
+        options.codex_home = Some(dir.path().join("codex-home"));
+        options.import_root = Some(dir.path().join("home/code"));
+        let hub = Hub::open(options).unwrap();
+        let workspace = hub
+            .create_workspace(
+                serde_json::from_value(serde_json::json!({ "name": "w", "folders": [folder] }))
+                    .unwrap(),
+            )
+            .unwrap();
+        let a = ended(&hub, &workspace.id);
+        let b = ended(&hub, &workspace.id);
+        let sweep = crate::sweep::hold_artifacts(&a);
+        let (done, restarted) = channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let result = hub.restart_session(&a, None, None);
+                done.send(result.map(|_| ())).unwrap();
+            });
+            let started = Instant::now();
+            hub.restart_session(&b, None, None).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(matches!(
+                restarted.recv_timeout(Duration::from_millis(500)),
+                Err(RecvTimeoutError::Timeout)
+            ));
+            drop(sweep);
+            restarted
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .unwrap();
+        });
+        hub.shutdown(Duration::from_secs(5));
     }
 }

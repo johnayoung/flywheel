@@ -193,6 +193,28 @@ fn a_sweep_takes_ended_sessions_build_output_and_idle_eval_trees_only() {
     put(&gone, "loose/cache/download/example.com/m/@v/list", "v1\n");
     put(&gone, "loose/example.com/m@v1.0.0/go.mod", "module m\n");
     put(&gone, "loose/plan.md", "paperwork");
+    put(&gone, "paper/pkg/mod/notes.md", "paperwork");
+    put(
+        &gone,
+        "paper/pkg/mod/cache/download/example.com/m/@v/list",
+        "v1\n",
+    );
+    put(
+        &gone,
+        "paper/pkg/mod/example.com/m@v1.0.0/go.mod",
+        "module m\n",
+    );
+    put(&gone, "stray/pkg/mod/example.com/plan.md", "paperwork");
+    put(
+        &gone,
+        "stray/pkg/mod/cache/download/example.com/m/@v/list",
+        "v1\n",
+    );
+    put(
+        &gone,
+        "stray/pkg/mod/example.com/m@v1.0.0/go.mod",
+        "module m\n",
+    );
     let fresh = gone.join("fresh");
     std::fs::rename(&fresh, root.join("fresh-hold")).unwrap();
     age(&gone, 3 * DAY);
@@ -263,6 +285,10 @@ fn a_sweep_takes_ended_sessions_build_output_and_idle_eval_trees_only() {
         gone.join("research/cache/download/x.pdf"),
         gone.join("loose/plan.md"),
         gone.join("loose/example.com/m@v1.0.0/go.mod"),
+        gone.join("paper/pkg/mod/notes.md"),
+        gone.join("paper/pkg/mod/example.com/m@v1.0.0/go.mod"),
+        gone.join("stray/pkg/mod/example.com/plan.md"),
+        gone.join("stray/pkg/mod/example.com/m@v1.0.0/go.mod"),
         gone.join("fresh/node_modules/f.js"),
         live_dir.join("web/node_modules/a/index.js"),
         cache.join("grade/t1/tree/lib.rs"),

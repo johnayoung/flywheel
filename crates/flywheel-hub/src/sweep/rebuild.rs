@@ -91,10 +91,8 @@ fn go_mod_cache(dir: &Path) -> bool {
     if !is_dir(&download) {
         return false;
     }
-    if named(dir, "mod") && dir.parent().is_some_and(|p| named(p, "pkg")) {
-        return true;
-    }
-    if !has_version_dir(&download, 0) {
+    let gopath = named(dir, "mod") && dir.parent().is_some_and(|p| named(p, "pkg"));
+    if !gopath && !has_version_dir(&download, 0) {
         return false;
     }
     entries(dir).is_some_and(|children| {

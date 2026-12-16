@@ -2845,15 +2845,7 @@ async fn build_limits_only_the_builder_the_hub_started_can_report() {
     );
     let _ = spec_session;
     assert_eq!(hub.view(&id).await["tasks"][0]["state"], "building");
-    let sid = hub.view(&id).await["tasks"][0]["session"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    hub.commit_work(&sid).await;
-    hub.fresh();
-    let (failed, said) = hub.tool(&builder, "build_report", report.clone()).await;
-    assert!(!failed, "{said}");
-    let reviewer = hub.launched().await;
+    let reviewer = hub.builder_done(&id, 0, &builder).await;
     hub.wait_task(&id, 0, "in_review").await;
     let (failed, said) = hub.tool(&builder, "build_report", report.clone()).await;
     assert!(failed && said.contains("reports once"), "{said}");

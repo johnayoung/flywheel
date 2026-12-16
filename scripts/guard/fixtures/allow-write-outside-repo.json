@@ -1,5 +1,5 @@
 {
-  "source": "~/.claude/projects/-home-johnayoung-code-flywheel-worktrees-ruling-to-check/f160e310-e90e-44fa-9940-23056c542a28.jsonl @ 2026-12-16T16:40:30.110Z",
+  "source": "derived from ~/.claude/projects/-home-johnayoung-code-flywheel-worktrees-ruling-to-check/f160e310-e90e-44fa-9940-23056c542a28.jsonl @ 2026-12-16T16:40:30.110Z",
   "rule": "look-alike",
   "expect": "allow",
   "input": {

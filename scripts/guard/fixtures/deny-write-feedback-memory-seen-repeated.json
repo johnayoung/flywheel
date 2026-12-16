@@ -1,0 +1,14 @@
+{
+  "source": "derived from ~/.claude/projects/-home-johnayoung-code-flywheel-worktrees-ruling-to-check/f160e310-e90e-44fa-9940-23056c542a28.jsonl @ 2026-12-16T16:40:30.110Z",
+  "rule": "memory-from-one-correction",
+  "expect": "deny",
+  "input": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Write",
+    "cwd": "/home/johnayoung/code/flywheel.worktrees/ruling-to-check",
+    "tool_input": {
+      "file_path": "/home/johnayoung/.claude/projects/-home-johnayoung-code-flywheel/memory/feedback_concise_skills_pstack_style.md",
+      "content": "---\nname: feedback-concise-skills-pstack-style\ndescription: Skills we design, develop, or modify must be concise like pstack's (tens of lines), never long skill text\nmetadata:\n  type: feedback\n---\n\nOn\n**Seen:** 2026-12-16 transcript f160e310; 2026-12-16 transcript f160e310"
+    }
+  }
+}

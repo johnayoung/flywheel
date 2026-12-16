@@ -10,6 +10,7 @@ Flywheel is a Rust orchestration loop for AI coding agents; the product is the `
 - Agents are external CLIs driven through `flywheel-agents`; no in-process SDK.
 - The worker never commits to the operator's branch; landing is the `SubmitStrategy`'s job. Nothing lands unverified against the exact base it lands on.
 - No verb writes into the repo tree; runtime artifacts live under `$FLYWHEEL_HOME/projects/<id>/` (paths: `crates/flywheel-orchestrator/src/home.rs`).
+- Verbs that run repo commands load config with `Access::Execute`; read verbs with `Access::ReadOnly` (`config.rs`, trust gate).
 - New feature work is specced in `fw project path --specs`.
 
 ## Working here

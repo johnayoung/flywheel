@@ -296,4 +296,7 @@ button.fl-map-chip:hover, button.fl-map-chip:focus-visible { background: var(--b
 .fl-ins-table .fl-num { text-align: right; }
 .fl-ins-table td.fl-err { color: var(--alert); }
 .fl-ins-table td.fl-warn { color: var(--brass); }
+.fl-ins-table .chip { padding: 0 .4rem; }
+.fl-ins-table td.fl-score-change { white-space: normal; }
+.fl-ins-table .chip.danger { color: var(--alert); border-color: var(--alert); }
 .fl-ins-err { max-width: 28rem; color: var(--ink-3); }

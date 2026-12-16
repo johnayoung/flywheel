@@ -31,7 +31,7 @@ No emojis anywhere. Checks below name their fix; `scripts/guard-test.sh` verifie
 |---|---|
 | No comments but `// SAFETY:`, shebangs, clap `///` help | `scripts/comments.sh` |
 | Core `task.rs`, `lifecycle.rs`, `envelope.rs` pure; I/O in `loaders.rs` | `crates/flywheel-core/tests/it/module_purity.rs:assert_pure` |
-| Hub docs match CLI, config, keymap, routes, events | `crates/flywheel-hub/src/docs_drift.rs` |
+| Hub doc prose: per-page budgets, links resolve, no stale routes/events (tables render from code: add a flag or route, edit no doc) | `crates/flywheel-hub/src/docs_drift.rs` |
 | Never edit or commit in the control checkout | `scripts/guard.sh:control checkout`, `scripts/hooks/pre-commit` |
 | No `CARGO_TARGET_DIR`, `-j`/`--jobs` | `scripts/guard.sh:ctd_msg`, `scripts/guard.sh:jobs_msg` |
 | `scripts/check.sh` bare, never piped or `; echo` | `scripts/guard.sh:pipe_msg`, `scripts/guard.sh:echo_msg` |

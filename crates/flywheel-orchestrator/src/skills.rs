@@ -1,7 +1,7 @@
 use crate::policy::WorkPolicy;
 use std::path::{Path, PathBuf};
 
-pub const SKILL_NAMES: [&str; 7] = [
+pub const SKILL_NAMES: [&str; 8] = [
     "fw-spec",
     "fw-plan",
     "fw-verify",
@@ -9,6 +9,7 @@ pub const SKILL_NAMES: [&str; 7] = [
     "fw-improve",
     "flywheel-ops",
     "fw-correct",
+    "fw-parallel-retrofit",
 ];
 
 pub const MANAGED_MARKER: &str = "<!-- managed-by: flywheel init -->";
@@ -39,6 +40,7 @@ pub fn template(name: &str) -> Option<&'static str> {
         "fw-improve" => skill_template!("fw-improve.md"),
         "flywheel-ops" => skill_template!("flywheel-ops.md"),
         "fw-correct" => skill_template!("fw-correct.md"),
+        "fw-parallel-retrofit" => skill_template!("fw-parallel-retrofit.md"),
         "fw-plan-delivery-directory" => skill_template!("fw-plan-delivery-directory.md"),
         "fw-plan-delivery-github" => skill_template!("fw-plan-delivery-github.md"),
         _ => return None,
@@ -281,6 +283,30 @@ mod tests {
         assert!(text.contains("parked"));
         assert!(text.contains("stranded"));
         assert!(text.contains("fw docs"));
+    }
+
+    #[test]
+    fn fw_parallel_retrofit_takes_only_the_guide_link_and_stays_concise() {
+        let raw = template("fw-parallel-retrofit").unwrap();
+        assert!(
+            raw.lines().count() <= 40,
+            "fw-parallel-retrofit is {} lines; keep it at 40 or fewer",
+            raw.lines().count()
+        );
+        let text = render_skill("fw-parallel-retrofit", &SkillRenderSettings::default()).unwrap();
+        for needle in [
+            "name: fw-parallel-retrofit",
+            "argument-hint: <guide-url>",
+            "Guide:\n$ARGUMENTS\n",
+            "If no guide link was given above, stop and ask for it.",
+            "retrofit order",
+            MANAGED_MARKER,
+        ] {
+            assert!(
+                text.contains(needle),
+                "fw-parallel-retrofit lacks {needle:?}"
+            );
+        }
     }
 
     #[test]

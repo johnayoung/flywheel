@@ -1,4 +1,4 @@
-const SHELLS: &[&str] = &[
+pub const SHELLS: &[&str] = &[
     "Bash",
     "shell",
     "local_shell",
@@ -47,6 +47,10 @@ pub fn of(tool: &str, summary: Option<&str>) -> String {
         return summary.to_owned();
     }
     String::new()
+}
+
+pub fn is_shell(tool: &str) -> bool {
+    SHELLS.contains(&tool)
 }
 
 pub fn is_poll(shape: &str) -> bool {

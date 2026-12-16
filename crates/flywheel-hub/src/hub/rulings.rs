@@ -150,7 +150,7 @@ impl Hub {
         lines
     }
 
-    pub(crate) fn inherit_rulings(&self, from: &str, to: &str) {
+    pub fn inherit_rulings(&self, from: &str, to: &str) {
         let inherited = self.rulings(from);
         if inherited.is_empty() {
             return;
@@ -158,12 +158,11 @@ impl Hub {
         match self.store().update_session(to, |record| {
             rulings::inherit(&mut record.rulings, &inherited)
         }) {
-            Ok(added) if added > 0 => self.log_hub_event(
+            Ok(added) => self.log_hub_event(
                 rulings::INHERITED_EVENT,
                 Some(to),
                 serde_json::json!({ "from": from, "count": added }),
             ),
-            Ok(_) => {}
             Err(e) => eprintln!("fw hub: rulings of {from}: not passed on: {e}"),
         }
     }

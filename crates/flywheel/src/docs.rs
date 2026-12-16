@@ -88,7 +88,7 @@ pub fn is_topic(topic: &str) -> bool {
     topic_names().any(|name| name == topic)
 }
 
-pub fn render_topic(topic: &str) -> Option<&'static str> {
+pub fn source_text(topic: &str) -> Option<&'static str> {
     let page = match topic {
         "cli" => include_str!("../doc_pages/cli.md"),
         "configuration" => include_str!("../doc_pages/configuration.md"),
@@ -110,6 +110,15 @@ pub fn render_topic(topic: &str) -> Option<&'static str> {
         _ => return None,
     };
     Some(page)
+}
+
+pub fn render_topic(topic: &str) -> Option<String> {
+    let source = source_text(topic)?;
+    Some(if topic == "hub" || topic.starts_with("hub-") {
+        flywheel_hub::reference::expand(source)
+    } else {
+        source.to_owned()
+    })
 }
 
 pub fn render_listing() -> String {
@@ -185,7 +194,7 @@ mod tests {
             let canonical = repo_root().join("docs").join(source_path(topic));
             let source = std::fs::read(&canonical)
                 .unwrap_or_else(|err| panic!("{}: {err}", canonical.display()));
-            let served = render_topic(topic).unwrap_or_else(|| panic!("unserved topic {topic}"));
+            let served = source_text(topic).unwrap_or_else(|| panic!("unserved topic {topic}"));
             assert_eq!(
                 served.as_bytes(),
                 source.as_slice(),
@@ -274,6 +283,21 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         assert_eq!(run_with(&["cli".to_owned()], &mut out, &mut err), 0);
         assert_eq!(out.as_slice(), render_topic("cli").unwrap().as_bytes());
+        assert!(err.is_empty());
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run_with(&["hub-reference".to_owned()], &mut out, &mut err),
+            0
+        );
+        let page = String::from_utf8(out).unwrap();
+        assert!(
+            !page.contains("<!-- generated: "),
+            "markers left unexpanded"
+        );
+        let source = source_text("hub-reference").unwrap();
+        assert_eq!(page, flywheel_hub::reference::expand(source));
+        assert!(page.len() > source.len());
         assert!(err.is_empty());
 
         let (mut out, mut err) = (Vec::new(), Vec::new());

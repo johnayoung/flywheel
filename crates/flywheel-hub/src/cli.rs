@@ -62,8 +62,8 @@ enum HubCommand {
     Status(lifecycle::StatusArgs),
     /// Print the detached hub's log (hub.log), optionally following it.
     Logs(lifecycle::LogsArgs),
-    /// Write a systemd --user unit that runs the hub (printed; not
-    /// enabled).
+    /// Write a systemd --user unit (Type=notify) that runs the hub
+    /// (printed; not enabled).
     InstallService(lifecycle::InstallServiceArgs),
     /// List workspaces and their sessions with state.
     Ls(script::LsArgs),
@@ -121,16 +121,19 @@ enum HubCommand {
     /// replace_session on a session it does not own), and its own end in
     /// progress: approve or decline one, or cancel the end.
     Ends(script::EndsArgs),
-    /// Import VS Code multi-root workspace files (*.code-workspace) as
-    /// workspaces: their folders (git repos or plain directories) and
-    /// folder names; missing folders are reported and skipped.
+    /// Import VS Code multi-root workspace files (*.code-workspace, JSONC)
+    /// as workspaces: their folders (git repos or plain directories) and
+    /// folder names; missing and non-local (remote) folders are reported
+    /// and skipped.
     Import(script::ImportArgs),
     /// Open the running hub in a browser on this machine, signed in with
-    /// a fresh one-time code (also printed).
+    /// a fresh one-time code (also printed). The code goes through a
+    /// private (0600) redirect page, never the opener's argv; the opener
+    /// is $BROWSER, else wslview, `cmd.exe /c start`, xdg-open, or open.
     Open(browser::OpenArgs),
     /// Print one-time login URLs for the running hub (loopback, LAN,
-    /// tailnet, public), optionally as a QR code for a phone. The
-    /// long-lived token is never shown.
+    /// tailnet, public), each with a fresh code, optionally as a QR code
+    /// for a phone. The long-lived token is never shown.
     Url(UrlArgs),
     /// Print the hub's access token (created on first use), or rotate it.
     Token(TokenArgs),
@@ -140,7 +143,10 @@ enum HubCommand {
     Tls(crate::tls_cli::TlsArgs),
     /// Report an agent session's status to its hub (run by the agent's
     /// hooks inside a hub session; reads FLYWHEEL_HUB_SESSION,
-    /// FLYWHEEL_HUB_REPORT_SOCKET, FLYWHEEL_HUB_REPORT_SECRET).
+    /// FLYWHEEL_HUB_REPORT_SOCKET, FLYWHEEL_HUB_REPORT_SECRET). A failure
+    /// exits 1, never 2 (which would stop a Claude Code Stop hook). With
+    /// --event statusline it prints Claude Code's status line (--chain's
+    /// output, or a default) and exits 0.
     Report(ReportArgs),
     /// Whom this agent session answers to, as the hub's record says now
     /// (run inside a hub session; its helper agents share the answer):
@@ -181,12 +187,18 @@ enum HubCommand {
     /// How fast changes land on a workspace repo's default branch and
     /// whether they stay in: first-parent landings by Conventional Commit
     /// type, features a later fix reworked (blame of the lines it changed),
-    /// escaped (a fix more than 24h after) or fixed within 24h, by week.
+    /// escaped (a fix more than 24h after) or fixed within 24h, by week;
+    /// the enforced-rule staircase (rulings linked to a check, by day); the
+    /// share of spend (USD, sessions in the folder) verifying (reviewer
+    /// sessions, spend after test, lint, gate, or review calls), by week;
+    /// and a scorecard of the last 7 days vs the 7 before (landings,
+    /// escaped fixes, gate time and wait, first-round review pass, cost per
+    /// landing) marking each regression with n of 3 or more.
     Velocity(crate::velocity_cli::VelocityArgs),
     /// Every agent session that waits on you, most urgent first: harness
     /// dialogs (blocked), then turns that ended asking for an answer, a
     /// decision, or a command only you can run (asking), each with what
-    /// it asks and how to answer.
+    /// it asks and how to answer; then this hub's pending handoffs.
     Inbox(crate::fleet_cli::InboxArgs),
     /// What waits on you, grouped by kind (needs_input,
     /// awaiting_approval, permission, gate, spec) and cause; `--answer` answers
@@ -267,7 +279,8 @@ enum HubCommand {
     Lease(crate::lease_cli::LeaseArgs),
     /// The build budget: the compile pool every session shares (slots in
     /// use, which sessions hold them), the machine's CPU, I/O wait,
-    /// memory, and swap, what bounds it, and other hubs' last samples.
+    /// memory, swap, and disks, what bounds it, and other hubs' last
+    /// samples.
     Budget(crate::budget_cli::BudgetArgs),
     /// The build sweep: delete rebuildable dirs nobody uses: worktrees'
     /// target/ (merged and idle, or stale), build caches, ended sessions'
@@ -337,6 +350,11 @@ enum HubCommand {
     /// the browser opener, systemd --user, the clock, and disk space; each
     /// finding with a fix. Read-only. Exit 0 nothing failed, 1 otherwise.
     Doctor(crate::doctor::DoctorArgs),
+    /// Drive a hub in a persistent headless browser by stable handles and
+    /// capture evidence: launch (isolated hub + Chromium), doctor, open,
+    /// click, type, press, wait, snapshot, screenshot, viewport, eval,
+    /// stop.
+    Drive(crate::drive_cli::DriveArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -773,7 +791,6 @@ fn runtime_workers() -> usize {
         .clamp(1, MAX_RUNTIME_WORKERS)
 }
 
-#[cfg(test)]
 pub(crate) fn command() -> clap::Command {
     <HubCli as clap::CommandFactory>::command()
 }
@@ -958,6 +975,7 @@ fn dispatch_verb(
         HubCommand::Share(args) => crate::share_cli::share(&args, out, err),
         HubCommand::Record(args) => crate::share_cli::record(&args, out, err),
         HubCommand::Doctor(args) => crate::doctor::doctor(&args, out, err),
+        HubCommand::Drive(args) => crate::drive_cli::main(&args, out, err),
         HubCommand::Handoff(args) => crate::agent_handoff_cli::handoff(&args, out, err),
         HubCommand::AskReview(args) => crate::agent_handoff_cli::ask_review(&args, out, err),
         HubCommand::Queue(args) => crate::queue_cli::main(&args, out, err),
@@ -996,7 +1014,10 @@ fn report_main(
         name = "fw hub report",
         about = "Report an agent session's status to its hub (for the agent's hooks only: \
                  run inside a hub session, it reads FLYWHEEL_HUB_SESSION, \
-                 FLYWHEEL_HUB_REPORT_SOCKET and FLYWHEEL_HUB_REPORT_SECRET; no --state-dir)"
+                 FLYWHEEL_HUB_REPORT_SOCKET and FLYWHEEL_HUB_REPORT_SECRET; no --state-dir). \
+                 A failure exits 1, never 2 (which would stop a Claude Code Stop hook). With \
+                 --event statusline it prints Claude Code's status line (--chain's output, or a \
+                 default) and exits 0"
     )]
     struct ReportCli {
         #[command(flatten)]

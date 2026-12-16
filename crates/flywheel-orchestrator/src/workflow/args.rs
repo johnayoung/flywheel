@@ -826,8 +826,8 @@ options:
                       schema version) to a warning.
   --no-skills         Do not install the fw-* Claude Code skills (fw-spec,
                       fw-plan, fw-verify, fw-retro, fw-improve, flywheel-ops,
-                      fw-correct) under $CLAUDE_CONFIG_DIR/skills (default:
-                      ~/.claude/skills).
+                      fw-correct, fw-parallel-retrofit) under
+                      $CLAUDE_CONFIG_DIR/skills (default: ~/.claude/skills).
 ";
 
 const COMMON_OPTIONS_WIDE: &str = "  --tasks-dir TASKS_DIR

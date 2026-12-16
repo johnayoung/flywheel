@@ -282,6 +282,28 @@ impl Telemetry {
         lock(&self.inner.read).ruling_events(&self.inner.host)
     }
 
+    pub fn kind_events(
+        &self,
+        kinds: &[&str],
+        since: i64,
+    ) -> Result<Vec<crate::rulings::RulingEvent>, StoreError> {
+        self.flush();
+        lock(&self.inner.read).kind_events(&self.inner.host, kinds, since)
+    }
+
+    pub fn spend_events(
+        &self,
+        sessions: &[&str],
+        since: i64,
+    ) -> Result<Vec<crate::velocity_perf::SpendEvent>, StoreError> {
+        self.flush();
+        let mut found = Vec::new();
+        for chunk in sessions.chunks(32) {
+            found.extend(lock(&self.inner.read).spend_events(&self.inner.host, chunk, since)?);
+        }
+        Ok(found)
+    }
+
     pub fn latest_per_host(
         &self,
         kind: &str,

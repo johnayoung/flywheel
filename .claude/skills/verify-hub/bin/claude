@@ -1,0 +1,40 @@
+#!/bin/sh
+seed=${FW_SEED_DIR:?FW_SEED_DIR must name the seed dir}
+rep() { printf '%s' "$2" | "${FW_BIN:-fw}" hub report --source claude --event "$1" --stdin; }
+name=$(printf '%s' "$*" | grep -o 'seed:[A-Za-z0-9_-]*' | head -n 1 | cut -d: -f2)
+echo 'fake claude'
+if [ -z "$name" ]; then
+  printf '> '
+  exec cat >/dev/null
+fi
+printf '%s %s' "$FLYWHEEL_HUB_SESSION" "$FLYWHEEL_HUB_REPORT_SECRET" > "$seed/$name.id"
+if [ -f "$seed/$name.ask.json" ]; then
+  body=$(tr -d '\n' < "$seed/$name.ask.json")
+  call=$(printf '{"tool_name":"mcp__flywheel__ask_operator","tool_use_id":"%s","tool_input":%s}' "$name" "$body")
+  rep UserPromptSubmit '{"prompt":"go"}'
+  rep PreToolUse "$call"
+  rep PostToolUse "$call"
+  rep Stop "{\"last_assistant_message\":\"Asked $name.\"}"
+fi
+if [ -f "$seed/$name.turn" ]; then
+  msg=$(tr -d '\n"\\' < "$seed/$name.turn")
+  rep UserPromptSubmit '{"prompt":"go"}'
+  rep Stop "{\"last_assistant_message\":\"$msg\"}"
+fi
+printf '\033[?2004h> '
+stty raw -echo
+raw="$seed/$name.raw"
+: > "$raw"
+exec 3<&0
+cat <&3 >> "$raw" &
+reader=$!
+seen=0
+while kill -0 "$reader" 2>/dev/null; do
+  now=$(wc -c < "$raw")
+  if [ "$now" -gt "$seen" ] && [ "$(tail -c 1 "$raw" | od -An -c | tr -d ' ')" = '\r' ]; then
+    seen=$now
+    rep UserPromptSubmit '{"prompt":"reply"}'
+    rep Stop '{"last_assistant_message":"Got it."}'
+  fi
+  sleep 0.3
+done

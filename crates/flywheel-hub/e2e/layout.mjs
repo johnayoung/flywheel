@@ -795,6 +795,43 @@ try {
   await putShut(keptLayout.tabs);
   await api("DELETE", `/api/sessions/${late.id}`);
 
+  const doomedDir = path.join(tmp, "code", "doomed");
+  fs.mkdirSync(path.join(doomedDir, ".git"), { recursive: true });
+  const doomedWs = await api("POST", "/api/workspaces", { name: "doomed", folders: [doomedDir] });
+  const doomed = await api("POST", "/api/sessions", { workspace_id: doomedWs.id, kind: "shell", name: "doomed" });
+  const gctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const gp = await gctx.newPage();
+  await gp.goto(`${base}/login?token=${token}#session=${doomed.id}`);
+  await gp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
+  await gp.waitForFunction((id) => state.attached === id && location.hash === `#session=${id}`, doomed.id, { timeout: SETTLE_MS });
+  let releaseDoomed;
+  const doomedHeld = new Promise((r) => { releaseDoomed = r; });
+  let doomedAsked;
+  const doomedWaiting = new Promise((r) => { doomedAsked = r; });
+  await gp.route((url) => url.pathname === "/api/sessions", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    doomedAsked();
+    await doomedHeld;
+    await route.continue();
+  });
+  const doomedLink = await api("POST", "/api/sessions", { workspace_id: wsSeen.id, kind: "shell", name: "doomed-link" });
+  const doomedAt = await gp.evaluate(() => state.hashSettled);
+  await gp.evaluate((id) => new Promise((r) => {
+    addEventListener("hashchange", () => r(), { once: true });
+    location.hash = `#session=${id}`;
+  }), doomedLink.id);
+  await doomedWaiting;
+  await gp.evaluate((id) => { deleteWorkspace(state.workspaces.find((w) => w.id === id)); }, doomedWs.id);
+  await gp.locator("#confirm-ok").click();
+  await gp.waitForFunction(() => !state.attached && !location.hash, null, { timeout: SETTLE_MS });
+  releaseDoomed();
+  await gp.waitForFunction((n) => state.hashSettled > n, doomedAt, { timeout: SETTLE_MS });
+  const afterDelete = await gp.evaluate(() => ({ attached: state.attached, hash: location.hash }));
+  check(!afterDelete.attached && !afterDelete.hash,
+    `desktop: deleting the workspace on screen while an older link still loads leaves the link unopened (${JSON.stringify(afterDelete)}, link ${doomedLink.id})`);
+  await gctx.close();
+  await api("DELETE", `/api/sessions/${doomedLink.id}`);
+
   await api("PATCH", `/api/sessions/${sids[0]}/labels`, { labels: { team: "web", area: "db", tier: "a-long-label-value-to-truncate" } });
   await api("PATCH", `/api/sessions/${sids[1]}/labels`, { labels: { team: "api" } });
   const lab = await browser.newContext({ viewport: { width: 1440, height: 900 } });

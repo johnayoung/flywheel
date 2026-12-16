@@ -427,6 +427,7 @@ function nudgePane(direction) {
 }
 
 function closePane(paneId = state.focusId) {
+  state.navSeq++;
   const tab = activeTab();
   if (!tab || !paneId || phone()) return;
   const view = viewOf(state.view);

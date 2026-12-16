@@ -1,7 +1,5 @@
 # Hub workflows
 
-Front door: [hub](../hub.md).
-
 ## Scripting agents
 
 ```bash
@@ -42,7 +40,7 @@ Fenced blocks, **exactly as written**.
 
 ```bash
 fw hub new WS --kind claude --worktree fix-retry [--base main]  # git worktree add -b <prefix>fix-retry ../<repo>.worktrees/fix-retry
-fw hub kill fix-retry --rm --remove-worktree  # refused if work would be lost, unless --force
+fw hub kill fix-retry --rm --remove-worktree
 ```
 
 - A sibling of the **main** checkout; base `--base`, else the current branch; bad names, taken dirs or branches refused. Removal: 409 while another session uses it, or (no `--force`) over unsaved/unmerged work; the branch goes only if nothing is lost.

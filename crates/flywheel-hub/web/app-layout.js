@@ -280,6 +280,7 @@ function onLayoutEvent(message) {
 }
 
 async function openSession(id, place = {}) {
+  state.navSeq++;
   const session = sessionById(id);
   if (!session) return;
   state.notice = "";
@@ -392,6 +393,7 @@ async function openSession(id, place = {}) {
 }
 
 function selectTab(tabId, paneId) {
+  state.navSeq++;
   const view = viewOf(state.view);
   const switching = (activeTab() || {}).id !== tabId || state.stageView !== state.view;
   view.tab = tabId;

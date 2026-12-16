@@ -3,7 +3,7 @@ use super::requires::{graders_by_name, parse_blocked_requires_json};
 use super::state::{Run, object};
 use super::telemetry::{MirroringStore, RunTelemetry, SharedSink};
 use super::validate::awaiting_approval_payload;
-use super::{default_clock, default_monotonic};
+use super::{append_seed, default_clock, default_monotonic};
 use crate::deadline_config::DeadlineClass;
 use crate::envelope::BlockedRequirement;
 use crate::events::{AttemptFinalized, AwaitingApproval, DomainEventPayload};
@@ -16,7 +16,7 @@ use crate::invoker_client::{
 use crate::lifecycle::{Lifecycle, Outcome, Status, StopReason};
 use crate::store::{
     AttemptStore, ControlCommandRecord, ControlCommandStore, GraderResultStore, HarnessStore,
-    JsonObject, LifecycleStore, StoreError,
+    JsonObject, LifecycleStore, StoreError, TaskStore,
 };
 use crate::task::{Grader, Task};
 use serde_json::{Value, json};
@@ -79,6 +79,53 @@ fn session(
     let telemetry = Arc::new(RunTelemetry::new(sink, run_id.to_owned(), clock.clone()));
     let store = Arc::new(MirroringStore::new(store, telemetry.clone()));
     (store, telemetry, clock)
+}
+
+pub fn seed_lifecycle(
+    task: &Task,
+    lifecycle: &mut Lifecycle,
+    store: Arc<dyn HarnessStore>,
+    sink: Option<SharedSink>,
+    now: Option<Clock>,
+) -> Result<(), StoreError> {
+    let (store, telemetry, clock) = session(store, &lifecycle.run_id, sink, now);
+    lifecycle.task_content_hash = store.save_task(task, clock())?;
+    let run = Run::new(
+        store,
+        telemetry,
+        lifecycle.clone(),
+        clock,
+        default_monotonic(),
+        None,
+    );
+    let seeded = append_seed(&run, lifecycle);
+    *lifecycle = run.snapshot();
+    seeded
+}
+
+pub fn abandon_seeded_lifecycle(
+    store: Arc<dyn HarnessStore>,
+    run_id: &str,
+    sink: Option<SharedSink>,
+    now: Option<Clock>,
+) -> Result<bool, StoreError> {
+    let (store, telemetry, clock) = session(store, run_id, sink, now);
+    let Some(lifecycle) = store.load_lifecycle(run_id)? else {
+        return Ok(false);
+    };
+    if lifecycle.status != Status::Pending {
+        return Ok(false);
+    }
+    let run = Run::new(
+        store,
+        telemetry,
+        lifecycle,
+        clock,
+        default_monotonic(),
+        None,
+    );
+    run.transition(Status::Interrupted, "")?;
+    Ok(true)
 }
 
 pub fn finalize_stranded_lifecycle(

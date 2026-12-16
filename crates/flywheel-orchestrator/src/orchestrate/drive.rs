@@ -5,6 +5,7 @@ use crate::sources::{GraderReceipt, LogSink, WorkItem, WorkReport, WorkSource};
 use crate::strategy::{SandboxHandle, SubmitRequest, SubmitStrategy, submit_guarded};
 use flywheel_core::harness::ShutdownSignal;
 use flywheel_core::harness::{HarnessConfig, LandabilityGate, SharedSink};
+use flywheel_core::harness::{abandon_seeded_lifecycle, seed_lifecycle};
 use flywheel_core::invoker_client::{Clock, ProgressProbe};
 use flywheel_core::lifecycle::{Lifecycle, Status};
 use flywheel_core::store::{HarnessStore, StoreError};
@@ -254,6 +255,38 @@ pub(super) async fn drive_under_lease(
         log: ctx.log.clone(),
         task_id: task_id.clone(),
     };
+
+    if mode == RunMode::Fresh {
+        let mut seeded = lifecycle.clone();
+        if let Err(err) = seed_lifecycle(
+            &item.task,
+            &mut seeded,
+            ctx.control.clone(),
+            ctx.sink.clone(),
+            Some(ctx.now.clone()),
+        ) {
+            guard.finish();
+            return Err(err.into());
+        }
+        if !guard.confirm()? {
+            if let Err(err) = abandon_seeded_lifecycle(
+                ctx.control.clone(),
+                &seeded.run_id,
+                ctx.sink.clone(),
+                Some(ctx.now.clone()),
+            ) {
+                emit(
+                    ctx.log.as_ref(),
+                    format!(
+                        "[orchestrate] {task_id}: seeded run {} not finalized ({err}); continuing",
+                        seeded.run_id
+                    ),
+                );
+            }
+            guard.finish();
+            return Err(DriveError::ClaimLost(task_id));
+        }
+    }
 
     let request = RunTaskRequest {
         task: item.task.clone(),

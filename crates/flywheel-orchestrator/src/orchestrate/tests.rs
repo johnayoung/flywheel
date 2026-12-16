@@ -349,12 +349,14 @@ fn finalize(
 ) -> Lifecycle {
     let now = (req.now)();
     let store = req.store.as_ref();
+    let seeded = store.load_lifecycle(req.run_id()).unwrap();
+    let existed = seeded.is_some();
     let mut lc = match req.mode {
         RunMode::Fresh => {
             store.save_task(&req.task, now).unwrap();
-            req.lifecycle.clone()
+            seeded.unwrap_or_else(|| req.lifecycle.clone())
         }
-        RunMode::Resume => store.load_lifecycle(req.run_id()).unwrap().unwrap(),
+        RunMode::Resume => seeded.unwrap(),
     };
     let prev = lc.version;
     let mut path = path_to(target, error);
@@ -368,9 +370,10 @@ fn finalize(
     }
     let owned: Vec<(Status, &str)> = path.iter().map(|(s, e)| (*s, e.as_str())).collect();
     walk(&mut lc, &owned, now);
-    match req.mode {
-        RunMode::Fresh => store.create_lifecycle(&lc).unwrap(),
-        RunMode::Resume => store.update_lifecycle(&lc, prev).unwrap(),
+    if existed {
+        store.update_lifecycle(&lc, prev).unwrap();
+    } else {
+        store.create_lifecycle(&lc).unwrap();
     }
     if let Some(outcome) = outcome {
         let number = store.list_attempts(&lc.run_id).unwrap().len() as u32 + 1;

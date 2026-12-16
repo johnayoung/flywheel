@@ -14,8 +14,9 @@ pub use crate::agents_invoke::{
 pub use iterate::{build_observation, build_usage_breakdown, occupancy_from_usage};
 pub use ops::{
     FinalizeStrandedOptions, RecheckOptions, RecheckOutcome, ResolveApprovalOptions,
-    ResolveApprovalOutcome, evaluate_blocked_predicate, finalize_stranded_lifecycle,
-    recheck_blocked_lifecycle, resolve_manual_approval,
+    ResolveApprovalOutcome, abandon_seeded_lifecycle, evaluate_blocked_predicate,
+    finalize_stranded_lifecycle, recheck_blocked_lifecycle, resolve_manual_approval,
+    seed_lifecycle,
 };
 pub use requires::{
     parse_blocked_requires_json, requires_json, serialize_requires,
@@ -327,8 +328,7 @@ pub async fn run_task(
     ));
     let store = Arc::new(MirroringStore::new(store, telemetry.clone()));
 
-    let task_content_hash = store.save_task(task, clock())?;
-    lifecycle.task_content_hash = task_content_hash.clone();
+    lifecycle.task_content_hash = store.save_task(task, clock())?;
 
     let run = Run::new(
         store.clone(),
@@ -339,24 +339,9 @@ pub async fn run_task(
         options.shutdown,
     );
 
-    let seed = run.append_payload(
-        run.now(),
-        None,
-        DomainEventPayload::LifecycleInitialized(LifecycleInitialized {
-            task_id: lifecycle.task_id.clone(),
-            worker_id: lifecycle.worker_id.clone(),
-            artifacts_dir: lifecycle.artifacts_dir.clone(),
-            task_content_hash,
-            source: lifecycle.source.clone(),
-        }),
-    );
-    match seed {
-        Ok(()) => {}
-        Err(StoreError::Conflict(StoreConflictError::LifecycleAlreadyExists { .. })) => {}
-        Err(err) => {
-            *lifecycle = run.snapshot();
-            return Err(err.into());
-        }
+    if let Err(err) = append_seed(&run, lifecycle) {
+        *lifecycle = run.snapshot();
+        return Err(err.into());
     }
 
     let result = match store.load_lifecycle(&run.run_id) {
@@ -394,6 +379,26 @@ pub async fn run_task(
         attempts,
         session_limit_reset,
     })
+}
+
+fn append_seed(run: &Run, lifecycle: &Lifecycle) -> Result<(), StoreError> {
+    let seed = run.append_payload(
+        run.now(),
+        None,
+        DomainEventPayload::LifecycleInitialized(LifecycleInitialized {
+            task_id: lifecycle.task_id.clone(),
+            worker_id: lifecycle.worker_id.clone(),
+            artifacts_dir: lifecycle.artifacts_dir.clone(),
+            task_content_hash: lifecycle.task_content_hash.clone(),
+            source: lifecycle.source.clone(),
+        }),
+    );
+    match seed {
+        Ok(()) | Err(StoreError::Conflict(StoreConflictError::LifecycleAlreadyExists { .. })) => {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn drive(

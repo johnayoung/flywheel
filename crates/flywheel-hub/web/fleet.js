@@ -1107,7 +1107,7 @@ window.FwHubFleet = function (ctx) {
     if (!card) return null;
     const found = section("Scorecard", `Last ${card.days} days vs the ${card.days} before. Regressed: 10% or more the wrong way (or up from zero); no verdict under n=3 a period (counts: 3 in either). Gate: scripts/check.sh holding cpu:test-suite. Review pass: first rounds. Escaped fixes need 28+ days of window.`,
       [["metric"], ["now", 1], ["before", 1], ["change", 1]],
-      card.rows.map((r) => [[r.unit ? `${r.label} (${r.unit})` : r.label], [figure(r.now) + (r.n_now == null ? "" : ` n=${r.n_now}`), 1], [figure(r.before) + (r.n_before == null ? "" : ` n=${r.n_before}`), 1], [r.change == null ? "" : `${r.change >= 0 ? "+" : ""}${Math.round(r.change * 100)}%`, 1, "fl-score-change"]]));
+      card.rows.map((r) => [[r.unit ? `${r.label} (${r.unit})` : r.label], [figure(r.now) + (r.now == null || r.n_now == null ? "" : ` n=${r.n_now}`), 1], [figure(r.before) + (r.before == null || r.n_before == null ? "" : ` n=${r.n_before}`), 1], [r.change == null ? "" : `${r.change >= 0 ? "+" : ""}${Math.round(r.change * 100)}%`, 1, "fl-score-change"]]));
     found.querySelectorAll("tbody tr").forEach((tr, i) => {
       const verdict = card.rows[i].verdict;
       if (verdict === "regressed" || verdict === "improved") {

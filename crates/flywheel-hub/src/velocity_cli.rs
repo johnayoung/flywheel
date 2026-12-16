@@ -206,7 +206,7 @@ fn print_spend(out: &mut dyn Write, page: &Value) {
 
 fn figure(value: &Value) -> String {
     match value.as_f64() {
-        Some(v) if v.fract() == 0.0 => format!("{v:.0}"),
+        Some(v) if v.fract() == 0.0 => format!("{:.0}", v + 0.0),
         Some(v) => format!("{v:.1}"),
         None => "-".to_owned(),
     }
@@ -246,9 +246,9 @@ fn print_scorecard(out: &mut dyn Write, page: &Value) {
             "improved" => "  improved",
             _ => "",
         };
-        let cell = |value: &str, n: &str| match row[n].as_u64() {
-            Some(n) => format!("{} n={n}", figure(&row[value])),
-            None => figure(&row[value]),
+        let cell = |value: &str, n: &str| match (row[value].is_number(), row[n].as_u64()) {
+            (true, Some(n)) => format!("{} n={n}", figure(&row[value])),
+            _ => figure(&row[value]),
         };
         let line = format!(
             "  {label:<22} {:>11} {:>11} {change:>6}{verdict}",
@@ -363,7 +363,9 @@ mod tests {
             "scorecard": {"days": 7, "regressed": 1, "rows": [
                 {"key": "gate", "label": "gate median", "unit": "min", "better": "lower", "now": 9.5, "before": 7.0, "n_now": 4, "n_before": 3, "change": 0.357, "verdict": "regressed"},
                 {"key": "landings", "label": "landings", "unit": "", "better": "higher", "now": 4.0, "before": 2.0, "n_now": null, "n_before": null, "change": 1.0, "verdict": "improved"},
-                {"key": "escaped", "label": "escaped fixes", "unit": "", "better": "lower", "now": null, "before": null, "n_now": null, "n_before": null, "change": null, "verdict": null}]}});
+                {"key": "escaped", "label": "escaped fixes", "unit": "", "better": "lower", "now": null, "before": null, "n_now": null, "n_before": null, "change": null, "verdict": null},
+                {"key": "gate_wait", "label": "wait median", "unit": "s", "better": "lower", "now": null, "before": 3.0, "n_now": 0, "n_before": 1, "change": null, "verdict": null},
+                {"key": "cost_per_landing", "label": "cost/landing", "unit": "$", "better": "lower", "now": -0.0, "before": null, "n_now": 1, "n_before": 0, "change": null, "verdict": null}]}});
         let mut out = Vec::new();
         print_velocity(&mut out, &page);
         let text = String::from_utf8(out).unwrap();
@@ -389,6 +391,15 @@ mod tests {
             text.contains("  escaped fixes                    -           -\n"),
             "{text}"
         );
+        assert!(
+            text.contains("  wait median (s)                  -       3 n=1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  cost/landing ($)             0 n=1           -\n"),
+            "{text}"
+        );
+        assert!(!text.contains("n=0") && !text.contains(" -0"), "{text}");
         assert!(
             text.contains("2026-11-09          1        1      0       0          0         -"),
             "{text}"

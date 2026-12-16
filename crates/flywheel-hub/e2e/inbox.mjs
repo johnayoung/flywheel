@@ -64,6 +64,13 @@ case "$*" in *ASKME*)
   rep PreToolUse '${questions}'
   rep PostToolUse '${questions}'
   rep Stop '{"last_assistant_message":"Two choices."}';;
+*SPEND*)
+  rep statusline '{"cost":{"total_cost_usd":1.0}}'
+  rep PreToolUse '{"tool_name":"Edit","tool_input":{"file_path":"/w/src/lib.rs"}}'
+  rep statusline '{"cost":{"total_cost_usd":1.5}}'
+  rep PreToolUse '{"tool_name":"Bash","tool_input":{"command":"cargo test -p app"}}'
+  rep statusline '{"cost":{"total_cost_usd":1.98}}'
+  rep statusline '{"cost":{"total_cost_usd":2.0}}';;
 esac
 printf '> '
 while IFS= read -r line; do
@@ -294,6 +301,8 @@ try {
   check(["(root)", "a", "b"].every((n) => map.names.includes(n)), `desktop: Map lists the repo's modules (${JSON.stringify(map.names)})`);
   check(map.notes.some((n) => /Import cycle: \(root\)\/a <-> \(root\)\/b/.test(n)), `desktop: Map notes the a <-> b cycle (${JSON.stringify(map.notes)})`);
   await page.screenshot({ path: path.join(out, "desktop-map.png") });
+  await api("POST", "/api/sessions", { workspace_id: mapWs.id, kind: "claude", name: "spender", prompt: "SPEND", cols: 100, rows: 30 });
+  await until("spend recorded", async () => (await api("GET", `/api/velocity?workspace=${mapWs.id}&folder=0&days=30`)).spend?.total_usd >= 1, 20000).catch(() => {});
   await page.locator("#fl-views .rv-tab", { hasText: "Velocity" }).click();
   await page.waitForSelector("#fl-velocity .fl-ins-table", { timeout: 15000 }).catch(() => {});
   const velocity = await page.evaluate(() => ({
@@ -308,8 +317,8 @@ try {
   }));
   check(!velocity.stray.length, `desktop: Velocity leaves no stray text where a section is empty (${JSON.stringify(velocity.stray)})`);
   const score = velocity.tables.Scorecard || [];
-  check(JSON.stringify(velocity.tables.Verifying?.[0]?.slice(0, 3)) === JSON.stringify(["-", "$0", "$0"]) && /verifying/.test(velocity.weekHead || ""), `desktop: Velocity shows the verifying spend share, per week too (${JSON.stringify(velocity.tables.Verifying)} ${velocity.weekHead})`);
-  check(score.map((r) => r[0]).join("|") === "landings|escaped fixes|gate median (min)|wait median (s)|review pass (%)|cost/landing ($)" && score[0][1] === "1" && score[0][2] === "0" && score[2][1] === "- n=0", `desktop: Velocity scores the last 7 days against the 7 before, with sample sizes (${JSON.stringify(score)})`);
+  check(JSON.stringify(velocity.tables.Verifying?.[0]?.slice(0, 3)) === JSON.stringify(["50%", "$0.50", "$1.00"]) && /verifying/.test(velocity.weekHead || ""), `desktop: Velocity shows the verifying spend share, per week too (${JSON.stringify(velocity.tables.Verifying)} ${velocity.weekHead})`);
+  check(score.map((r) => r[0]).join("|") === "landings|escaped fixes|gate median (min)|wait median (s)|review pass (%)|cost/landing ($)" && score[0][1] === "1" && score[0][2] === "0" && score[2][1] === "-" && score[5][1] === "1 n=1", `desktop: Velocity scores the last 7 days against the 7 before, with sample sizes (${JSON.stringify(score)})`);
   check(JSON.stringify(velocity.chips) === "[]", `desktop: the scorecard gives no verdict on one landing (${JSON.stringify(velocity.chips)})`);
   check(velocity.heads.includes("Enforced rules") && /^M0 [\d.]+ H31$/.test(velocity.rules || ""), `desktop: Velocity draws the enforced-rule staircase (${JSON.stringify(velocity)})`);
   check(velocity.heads.includes("Shipping") && velocity.heads.includes("By week") && velocity.shipping === "1100" && velocity.pressed === "30 days", `desktop: Velocity counts the feat landing over 30 days (${JSON.stringify(velocity)})`);

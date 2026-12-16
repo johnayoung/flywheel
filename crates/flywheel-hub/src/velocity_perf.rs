@@ -10,7 +10,7 @@ pub const REGRESS_BY: f64 = 0.10;
 const DAY_MS: i64 = 86_400_000;
 const GATE_LEASE: &str = "cpu:test-suite";
 pub const MIN_SAMPLE: usize = 3;
-pub const SPEND_RULE: &str = "spend = rises in a session's cumulative cost (a drop starts a new baseline); verifying = reviewer sessions plus spend after a test, clippy, check.sh, e2e, or review call until the next call or turn, each rise split evenly over the calls and turns since the previous reading; blind: subagents, unpriced sessions, unequal calls within a reading, verifying by reading, checks under other names";
+pub const SPEND_RULE: &str = "spend = rises above a session's highest cumulative cost (a fall below half starts a new baseline); verifying = reviewer sessions plus spend after a test, clippy, check.sh, e2e, or review call until the next call or turn, each rise split evenly over the calls and turns since the previous reading; blind: subagents, unpriced sessions, unequal calls within a reading, verifying by reading, checks under other names";
 const VERIFY_SCRIPTS: &[&str] = &[
     "check.sh",
     "check-slot.sh",
@@ -212,24 +212,28 @@ pub fn spent(events: &[SpendEvent], reviewers: &HashSet<String>) -> Vec<Spent> {
                 verifying_calls += usize::from(carried);
             }
             SpendKind::Cost(cost) => {
-                if let Some(prev) = last
-                    && *cost > prev
-                {
-                    let usd = cost - prev;
-                    let share = if reviewers.contains(&event.session) {
-                        1.0
-                    } else if calls == 0 {
-                        f64::from(u8::from(carried))
-                    } else {
-                        verifying_calls as f64 / calls as f64
-                    };
-                    out.push(Spent {
-                        session: event.session.clone(),
-                        at: event.ts,
-                        usd,
-                        verifying_usd: usd * share,
-                    });
+                let Some(prev) = last.filter(|mark| *cost >= mark / 2.0) else {
+                    last = Some(*cost);
+                    (calls, verifying_calls) = (0, 0);
+                    continue;
+                };
+                if *cost <= prev {
+                    continue;
                 }
+                let usd = cost - prev;
+                let share = if reviewers.contains(&event.session) {
+                    1.0
+                } else if calls == 0 {
+                    f64::from(u8::from(carried))
+                } else {
+                    verifying_calls as f64 / calls as f64
+                };
+                out.push(Spent {
+                    session: event.session.clone(),
+                    at: event.ts,
+                    usd,
+                    verifying_usd: usd * share,
+                });
                 last = Some(*cost);
                 (calls, verifying_calls) = (0, 0);
             }
@@ -276,7 +280,6 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
 pub struct Periods {
     pub now_from: i64,
     pub before_from: i64,
-    pub end: i64,
 }
 
 impl Periods {
@@ -284,14 +287,13 @@ impl Periods {
         Periods {
             now_from: now_ms - SCORE_DAYS * DAY_MS,
             before_from: now_ms - 2 * SCORE_DAYS * DAY_MS,
-            end: now_ms,
         }
     }
 
     fn split<T>(&self, items: impl IntoIterator<Item = (i64, T)>) -> (Vec<T>, Vec<T>) {
         let (mut now, mut before) = (Vec::new(), Vec::new());
         for (at, item) in items {
-            if at >= self.now_from && at <= self.end {
+            if at >= self.now_from {
                 now.push(item);
             } else if at >= self.before_from && at < self.now_from {
                 before.push(item);
@@ -374,7 +376,7 @@ pub fn scorecard(input: &ScoreInput) -> Scorecard {
     let (usd_now, usd_before) = p.split(input.spent.iter().map(|s| (s.at, s.usd)));
     let per_landing = |usd: &[f64], landed: Option<f64>| {
         landed
-            .filter(|n| *n > 0.0)
+            .filter(|n| *n > 0.0 && !usd.is_empty())
             .map(|n| usd.iter().sum::<f64>() / n)
     };
     let landings = |n: Option<f64>| n.unwrap_or(0.0) as usize;
@@ -751,6 +753,23 @@ mod tests {
     }
 
     #[test]
+    fn a_brief_cost_dip_adds_nothing_until_the_high_water_mark_is_passed() {
+        let events = vec![
+            cost("a", 1, 3.000),
+            cost("a", 2, 3.729),
+            cost("a", 3, 3.691),
+            cost("a", 549, 3.729),
+            cost("a", 600, 3.829),
+            cost("a", 700, 1.000),
+            cost("a", 800, 1.250),
+        ];
+        assert_eq!(
+            cents(spent(&events, &HashSet::new())),
+            [(73, 0), (10, 0), (25, 0)]
+        );
+    }
+
+    #[test]
     fn a_reviewer_sessions_spend_all_verifies_and_sessions_do_not_share_counters() {
         let events = vec![
             cost("a", 1, 1.00),
@@ -852,7 +871,11 @@ mod tests {
                 (older, 300_000.0, 2000.0),
             ],
             reviews: &[(recent, true), (recent, false), (older, true)],
-            spent: &[spend(recent, 6.0), spend(older, 20.0)],
+            spent: &[
+                spend(recent, 5.5),
+                spend(now + 500, 0.5),
+                spend(older, 20.0),
+            ],
         });
         let by: HashMap<&str, &Score> = card.rows.iter().map(|r| (r.key, r)).collect();
         assert_eq!(
@@ -902,6 +925,7 @@ mod tests {
         );
         assert_eq!(by["escaped"].verdict, Some(Verdict::Regressed));
         assert_eq!((by["gate"].n_now, by["gate"].verdict), (Some(1), None));
+        assert_eq!(by["cost_per_landing"].now, None);
         assert_eq!(by["review_pass"].verdict, None);
         assert_eq!(card.regressed, 1);
     }

@@ -20,7 +20,8 @@ pub(crate) struct MapArgs {
     all: bool,
     /// Derive the map at each of the last N commits of the repo at --dir
     /// (default: here), oldest first: what each changed structurally, and
-    /// that every path it changed is on the map. Needs no hub.
+    /// that every path it changed is on the map. Exit 1 when a changed
+    /// path is off the map. Needs no hub.
     #[arg(long, value_name = "N", conflicts_with = "workspace")]
     replay: Option<usize>,
     /// What HEAD did to the structure since it left BASE (their merge

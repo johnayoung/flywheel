@@ -1,6 +1,6 @@
 # Hub API
 
-Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](../hub.md).
+Routes, WebSockets, plugins; [every mounted route](#route-index) and the event lists are rendered from code by `fw docs hub-api`. Front door: [hub](../hub.md).
 
 ## Conventions
 
@@ -23,7 +23,6 @@ Routes (`docs_drift.rs`: those mounted), WebSockets, plugins. Front door: [hub](
 | GET | `/api/fs/suggestions` | `suggestions:[{"path","source":"used\|found","workspace"?}]`: used folders, then repos under `~` (60 s cache) |
 | GET | `/api/templates[?workspace_id=]` | launch templates |
 | POST | `/api/workspaces/{id}/templates` | create (a taken `name`: 409 unless `"replace":true`) |
-| DELETE | `/api/workspaces/{id}/templates/{name}` | |
 
 `folders` input: paths or `{"path","name"}` (`""` clears the label); listed with `git`, `missing`.
 
@@ -86,9 +85,7 @@ A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_sessio
 | POST | `/api/sessions/{id}/review/commit` | `message`, `exclude`? (paths, `dir/`; default: the ticked suspects) |
 | POST | `/api/sessions/{id}/review/push` | `remote` |
 | POST | `/api/sessions/{id}/review/pr` | `title`, `body`, `base`, `draft` |
-| POST | `/api/sessions/{id}/review/rebase` | |
 | POST | `/api/sessions/{id}/review/abort` | rebase `--abort` |
-| POST | `/api/sessions/{id}/review/merge` | |
 | GET | `/api/sessions/{id}/pr[?refresh=1]` | branch, PR, checks |
 | GET | `/api/sessions/{id}/pr/log?check=` | failed log's redacted tail |
 | POST | `/api/sessions/{id}/pr/fix` | `{"check"?,"dry_run"?}` -> `delivery` `pasted` / `queued` |
@@ -162,7 +159,9 @@ Fan-outs off: 503.
 | PUT | `/api/digest/config` | `{"times"?,"timezone"?,"channels"?,"quiet_if_empty"?,"rev"?}` (omitted: kept; `timezone:""`: system) -> rewrites hub.toml `[digest]`; 422; 409 stale `rev` |
 | GET | `/api/digests/{id}` | one of the last 14 |
 
-Times: RFC 3339, unix ms, an age (`90m`), `last-seen`. `ws`, `session`: id, prefix, or name. `kind`: comma list (`review` = `review.*`); also `turn.finished`, `commands.suggested`, `usage`, `plugin.ran`, `hub.stopped`, `build.swept`, `build.sweep_short`. A peer or `machines=none`: this hub alone.
+Times: RFC 3339, unix ms, an age (`90m`), `last-seen`. `ws`, `session`: id, prefix, or name. `kind`: comma list (`review` = `review.*`); plugin events, plus these. A peer or `machines=none`: this hub alone.
+
+<!-- generated: activity-kinds -->
 
 ## Settings, config, plugins, notify, TLS
 
@@ -290,8 +289,11 @@ Event: `{"host","session","seq","ts","agent"?,"work"?,"item"?,"kind","body"}` (`
 
 Snapshot `status`: `blocked`, `asking` (`ask`), `failed`, `compacting`, `working`, `background`, `done`, `idle`, `ended`; `links` (captured `cc-<id>`: `captured`, `batch`, `budget_usd`).
 
-Kinds: `session.started`, `session.continued`, `session.end_requested`, `session.end_cancelled`, `session.ended`, `session.replaced`, `session.owner_changed`, `session.relaunched` (`why`, `error`?), `queue.cancelled`, `session.finished`,
-`turn.started`, `turn.finished` (`ending`), `turn.failed`, `tool.started`, `tool.finished`, `ask`, `wait.started`, `subagent.started`, `subagent.finished`, `background.started`, `background.finished`, `plan.set`, `plan.item`, `context.usage`, `usage`, `rate.limit`, `rate.limited`, `compact`, `labels.changed` (`set`, `before`), `hub` (by name: plugin events, `budget.sample`, `build.swept`).
+Kinds (`hub` by name: plugin events, `budget.sample`, `build.swept`):
+
+<!-- generated: telemetry-kinds -->
+
+Bodies of note: `session.relaunched` (`why`, `error`?), `turn.finished` (`ending`), `labels.changed` (`set`, `before`).
 
 ## Events WebSocket
 
@@ -329,14 +331,15 @@ Manifest: [hub-reference](reference.md#plugintoml).
 
 ### Plugin events
 
-`payload.session` (if any): id, name, kind, state, workspace, cwd, worktree, branch, agent. Rows: main fields; all: a plugin's stdin.
+Every event:
+
+<!-- generated: plugin-events -->
+
+`payload.session` (if any): id, name, kind, state, workspace, cwd, worktree, branch, agent. Rows: what an event adds (main fields; all: a plugin's stdin).
 
 | Event | Payload adds |
 |---|---|
-| `hub.started` | - |
-| `session.created` | - |
 | `session.exited` | `exit`, `hub_stopping` (`fw hub stop`) |
-| `session.removed` | - |
 | `status.changed` | `status`, `previous`, `detail`; each finished turn: one `done` (`seen`: watched). Deprecated (0.8): `turn_finished` |
 | `review.committed` | `dir`, `head`, `branch`, `base`, `url`, `summary` (every `review.*`) |
 | `review.pushed` | as above |
@@ -405,7 +408,12 @@ Behaviour: [hub-workflows](workflows.md#prompt-queue). `{item}`: id prefix (4+) 
 | PATCH/DELETE | `/api/sessions/{id}/queue/items/{item}` | PATCH `{"text"?,"when"?}`; 409 one being sent |
 | POST | `/api/sessions/{id}/queue/items/{item}/move` | `{"position"}` (1-based among pending) |
 | POST | `/api/sessions/{id}/queue/items/{item}/editing` | `{"editing"}` -> 204: an editor holds it (30 s) |
-| POST | `/api/sessions/{id}/queue/pause` | |
 | POST | `/api/sessions/{id}/queue/resume` | clears a stall too |
 | POST | `/api/sessions/{id}/queue/clear` | `{"all"?}`: delivered history too |
 | POST | `/api/broadcast` | `{"targets","label"?,"text","header"?,"recipients"?}` (header names) -> `counts`, `results[]` (`result` `sent`/`queued`/`refused`, `why`) |
+
+## Route index
+
+Every route `server::router()` mounts, generated.
+
+<!-- generated: routes -->

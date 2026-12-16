@@ -773,7 +773,6 @@ fn runtime_workers() -> usize {
         .clamp(1, MAX_RUNTIME_WORKERS)
 }
 
-#[cfg(test)]
 pub(crate) fn command() -> clap::Command {
     <HubCli as clap::CommandFactory>::command()
 }

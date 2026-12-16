@@ -18,7 +18,7 @@ CHECKS=(
   "real/assume-crash-only|MC_crash.cfg|pass"
   "real/lock-wait-release|MC_lockwait.cfg|pass"
   "finding/F5-lapse-recovery-lands-overlapping-work|MC_F5.cfg|fail:ConflictKeysExclusive"
-  "broken/no-confirm-no-fence|broken_no_confirm.cfg|fail:AtMostOneLandingPerTask"
+  "broken/no-confirms-no-fence|broken_no_confirm.cfg|fail:AtMostOneLandingPerTask"
   "broken/no-post-claim-recheck|broken_no_recheck.cfg|fail:NoRunAfterDone"
   "broken/acquire-ignores-lease-no-fence|broken_steal_live.cfg|fail:LostClaimNeverLands"
   "broken/no-conflict-check|broken_no_conflict.cfg|fail:ConflictKeysExclusive"

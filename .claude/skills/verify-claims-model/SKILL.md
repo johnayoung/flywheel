@@ -21,7 +21,7 @@ Needs podman. Fetches `tla2tools.jar` v1.7.4 (TLC 2.19, rev 5a47802; sha256-pinn
 One line per check: `ok|FAIL name outcome secs states depth trace`.
 - `real/*` must pass. `real/full-model` is the full model (stalls, crashes) checking every invariant but `ConflictKeysExclusive` (see F5); `assume-no-lapse` / `assume-crash-only` restrict the clock so a live worker's lease never lapses (scenarios, not the code); `lock-wait-release` is the merge-lock give-up scenario with disjoint keys.
 - `finding/*` are known gaps, expected to FAIL. If one passes, it may be fixed: confirm the model still describes the code, then flip its expectation in `run.sh` and the list below.
-- `broken/*` flip one code switch (CONSTANT) and must violate the named invariant; this proves each check can fail. `drain-ignores-owner` uses crash-only bounds: a crashed worker's entry lands beside an overlapping task. `broken/F1..F4-*` restore the code before each fix (one switch each).
+- `broken/*` flip one code switch (CONSTANT) and must violate the named invariant; this proves each check can fail. `drain-ignores-owner` uses crash-only bounds: a crashed worker's entry lands beside an overlapping task. `broken/F1..F4-*` restore the code before each fix (one switch each). The fence is a second layer under two older guards, so `no-confirms-no-fence` (AtMostOneLandingPerTask) turns off both confirms and the fence, and `acquire-ignores-lease-no-fence` turns off lease honoring and the fence; with the fence on, neither fails.
 - On a mismatch the script prints TLC's counterexample: `State N: <Action(proc)>` then the variables.
 
 ## Real bug or model drift

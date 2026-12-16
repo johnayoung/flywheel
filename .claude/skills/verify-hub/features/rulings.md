@@ -20,11 +20,12 @@ An agent records the operator's rulings (a decision, a rule, what not to do) wit
 
 Preconditions: baseline; a fake agent `fw_session lead`.
 
-- **Record.** `fw_mcp lead record_ruling '{"text":"Never push without asking.","topic":"push"}'`: reply text holds `Recorded r1.` and `- r1 [push] "Never push without asking."`.
+- **Record.** `fw_mcp lead record_ruling '{"text":"Never push without asking.","topic":"push"}'`: reply text (`jq -r '.result.content[].text'`) holds `Recorded r1.` and `- r1 [push] "Never push without asking." (lead, DATE)`.
 - **Replace.** `fw_mcp lead record_ruling '{"text":"Push only after review.","topic":"push"}'`: `Recorded r2 (replaces r1).`
-- **Log.** `fw hub tail --session lead --state-dir "$ST" | grep ruling` lists `ruling.recorded ... topic=push` twice; save it as `$E/rulings-cli-log.txt`.
+- **List.** `fw_mcp lead record_ruling '{}'`: `Your rulings (1):` and `r2` only.
 - **Retire.** `fw_mcp lead record_ruling '{"retire":"push"}'`: `Retired r2.` and `You hold no rulings.`
-- **UI.** Nothing to drive on main. Screenshot the attached session to show none of this leaks into its card or header: `fw hub drive open "#session=$(fw hub ls --state-dir "$ST" --json | jq -r '.workspaces[].sessions[] | select(.name=="lead") | .id')"`; screenshot `rulings-desktop-session.png`; same on phone.
+- **Log.** `fw hub tail --session lead --kind ruling --state-dir "$ST"`: `ruling.recorded ruling=r1 topic=push`, `ruling.recorded ruling=r2 ... replaced=r1`, `ruling.retired ruling=r2`; save it as `$E/rulings-cli-log.txt`, the replies as `$E/rulings-mcp-replies.txt`.
+- **UI.** Nothing to drive on main. Screenshot the attached session to show none of this leaks into its card or header (`fw hub drive snapshot | grep -ci ruling` is 0); close any open sheet first (`press Escape`), then `fw hub drive open "#session=$(fw hub ls --state-dir "$ST" --json | jq -r '.workspaces[].sessions[] | select(.name=="lead") | .id')"`; screenshot `rulings-desktop-session.png`; same on phone.
 
 ## Gotchas
 

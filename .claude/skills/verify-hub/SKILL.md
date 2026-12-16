@@ -41,6 +41,8 @@ PATH="$PWD/$SKILL/bin:$PATH" FW_SEED_DIR="$FLYWHEEL_SCRATCH/seed" \
 | `viewport desktop\|phone\|WxH` | 1440x900 / 390x844 touch |
 | `eval JS` | last resort; reads `state.attached`, `state.sessions` |
 
+`open "#session=ID"` is a same-page hash change: an open sheet (fleet board, needs you) stays on top. `press Escape` first and check the screenshot shows what you claim.
+
 TARGET preference: `--name NAME [--role ROLE] [--exact]` > `--attr data-action=VALUE` / `--testid` > `--text` > `--css`. Names match by substring: add `--exact` or `--role` when an error lists candidates. Terminal input goes through `fw hub send SESSION TEXT --enter --state-dir "$FW_HUB_DRIVE_DIR/state"`; read it back with `fw hub read`.
 
 ## Evidence
@@ -64,7 +66,7 @@ fw hub drive snapshot > "$E/needs-you-desktop-card.aria.txt"
 The isolated hub starts empty. `ST="$FW_HUB_DRIVE_DIR/state"`; every `fw hub` verb takes `--state-dir "$ST"`.
 
 - Workspace + shell session: `git init -q -b main "$FLYWHEEL_SCRATCH/repo"; fw hub new verify --create --folder "$FLYWHEEL_SCRATCH/repo" --kind shell --name sh1 --state-dir "$ST"`.
-- Fake agent session (the e2e pattern, `bin/claude`): the prompt `seed:NAME` makes it write `$FW_SEED_DIR/NAME.id` (session id, report secret) and capture what it receives in `NAME.raw`. With `NAME.ask.json` present it raises that ask (an `ask_operator` body, as in `crates/flywheel-hub/e2e/needs.mjs`) as a needs-you card. With `NAME.turn` present it reports one finished turn (status `done`); without either it never reports, so it has no status and no fleet lane.
+- Fake agent session (the e2e pattern, `bin/claude`): the prompt `seed:NAME` makes it write `$FW_SEED_DIR/NAME.id` (session id, report secret) and capture what it receives in `NAME.raw`, reporting one turn per reply that ends in Enter (so an answered ask clears). With `NAME.ask.json` present it raises that ask (an `ask_operator` body, as in `crates/flywheel-hub/e2e/needs.mjs`) as a needs-you card. With `NAME.turn` present it reports one finished turn (status `done`); without either it never reports, so it has no status and no fleet lane.
 
 ```bash
 HUB="http://$(jq -r .listen "$ST/server.json")"; TOK=$(cat "$ST/token")

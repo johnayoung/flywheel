@@ -23,4 +23,18 @@ if [ -f "$seed/$name.turn" ]; then
 fi
 printf '\033[?2004h> '
 stty raw -echo
-exec cat > "$seed/$name.raw"
+raw="$seed/$name.raw"
+: > "$raw"
+exec 3<&0
+cat <&3 >> "$raw" &
+reader=$!
+seen=0
+while kill -0 "$reader" 2>/dev/null; do
+  now=$(wc -c < "$raw")
+  if [ "$now" -gt "$seen" ] && [ "$(tail -c 1 "$raw" | od -An -c | tr -d ' ')" = '\r' ]; then
+    seen=$now
+    rep UserPromptSubmit '{"prompt":"reply"}'
+    rep Stop '{"last_assistant_message":"Got it."}'
+  fi
+  sleep 0.3
+done

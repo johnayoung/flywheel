@@ -12,7 +12,7 @@ Eight crates under `crates/<name>/src/`. Dependencies point one way; core import
 - **`flywheel-worktree`**: git-worktree submit strategy + daemon (`flywheel worker`).
 - **`flywheel-container`**: Docker sandbox backend (`fw worker --sandbox container --image IMAGE`).
 - **`flywheel-eval`**: `fw eval` (frozen task sets replayed under pinned variants, held-out oracles). Owns `eval_*` tables.
-- **`flywheel-hub`**: `fw hub` web workspace (axum, one PTY per session, REST + WebSocket, plain-JS UI in `web/`, telemetry in `src/telemetry/`). Depends on no flywheel crate. Docs: `docs/hub.md` + `docs/hub/*.md` (drift-checked).
+- **`flywheel-hub`**: `fw hub` web workspace (axum, one PTY per session, REST + WebSocket, plain-JS UI in `web/`, telemetry in `src/telemetry/`). Depends on no flywheel crate. Docs: `docs/hub.md` + `docs/hub/*.md` hold prose; verb, flag, hub.toml, key, route, and event tables render from code (`src/reference.rs`, `<!-- generated: NAME -->` markers, `fw docs hub-reference`): add a flag or route, edit no doc.
 - **`flywheel`**: top of stack; routes every operator verb.
 
 Cross-task concepts (DAG, scheduling, claims) live in the orchestrator, never core. Test: would one `run_task(task, lifecycle, store)` call need it? If not, it goes above the line.
@@ -61,7 +61,7 @@ No emojis anywhere. Checks below name their fix; `scripts/guard-test.sh` verifie
 |---|---|
 | No comments but `// SAFETY:`, shebangs, clap `///` help | `scripts/comments.sh` |
 | Core `task.rs`, `lifecycle.rs`, `envelope.rs` pure; I/O in `loaders.rs` | `crates/flywheel-core/tests/it/module_purity.rs:assert_pure` |
-| Hub docs match CLI, config, keymap, routes, events | `crates/flywheel-hub/src/docs_drift.rs` |
+| Hub doc prose: per-page budgets, links resolve, no stale routes/events | `crates/flywheel-hub/src/docs_drift.rs` |
 | Never edit or commit in the control checkout | `scripts/guard.sh:control checkout`, `scripts/hooks/pre-commit` |
 | No `CARGO_TARGET_DIR`, `-j`/`--jobs` | `scripts/guard.sh:ctd_msg`, `scripts/guard.sh:jobs_msg` |
 | `scripts/check.sh` bare, never piped or `; echo` | `scripts/guard.sh:pipe_msg`, `scripts/guard.sh:echo_msg` |

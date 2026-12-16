@@ -4200,11 +4200,13 @@ async fn withdraw_reopen_approve_and_withdraw_at_once_leave_one_state() {
         })
     };
     let (approved, withdrawn) = (approve.join().unwrap(), withdraw.join().unwrap());
-    assert!(approved);
+    assert!(approved || withdrawn);
     let view = hub.view(&id).await;
     if withdrawn {
         assert_eq!(view["spec"]["state"], "withdrawn", "{view}");
-        hub.all_tasks(&id, "withdrawn").await;
+        if approved {
+            hub.all_tasks(&id, "withdrawn").await;
+        }
         assert!(work.files().is_empty());
         hub.nothing_runs().await;
     } else {

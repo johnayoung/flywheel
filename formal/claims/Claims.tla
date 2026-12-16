@@ -31,10 +31,10 @@ CONSTANTS
     AcquireHonorsLease, \* orch/claims.rs:727-729 lease_expires_at <= now || same worker
     ConflictCheck,      \* orch/claims.rs:733-737 has_conflicting_live_claim
     DrainChecksOwner,   \* wt/submitter/batch.rs:46,63 entry_is_landable_by_us
-    RenewHonorsExpiry,  \* orch/claims.rs renew_claim refuses a lapsed lease (F3 fix)
-    ConfirmBeforeStart, \* orch/orchestrate/drive.rs seed, then confirm, then run_task (F1 fix)
-    OwnerSameAcquisition, \* orch/landing_queue.rs owner_is_live claimed_at <= queued_at (F4 fix)
-    FenceBeforeMerge,   \* wt/submitter batch.rs, land_locked: fence before the ref update (F2 fix)
+    RenewHonorsExpiry,  \* orch/claims.rs:778 renew_claim refuses a lapsed lease (F3 fix)
+    ConfirmBeforeStart, \* orch/orchestrate/drive.rs:259-289 seed, confirm, then run_task (F1 fix)
+    OwnerSameAcquisition, \* orch/landing_queue.rs:90-110 claimed_at <= queued_at (F4 fix)
+    FenceBeforeMerge,   \* wt/submitter/batch.rs:299-310, submitter.rs:1383,1456,1746 (F2 fix)
     \* Scenario assumption (not a code switch): when TRUE, the clock only
     \* advances while every live holder's lease stays live, i.e. a running
     \* worker's heartbeat never misses (no stalls, no store errors).
@@ -79,7 +79,7 @@ RunsOf(t) == {r \in 1..nRuns : runs[r].task = t}
 TaskDone(t) == \E r \in RunsOf(t) : runs[r].st = "done"
 Latest(t) == CHOOSE r \in RunsOf(t) : \A r2 \in RunsOf(t) : r2 <= r
 
-\* orch/rollup.rs classify_lifecycles: any DONE lifecycle makes the task done;
+\* orch/rollup.rs:119-135 classify_lifecycles: any DONE lifecycle makes the task done;
 \* else any live lifecycle (Pending/Ready/Running/Validating) makes it in
 \* progress, whichever run is latest; else the latest run decides.
 LiveRun(t) == \E r \in RunsOf(t) : runs[r].st \in {"pending", "running"}
@@ -122,7 +122,8 @@ ReleaseClaim(p) ==
              THEN [claim EXCEPT ![tk[p]] = NoClaim] ELSE claim
 
 \* renew_claim: (version, worker) must match and the lease must be unexpired
-\* (claims.rs renew_claim, Sqlite and Postgres UPDATE ... AND lease_expires_at > now).
+\* (InMemory claims.rs:767-802, Sqlite claims.rs:1925-1975 reads expiry in the
+\* same transaction, Postgres claims_postgres.rs:855-870 AND lease_expires_at > now).
 RenewRefused(p) == ~Matches(tk[p], p) \/ (RenewHonorsExpiry /\ claim[tk[p]].exp <= now)
 CanRenew(p) == ~RenewRefused(p) /\ claim[tk[p]].ver + 1 <= MaxVer
 DoRenew(p) ==
@@ -223,10 +224,12 @@ Recheck(w) ==
                    badStart, badLand, concurrent>>
 
 \* Between Recheck and Start: mod.rs:993 prepare_sandbox_guarded (no heartbeat
-\* yet), drive.rs:228 ClaimHeartbeat::start, drive.rs:279 run_task.run.
+\* yet), drive.rs:229 ClaimHeartbeat::start, drive.rs:312 run_task.run.
 \* Start is the first lifecycle append of the run:
-\*  fresh:  core/harness/mod.rs:342-359 LifecycleInitialized for a new run id
-\*          (no check that the task already has a DONE run);
+\*  fresh:  drive.rs:261 seed_lifecycle (core/harness/ops.rs:84, the
+\*          LifecycleInitialized append run_task also makes, harness/mod.rs:384)
+\*          for a new run id, BEFORE the confirm (ConfirmStart); a seeded
+\*          (Pending) run makes the task in progress for every later recheck;
 \*  resume: core/harness/mod.rs:408-410 Interrupted -> Ready under OCC
 \*          (core/harness/state.rs:180-186); a stored DONE run breaks out of
 \*          the loop at mod.rs:414-416 without invoking the agent.
@@ -254,11 +257,12 @@ StartFresh(w) ==
     /\ UNCHANGED <<now, claim, landed, parked, queue, lock, tk, tok, aid, nextAid,
                    drained, cur, crashes, badLand>>
 
-\* drive.rs: guard.confirm() after the seed, before run_task.  Success: the
+\* drive.rs:271 guard.confirm() after the seed, before run_task.  Success: the
 \* agent starts (the harness's Pending -> Ready -> Running appends are merged
 \* in: no other process acts on a Pending run, sweep picks only RUNNING).
-\* Failure: the seeded run is finalized INTERRUPTED and the claim released
-\* (RunGuard settle) without invoking the agent.
+\* Failure: the seeded run is finalized INTERRUPTED (drive.rs:272,
+\* core/harness/ops.rs:106 abandon_seeded_lifecycle; lifecycle.rs Pending ->
+\* Interrupted) and the claim released (RunGuard settle) without the agent.
 ConfirmStart(w) ==
     /\ pc[w] = "seeded"
     /\ LET r == rn[w] IN
@@ -350,7 +354,7 @@ Confirm2(w) == ConfirmStep(w, "gating", "confirmed")
 \* replaces any entry of the same run).  aid stands for the entry's queued_at:
 \* owner_is_live accepts it only while claim.claimed_at <= queued_at, i.e. the
 \* claim row is the acquisition the entry was enqueued under (every acquire
-\* sets claimed_at = now, renew keeps it).
+\* sets claimed_at = now, renew keeps it; landing_queue.rs:109).
 Enqueue(w) ==
     /\ pc[w] = "confirmed"
     /\ queue' = {e \in queue : e.run # rn[w]}
@@ -481,8 +485,9 @@ RedriveAcquire(w) ==
     /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, crashes, badStart,
                    badLand, concurrent>>
 
-\* redrive.rs land_once: gate, then heartbeat.confirm(); lost -> release,
-\* LeaseLost.  Then submit_guarded(request.queued_by(LandingTicket)): the
+\* redrive.rs:182-260 land_once: gate, then heartbeat.confirm(); lost ->
+\* release, LeaseLost.  Then redrive.rs:244 submit_guarded(request.queued_by(
+\* LandingTicket)) (reland goes through land_once too): the
 \* same Enqueue / TakeLock / Drain / Land / Finish path as a drive.
 RedriveConfirm(w) == ConfirmStep(w, "rd_gate", "confirmed")
 

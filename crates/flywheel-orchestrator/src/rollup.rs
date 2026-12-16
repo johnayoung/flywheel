@@ -122,6 +122,13 @@ fn classify_lifecycles(task_id: &str, lifecycles: &[Lifecycle]) -> TaskStatusRow
     };
     let state = if lifecycles.iter().any(|lc| lc.status == Status::Done) {
         TaskState::Done
+    } else if lifecycles.iter().any(|lc| {
+        matches!(
+            lc.status,
+            Status::Pending | Status::Ready | Status::Running | Status::Validating
+        )
+    }) {
+        TaskState::InProgress
     } else {
         match latest.status {
             Status::Ready | Status::Running | Status::Validating => TaskState::InProgress,
@@ -700,6 +707,16 @@ mod tests {
 
     fn strs(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn an_interrupted_run_newer_than_a_running_one_keeps_the_task_in_progress() {
+        let running =
+            lifecycle_through("t", "run-b", &[(Status::Ready, ""), (Status::Running, "")]);
+        let interrupted = lifecycle_through("t", "run-a", &[(Status::Interrupted, "")]);
+        let row = classify_lifecycles("t", &[interrupted, running]);
+        assert_eq!(row.state, TaskState::InProgress);
+        assert_eq!(row.latest_run_id.as_deref(), Some("run-a"));
     }
 
     #[test]

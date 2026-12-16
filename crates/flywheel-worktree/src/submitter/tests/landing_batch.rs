@@ -101,7 +101,7 @@ impl Fixture {
             .acquire_claim(
                 id,
                 &format!("w-{id}"),
-                Utc::now(),
+                Utc::now() - chrono::Duration::seconds(120),
                 LEASE_SECONDS,
                 &conflict_keys::<_, String>([]),
             )
@@ -141,6 +141,26 @@ impl Fixture {
             "every entry settled"
         );
         outcome
+    }
+
+    fn park_first_verify(&mut self) -> (PathBuf, PathBuf, PathBuf) {
+        let started = self.dir.path().join("verify-started.fifo");
+        let release = self.dir.path().join("verify-release.fifo");
+        let once = self.dir.path().join("verify-parked-once");
+        for fifo in [&started, &release] {
+            let made = std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .unwrap();
+            assert!(made.success(), "mkfifo {}", fifo.display());
+        }
+        self.s.verify_command = Some(format!(
+            "if [ ! -e {once} ]; then : > {once}; echo verifying > {started}; cat {release} > /dev/null; fi",
+            once = once.display(),
+            started = started.display(),
+            release = release.display()
+        ));
+        (started, release, once)
     }
 
     fn landed(&self, entry: &Entry) -> Vec<Landed> {
@@ -568,4 +588,161 @@ impl Fixture {
             graders: Vec::new(),
         }
     }
+}
+
+#[test]
+fn landing_batch_never_lands_an_entry_whose_owner_lost_its_claim_during_the_standing_verify() {
+    let ids = ["a", "b"];
+    let mut fx = fixture(&ids, &[]);
+    let entries: Vec<Entry> = ids.iter().map(|id| fx.task(id, &["true"])).collect();
+    let (started, release, once) = fx.park_first_verify();
+    let a_lease = fx.claims.load_claim("a").unwrap().unwrap();
+    let thief_claims = Arc::clone(&fx.claims);
+    let thief = std::thread::spawn(move || {
+        let signal = fs::read_to_string(&started).unwrap();
+        assert_eq!(signal.trim(), "verifying");
+        let stolen = thief_claims
+            .acquire_claim(
+                "a",
+                "w-thief",
+                a_lease.lease_expires_at + chrono::Duration::seconds(1),
+                LEASE_SECONDS,
+                &conflict_keys::<_, String>([]),
+            )
+            .unwrap()
+            .expect("w-a's lapsed lease is taken over while the batch verifies");
+        fs::write(release, "go\n").unwrap();
+        stolen
+    });
+
+    fx.land_all(&entries);
+    assert!(
+        once.exists(),
+        "the batch never reached its standing verify; the interleaving did not run"
+    );
+    let stolen = thief.join().unwrap();
+
+    assert_eq!(
+        fx.claims.load_claim("a").unwrap(),
+        Some(stolen.clone()),
+        "w-thief holds task a after the takeover"
+    );
+    let lost_owner_lands = fx.landed(&entries[0]);
+    assert!(
+        lost_owner_lands.is_empty(),
+        "PROMISE VIOLATED: worker {} lost its claim on task a during the batch's standing verify \
+         (taken over by {} at version {}), yet its run {} landed: {lost_owner_lands:?}",
+        entries[0].owner(),
+        stolen.worker_id,
+        stolen.version,
+        entries[0].run()
+    );
+}
+
+#[test]
+fn landing_batch_never_lands_an_entry_whose_owner_gave_up_waiting_for_the_merge_lock() {
+    // SAFETY: only this test sets FLYWHEEL_MERGE_LOCK_WAIT; it bounds w-a's lock wait at 2s.
+    unsafe { std::env::set_var("FLYWHEEL_MERGE_LOCK_WAIT", "2") };
+    let ids = ["a", "b"];
+    let mut fx = fixture(&ids, &[]);
+    let entries: Vec<Entry> = ids.iter().map(|id| fx.task(id, &["true"])).collect();
+    let (started, release, once) = fx.park_first_verify();
+    let (enqueued_tx, enqueued_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let gate = Mutex::new((enqueued_tx, go_rx));
+    let sink = Arc::clone(&fx.log);
+    let a_queued = format!("a queued for landing (run {}", entries[0].run());
+    fx.s.log = Arc::new(move |m: &str| {
+        sink.lock().unwrap().push(m.to_owned());
+        if m.starts_with(&a_queued) {
+            let gate = gate.lock().unwrap();
+            gate.0.send(()).unwrap();
+            gate.1.recv().unwrap();
+        }
+    });
+    let fx = fx;
+    let queue = fx.queue();
+
+    let (a_outcome, b_outcome, a_entry_after_timeout, a_claim_released) =
+        std::thread::scope(|scope| {
+            let (a_done_tx, a_done_rx) = std::sync::mpsc::channel::<SubmitOutcome>();
+            let a_req = entries[0]
+                .request()
+                .queued_by(fx.ticket(&entries[0].owner()));
+            let s = &fx.s;
+            scope.spawn(move || {
+                a_done_tx.send(s.submit(&a_req)).unwrap();
+            });
+            enqueued_rx.recv().unwrap();
+
+            let (started, release, queue, entries, fx) =
+                (&started, &release, &queue, &entries, &fx);
+            let watcher = scope.spawn(move || {
+                let signal = fs::read_to_string(started).unwrap();
+                go_tx.send(()).unwrap();
+                let a_outcome = a_done_rx.recv().unwrap();
+                let a_entry_after_timeout = queue
+                    .entries()
+                    .unwrap()
+                    .into_iter()
+                    .find(|e| e.run_id == entries[0].run());
+                let a_claim = fx.claims.load_claim("a").unwrap().unwrap();
+                fx.claims.release_claim(&a_claim, Some(Utc::now())).unwrap();
+                let a_claim_released = fx.claims.load_claim("a").unwrap().is_none();
+                if signal.trim() == "verifying" {
+                    fs::write(release, "go\n").unwrap();
+                }
+                (a_outcome, a_entry_after_timeout, a_claim_released)
+            });
+
+            let b_outcome = fx.s.submit(
+                &entries[1]
+                    .request()
+                    .queued_by(fx.ticket(&entries[1].owner())),
+            );
+            if !once.exists() {
+                fs::write(started, "never-verified\n").unwrap();
+            }
+            let (a_outcome, a_entry_after_timeout, a_claim_released) = watcher.join().unwrap();
+            (
+                a_outcome,
+                b_outcome,
+                a_entry_after_timeout,
+                a_claim_released,
+            )
+        });
+
+    let log = fx.log.lock().unwrap().clone();
+    assert!(
+        once.exists(),
+        "the batch never reached its standing verify; the interleaving did not run: {log:#?}"
+    );
+    let SubmitOutcome::Parked { park_kind, detail } = &a_outcome else {
+        panic!("w-a's submit gives up on the merge lock and parks: {a_outcome:?}\n{log:#?}");
+    };
+    assert_eq!(park_kind, PARK_KIND_SUBMIT_ERROR, "{detail}");
+    assert!(
+        detail.contains("waited 2s for the merge lock"),
+        "w-a's submit failed on the bounded merge lock wait: {detail}"
+    );
+    assert!(
+        a_entry_after_timeout.is_some(),
+        "w-a's queue entry is still queued after its submit gave up"
+    );
+    assert!(a_claim_released, "w-a released its claim on task a");
+    assert!(
+        matches!(b_outcome, SubmitOutcome::Landed { .. }),
+        "w-b's own run lands: {b_outcome:?}"
+    );
+
+    let parked = fx.parked(&entries[0]);
+    let lost_owner_lands = fx.landed(&entries[0]);
+    assert!(
+        lost_owner_lands.is_empty(),
+        "PROMISE VIOLATED: worker {} gave up waiting for the merge lock (submit parked as \
+         {park_kind}: {detail}) and released its claim on task a while w-b's batch verified, yet \
+         its run {} landed afterwards: landed {lost_owner_lands:?}; parked {parked:?}",
+        entries[0].owner(),
+        entries[0].run()
+    );
 }

@@ -866,13 +866,14 @@ impl ClaimStore for PostgresClaimStore {
                 .query_opt(
                     "UPDATE task_claims SET lease_expires_at = $1, version = version + 1 \
                      WHERE task_id = $2 AND version = $3::bigint AND worker_id = $4 \
-                     AND project_id = $5 RETURNING version",
+                     AND project_id = $5 AND lease_expires_at > $6 RETURNING version",
                     &[
                         &lease_expires,
                         &claim.task_id,
                         &claim.version,
                         &claim.worker_id,
                         &p,
+                        &now,
                     ],
                 )
                 .map_err(db)?;

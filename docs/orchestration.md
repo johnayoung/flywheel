@@ -75,7 +75,7 @@ The orchestrator's per-task lease store coordinates concurrent workers. A worker
 | Method | Behavior |
 | --- | --- |
 | `acquire_claim` | Returns a `TaskClaim` when the task is free, the existing lease has expired (steals it), or the caller already holds it (idempotent). Returns `None` when a **live** lease is held by another worker, or the item's conflict keys overlap a different live claim's keys. Check-and-write is atomic. |
-| `renew_claim` | Extends the lease and bumps `version`; fails with `ClaimLostError` when the token no longer matches (lapsed-and-stolen, or released). |
+| `renew_claim` | Extends the lease and bumps `version`; fails with `ClaimLostError` when the token no longer matches (stolen or released) or the lease has lapsed (`lease_expires_at <= now`): a lapsed lease is never revived, even if unswept. |
 | `release_claim` | Drops the claim if the token still matches; no-op if already stolen or released. |
 | `load_claim` / `list_claims` | Current claim for a task / every held row (expiry is not filtered). |
 | `sweep_expired_claims` | Batch-releases every claim whose lease has lapsed in one pass, returning the freed task ids. |

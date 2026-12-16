@@ -5,7 +5,9 @@ use crate::rollup::TaskState;
 use crate::sources::{LogSink, WorkItem, WorkSource};
 use crate::work_graph::{ReadySetQuery, WorkGraph};
 use chrono::{DateTime, Utc};
-use flywheel_core::harness::{FinalizeStrandedOptions, SharedSink, finalize_stranded_lifecycle};
+use flywheel_core::harness::{
+    FinalizeStrandedOptions, SharedSink, abandon_seeded_lifecycle, finalize_stranded_lifecycle,
+};
 use flywheel_core::invoker_client::{CONTROL_COMMAND_INTERRUPT, Clock};
 use flywheel_core::lifecycle::Status;
 use flywheel_core::store::{HarnessStore, LifecycleFilter, StoreError};
@@ -14,7 +16,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::OrchestrateError;
-use super::prereqs::stranded_run_ids;
+use super::prereqs::{seeded_run_ids, stranded_run_ids};
 use super::scope::{TaskScope, in_scope};
 
 pub(super) fn emit(log: Option<&LogSink>, line: impl AsRef<str>) {
@@ -226,7 +228,9 @@ pub fn recover_claimable_stranded(
     scope: Option<&TaskScope>,
 ) -> Result<Vec<String>, OrchestrateError> {
     let mut recovered = Vec::new();
-    for run_id in stranded_run_ids(control.as_ref(), None)? {
+    let stranded = stranded_run_ids(control.as_ref(), None)?;
+    let seeded = seeded_run_ids(control.as_ref())?;
+    for run_id in stranded.into_iter().chain(seeded) {
         let Some(lifecycle) = control.load_lifecycle(&run_id)? else {
             continue;
         };
@@ -245,12 +249,16 @@ pub fn recover_claimable_stranded(
         else {
             continue;
         };
-        let options = FinalizeStrandedOptions {
-            sink: sink.clone(),
-            now: Some(now.clone()),
-            ..FinalizeStrandedOptions::default()
+        let finalized = if lifecycle.status == Status::Pending {
+            abandon_seeded_lifecycle(control.clone(), &run_id, sink.clone(), Some(now.clone()))
+        } else {
+            let options = FinalizeStrandedOptions {
+                sink: sink.clone(),
+                now: Some(now.clone()),
+                ..FinalizeStrandedOptions::default()
+            };
+            finalize_stranded_lifecycle(control.clone(), &run_id, options)
         };
-        let finalized = finalize_stranded_lifecycle(control.clone(), &run_id, options);
         claims.release_claim(&claim, Some(now()))?;
         if finalized? {
             recovered.push(run_id);

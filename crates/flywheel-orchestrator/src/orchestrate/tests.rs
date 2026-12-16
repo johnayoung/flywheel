@@ -349,12 +349,21 @@ fn finalize(
 ) -> Lifecycle {
     let now = (req.now)();
     let store = req.store.as_ref();
+    let seeded = store.load_lifecycle(req.run_id()).unwrap();
+    let existed = seeded.is_some();
     let mut lc = match req.mode {
         RunMode::Fresh => {
             store.save_task(&req.task, now).unwrap();
-            req.lifecycle.clone()
+            if let Some(seeded) = &seeded {
+                assert_eq!(
+                    seeded.status,
+                    Status::Pending,
+                    "a fresh run may only find the seed drive_under_lease left"
+                );
+            }
+            seeded.unwrap_or_else(|| req.lifecycle.clone())
         }
-        RunMode::Resume => store.load_lifecycle(req.run_id()).unwrap().unwrap(),
+        RunMode::Resume => seeded.unwrap(),
     };
     let prev = lc.version;
     let mut path = path_to(target, error);
@@ -368,9 +377,10 @@ fn finalize(
     }
     let owned: Vec<(Status, &str)> = path.iter().map(|(s, e)| (*s, e.as_str())).collect();
     walk(&mut lc, &owned, now);
-    match req.mode {
-        RunMode::Fresh => store.create_lifecycle(&lc).unwrap(),
-        RunMode::Resume => store.update_lifecycle(&lc, prev).unwrap(),
+    if existed {
+        store.update_lifecycle(&lc, prev).unwrap();
+    } else {
+        store.create_lifecycle(&lc).unwrap();
     }
     if let Some(outcome) = outcome {
         let number = store.list_attempts(&lc.run_id).unwrap().len() as u32 + 1;
@@ -554,6 +564,7 @@ struct ScriptedStrategy {
     panicking_teardowns: Mutex<HashSet<String>>,
     trees: Mutex<HashMap<String, String>>,
     moves: Mutex<HashMap<String, String>>,
+    prepare_hooks: Mutex<HashMap<String, Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl ScriptedStrategy {
@@ -574,7 +585,20 @@ impl ScriptedStrategy {
             panicking_teardowns: Mutex::new(HashSet::new()),
             trees: Mutex::new(HashMap::new()),
             moves: Mutex::new(HashMap::new()),
+            prepare_hooks: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn on_prepare(
+        self: &Arc<Self>,
+        task_id: &str,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        self.prepare_hooks
+            .lock()
+            .unwrap()
+            .insert(task_id.to_owned(), Arc::new(hook));
+        self.clone()
     }
 
     fn confirmed_on(self: &Arc<Self>, task_id: &str, tree: &str) -> Arc<Self> {
@@ -681,6 +705,15 @@ impl SubmitStrategy for ScriptedStrategy {
                 "cannot provision {}",
                 request.task_id
             )));
+        }
+        let hook = self
+            .prepare_hooks
+            .lock()
+            .unwrap()
+            .get(&request.task_id)
+            .cloned();
+        if let Some(hook) = hook {
+            hook();
         }
         let path = self.root.join(&request.task_id);
         std::fs::create_dir_all(&path)?;
@@ -1322,6 +1355,236 @@ fn fresh_selection_rechecks_terminal_state_under_claim_sqlite() {
             .len(),
         1,
         "exactly one lifecycle was minted"
+    );
+}
+
+fn stepped_clock(start: DateTime<Utc>) -> (Clock, Arc<std::sync::atomic::AtomicI64>) {
+    let offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
+    let seconds = offset.clone();
+    let clock: Clock =
+        Arc::new(move || start + ChronoDuration::seconds(seconds.load(Ordering::SeqCst)));
+    (clock, offset)
+}
+
+fn spawn_worker(
+    req: OrchestrateRequest,
+    finished: Flag,
+) -> std::thread::JoinHandle<Result<OrchestratorReport, OrchestrateError>> {
+    std::thread::spawn(move || {
+        let out = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(orchestrate(req));
+        finished.set();
+        out
+    })
+}
+
+fn landed_runs(control: &InMemoryStore, task_id: &str) -> Vec<String> {
+    control
+        .list_lifecycles(&LifecycleFilter::default().with_task_id(task_id))
+        .unwrap()
+        .into_iter()
+        .filter(|lc| {
+            control
+                .list_domain_events(&lc.run_id)
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e.payload, DomainEventPayload::Landed(_)))
+        })
+        .map(|lc| lc.run_id)
+        .collect()
+}
+
+fn claim_history(claims: &InMemoryClaimStore, task_id: &str) -> Vec<String> {
+    claims
+        .list_task_events(task_id)
+        .unwrap()
+        .into_iter()
+        .map(|e| format!("{} {} v{}", e.event_type, e.worker_id, e.version))
+        .collect()
+}
+
+#[test]
+fn a_task_a_lapsed_worker_finished_is_not_run_again_by_the_peer_that_took_its_claim_over() {
+    let f = Fixture::new();
+    let (clock, offset) = stepped_clock(t0());
+    let a_preparing = Flag::default();
+    let b_progressed = Flag::default();
+    let a_finished = Flag::default();
+    let strategy_a = f
+        .strategy()
+        .park_sequence("t", vec![None])
+        .on_prepare("t", {
+            let preparing = a_preparing.clone();
+            let progressed = b_progressed.clone();
+            move || {
+                preparing.set();
+                assert!(
+                    progressed.wait(Duration::from_secs(10)),
+                    "worker-b neither reached its prepare nor finished"
+                );
+            }
+        });
+    let strategy_b = f
+        .strategy()
+        .park_sequence("t", vec![None])
+        .on_prepare("t", {
+            let progressed = b_progressed.clone();
+            let finished = a_finished.clone();
+            move || {
+                progressed.set();
+                assert!(
+                    finished.wait(Duration::from_secs(10)),
+                    "worker-a never finished"
+                );
+            }
+        });
+    let request = |worker: &str, strategy: Arc<ScriptedStrategy>| {
+        let mut req = f.request(MemorySource::new(vec![item("t")]));
+        req.worker_id = Some(worker.into());
+        req.lease_seconds = 60.0;
+        req.now = Some(clock.clone());
+        req.strategy = Some(strategy);
+        req
+    };
+
+    let a = spawn_worker(request("worker-a", strategy_a.clone()), a_finished.clone());
+    assert!(
+        a_preparing.wait(Duration::from_secs(10)),
+        "worker-a never reached its prepare"
+    );
+    let a_claim = f.claims.load_claim("t").unwrap().unwrap();
+    offset.store(3600, Ordering::SeqCst);
+    let b = spawn_worker(
+        request("worker-b", strategy_b.clone()),
+        b_progressed.clone(),
+    );
+    let report_a = a.join().unwrap().unwrap();
+    let report_b = b.join().unwrap().unwrap();
+
+    let agent_runs: Vec<(String, String)> = f
+        .runner
+        .calls()
+        .into_iter()
+        .filter(|c| c.task_id == "t")
+        .map(|c| (c.worker_id, c.run_id))
+        .collect();
+    let lifecycles: Vec<(String, String, Status)> = f
+        .control
+        .list_lifecycles(&LifecycleFilter::default().with_task_id("t"))
+        .unwrap()
+        .into_iter()
+        .map(|lc| (lc.run_id, lc.worker_id, lc.status))
+        .collect();
+    assert!(
+        agent_runs.len() <= 1,
+        "PROMISE VIOLATED: task t's work ran {} times ({agent_runs:?}): worker-a claimed t \
+         (version {}, lease to {}) and its lease lapsed while it prepared its sandbox; worker-b \
+         took the claim over and its post-claim recheck saw no lifecycle, worker-a's run then \
+         finished, and worker-b ran the agent again on the finished task. lifecycles \
+         {lifecycles:?}; landed runs {:?}; claim events {:?}; worker-a ran {:?}, worker-b ran {:?}",
+        agent_runs.len(),
+        a_claim.version,
+        a_claim.lease_expires_at,
+        landed_runs(&f.control, "t"),
+        claim_history(&f.claims, "t"),
+        ids(&report_a),
+        ids(&report_b),
+    );
+}
+
+#[test]
+fn a_conflicting_task_never_runs_while_a_lapsed_unswept_peer_claim_is_renewed_and_lands() {
+    let f = Fixture::new();
+    let (clock, offset) = stepped_clock(t0());
+    let a_preparing = Flag::default();
+    let b_progressed = Flag::default();
+    let a_finished = Flag::default();
+    let landed_during_t2: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(None));
+    f.runner.script(
+        "t2",
+        vec![Scripted::Hook {
+            hook: {
+                let progressed = b_progressed.clone();
+                let finished = a_finished.clone();
+                let control = f.control.clone();
+                let seen = landed_during_t2.clone();
+                Arc::new(move || {
+                    progressed.set();
+                    assert!(
+                        finished.wait(Duration::from_secs(10)),
+                        "worker-a never finished"
+                    );
+                    *seen.lock().unwrap() = Some(landed_runs(&control, "t1"));
+                })
+            },
+            sleep_ms: 0,
+        }],
+    );
+    let strategy_a = f
+        .strategy()
+        .park_sequence("t1", vec![None])
+        .on_prepare("t1", {
+            let preparing = a_preparing.clone();
+            let progressed = b_progressed.clone();
+            move || {
+                preparing.set();
+                assert!(
+                    progressed.wait(Duration::from_secs(10)),
+                    "worker-b neither started t2 nor finished"
+                );
+            }
+        });
+    let strategy_b = f.strategy().park_sequence("t2", vec![None]);
+    let request = |worker: &str, task_id: &str, strategy: Arc<ScriptedStrategy>| {
+        let mut req = f.request(MemorySource::new(vec![
+            item(task_id).with_conflict_keys(["k"]),
+        ]));
+        req.worker_id = Some(worker.into());
+        req.lease_seconds = 60.0;
+        req.now = Some(clock.clone());
+        req.strategy = Some(strategy);
+        req
+    };
+
+    let a = spawn_worker(
+        request("worker-a", "t1", strategy_a.clone()),
+        a_finished.clone(),
+    );
+    assert!(
+        a_preparing.wait(Duration::from_secs(10)),
+        "worker-a never reached its prepare"
+    );
+    offset.store(3600, Ordering::SeqCst);
+    let b = spawn_worker(
+        request("worker-b", "t2", strategy_b.clone()),
+        b_progressed.clone(),
+    );
+    let report_a = a.join().unwrap().unwrap();
+    let report_b = b.join().unwrap().unwrap();
+
+    let t1_landed_while_t2_ran = landed_during_t2.lock().unwrap().clone().unwrap_or_default();
+    let agent_runs: Vec<(String, String)> = f
+        .runner
+        .calls()
+        .into_iter()
+        .map(|c| (c.task_id, c.worker_id))
+        .collect();
+    assert!(
+        t1_landed_while_t2_ran.is_empty(),
+        "PROMISE VIOLATED: t1 and t2 share conflict key k, yet worker-a ran and landed t1 \
+         (runs {t1_landed_while_t2_ran:?}) while worker-b's run of t2 was in progress: worker-a's \
+         lease on t1 lapsed while it prepared, worker-b's acquire of t2 ignored the expired \
+         unswept claim, and worker-a's confirm renewed it (t1 claim events {:?}; t2 claim \
+         events {:?}). agent runs in start order {agent_runs:?}; t2 landed afterwards {:?}; \
+         worker-a ran {:?}, worker-b ran {:?}",
+        claim_history(&f.claims, "t1"),
+        claim_history(&f.claims, "t2"),
+        landed_runs(&f.control, "t2"),
+        ids(&report_a),
+        ids(&report_b),
     );
 }
 
@@ -3733,6 +3996,45 @@ fn sweep_finalizes_claimable_strands_and_reaps_orphans_but_never_a_live_claim() 
     assert!(f.claims.load_claim("dead").unwrap().is_none());
 }
 
+#[test]
+fn sweep_interrupts_a_seed_stranded_before_its_run_started_but_never_a_live_one() {
+    let f = Fixture::new();
+    let now = t0() + ChronoDuration::seconds(1000);
+    let clock = fixed(now);
+    f.control
+        .create_lifecycle(&Lifecycle::new("dead").with_run_id("run-dead-seed"))
+        .unwrap();
+    f.claims
+        .acquire_claim("dead", "w-dead", t0(), 10.0, &BTreeSet::new())
+        .unwrap();
+    f.control
+        .create_lifecycle(&Lifecycle::new("live").with_run_id("run-live-seed"))
+        .unwrap();
+    f.claims
+        .acquire_claim("live", "w-live", now, 3600.0, &BTreeSet::new())
+        .unwrap();
+    let before = f.lifecycle("run-live-seed");
+    let control: Arc<dyn HarnessStore> = f.control.clone();
+    let (recovered, _) = sweep_expired_leases(
+        &control,
+        f.claims.as_ref(),
+        "sweeper",
+        60.0,
+        0.0,
+        &clock,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(recovered, ["run-dead-seed"]);
+    assert_eq!(f.lifecycle("run-dead-seed").status, Status::Interrupted);
+    assert_eq!(f.lifecycle("run-live-seed"), before);
+    assert_eq!(
+        task_state(f.control.as_ref(), "dead").unwrap().state,
+        TaskState::Interrupted
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_loop_lease_sweep_finalizes_a_strand_mid_drive() {
     let f = Fixture::new();
@@ -3955,11 +4257,8 @@ fn missing_prerequisite_redriver_bounds_each_edge_independently() {
     assert_eq!(witnesses, 6, "three per edge, none past the routing");
 }
 
-#[tokio::test]
-async fn retry_escalation_escalates_once_then_queues() {
-    let f = Fixture::new();
-    let clock = fixed(t0());
-    let mut lc = Lifecycle::new("hard").with_run_id("run-1");
+fn seed_retry_exhausted(f: &Fixture, task_id: &str, run_id: &str) {
+    let mut lc = Lifecycle::new(task_id).with_run_id(run_id);
     walk(
         &mut lc,
         &[
@@ -3973,10 +4272,17 @@ async fn retry_escalation_escalates_once_then_queues() {
     );
     lc.retries = 1;
     f.control.create_lifecycle(&lc).unwrap();
-    let mut attempt = Attempt::new(1, t0(), "run-1");
+    let mut attempt = Attempt::new(1, t0(), run_id);
     attempt.outcome = Some(Outcome::ValidationFailed);
     attempt.ended_at = Some(t0());
-    f.control.save_attempt("run-1", &attempt, None).unwrap();
+    f.control.save_attempt(run_id, &attempt, None).unwrap();
+}
+
+#[tokio::test]
+async fn retry_escalation_escalates_once_then_queues() {
+    let f = Fixture::new();
+    let clock = fixed(t0());
+    seed_retry_exhausted(&f, "hard", "run-1");
     assert!(is_retry_exhausted(&f.lifecycle("run-1"), 1));
     assert!(!is_retry_exhausted(&f.lifecycle("run-1"), 2));
 
@@ -4025,6 +4331,97 @@ async fn retry_escalation_escalates_once_then_queues() {
     let queue = f.claims.list_human_review_queue().unwrap();
     assert_eq!(queue.len(), 1);
     assert_eq!(queue[0].reason, "retries-exhausted-after-escalation");
+}
+
+#[tokio::test]
+async fn retry_escalation_runs_once_when_a_peer_escalates_between_the_snapshot_and_the_claim() {
+    let f = Fixture::new();
+    seed_retry_exhausted(&f, "hard", "run-1");
+    let driven = Arc::new(Mutex::new(Vec::<String>::new()));
+    let drive_as = |worker: &'static str| -> EscalationDriver {
+        let seen = driven.clone();
+        Arc::new(move |_req, _model| {
+            seen.lock().unwrap().push(worker.to_owned());
+            Box::pin(async move { Some(format!("run-escalated-by-{worker}")) })
+        })
+    };
+    let request = EscalationRequest {
+        task_id: "hard".into(),
+        task: task("hard"),
+        run_id: "run-1".into(),
+    };
+    let peer_outcome: Arc<Mutex<Vec<EscalationOutcome>>> = Arc::new(Mutex::new(Vec::new()));
+    let clock_a: Clock = {
+        let control = f.control.clone();
+        let claims = f.claims.clone();
+        let drive_b = drive_as("worker-b");
+        let request = request.clone();
+        let peer_outcome = peer_outcome.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        Arc::new(move || {
+            if !fired.swap(true, Ordering::SeqCst) {
+                let clock_b = fixed(t0());
+                let ctx_b = EscalationContext {
+                    control: control.as_ref(),
+                    claims: claims.as_ref(),
+                    worker_id: "worker-b",
+                    drive: &drive_b,
+                    escalation_model: None,
+                    max_retries: 1,
+                    bound: DEFAULT_ESCALATION_BOUND,
+                    lease_seconds: 60.0,
+                    steal_grace_seconds: 0.0,
+                    now: &clock_b,
+                    log: None,
+                };
+                let peer = std::pin::pin!(redrive_exhausted_retries(
+                    &ctx_b,
+                    std::slice::from_ref(&request)
+                ));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                match peer.poll(&mut cx) {
+                    std::task::Poll::Ready(out) => *peer_outcome.lock().unwrap() = out.unwrap(),
+                    std::task::Poll::Pending => panic!("the peer escalation did not complete"),
+                }
+            }
+            t0()
+        })
+    };
+    let drive_a = drive_as("worker-a");
+    let ctx_a = EscalationContext {
+        control: f.control.as_ref(),
+        claims: f.claims.as_ref(),
+        worker_id: "worker-a",
+        drive: &drive_a,
+        escalation_model: None,
+        max_retries: 1,
+        bound: DEFAULT_ESCALATION_BOUND,
+        lease_seconds: 60.0,
+        steal_grace_seconds: 0.0,
+        now: &clock_a,
+        log: None,
+    };
+
+    let out_a = redrive_exhausted_retries(&ctx_a, std::slice::from_ref(&request))
+        .await
+        .unwrap();
+
+    let peer = peer_outcome.lock().unwrap().clone();
+    assert_eq!(
+        peer.iter().map(|o| o.result).collect::<Vec<_>>(),
+        vec![EscalationResult::Escalated],
+        "worker-b escalated while worker-a was parked between its snapshot and its claim"
+    );
+    let escalated_runs = driven.lock().unwrap().clone();
+    assert_eq!(
+        escalated_runs,
+        vec!["worker-b".to_owned()],
+        "PROMISE VIOLATED: the bound-{DEFAULT_ESCALATION_BOUND} escalation of task hard (run-1) \
+         ran {} times ({escalated_runs:?}): worker-a read the escalation count before claiming \
+         and never re-read it after its claim, so it escalated again after worker-b had escalated \
+         and released (worker-a outcome {out_a:?})",
+        escalated_runs.len()
+    );
 }
 
 #[test]

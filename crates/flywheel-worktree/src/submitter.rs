@@ -85,6 +85,8 @@ pub enum SubmitError {
     Runtime(std::io::Error),
     #[error("landing queue: {0}")]
     Queue(#[from] LandingQueueError),
+    #[error("landing fence: {reason}")]
+    Fenced { reason: String, dead: bool },
 }
 
 impl SubmitError {
@@ -95,6 +97,7 @@ impl SubmitError {
             SubmitError::Lock(_) => "MergeLockError",
             SubmitError::Runtime(_) => "RuntimeError",
             SubmitError::Queue(_) => "LandingQueueError",
+            SubmitError::Fenced { .. } => "LandingFence",
         }
     }
 }
@@ -719,6 +722,7 @@ struct Landing<'a> {
     base: String,
     commit_count: u64,
     batch: LandedBatch,
+    fence: Option<LandingFence<'a>>,
 }
 
 #[derive(Clone)]
@@ -1195,7 +1199,7 @@ impl GitWorktreeSubmitter {
             return self.submit_queued(req, ticket);
         }
         let _lock = merge_lock(&self.lock_path).map_err(SubmitError::Lock)?;
-        self.land_locked(req, LandedBatch::single(fresh_batch_id()))
+        self.land_locked(req, LandedBatch::single(fresh_batch_id()), None)
     }
 
     fn submit_queued(
@@ -1221,8 +1225,22 @@ impl GitWorktreeSubmitter {
         if queue.contains(&entry)? {
             let batch = LandedBatch::single(fresh_batch_id());
             let marked = queue.mark_verifying(&entry, batch.clone())?;
-            let outcome = self.land_locked(req, batch);
+            let fence = LandingFence {
+                queue: &queue,
+                ticket,
+                entry: &marked,
+            };
+            let outcome = self.land_locked(req, batch, Some(fence));
             queue.drop_entry(&marked)?;
+            if let Err(SubmitError::Fenced { reason, dead: true }) = outcome {
+                let reason = format!(
+                    "{} left the landing queue unlanded: {reason} (run {} stays DONE for the \
+                     existing recovery paths)",
+                    req.task_id, req.run_id
+                );
+                self.log(&reason);
+                return Ok(SubmitOutcome::no_op(reason));
+            }
             return outcome;
         }
         let reason = format!(
@@ -1237,25 +1255,36 @@ impl GitWorktreeSubmitter {
     fn land_entry(
         &self,
         queue: &LandingQueue,
+        ticket: &LandingTicket,
         entry: &QueueEntry,
-    ) -> Result<SubmitOutcome, SubmitError> {
+    ) -> Result<Option<SubmitOutcome>, SubmitError> {
         let batch = LandedBatch::single(fresh_batch_id());
         let marked = queue.mark_verifying(entry, batch.clone())?;
         let request = &marked.request;
+        let fence = LandingFence {
+            queue,
+            ticket,
+            entry: &marked,
+        };
         let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.land_locked(request, batch)
+            self.land_locked(request, batch, Some(fence))
         })) {
+            Ok(Err(SubmitError::Fenced { reason, dead })) => {
+                self.fenced_off(queue, &marked, &reason, dead)?;
+                return Ok(None);
+            }
             Ok(result) => self.contain(request, result),
             Err(payload) => self.contain_panic(request, &panic_message(payload.as_ref())),
         };
         queue.settle(&marked, &outcome)?;
-        Ok(outcome)
+        Ok(Some(outcome))
     }
 
     fn land_locked(
         &self,
         req: &SubmitRequest,
         batch: LandedBatch,
+        fence: Option<LandingFence<'_>>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let phase = self.phase_of(req.task_file.as_deref());
         let worktree = self.worktree(&req.task_id);
@@ -1298,6 +1327,7 @@ impl GitWorktreeSubmitter {
             base,
             commit_count,
             batch,
+            fence,
         };
 
         let violations = self.protected_violations(&landing.branch, &landing.base)?;
@@ -1350,6 +1380,7 @@ impl GitWorktreeSubmitter {
                 &land_ref,
                 &landing.phase,
             )?;
+            self.check_fence(landing.fence.as_ref())?;
             if self.ff_merge(&landing.branch, &land_ref)? {
                 self.log(format!(
                     "Merged {} into {land_ref} ({} commit(s))",
@@ -1422,6 +1453,7 @@ impl GitWorktreeSubmitter {
             &land_ref,
             &landing.phase,
         )?;
+        self.check_fence(landing.fence.as_ref())?;
         if self.ff_merge(&landing.branch, &land_ref)? {
             self.log(format!(
                 "Merged {} into {land_ref} after rebase ({} commit(s))",
@@ -1711,6 +1743,10 @@ impl GitWorktreeSubmitter {
         }
 
         let land_ref = self.materialize_landing_base(phase, base)?;
+        if let Err(fenced) = self.check_fence(landing.fence.as_ref()) {
+            git(worktree, &["reset", "--hard", pre_merge])?;
+            return Err(fenced);
+        }
         if !self.ff_merge(branch, &land_ref)? {
             git(worktree, &["reset", "--hard", pre_merge])?;
             self.log(format!(
@@ -2525,6 +2561,7 @@ pub(crate) mod test_support {
 }
 
 mod batch;
+use batch::LandingFence;
 
 #[cfg(all(test, unix))]
 mod tests {

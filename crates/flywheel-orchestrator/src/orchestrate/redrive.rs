@@ -5,6 +5,7 @@ use crate::claims::{
     TaskClaim,
 };
 use crate::held_out_gate::{GateOptions, HeldOutGraderSource, LandingDecision, gate_landing_on};
+use crate::landing_queue::LandingTicket;
 use crate::sources::LogSink;
 use crate::strategy::{
     CandidateTree, LandabilityVerdict, SubmitOutcome, SubmitRequest, SubmitStrategy, panic_message,
@@ -163,6 +164,7 @@ pub(super) struct LandingPath<'a> {
     pub control: &'a Arc<dyn HarnessStore>,
     pub claims: &'a Arc<dyn ClaimStore>,
     pub strategy: &'a dyn SubmitStrategy,
+    pub worker_id: &'a str,
     pub held_out_source: Option<&'a dyn HeldOutGraderSource>,
     pub gate_options: &'a GateOptions,
     pub lease_seconds: f64,
@@ -238,7 +240,14 @@ pub(super) async fn land_once<E>(
         }
     }
     let outcome = match &decision {
-        LandingDecision::Land { .. } => submit_guarded(path.strategy, request),
+        LandingDecision::Land { .. } => {
+            let queued = request.clone().queued_by(LandingTicket::new(
+                path.worker_id.to_owned(),
+                Arc::clone(path.claims),
+                path.now.clone(),
+            ));
+            submit_guarded(path.strategy, &queued)
+        }
         LandingDecision::Park { detail, .. } => {
             SubmitOutcome::parked(PARK_KIND_HELD_OUT_GATE, detail.clone())
         }
@@ -269,6 +278,7 @@ impl LandingRedriveContext<'_> {
             control: self.control,
             claims: self.claims,
             strategy: self.strategy,
+            worker_id: self.worker_id,
             held_out_source: self.held_out_source,
             gate_options: self.gate_options,
             lease_seconds: self.lease_seconds,
@@ -705,9 +715,33 @@ pub async fn redrive_exhausted_retries(
             });
             continue;
         };
+        let still_qualifies = match escalation_still_qualifies(ctx, &run_id, &task_id) {
+            Ok(qualifies) => qualifies,
+            Err(err) => {
+                ctx.claims.release_claim(&claim, Some((ctx.now)()))?;
+                return Err(err);
+            }
+        };
+        let Some(escalations) = still_qualifies else {
+            ctx.claims.release_claim(&claim, Some((ctx.now)()))?;
+            emit(
+                ctx.log,
+                format!(
+                    "[orchestrate] {task_id}: a peer escalated run {run_id:?} before this claim; skipping"
+                ),
+            );
+            outcomes.push(EscalationOutcome {
+                run_id,
+                task_id: task_id.clone(),
+                result: EscalationResult::InProgress,
+                escalations: escalation_count(ctx.claims, &task_id)?,
+                escalated_run_id: String::new(),
+            });
+            continue;
+        };
         let escalated_run_id = (ctx.drive)(request.clone(), ctx.escalation_model.clone()).await;
-        ctx.claims.release_claim(&claim, Some((ctx.now)()))?;
         let Some(escalated_run_id) = escalated_run_id.filter(|id| !id.is_empty()) else {
+            ctx.claims.release_claim(&claim, Some((ctx.now)()))?;
             outcomes.push(EscalationOutcome {
                 run_id,
                 task_id,
@@ -720,8 +754,15 @@ pub async fn redrive_exhausted_retries(
         let detail = format!(
             "escalated once after retry-budget exhaustion on run {run_id:?}; escalated run {escalated_run_id:?}"
         );
-        ctx.claims
-            .record_stop_event(STOP_RETRIES_ESCALATED, &task_id, &detail, (ctx.now)(), "")?;
+        let recorded = ctx.claims.record_stop_event(
+            STOP_RETRIES_ESCALATED,
+            &task_id,
+            &detail,
+            (ctx.now)(),
+            "",
+        );
+        ctx.claims.release_claim(&claim, Some((ctx.now)()))?;
+        recorded?;
         emit(
             ctx.log,
             format!(
@@ -737,6 +778,23 @@ pub async fn redrive_exhausted_retries(
         });
     }
     Ok(outcomes)
+}
+
+fn escalation_still_qualifies(
+    ctx: &EscalationContext<'_>,
+    run_id: &str,
+    task_id: &str,
+) -> Result<Option<u32>, OrchestrateError> {
+    let Some(lifecycle) = ctx.control.load_lifecycle(run_id)? else {
+        return Ok(None);
+    };
+    if !is_retry_exhausted(&lifecycle, ctx.max_retries)
+        || already_queued_after_escalation(ctx.claims, task_id)?
+    {
+        return Ok(None);
+    }
+    let escalations = escalation_count(ctx.claims, task_id)?;
+    Ok((escalations < ctx.bound).then_some(escalations))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1431,8 +1431,8 @@ mod tests {
             .acquire_claim(
                 task_id,
                 worker,
-                Utc::now(),
-                3_600.0,
+                t0(),
+                (Utc::now() - t0()).num_seconds() as f64 + 3_600.0,
                 &crate::claims::conflict_keys::<_, String>([]),
             )
             .unwrap()

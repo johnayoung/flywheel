@@ -23,6 +23,7 @@ The lifecycle tracks a task's execution state from creation to terminal outcome.
 stateDiagram-v2
     [*] --> pending
     pending --> ready : prerequisites met
+    pending --> interrupted : claim lost before the run started
     ready --> running : worker claims and dispatches
     running --> validating : agent emits intent=verify
     running --> failed : intent=abort

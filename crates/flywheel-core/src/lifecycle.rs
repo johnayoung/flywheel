@@ -64,7 +64,7 @@ impl Status {
 
     pub const fn valid_targets(self) -> &'static [Status] {
         match self {
-            Status::Pending => &[Status::Ready],
+            Status::Pending => &[Status::Ready, Status::Interrupted],
             Status::Ready => &[Status::Running],
             Status::Running => &[
                 Status::Validating,
@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn edges_match_spec() {
         let spec: &[(Status, &[Status])] = &[
-            (Status::Pending, &[Status::Ready]),
+            (Status::Pending, &[Status::Ready, Status::Interrupted]),
             (Status::Ready, &[Status::Running]),
             (
                 Status::Running,

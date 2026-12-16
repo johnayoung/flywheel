@@ -286,6 +286,30 @@ mod tests {
     }
 
     #[test]
+    fn fw_parallel_retrofit_takes_only_the_guide_link_and_stays_concise() {
+        let raw = template("fw-parallel-retrofit").unwrap();
+        assert!(
+            raw.lines().count() <= 40,
+            "fw-parallel-retrofit is {} lines; keep it at 40 or fewer",
+            raw.lines().count()
+        );
+        let text = render_skill("fw-parallel-retrofit", &SkillRenderSettings::default()).unwrap();
+        for needle in [
+            "name: fw-parallel-retrofit",
+            "argument-hint: <guide-url>",
+            "Guide:\n$ARGUMENTS\n",
+            "If no guide link was given above, stop and ask for it.",
+            "retrofit order",
+            MANAGED_MARKER,
+        ] {
+            assert!(
+                text.contains(needle),
+                "fw-parallel-retrofit lacks {needle:?}"
+            );
+        }
+    }
+
+    #[test]
     fn fw_correct_stays_concise_and_names_its_sources() {
         let raw = template("fw-correct").unwrap();
         assert!(

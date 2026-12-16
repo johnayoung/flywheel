@@ -136,8 +136,8 @@ try {
   check(leases.leases.length === 1 && alive(holder.pid), "cancelled: the lease and its holder stay");
 
   await row().locator("button", { hasText: "Keep waiting" }).click();
-  await page.waitForFunction(() => !document.querySelector('#attention li[data-hold^="lease:"]'), null, { timeout: 5000 }).catch(() => {});
-  check((await row().count()) === 0, "Keep waiting: the row goes");
+  const gone = await until("Keep waiting: the row goes", async () => (await row().count()) === 0 && (await page.locator('#attention li[data-hold^="lease:"]').count()) === 0).then(() => true, () => false);
+  check(gone, "Keep waiting: the row goes");
   await page.waitForSelector('#attention li[data-hold^="lease:"]', { timeout: 30000 }).catch(() => {});
   check((await row().count()) === 1, "past another threshold: the row is back");
 

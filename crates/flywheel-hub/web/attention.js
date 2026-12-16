@@ -84,13 +84,18 @@ window.FwHubAttention = function (ctx) {
   let holdsSig = "";
   let holdsAt = 0;
   let holdsBusy = false;
+  let holdsAgain = null;
   const leftOut = new Set();
   const ownAnswer = new Map();
   const groupDrafts = new Map();
   const groupKey = (g) => `${g.kind}\u0000${g.cause}`;
 
   function refreshHolds(sig) {
-    if (holdsBusy || (sig === holdsSig && Date.now() - holdsAt < 20000)) return;
+    if (holdsBusy) {
+      holdsAgain = { sig, force: holdsAt === 0 || (holdsAgain !== null && holdsAgain.force) };
+      return;
+    }
+    if (sig === holdsSig && Date.now() - holdsAt < 20000) return;
     holdsBusy = true;
     holdsSig = sig;
     ctx
@@ -123,6 +128,11 @@ window.FwHubAttention = function (ctx) {
       .finally(() => {
         holdsAt = Date.now();
         holdsBusy = false;
+        const again = holdsAgain;
+        holdsAgain = null;
+        if (!again) return;
+        if (again.force) holdsAt = 0;
+        refreshHolds(again.sig);
       });
   }
 

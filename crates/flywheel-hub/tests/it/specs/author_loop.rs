@@ -349,9 +349,12 @@ async fn withdraw_unapproved_from_each_state() {
         .await;
     let asking = spec_id(&said);
     assert_eq!(hub.view(&asking).await["spec"]["state"], "asking");
+    let holds = |h: Value| h.to_string().contains(&format!("spec:{asking}"));
+    assert!(holds(hub.get("/api/holds").await));
     hub.post(&format!("/api/specs/{asking}/withdraw"), json!({}))
         .await;
     assert_eq!(hub.view(&asking).await["spec"]["state"], "withdrawn");
+    assert!(!holds(hub.get("/api/holds").await));
 
     let (writing, _, _) = hub.answered_spec("written").await;
     assert_eq!(hub.view(&writing).await["spec"]["state"], "writing");

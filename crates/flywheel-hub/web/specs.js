@@ -265,11 +265,11 @@ window.FwHubSpecs = function (ctx) {
     if (failed) {
       return `<div class="sp-trouble"><span class="dot blocked"></span><span><b>Not delivered:</b> ${esc(failed)} Answers are saved.</span><button type="button" class="text-btn" data-sp-resume>resume</button></div>`;
     }
-    if (live(r)) return "";
     const drop = (label) => `<button type="button" class="text-btn" data-sp-withdraw>${label}</button>`;
+    if (live(r)) return `<div class="sp-trouble"><span></span>${drop("Withdraw")}</div>`;
     if (ph === "ready") {
       if (ui.edit[r.spec.id]) return "";
-      return `<div class="sp-trouble"><span class="dot blocked"></span><span><b>No session is revising this draft.</b></span><button type="button" class="text-btn" data-sp-resume>Revise</button>${drop("Withdraw")}</div>`;
+      return `<div class="sp-trouble"><span class="dot idle"></span><span>No author session is running.</span><button type="button" class="text-btn" data-sp-resume>Revise</button>${drop("Withdraw")}</div>`;
     }
     return `<div class="sp-trouble"><span class="dot blocked"></span><span><b>Session stopped.</b> Answers are saved.</span><button type="button" class="text-btn" data-sp-resume>resume</button>${drop("withdraw")}</div>`;
   }

@@ -995,6 +995,8 @@ impl Hub {
             ))
             .into());
         }
+        self.quota_gate(from.kind, from.account.as_deref())?;
+        self.check_start_limits(session)?;
         let record = self
             .specs
             .list()
@@ -1078,6 +1080,7 @@ impl Hub {
         };
         records
             .iter()
+            .filter(|record| !record.spec.state.is_locked())
             .filter_map(|record| {
                 let open = record.open_batch()?;
                 let unanswered = record.open_unanswered();

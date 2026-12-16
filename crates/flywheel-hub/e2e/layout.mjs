@@ -694,6 +694,42 @@ try {
   check(unseen === "done" && seenAs === "idle", `desktop: a done turn opened by link after 6 idle minutes is seen (${unseen} -> ${seenAs})`);
   await away.close();
 
+  const race = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const rp = await race.newPage();
+  await rp.goto(`${base}/login?token=${token}#session=${agent.id}`);
+  await rp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
+  await rp.waitForSelector("#rail-all", { timeout: SETTLE_MS });
+  if (!(await rp.evaluate(() => document.querySelector("#rail-all").classList.contains("on")))) await rp.click("#rail-all");
+  const raceFold = rp.locator(".list-group.fold:not(.open)");
+  if (await raceFold.count()) await raceFold.first().click();
+  await rp.waitForSelector(`.session[data-id="${sids[0]}"]`, { timeout: SETTLE_MS });
+  let releaseList;
+  const listHeld = new Promise((r) => { releaseList = r; });
+  let listAsked;
+  const listWaiting = new Promise((r) => { listAsked = r; });
+  await rp.route((url) => url.pathname === "/api/sessions", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    listAsked();
+    await listHeld;
+    await route.continue();
+  });
+  const late = await api("POST", "/api/sessions", { workspace_id: wsSeen.id, kind: "shell", name: "late-link" });
+  await rp.evaluate((id) => new Promise((r) => {
+    addEventListener("hashchange", () => r(), { once: true });
+    location.hash = `#session=${id}`;
+  }), late.id);
+  await listWaiting;
+  await rp.locator(`.session[data-id="${sids[0]}"] .session-name`).click();
+  await rp.waitForFunction((id) => state.attached === id, sids[0], { timeout: SETTLE_MS });
+  releaseList();
+  await rp.waitForFunction((id) => !!sessionById(id), late.id, { timeout: SETTLE_MS });
+  await rp.waitForTimeout(500);
+  const raced = await rp.evaluate(() => ({ attached: state.attached, hash: location.hash }));
+  check(raced.attached === sids[0] && raced.hash === `#session=${sids[0]}`,
+    `desktop: a session clicked while an older link still loads stays open (${JSON.stringify(raced)}, clicked ${sids[0]}, link ${late.id})`);
+  await race.close();
+  await api("DELETE", `/api/sessions/${late.id}`);
+
   await api("PATCH", `/api/sessions/${sids[0]}/labels`, { labels: { team: "web", area: "db", tier: "a-long-label-value-to-truncate" } });
   await api("PATCH", `/api/sessions/${sids[1]}/labels`, { labels: { team: "api" } });
   const lab = await browser.newContext({ viewport: { width: 1440, height: 900 } });

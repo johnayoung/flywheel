@@ -80,8 +80,12 @@ async function boot() {
       return;
     }
     if (target[1] === state.attached) return;
+    const before = state.attached;
     if (!sessionById(target[1])) await refresh().catch(() => {});
     if (seq !== hashSeq) return;
+    if (state.attached && state.attached !== before) return;
+    const hash = window.location.hash;
+    if (hash && hash !== target[0] && hash !== `#session=${before}`) return;
     if (sessionById(target[1])) openSession(target[1]);
     else if (state.attached) history.replaceState(null, "", `#session=${state.attached}`);
     else detach(STALE_LINK, "Session removed.");

@@ -37,6 +37,7 @@ pub mod detect;
 pub mod digest;
 pub mod digest_cli;
 pub mod doctor;
+mod drive_cli;
 pub mod endpoint;
 pub mod eventlog;
 pub mod fanout;

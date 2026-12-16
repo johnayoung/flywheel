@@ -774,9 +774,9 @@ impl ClaimStore for InMemoryClaimStore {
         let lease_expires_at = checked_lease_expiry(now, lease_seconds)?;
         let mut state = self.lock()?;
         let existing = state.claims.get(&claim.task_id).cloned();
-        let Some(existing) =
-            existing.filter(|e| e.version == claim.version && e.worker_id == claim.worker_id)
-        else {
+        let Some(existing) = existing.filter(|e| {
+            e.version == claim.version && e.worker_id == claim.worker_id && e.lease_expires_at > now
+        }) else {
             return Err(ClaimLostError {
                 task_id: claim.task_id.clone(),
             }
@@ -1933,18 +1933,38 @@ impl ClaimStore for SqliteClaimStore {
         let new_version = claim.version + 1;
         let p = self.partition();
         self.write(|tx| {
-            let updated = tx.execute(
-                "UPDATE task_claims SET lease_expires_at = ?1, version = ?2 \
-                 WHERE project_id = ?3 AND task_id = ?4 AND version = ?5 AND worker_id = ?6",
-                params![
-                    format_timestamp(&lease_expires),
-                    new_version,
-                    p,
-                    claim.task_id,
-                    claim.version,
-                    claim.worker_id,
-                ],
-            )?;
+            let held: Option<(String, i64, String)> = tx
+                .query_row(
+                    "SELECT worker_id, version, lease_expires_at FROM task_claims \
+                     WHERE project_id = ?1 AND task_id = ?2",
+                    params![p, claim.task_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let live = match &held {
+                Some((holder, version, expires)) => {
+                    holder == &claim.worker_id
+                        && *version == claim.version
+                        && parse_timestamp(expires)? > now
+                }
+                None => false,
+            };
+            let updated = if live {
+                tx.execute(
+                    "UPDATE task_claims SET lease_expires_at = ?1, version = ?2 \
+                     WHERE project_id = ?3 AND task_id = ?4 AND version = ?5 AND worker_id = ?6",
+                    params![
+                        format_timestamp(&lease_expires),
+                        new_version,
+                        p,
+                        claim.task_id,
+                        claim.version,
+                        claim.worker_id,
+                    ],
+                )?
+            } else {
+                0
+            };
             if updated != 1 {
                 return Err(ClaimLostError {
                     task_id: claim.task_id.clone(),

@@ -297,7 +297,7 @@ async function act(req, page, pw) {
     case "viewport": {
       await page.waitForTimeout(200);
       const size = await page.evaluate(() => ({ width: innerWidth, height: innerHeight, touch: navigator.maxTouchPoints }));
-      return { viewport: req.viewport.name, ...size };
+      return { viewport: req.name, ...size };
     }
     case "eval": {
       let value;
@@ -311,6 +311,19 @@ async function act(req, page, pw) {
     default:
       throw new Failure(`unknown action ${req.action}`);
   }
+}
+
+async function hold(file) {
+  const req = JSON.parse(fs.readFileSync(file, "utf8"));
+  const pw = loadPlaywright();
+  const browser = await pw.chromium.connectOverCDP(req.cdp, { timeout: 15000 });
+  browser.on("disconnected", () => process.exit(0));
+  const ctx = browser.contexts()[0] || (await browser.newContext());
+  const page = ctx.pages().find((p) => !p.url().startsWith("devtools://")) || (await ctx.newPage());
+  await applyViewport(page, req.viewport);
+  fs.writeFileSync(req.ready, String(process.pid));
+  for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, () => process.exit(0));
+  setInterval(() => {}, 1 << 30);
 }
 
 async function main() {
@@ -351,13 +364,24 @@ async function main() {
   return result;
 }
 
-main()
-  .then((result) => {
-    process.stdout.write(JSON.stringify({ ok: true, ...result }) + "\n");
-    process.exit(0);
-  })
-  .catch((e) => {
-    const out = e instanceof Failure ? { ok: false, error: e.message, ...e.extra } : { ok: false, error: e.message.split("\n").slice(0, 4).join("\n") };
-    process.stdout.write(JSON.stringify(out) + "\n");
-    process.exit(0);
+function run() {
+  return main()
+    .then((result) => {
+      process.stdout.write(JSON.stringify({ ok: true, ...result }) + "\n");
+      process.exit(0);
+    })
+    .catch((e) => {
+      const out = e instanceof Failure ? { ok: false, error: e.message, ...e.extra } : { ok: false, error: e.message.split("\n").slice(0, 4).join("\n") };
+      process.stdout.write(JSON.stringify(out) + "\n");
+      process.exit(0);
+    });
+}
+
+if (process.argv[2] === "--hold") {
+  hold(process.argv[3]).catch((e) => {
+    process.stderr.write(`viewport holder: ${e.message.split("\n")[0]}\n`);
+    process.exit(1);
   });
+} else {
+  run();
+}

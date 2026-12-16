@@ -42,8 +42,8 @@ let pids = [];
 try {
   const launched = drive("launch");
   check(launched.code === 0 && launched.body?.ok, `launch: ${launched.stderr.trim() || "ok"}`);
-  pids = [launched.body?.hub_pid, launched.body?.browser_pid].filter(Boolean);
-  check(pids.length === 2 && pids.every(alive), `launch recorded live hub and browser pids ${pids}`);
+  pids = [launched.body?.hub_pid, launched.body?.browser_pid, launched.body?.emulator_pid].filter(Boolean);
+  check(pids.length === 3 && pids.every(alive), `launch recorded live hub, browser, and viewport holder pids ${pids}`);
   check(launched.body?.hub_url?.startsWith("http://127.0.0.1:") && !launched.body.hub_url.endsWith(":7420"), `isolated hub on an ephemeral port: ${launched.body?.hub_url}`);
   check(launched.body?.state_dir === path.join(dir, "state"), "hub state lives in the drive dir");
 
@@ -92,6 +92,9 @@ try {
   check(shot.code === 0 && fs.existsSync(phonePath), `phone screenshot written: ${shot.stderr.trim() || phonePath}`);
   const width = drive("eval", "innerWidth");
   check(width.body?.value === 390, `phone viewport persists across verbs: innerWidth ${width.body?.value}`);
+  drive("eval", "(window.__flips = 0, matchMedia('(pointer: coarse)').addEventListener('change', () => window.__flips++), 1)");
+  const coarse = drive("eval", "[matchMedia('(pointer: coarse)').matches, navigator.maxTouchPoints, window.__flips]");
+  check(JSON.stringify(coarse.body?.value) === "[true,5,0]", `phone touch emulation holds between verbs (coarse, touch points, flips): ${JSON.stringify(coarse.body?.value)}`);
 
   const stopped = drive("stop");
   check(stopped.code === 0 && stopped.body?.stopped?.every((s) => s.state === "stopped"), `stop: ${JSON.stringify(stopped.body?.stopped)}`);

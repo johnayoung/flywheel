@@ -24,7 +24,7 @@ Preconditions: baseline; one fake agent: `SID=$(fw_session idle | jq -r .id)`; s
 
 Desktop:
 
-- **Open by list.** `fw hub drive click --name "sh1, shell" --role button`. Header crumb reads `sh1`: `fw hub drive snapshot --css "#term-header"`.
+- **Open by list.** `fw hub drive click --name Resting --role button` (folded on desktop while nothing moves), then `fw hub drive click --name "sh1, shell" --role button`. Header crumb reads `sh1`: `fw hub drive snapshot --css "#term-header"`.
 - **Terminal I/O.** `fw hub send sh1 'echo verify-ok' --enter --state-dir "$ST"`, then `fw hub drive wait --text verify-ok`. `fw hub drive screenshot "$E/session-view-desktop-shell.png"`.
 - **Open by route.** `fw hub drive open "#session=$SID"`; `fw hub drive wait --text "fake claude"`.
 - **Drawer.** `fw hub drive click --attr data-action=toggle-queue`; `fw hub drive wait --name "Prompt queue"`; screenshot `session-view-desktop-queue.png`; `fw hub drive press Escape`; `fw hub drive wait --name "Prompt queue" --gone`.
@@ -33,7 +33,7 @@ Phone (`fw hub drive viewport phone`):
 
 - **Open.** `fw hub drive open "#session=$SID"`; `fw hub drive wait --name "Write to idle (Compose)"`; screenshot `session-view-phone-agent.png`.
 - **Compose.** `fw hub drive click --name "Write to idle (Compose)"`; `fw hub drive type "phone hello" --name Prompt --role textbox`; `fw hub drive click --css "#compose-send"`. Proof: `grep -c "phone hello" "$FW_SEED_DIR/idle.raw"` is 1.
-- **Text view.** `fw hub drive click --name text --role button --exact`; `fw hub drive wait --name Text --role dialog`; screenshot `session-view-phone-text.png`; `fw hub drive click --name "Close text"`.
+- **Text view.** `fw hub drive click --name text --role button --exact`; `fw hub drive wait --name "Close text"` (the sheet's dialog is named after the session, `idle`, not `Text`); screenshot `session-view-phone-text.png`; `fw hub drive click --name "Close text"`.
 
 ## Gotchas
 
@@ -41,4 +41,5 @@ Phone (`fw hub drive viewport phone`):
 - `fw hub drive type` into the terminal is unreliable; send terminal input with `fw hub send` and assert in the UI.
 - A phone viewer alone resizes the session's PTY (a phone beside a desktop viewer follows its size instead). Only on the isolated hub.
 - Phone touches on the terminal never raise the keyboard (`inputmode=none`); only `kbd` / Compose do. Gboard typing and native selection handles are not provable headless.
+- Phone-only UI (Text sheet, key bar) depends on `pointer: coarse`; `fw hub drive doctor` must show the `viewport holder` alive, else it closes between verbs.
 - Agent replies arrive as bracketed paste (`ESC[200~...ESC[201~`); grep the text, not the whole line.

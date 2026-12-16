@@ -104,13 +104,15 @@ enum DriveCommand {
     /// creating parent dirs. Put evidence under $FLYWHEEL_ARTIFACTS.
     Screenshot(ScreenshotArgs),
     /// Switch the page size: desktop (1440x900), phone (390x844, touch,
-    /// mobile user agent), or WxH. Later verbs keep it.
+    /// mobile user agent), or WxH. A holder process keeps the emulation
+    /// (touch, coarse pointer) alive between verbs until the next
+    /// viewport or stop.
     Viewport(ViewportArgs),
     /// Escape hatch: evaluate a JS expression in the page and print the
     /// result as JSON.
     Eval(EvalArgs),
-    /// Kill only the pids drive.json records (browser, and the hub if
-    /// launch started it). Never deletes screenshots or files outside DIR.
+    /// Kill only the pids drive.json records (viewport holder, browser,
+    /// and the hub if launch started it). Never deletes screenshots or files outside DIR.
     Stop(StopArgs),
 }
 
@@ -464,12 +466,80 @@ fn cmdline_has(pid: u32, needle: &Path) -> bool {
         .any(|arg| String::from_utf8_lossy(arg).contains(needle.as_ref()))
 }
 
-fn run_driver(dir: &Path, request: &Value) -> Result<Value, (String, Option<Value>)> {
+fn driver_script(dir: &Path) -> Result<PathBuf, String> {
     let script = dir.join("driver.mjs");
     if std::fs::read_to_string(&script).ok().as_deref() != Some(DRIVER) {
         std::fs::write(&script, DRIVER)
-            .map_err(|e| (format!("cannot write {}: {e}", script.display()), None))?;
+            .map_err(|e| format!("cannot write {}: {e}", script.display()))?;
     }
+    Ok(script)
+}
+
+fn emulator_spawn(record: &Value, dir: &Path) -> Result<Value, String> {
+    let script = driver_script(dir)?;
+    let ready = dir.join("emulator.ready");
+    let _ = std::fs::remove_file(&ready);
+    let mut req = request(record, dir, "hold");
+    req["ready"] = json!(ready);
+    let req_file = dir.join("emulator.json");
+    std::fs::write(&req_file, req.to_string())
+        .map_err(|e| format!("cannot write {}: {e}", req_file.display()))?;
+    let log = dir.join("emulator.log");
+    let argv = vec![
+        script.to_string_lossy().into_owned(),
+        "--hold".to_owned(),
+        req_file.to_string_lossy().into_owned(),
+    ];
+    let mut child = crate::daemon::spawn_detached(Path::new("node"), &argv, &log).map_err(|e| {
+        format!("cannot run node ({e}): install Node.js 18+ and put `node` on PATH")
+    })?;
+    let pid = child.id();
+    let deadline = Instant::now() + BROWSER_START;
+    loop {
+        if std::fs::read_to_string(&ready).is_ok_and(|t| t.trim() == pid.to_string()) {
+            return Ok(json!({"pid": pid, "log": log}));
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let tail = std::fs::read_to_string(&log).unwrap_or_default();
+            let tail: Vec<&str> = tail.lines().rev().take(4).collect();
+            return Err(format!(
+                "the viewport holder exited ({status}): {} (log {})",
+                tail.into_iter().rev().collect::<Vec<_>>().join(" | "),
+                log.display()
+            ));
+        }
+        if Instant::now() > deadline {
+            kill_tree(pid, true);
+            let _ = child.wait();
+            return Err(format!(
+                "the viewport holder was not ready within {}s: see {}",
+                BROWSER_START.as_secs(),
+                log.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn emulator_halt(record: &Value, dir: &Path) -> Option<Value> {
+    let pid = pid_of(record, "emulator")?;
+    let state = if !alive(Some(pid)) {
+        "already gone"
+    } else if cmdline_has(pid, &dir.join("driver.mjs")) {
+        kill_tree(pid, true);
+        if alive(Some(pid)) {
+            "still running"
+        } else {
+            "stopped"
+        }
+    } else {
+        "pid reused by another program; left alone"
+    };
+    Some(json!({"what": "viewport holder", "pid": pid, "state": state}))
+}
+
+fn run_driver(dir: &Path, request: &Value) -> Result<Value, (String, Option<Value>)> {
+    let script = driver_script(dir).map_err(|e| (e, None))?;
     let mut child = Command::new("node")
         .arg(&script)
         .stdin(Stdio::piped())
@@ -522,7 +592,7 @@ fn request(record: &Value, dir: &Path, action: &str) -> Value {
         "action": action,
         "cdp": record["browser"]["cdp"],
         "base": record["hub"]["url"],
-        "viewport": record["viewport"],
+        "viewport": if action == "hold" { record["viewport"].clone() } else { Value::Null },
         "console_file": dir.join("console.jsonl"),
     })
 }
@@ -643,17 +713,41 @@ fn act(
         Ok(req) => req,
         Err(message) => return say(err, out, json, EXIT_USAGE, &message, None),
     };
+    if let DriveCommand::Viewport(_) = verb {
+        let mut next = record.clone();
+        next["viewport"] = req["viewport"].clone();
+        if let Some(gone) = emulator_halt(&record, dir)
+            && gone["state"] == "still running"
+        {
+            let message = format!(
+                "the old viewport holder (pid {}) survived SIGKILL",
+                gone["pid"]
+            );
+            return say(err, out, json, EXIT_FAILED, &message, None);
+        }
+        match emulator_spawn(&next, dir) {
+            Ok(holder) => next["emulator"] = holder,
+            Err(message) => {
+                if let Some(o) = next.as_object_mut() {
+                    o.remove("emulator");
+                }
+                let _ = write_record(dir, &next);
+                return say(err, out, json, EXIT_FAILED, &message, None);
+            }
+        }
+        if let Err(message) = write_record(dir, &next) {
+            return say(err, out, json, EXIT_FAILED, &message, None);
+        }
+    }
+    let mut req = req;
+    if let DriveCommand::Viewport(_) = verb {
+        req["name"] = req["viewport"]["name"].clone();
+        req["viewport"] = Value::Null;
+    }
     let reply = match run_driver(dir, &req) {
         Ok(reply) => reply,
         Err((message, extra)) => return say(err, out, json, EXIT_FAILED, &message, extra.as_ref()),
     };
-    if let DriveCommand::Viewport(_) = verb {
-        let mut record = record;
-        record["viewport"] = req["viewport"].clone();
-        if let Err(message) = write_record(dir, &record) {
-            return say(err, out, json, EXIT_FAILED, &message, None);
-        }
-    }
     if json {
         let _ = writeln!(out, "{reply}");
         return 0;
@@ -764,6 +858,17 @@ fn launch(
         abort(&record, dir);
         return say(err, out, json, EXIT_FAILED, &message, None);
     }
+    match emulator_spawn(&record, dir) {
+        Ok(holder) => record["emulator"] = holder,
+        Err(message) => {
+            abort(&record, dir);
+            return say(err, out, json, EXIT_FAILED, &message, None);
+        }
+    }
+    if let Err(message) = write_record(dir, &record) {
+        abort(&record, dir);
+        return say(err, out, json, EXIT_FAILED, &message, None);
+    }
     let token = match token_of(&record) {
         Ok(token) => token,
         Err(message) => {
@@ -789,6 +894,7 @@ fn launch(
         "state_dir": record["hub"]["state_dir"],
         "hub_pid": record["hub"]["pid"],
         "browser_pid": record["browser"]["pid"],
+        "emulator_pid": record["emulator"]["pid"],
         "cdp": record["browser"]["cdp"],
         "viewport": viewport.name,
         "page": reply["url"],
@@ -1039,7 +1145,7 @@ fn kill_tree(pid: u32, group: bool) {
 }
 
 fn halt(record: &Value, dir: &Path, keep_hub: bool) -> Vec<Value> {
-    let mut done = Vec::new();
+    let mut done: Vec<Value> = emulator_halt(record, dir).into_iter().collect();
     if let Some(pid) = pid_of(record, "browser") {
         let profile = dir.join("profile");
         let state = if !alive(Some(pid)) {
@@ -1160,6 +1266,21 @@ fn doctor(dir: &Path, json: bool, out: &mut dyn Write, err: &mut dyn Write) -> i
         &format!(
             "{relaunch} (browser log: {})",
             dir.join("browser.log").display()
+        ),
+    );
+    let holder = pid_of(&record, "emulator");
+    add(
+        "viewport holder",
+        alive(holder),
+        format!(
+            "pid {} keeps {} emulation between verbs",
+            holder.unwrap_or(0),
+            record["viewport"]["name"].as_str().unwrap_or("the")
+        ),
+        &format!(
+            "`fw hub drive viewport {}{flag}` restarts it (log: {})",
+            record["viewport"]["name"].as_str().unwrap_or("desktop"),
+            dir.join("emulator.log").display()
         ),
     );
     let mut console: Vec<Value> = Vec::new();

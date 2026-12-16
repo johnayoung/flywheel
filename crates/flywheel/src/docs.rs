@@ -286,11 +286,18 @@ mod tests {
         assert!(err.is_empty());
 
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        assert_eq!(run_with(&["hub-reference".to_owned()], &mut out, &mut err), 0);
+        assert_eq!(
+            run_with(&["hub-reference".to_owned()], &mut out, &mut err),
+            0
+        );
         let page = String::from_utf8(out).unwrap();
-        assert!(!page.contains("<!-- generated: "), "markers left unexpanded");
-        assert!(page.contains("- `fw hub serve {serve}"));
-        assert!(page.contains("| `--bind BIND` |"));
+        assert!(
+            !page.contains("<!-- generated: "),
+            "markers left unexpanded"
+        );
+        let source = source_text("hub-reference").unwrap();
+        assert_eq!(page, flywheel_hub::reference::expand(source));
+        assert!(page.len() > source.len());
         assert!(err.is_empty());
 
         let (mut out, mut err) = (Vec::new(), Vec::new());

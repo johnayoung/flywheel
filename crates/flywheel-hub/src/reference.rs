@@ -506,8 +506,12 @@ fn route_expr(rest: &str) -> &str {
 }
 
 pub fn routes() -> BTreeMap<String, Vec<String>> {
-    let start = SERVER_RS.find("pub fn router(").expect("router()");
-    let body = &SERVER_RS[start..];
+    routes_in(SERVER_RS)
+}
+
+fn routes_in(source: &str) -> BTreeMap<String, Vec<String>> {
+    let start = source.find("pub fn router(").expect("router()");
+    let body = &source[start..];
     let body = &body[..body.find("\n}\n").expect("router() ends")];
     let mut routes: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut rest = body;
@@ -560,7 +564,10 @@ mod tests {
         assert_eq!(marker_name("text <!-- generated: verbs -->"), None);
         let page = format!("a\n{}\nb\n", marker("activity-kinds"));
         let expanded = expand(&page);
-        assert!(expanded.starts_with("a\n`turn.finished`, "));
+        assert_eq!(
+            expanded,
+            format!("a\n{}b\n", render("activity-kinds").unwrap())
+        );
         assert!(expanded.ends_with("\nb\n"));
         assert_eq!(
             expand("x\n<!-- generated: nope -->\n"),
@@ -582,34 +589,48 @@ mod tests {
             vec!["GET", "PATCH"]
         );
         assert_eq!(route_expr("\"/a(\", get(x))\n.route(").len(), 13);
+        let source = "pub fn router() {\n    Router::new()\n        .route(\"/api/a\", get(list).post(make))\n        .route(\n            \"/m/{name}/{*rest}\",\n            any(proxy::forward),\n        )\n        .route(\"/api\", any(nope))\n}\n";
+        let parsed = routes_in(source);
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert_eq!(parsed["/api/a"], vec!["GET", "POST"]);
+        assert_eq!(parsed["/m/{name}/{*rest}"], vec!["ANY"]);
         let routes = routes();
         assert!(routes.len() > 80, "{routes:?}");
-        assert_eq!(routes["/api/workspaces"], vec!["GET", "POST"]);
-        assert_eq!(routes["/m/{name}/{*rest}"], vec!["ANY"]);
         assert!(routes.values().all(|m| !m.is_empty()));
     }
 
     #[test]
     fn synopsis_folds_the_conventions() {
+        use clap::{Arg, ArgAction, Command};
+        let flag = |name: &'static str| Arg::new(name).long(name).action(ArgAction::SetTrue);
+        let valued = |name: &'static str| Arg::new(name).long(name);
+        let cmd = Command::new("x")
+            .arg(Arg::new("ws").value_name("WS").required(true))
+            .arg(flag("follow").short('f'))
+            .arg(valued("label").value_name("K=V").action(ArgAction::Append))
+            .arg(valued("turns").value_name("N").num_args(0..=1))
+            .arg(valued("url"))
+            .arg(valued("token"))
+            .arg(valued("fingerprint"))
+            .arg(valued("machine"))
+            .arg(valued("state-dir"))
+            .arg(valued("bind"))
+            .arg(Arg::new("argv").value_name("ARGV").num_args(1..).last(true))
+            .arg(flag("secret").hide(true));
+        let serve: BTreeSet<String> = owned(&["bind"]);
+        assert_eq!(
+            synopsis("x", &cmd, &serve),
+            "fw hub x WS {serve} [--follow|-f] [--label K=V]... [--turns [N]] {at} [-- ARGV...]"
+        );
         let tree = tree();
         let serve = serve_flags(&tree);
-        let start = tree.find_subcommand("start").unwrap();
-        let line = synopsis("start", start, &serve);
-        assert!(line.starts_with("fw hub start {serve}"), "{line}");
-        assert!(
-            !line.contains("--state-dir") && !line.contains("--bind"),
-            "{line}"
-        );
-        let logs = tree.find_subcommand("logs").unwrap();
-        let line = synopsis("logs", logs, &serve);
-        assert!(line.contains("[--follow|-f]"), "{line}");
-        let new = tree.find_subcommand("new").unwrap();
-        let line = synopsis("new", new, &serve);
-        assert!(line.starts_with("fw hub new WORKSPACE "), "{line}");
-        assert!(
-            line.contains("{at}") && line.ends_with("[-- COMMAND...]"),
-            "{line}"
-        );
-        assert!(line.contains("[--label KEY=VALUE]..."), "{line}");
+        for (path, cmd) in walk(&tree).into_iter().filter(|(_, c)| needs_entry(c)) {
+            let line = synopsis(&path, cmd, &serve);
+            assert!(line.starts_with(&format!("fw hub {path}")), "{line}");
+            assert!(
+                !line.contains("--state-dir") && !line.contains("--help"),
+                "{line}"
+            );
+        }
     }
 }

@@ -1,0 +1,4 @@
+fix(agent): suppress the Co-Authored-By trailer on agent commits
+
+Claude Code's default includeCoAuthoredBy adds a 'Co-Authored-By: Claude' trailer
+to every commit; agents now run with it off.

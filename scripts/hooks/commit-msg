@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source "$(dirname "${BASH_SOURCE[0]}")/commit-rules.sh"
+
+merge=0
+git_dir=$(git rev-parse --git-dir 2>/dev/null || true)
+if [[ -n "$git_dir" && -f "$git_dir/MERGE_HEAD" ]] || [[ "${GIT_REFLOG_ACTION:-}" == merge* ]]; then
+  merge=1
+fi
+
+if ! problems=$(commit_rules_lint "$(cat "$1")" "$merge"); then
+  {
+    echo "commit-msg: commit refused"
+    sed 's/^/  /' <<<"$problems"
+    echo "  fix the message and commit again (git commit --amend for an existing commit)"
+  } >&2
+  exit 1
+fi

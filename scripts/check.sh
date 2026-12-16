@@ -82,8 +82,14 @@ fi
 
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   scripts/run_silent.sh "comment gate" scripts/comments.sh --check
+  if [[ "$(git config --get core.hooksPath || true)" != scripts/hooks ]]; then
+    echo "  FAIL commit hooks: core.hooksPath is not scripts/hooks; run: git config core.hooksPath scripts/hooks" >&2
+    exit 1
+  fi
+  scripts/run_silent.sh "commit hooks self-test" scripts/commits-test.sh
+  scripts/run_silent.sh "commit messages" scripts/commits.sh
 else
-  echo "  ..   comment gate: skipped (not a git work tree)"
+  echo "  ..   comment gate, commit rules: skipped (not a git work tree)"
 fi
 scripts/run_silent.sh "guard rules" scripts/guard-test.sh
 scripts/run_silent.sh "rustfmt"    cargo fmt --all --check

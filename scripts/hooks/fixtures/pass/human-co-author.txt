@@ -1,0 +1,3 @@
+docs: credit a reviewer
+
+Co-Authored-By: Jane Doe <jane@example.com>

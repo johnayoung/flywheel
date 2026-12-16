@@ -1,0 +1,6 @@
+test: cover the hook
+
+# Please enter the commit message for your changes. Lines starting
+# with '#' will be ignored.
+# ------------------------ >8 ------------------------
+Co-Authored-By: Claude <noreply@anthropic.com>

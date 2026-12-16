@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ -z "${FLYWHEEL_HUB_SESSION:-}" && -z "${CLAUDECODE:-}" ]]; then
+  exit 0
+fi
+
+git_dir=$(cd "$(git rev-parse --git-dir)" && pwd -P)
+common_dir=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
+if [[ "$git_dir" != "$common_dir" ]]; then
+  exit 0
+fi
+
+git_pid=$PPID
+caller=$(sed 's/.*) //' "/proc/$git_pid/stat" 2>/dev/null | cut -d' ' -f2 || true)
+if [[ -n "$caller" ]]; then
+  caller_name=$(cat "/proc/$caller/comm" 2>/dev/null || true)
+  if [[ "$caller_name" == flywheel || "$caller_name" == fw ]]; then
+    exit 0
+  fi
+fi
+
+repo=$(basename "$(git rev-parse --show-toplevel)")
+{
+  echo "pre-commit: commit refused: agent sessions never commit in the main checkout ($(git rev-parse --show-toplevel))"
+  echo "  work in a worktree: git worktree add -b <branch> ../$repo.worktrees/<task>"
+  echo "  then commit there; the lead lands it"
+} >&2
+exit 1

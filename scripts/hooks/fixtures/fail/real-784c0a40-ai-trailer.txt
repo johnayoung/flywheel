@@ -1,0 +1,7 @@
+fix(hub): no hold for withdrawn specs, spec_resume honors quota and start limits, Withdraw with a live author
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Flywheel-Task: spec-author-review-loop-m2
+Flywheel-Run: run-1b252f06395747d3860ee74237f18f4a
+Flywheel-Phase: spec-author-review-loop
+

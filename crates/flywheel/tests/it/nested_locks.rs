@@ -24,6 +24,12 @@ fn scratch() -> Scratch {
     for name in ["check.sh", "run_silent.sh"] {
         std::fs::copy(scripts.join(name), repo.join("scripts").join(name)).unwrap();
     }
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["layers.sh", "lint-ratchet.sh"] {
+        let gate = repo.join("scripts").join(name);
+        std::fs::write(&gate, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let cargo = bin.join("cargo");
@@ -31,11 +37,10 @@ fn scratch() -> Scratch {
         &cargo,
         "#!/bin/sh\n\
          if [ \"$1\" = nextest ]; then exit 1; fi\n\
-         if [ \"$1 $2 $3\" = \"test --workspace --no-fail-fast\" ]; then exec sh -c \"$NESTED\"; fi\n\
+         if [ \"$1 $2 $3 $4\" = \"test --workspace --locked --no-fail-fast\" ]; then exec sh -c \"$NESTED\"; fi\n\
          exit 0\n",
     )
     .unwrap();
-    use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::create_dir_all(root.join("run")).unwrap();
     let lock = root.join("run/flywheel-check.lock");

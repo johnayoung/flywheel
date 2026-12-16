@@ -96,7 +96,7 @@ scripts/run_silent.sh "rustfmt"    cargo fmt --all --check
 scripts/run_silent.sh "layering"   scripts/layers.sh
 if cargo deny --version >/dev/null 2>&1; then
   deny_net=()
-  if [[ -d "${CARGO_HOME:-$HOME/.cargo}/advisory-db" ]]; then deny_net=(--offline); fi
+  if [[ -d "${CARGO_HOME:-$HOME/.cargo}/advisory-dbs" ]]; then deny_net=(--offline); fi
   scripts/run_silent.sh "cargo deny" cargo deny "${deny_net[@]}" --locked check
 else
   echo "  ..   cargo deny: skipped (not installed; cargo install --locked cargo-deny)"

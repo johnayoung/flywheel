@@ -69,12 +69,7 @@ impl LandingTicket {
     }
 
     pub fn entry_is_live(&self, entry: &QueueEntry) -> Result<bool, ClaimStoreError> {
-        owner_is_live(
-            self.claims.as_ref(),
-            &entry.task_id,
-            &entry.owner,
-            (self.now)(),
-        )
+        entry_is_live(self.claims.as_ref(), entry, (self.now)())
     }
 }
 
@@ -101,6 +96,18 @@ pub fn owner_is_live(
     Ok(claims
         .load_claim(task_id)?
         .is_some_and(|claim| claim.worker_id == owner && claim.lease_expires_at > now))
+}
+
+pub fn entry_is_live(
+    claims: &dyn ClaimStore,
+    entry: &QueueEntry,
+    now: DateTime<Utc>,
+) -> Result<bool, ClaimStoreError> {
+    Ok(claims.load_claim(&entry.task_id)?.is_some_and(|claim| {
+        claim.worker_id == entry.owner
+            && claim.lease_expires_at > now
+            && claim.claimed_at <= entry.queued_at
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -263,7 +270,7 @@ impl LandingQueue {
     ) -> Result<Vec<QueueEntry>, LandingQueueError> {
         let mut live = Vec::new();
         for entry in self.raw_entries()? {
-            if owner_is_live(claims, &entry.task_id, &entry.owner, now)? {
+            if entry_is_live(claims, &entry, now)? {
                 live.push(entry);
             }
         }
@@ -547,6 +554,27 @@ mod tests {
         assert!(!owner_is_live(&claims, "a", "w2", at(1)).unwrap());
         assert!(!owner_is_live(&claims, "a", "w1", at(60)).unwrap());
         assert!(!owner_is_live(&claims, "a", "w1", at(61)).unwrap());
+    }
+
+    #[test]
+    fn landing_queue_entry_is_live_only_under_the_acquisition_it_was_enqueued_under() {
+        let tmp = tempfile::tempdir().unwrap();
+        let queue = LandingQueue::at(tmp.path());
+        let claims = InMemoryClaimStore::new();
+        claim(&claims, "a", "w1", at(0));
+        let entry = queue.enqueue(&request("a", "run-a"), "w1", at(5)).unwrap();
+        assert!(entry_is_live(&claims, &entry, at(10)).unwrap());
+        claim(&claims, "a", "w2", at(70));
+        assert!(!entry_is_live(&claims, &entry, at(75)).unwrap());
+        claim(&claims, "a", "w1", at(140));
+        assert!(
+            !entry_is_live(&claims, &entry, at(145)).unwrap(),
+            "a later acquisition by the same worker does not revive the entry"
+        );
+        let next = queue
+            .enqueue(&request("a", "run-b"), "w1", at(141))
+            .unwrap();
+        assert!(entry_is_live(&claims, &next, at(145)).unwrap());
     }
 
     #[test]

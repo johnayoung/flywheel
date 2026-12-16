@@ -101,7 +101,7 @@ impl Fixture {
             .acquire_claim(
                 id,
                 &format!("w-{id}"),
-                Utc::now(),
+                Utc::now() - chrono::Duration::seconds(120),
                 LEASE_SECONDS,
                 &conflict_keys::<_, String>([]),
             )

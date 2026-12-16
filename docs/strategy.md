@@ -84,6 +84,7 @@ flowchart TD
 ### The landing queue and batches (spec 00089)
 
 - A merge-strategy landing from the worker (run DONE, held-out gate `pass`/`no_gate`, lease confirmed) enters a machine-local FIFO queue beside the merge lock. The owner keeps its lease and conflict keys until its landing settles; a lapsed owner's entry is dropped unlanded.
+- An entry is live only while its owner holds an unexpired claim from the same acquisition it was queued under (`claimed_at <= queued_at`); a later claim by the same worker does not revive it. Under the merge lock, immediately before every update of the landing ref (batch fast-forward, single-entry fast-forward, merge-fallback), each landing entry is re-checked: still in the queue and still live. A failed check lands nothing; the batch falls back to one at a time and the dead entry is dropped.
 - The lock holder drains up to **4** live entries (built-in, no config key or flag) as one batch, including entries other workers queued.
 - Stacking is a rebase in queue order; each entry's own command graders re-run at its stacked position (rebase-rung parity). Held-out oracles are not re-run on a cleanly stacked tree; merge-fallback and agent-resolved trees keep their held-out re-run.
 - One standing verify runs with the stacked tip as cwd. On pass the base fast-forwards through every member; `Landed` carries `batch: {id, index, size}` (index 1-based in stack order, id shared by exactly that batch).

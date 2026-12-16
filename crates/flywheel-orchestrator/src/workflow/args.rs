@@ -825,8 +825,8 @@ options:
                       transaction-mode pooler, missing privileges, incompatible
                       schema version) to a warning.
   --no-skills         Do not install the fw-* Claude Code skills (fw-spec,
-                      fw-plan, fw-verify, fw-retro, fw-improve, flywheel-ops)
-                      under $CLAUDE_CONFIG_DIR/skills (default:
+                      fw-plan, fw-verify, fw-retro, fw-improve, flywheel-ops,
+                      fw-correct) under $CLAUDE_CONFIG_DIR/skills (default:
                       ~/.claude/skills).
 ";
 

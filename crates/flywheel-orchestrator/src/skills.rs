@@ -1,13 +1,14 @@
 use crate::policy::WorkPolicy;
 use std::path::{Path, PathBuf};
 
-pub const SKILL_NAMES: [&str; 6] = [
+pub const SKILL_NAMES: [&str; 7] = [
     "fw-spec",
     "fw-plan",
     "fw-verify",
     "fw-retro",
     "fw-improve",
     "flywheel-ops",
+    "fw-correct",
 ];
 
 pub const MANAGED_MARKER: &str = "<!-- managed-by: flywheel init -->";
@@ -37,6 +38,7 @@ pub fn template(name: &str) -> Option<&'static str> {
         "fw-retro" => skill_template!("fw-retro.md"),
         "fw-improve" => skill_template!("fw-improve.md"),
         "flywheel-ops" => skill_template!("flywheel-ops.md"),
+        "fw-correct" => skill_template!("fw-correct.md"),
         "fw-plan-delivery-directory" => skill_template!("fw-plan-delivery-directory.md"),
         "fw-plan-delivery-github" => skill_template!("fw-plan-delivery-github.md"),
         _ => return None,
@@ -279,6 +281,28 @@ mod tests {
         assert!(text.contains("parked"));
         assert!(text.contains("stranded"));
         assert!(text.contains("fw docs"));
+    }
+
+    #[test]
+    fn fw_correct_stays_concise_and_names_its_sources() {
+        let raw = template("fw-correct").unwrap();
+        assert!(
+            raw.lines().count() <= 60,
+            "fw-correct is {} lines; keep it at 60 or fewer",
+            raw.lines().count()
+        );
+        let text = render_skill("fw-correct", &SkillRenderSettings::default()).unwrap();
+        for needle in [
+            "fw hub tail --kind turn.started --json",
+            "fw hub tail --kind tool.started --json",
+            "fw hub search",
+            "fw hub decisions",
+            "fw hub rulings --unenforced",
+            "record_ruling",
+            "$(fw project path --root)/audits/",
+        ] {
+            assert!(text.contains(needle), "fw-correct lacks {needle}");
+        }
     }
 
     #[test]

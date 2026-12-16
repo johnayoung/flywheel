@@ -1,10 +1,8 @@
 # Hub internals
 
-Front door: [hub](../hub.md).
-
 ## Model
 
-- **Workspace**: unique name + 1..32 **folders** (existing dirs, git or plain), optionally labelled; a **missing** one refuses new sessions.
+- **Workspace**: unique name + 1..32 **folders** (git or plain dirs), optionally labelled; a **missing** one refuses new sessions.
 - **Session**: one PTY in one folder: `shell` (`$SHELL` or an argv), `claude`, or `codex` (on `PATH`, else 400). `running`, `exited` (code or signal; scrollback stays), or `stopped` (hub stopped; `last_cwd`, `restore_error`).
 - `state.json`: atomic, schema 6; older migrate, newer refused. Kill hangs up the leader's group and background jobs (Linux: `/proc`).
 - One terminal size (max 500x300): a pane resizes the PTY only while focused or sole viewer; others clip. Input past 4 MiB queued for a stalled terminal is dropped.
@@ -21,7 +19,7 @@ Front door: [hub](../hub.md).
 ## Lifecycle and restore
 
 - `start` runs `fw hub serve` detached into `hub.log`; not ready (`server.json`) by `--timeout`: SIGTERM, log tail. `stop` SIGTERMs, waits for the lock; `--force` SIGKILLs (no restore record).
-- One hub per state dir (`serve.lock`); a stale `server.json` is removed (the token never goes to whatever listens there now).
+- One hub per state dir (`serve.lock`); a stale `server.json` is removed.
 - Shutdown records running sessions `stopped`, then SIGHUP, SIGKILL (`nohup`ed children too); SIGTERM during startup waits until serving.
 - `install-service`: `~/.config/systemd/user/<name>.service` (`Type=notify`, `KillMode=mixed`) + enable/linger steps.
 
@@ -68,7 +66,7 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 
 Per-kind TOML rules read against the screen's **live bottom**: `crates/flywheel-hub/detect/{claude,codex,shell}.toml`, each replaced wholesale by `<state-dir>/agent-detection/<kind>.toml` (re-read within 1 s; invalid: logged, ignored).
 
-Start from a shipped file. Fields: `kind` (file name), `version` (`explain` shows it); `[[rule]]`s, first whose every clause holds wins: `id`, `state` (`working` | `blocked` | `idle` | `hold`: keep the status), `detail`, `detail_line` (regexes; capture 1 is the detail);
+Fields: `kind` (file name), `version` (`explain` shows it); `[[rule]]`s, first whose every clause holds wins: `id`, `state` (`working` | `blocked` | `idle` | `hold`: keep the status), `detail`, `detail_line` (regexes; capture 1 is the detail);
 `[[rule.when]]` clauses: `lines` (the last N non-empty rows, 1-100, 30), `line` / `not_line` (regexes), `any` / `all` / `none` (case-insensitive text).
 
 - Pin `blocked` rules to a dialog's footer (quoted text must not match). Limits: 64 rules, 8 clauses, 16 patterns per list, 400 chars, 64 KiB per file; read every 250 ms at most. Shell rules only answer `explain`.
@@ -88,7 +86,8 @@ Per workspace: tabs of split trees, one session per pane, stored on the hub; act
 
 - Tab bar: `+`, double-click renames, middle-click closes. A session dropped on a pane edge splits, mid-pane shows it. A new-shell split opens an agent's companion first.
 - Panes stay 40x8 cells+ (else a new tab). Closing a pane leaves its session running; removing one closes its panes. Only the active tab attaches; 12 tabs, 12 panes each. Phones (< 760 px): one pane, chips.
-- Browser checks: `scripts/hub-e2e.sh [suite]` (`e2e/*.mjs`); `check.sh` runs them on hub changes (`HUB_E2E=1|0`), skips without chromium. Page errors fail. Network: 400/150 kbps, 300 ms.
+- Browser checks: `scripts/hub-e2e.sh [suite]` (`e2e/*.mjs`); `check.sh` runs them on hub changes (`HUB_E2E=1|0`), skips without chromium. Page errors fail. Network: 400/150 kbps, 300 ms. A failed suite reruns once: `FLAKY hub browser: <suite> (passed on rerun; ...)`; two failures fail (`HUB_E2E_RERUN=0`: no rerun).
+- Timing budgets fail only under 25% CPU busy (else `SLOW`); ceilings (cold load over wire 10000 ms, `cold_load_bytes` 1,000,000) fail at any load. `check.sh` prints `skipped N tests: Docker unavailable`.
 
 ## Web UI
 
@@ -120,7 +119,7 @@ Pinned to the visual viewport (the keyboard shrinks the terminal); PTY 16+ rows.
 
 ## Recording
 
-`fw hub record start|stop SESSION` (or the `rec` pill); `fw hub record get NAME -o demo.cast; asciinema play demo.cast`.
+`fw hub record start|stop SESSION` (or the `rec` pill); `fw hub record get NAME -o demo.cast`.
 
 - Opt-in: `recordings/<session>-<UTC time>.cast`, asciinema v2, from a screen snapshot. `recordings.part_cap` rotates to `<base>.part<N>.cast`, opening on its last screen; `dir_cap` deletes the oldest finished.
 - Ends on stop, exit, relaunch, hub stop; `upgrade` continues the file. An active one is not deleted (409).
@@ -128,7 +127,7 @@ Pinned to the visual viewport (the keyboard shrinks the terminal); PTY 16+ rows.
 
 ## Push notifications
 
-ntfy-compatible POST when an agent becomes **blocked** or **done**: a phone hears it with browsers closed. Config: [hub-reference](reference.md#notifytoml); test: palette "Send a test push".
+ntfy-compatible POST when an agent becomes **blocked** or **done**. Config: [hub-reference](reference.md#notifytoml); test: palette "Send a test push".
 
 - `<session> is blocked|done`, workspace, kind, branch, detail, `Click:` its URL (`Priority: high` if blocked); never terminal content, paths, tokens.
 - Sent once the status held `settle_secs`, nobody views it, a done turn is unseen; once per spell, `debounce_secs` per session and status. One POST (10 s, no redirects or proxy env); failures logged.

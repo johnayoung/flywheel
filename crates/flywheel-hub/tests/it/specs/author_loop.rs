@@ -1,5 +1,6 @@
 use super::{Agent, TestHub, Work, finding, question, spec_id, staged_draft};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -16,11 +17,19 @@ async fn session_name(hub: &TestHub, id: &str) -> String {
         .to_owned()
 }
 
-async fn session_count(hub: &TestHub) -> usize {
+async fn session_ids(hub: &TestHub) -> BTreeSet<String> {
     hub.get("/api/sessions").await["sessions"]
         .as_array()
         .unwrap()
-        .len()
+        .iter()
+        .map(|s| s["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn assert_none_started(hub: &TestHub, before: &BTreeSet<String>) {
+    let now = session_ids(hub).await;
+    let started: Vec<&String> = now.difference(before).collect();
+    assert!(started.is_empty(), "sessions started: {started:?}");
 }
 
 async fn end_own(hub: &TestHub, author: &Agent, name: &str) -> (bool, String) {
@@ -212,12 +221,12 @@ async fn no_reviser_past_cap_or_withdrawn() {
     hub.wait_review(&id, 3, "reviewing").await;
     hub.hub.kill_session(&session).unwrap();
     wait_ended(&hub, &id).await;
-    let before = session_count(&hub).await;
+    let before = session_ids(&hub).await;
     let (failed, said) = hub.tool(&reviewer, "spec_review", found()).await;
     assert!(!failed, "{said}");
     let review = hub.wait_review(&id, 3, "done").await;
     assert_eq!(review["reason"], Value::Null, "{review}");
-    assert_eq!(session_count(&hub).await, before);
+    assert_none_started(&hub, &before).await;
     hub.fresh();
 
     let (id, session, _, reviewer) = hub.ready_reviewed("withdrawn", staged_draft()).await;
@@ -230,11 +239,11 @@ async fn no_reviser_past_cap_or_withdrawn() {
         .await;
     assert_eq!(hub.view(&id).await["spec"]["state"], "withdrawn");
     hub.hub.kill_session(&session).unwrap();
-    let before = session_count(&hub).await;
+    let before = session_ids(&hub).await;
     let (failed, said) = hub.tool(&reviewer, "spec_review", found()).await;
     assert!(!failed, "{said}");
     hub.wait_review(&id, 1, "done").await;
-    assert_eq!(session_count(&hub).await, before);
+    assert_none_started(&hub, &before).await;
     hub.shutdown().await;
 }
 
@@ -301,10 +310,10 @@ async fn spec_resume_tool_takes_over_only_orphans() {
     let argv = std::fs::read_to_string(hub.dir.path().join("claude.args")).unwrap();
     assert!(argv.contains(FOUND), "{argv}");
 
-    let before = session_count(&hub).await;
+    let before = session_ids(&hub).await;
     let (failed, said) = hub.tool(&lead, "spec_resume", json!({"spec": id})).await;
     assert!(failed, "{said}");
-    assert_eq!(session_count(&hub).await, before);
+    assert_none_started(&hub, &before).await;
 
     hub.fresh();
     let (aid, asession, _, _) = hub.ready_reviewed("approved", staged_draft()).await;
@@ -313,10 +322,10 @@ async fn spec_resume_tool_takes_over_only_orphans() {
         .unwrap();
     hub.hub.kill_session(&asession).unwrap();
     wait_ended(&hub, &aid).await;
-    let before = session_count(&hub).await;
+    let before = session_ids(&hub).await;
     let (failed, said) = hub.tool(&lead, "spec_resume", json!({"spec": aid})).await;
     assert!(failed, "{said}");
-    assert_eq!(session_count(&hub).await, before);
+    assert_none_started(&hub, &before).await;
 
     hub.fresh();
     let (wid, wsession, _, _) = hub.ready_reviewed("dropped", staged_draft()).await;
@@ -324,12 +333,12 @@ async fn spec_resume_tool_takes_over_only_orphans() {
         .await;
     hub.hub.kill_session(&wsession).unwrap();
     wait_ended(&hub, &wid).await;
-    let before = session_count(&hub).await;
+    let before = session_ids(&hub).await;
     let (failed, said) = hub
         .tool(&lead, "spec_resume", json!({"spec": "dropped"}))
         .await;
     assert!(failed, "{said}");
-    assert_eq!(session_count(&hub).await, before);
+    assert_none_started(&hub, &before).await;
     hub.shutdown().await;
 }
 

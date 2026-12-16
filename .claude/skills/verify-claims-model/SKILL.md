@@ -54,7 +54,7 @@ Each reproduces as a failing Rust test on branch `claims-repro-failing` (never l
 
 - F1 `NoRunAfterDone`: lease lapses between the post-claim recheck and the run's first lifecycle append (prepare has no heartbeat); a peer steals, both pass the recheck while the task is fresh, both run; the second starts after the first is DONE.
 - F2 `LostClaimNeverLands`: drain checks liveness once (batch.rs:46), then verify, then merge with no re-check.
-- F2 lock-wait (`MC_F2_lockwait.cfg`, no lapse, disjoint keys): w1 holds the merge lock and drains w2's live entry; w2's merge_lock wait times out (submitter.rs:1212, `FLYWHEEL_MERGE_LOCK_WAIT`, default 6h), contain parks it submit-error (1776-1803), drive releases (drive.rs:393); w1 lands it. Same fix as F2. No Rust test yet.
+- F2 lock-wait (`MC_F2_lockwait.cfg`, no lapse, disjoint keys): w1 holds the merge lock and drains w2's live entry; w2's merge_lock wait times out (submitter.rs:1212, `FLYWHEEL_MERGE_LOCK_WAIT`, default 6h), contain parks it submit-error (1776-1803), drive releases (drive.rs:393); w1 lands it. Same fix as F2.
 - F3 `ConflictKeysExclusive`: renew ignores expiry, so a lapsed-but-unswept claim revives after an overlapping task was claimed; both land. Under `flywheel worker` the 15s sweeper narrows this to the gap between lapse and the next sweep.
 - F4 `StaleEntryNeverLands`: an entry left in the queue (submit error after enqueue, or crash between park record and settle) lands once the same worker id holds a new claim (owner_is_live ignores the version). Crash alone suffices.
 

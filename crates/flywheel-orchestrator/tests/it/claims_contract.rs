@@ -1959,3 +1959,33 @@ fn conflict_keys_taken_over_or_reacquired_after_a_sweep_keep_excluding_overlaps(
         );
     });
 }
+
+#[test]
+fn renewing_a_lapsed_unswept_claim_never_leaves_two_live_claims_with_overlapping_keys() {
+    each(|store| {
+        let t1 = store
+            .acquire_claim("task-1", "worker-1", t(0), 10.0, &conflict_keys(["k"]))
+            .unwrap()
+            .unwrap();
+        let t2 = store
+            .acquire_claim("task-2", "worker-2", t(11), 10.0, &conflict_keys(["k"]))
+            .unwrap()
+            .expect("task-1's lease lapsed at t(10) and is unswept, so k does not block task-2");
+        let renew = store.renew_claim(&t1, t(12), 10.0);
+        let live: Vec<_> = store
+            .list_claims()
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.lease_expires_at > t(12))
+            .map(|c| (c.task_id, c.worker_id, c.version, c.lease_expires_at))
+            .collect();
+        assert!(
+            live.len() < 2,
+            "PROMISE VIOLATED: task-1 and task-2 both hold conflict key k and both claims are \
+             live at t(12): {live:?}. worker-1's lease on task-1 lapsed at t(10) unswept, \
+             worker-2 acquired task-2 with k at t(11) (version {}), then worker-1 renewed its \
+             lapsed claim at t(12): {renew:?}",
+            t2.version
+        );
+    });
+}

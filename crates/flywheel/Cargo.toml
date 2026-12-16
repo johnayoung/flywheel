@@ -51,3 +51,6 @@ sha2.workspace = true
 hex.workspace = true
 uuid.workspace = true
 portable-pty = "0.9"
+
+[lints]
+workspace = true

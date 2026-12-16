@@ -59,12 +59,12 @@ run_tests() {
     if [[ "$test_filter" == none ]]; then return; fi
     local filter_args=()
     if [[ -n "$test_filter" ]]; then filter_args=(-E "$test_filter"); fi
-    scripts/run_silent.sh "cargo test" cargo nextest run --workspace --no-fail-fast --no-tests=pass \
+    scripts/run_silent.sh "cargo test" cargo nextest run --workspace --locked --no-fail-fast --no-tests=pass \
       "${filter_args[@]}"
-    scripts/run_silent.sh "doctests"   cargo test --workspace --doc
+    scripts/run_silent.sh "doctests"   cargo test --workspace --locked --doc
   else
     hub_web=1
-    scripts/run_silent.sh "cargo test" cargo test --workspace --no-fail-fast
+    scripts/run_silent.sh "cargo test" cargo test --workspace --locked --no-fail-fast
   fi
   if [[ "${HUB_E2E:-}" == 0 ]]; then
     echo "  ..   hub browser checks: skipped (HUB_E2E=0)"
@@ -93,8 +93,16 @@ else
   echo "  ..   comment gate, commit rules, guard rules: skipped (not a git work tree)"
 fi
 scripts/run_silent.sh "rustfmt"    cargo fmt --all --check
-scripts/run_silent.sh "clippy"     cargo clippy --workspace --all-targets -- -D warnings
-scripts/run_silent.sh "build tests" cargo test --workspace --no-run
+scripts/run_silent.sh "layering"   scripts/layers.sh
+if cargo deny --version >/dev/null 2>&1; then
+  deny_net=()
+  if [[ -d "${CARGO_HOME:-$HOME/.cargo}/advisory-db" ]]; then deny_net=(--offline); fi
+  scripts/run_silent.sh "cargo deny" cargo deny "${deny_net[@]}" --locked check
+else
+  echo "  ..   cargo deny: skipped (not installed; cargo install --locked cargo-deny)"
+fi
+scripts/lint-ratchet.sh
+scripts/run_silent.sh "build tests" cargo test --workspace --locked --no-run
 run_dir=/tmp
 if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && -w "$XDG_RUNTIME_DIR" ]]; then
   run_dir=$XDG_RUNTIME_DIR

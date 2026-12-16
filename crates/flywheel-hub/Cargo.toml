@@ -70,3 +70,6 @@ tokio-tungstenite = "0.29"
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "query"] }
 brotli-decompressor = "5.0"
 ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

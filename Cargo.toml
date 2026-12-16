@@ -40,6 +40,15 @@ tempfile = "3"
 regex = "1"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
+[workspace.lints.rust]
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+disallowed_methods = "allow"
+
 [profile.dev]
 debug = "line-tables-only"
 

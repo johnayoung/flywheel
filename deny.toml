@@ -1,0 +1,43 @@
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no safe upgrade; replacing it is a dependency change outside this guardrail" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no safe upgrade; pulled in with chrono" },
+  { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, no safe upgrade; proc-macro dep of ratatui" },
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained, no safe upgrade; dev-only dep of flywheel-hub" },
+  { id = "RUSTSEC-2026-0385", reason = "ctutils fixed in 0.4.4; needs a Cargo.lock bump, tracked separately" },
+  { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys fixed in 0.39 via rusqlite upgrade; needs a dependency bump, tracked separately" },
+  { id = "RUSTSEC-2026-0649", reason = "serde_json fixed in 1.0.157; needs a Cargo.lock bump, tracked separately" },
+  { id = "RUSTSEC-2026-0650", reason = "serde_json fixed in 1.0.157; needs a Cargo.lock bump, tracked separately" },
+  { id = "RUSTSEC-2026-0659", reason = "serde_json fixed in 1.0.156; needs a Cargo.lock bump, tracked separately" },
+  { id = "RUSTSEC-2026-0386", reason = "tokio fixed in 1.53.3; needs a Cargo.lock bump, tracked separately" },
+  { id = "RUSTSEC-2026-0592", reason = "url fixed in 2.5.9; needs a Cargo.lock bump, tracked separately" },
+  { crate = "serde@1.0.229", reason = "yanked; needs a Cargo.lock bump, tracked separately" },
+  { crate = "serde_core@1.0.229", reason = "yanked; needs a Cargo.lock bump, tracked separately" },
+  { crate = "serde_derive@1.0.229", reason = "yanked; needs a Cargo.lock bump, tracked separately" },
+  { crate = "pin-project-lite@0.2.17", reason = "yanked; needs a Cargo.lock bump, tracked separately" },
+]
+
+[licenses]
+version = 2
+allow = [
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

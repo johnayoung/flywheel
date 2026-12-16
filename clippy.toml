@@ -1,0 +1,10 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+disallowed-methods = [
+  { path = "std::thread::sleep", reason = "sleeping races the machine; wait on the condition (channel, condvar, poll with deadline)" },
+  { path = "tokio::time::sleep", reason = "sleeping races the machine; wait on the condition (notify, channel, timeout on the real event)" },
+  { path = "std::time::SystemTime::now", reason = "inject a clock so time is testable; take now as a parameter" },
+  { path = "std::env::var", reason = "read env once at the edge (config/CLI) and pass values down" },
+]

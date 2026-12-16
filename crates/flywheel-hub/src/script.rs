@@ -398,8 +398,9 @@ pub(crate) struct LsArgs {
     /// each workspace's today, this week, and all time).
     #[arg(long)]
     json: bool,
-    /// Only sessions whose labels hold KEY (any value) or KEY=V1|V2;
-    /// repeatable (all must hold). `fw.state=done` reads the live status.
+    /// Only sessions whose labels hold KEY (any value) or KEY=V1|V2 (any of
+    /// them); repeatable (all must hold). `fw.state=done` reads the live
+    /// status.
     #[arg(long = "label", value_name = "KEY[=VALUE]")]
     labels: Vec<String>,
     /// Only what needs you, as the sidebar's Needs you lists it: blocked,
@@ -754,11 +755,12 @@ pub(crate) struct NewArgs {
     #[arg(long, value_name = "NAME")]
     account: Option<String>,
     /// Agents: resume the folder's conversation ID (`fw hub conversations`
-    /// lists them) instead of starting one.
+    /// lists them) instead of starting one. Takes no --prompt: send it
+    /// once the session is up.
     #[arg(long, value_name = "ID", conflicts_with_all = ["continue_", "worktree"])]
     resume: Option<String>,
     /// Agents: continue the folder's newest conversation (`claude
-    /// --continue`).
+    /// --continue`). Takes no --prompt: send it once the session is up.
     #[arg(long = "continue", conflicts_with = "worktree")]
     continue_: bool,
     /// Label it KEY=VALUE; repeatable (fw.* keys are the hub's).
@@ -1168,7 +1170,7 @@ pub(crate) struct SendArgs {
     /// Text to send (`-` reads it from stdin). Sent like a paste: newlines
     /// become Enter, wrapped in bracketed-paste markers when the program
     /// enabled them (so a shell or agent TUI takes it as one paste). A
-    /// trailing newline is sent as Enter after the paste, so `printf
+    /// trailing newline is sent as Enter 50 ms after the paste, so `printf
     /// 'make\n' | fw hub send s -` runs it.
     #[arg(allow_hyphen_values = true)]
     text: Option<String>,

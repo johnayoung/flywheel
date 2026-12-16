@@ -99,6 +99,8 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
         }
     );
     print_rules(out, page);
+    print_spend(out, page);
+    print_scorecard(out, page);
     if num(page, "features") == 0 && num(page, "fixes") == 0 {
         let _ = writeln!(out, "no feat:/fix: commits in window");
         return;
@@ -113,8 +115,8 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
     );
     let _ = writeln!(
         out,
-        "\n{:<12} {:>8} {:>8} {:>6} {:>7} {:>10}",
-        "week of", "landings", "features", "fixes", "escaped", "within-24h"
+        "\n{:<12} {:>8} {:>8} {:>6} {:>7} {:>10} {:>9}",
+        "week of", "landings", "features", "fixes", "escaped", "within-24h", "verifying"
     );
     for week in page["weeks"].as_array().map_or(&[][..], Vec::as_slice) {
         let flags: Vec<&str> = [("partial", "partial"), ("maturing", "maturing")]
@@ -124,13 +126,14 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
             .collect();
         let _ = writeln!(
             out,
-            "{:<12} {:>8} {:>8} {:>6} {:>7} {:>10}{}",
+            "{:<12} {:>8} {:>8} {:>6} {:>7} {:>10} {:>9}{}",
             str_field(week, "start"),
             num(week, "landings"),
             num(week, "features"),
             num(week, "fixes"),
             num(week, "escaped"),
             num(week, "within_24h"),
+            share(&week["verify_usd"], &week["spend_usd"]),
             if flags.is_empty() {
                 String::new()
             } else {
@@ -174,6 +177,86 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
         out,
         "\nA fix reworks a feature when it changes or deletes 3+ of its non-.md lines within 14 days (pure insertions are not traced); a revert counts for the commit it names. Matured: landed 14+ days ago."
     );
+}
+
+fn share(part: &Value, whole: &Value) -> String {
+    match (part.as_f64(), whole.as_f64()) {
+        (Some(part), Some(whole)) if whole > 0.0 => format!("{}%", (part * 100.0 / whole) as u64),
+        _ => "-".to_owned(),
+    }
+}
+
+fn print_spend(out: &mut dyn Write, page: &Value) {
+    let spend = &page["spend"];
+    if !spend.is_object() {
+        return;
+    }
+    let reviewers = num(spend, "reviewer_sessions");
+    let _ = writeln!(
+        out,
+        "verifying spend: {} ({} of {} since {}; {} sessions, {reviewers} reviewing)\n  {}",
+        share(&spend["verifying_usd"], &spend["total_usd"]),
+        crate::util::dollars(spend["verifying_usd"].as_f64().unwrap_or(0.0)),
+        crate::util::dollars(spend["total_usd"].as_f64().unwrap_or(0.0)),
+        str_field(spend, "from"),
+        num(spend, "sessions"),
+        str_field(spend, "rule")
+    );
+}
+
+fn figure(value: &Value) -> String {
+    match value.as_f64() {
+        Some(v) if v.fract() == 0.0 => format!("{:.0}", v + 0.0),
+        Some(v) => format!("{v:.1}"),
+        None => "-".to_owned(),
+    }
+}
+
+fn print_scorecard(out: &mut dyn Write, page: &Value) {
+    let card = &page["scorecard"];
+    let rows = card["rows"].as_array().map_or(&[][..], Vec::as_slice);
+    if rows.is_empty() {
+        return;
+    }
+    let regressed = num(card, "regressed");
+    let _ = writeln!(
+        out,
+        "scorecard: last {} days vs the {} before, {regressed} regressed (no verdict under n={})",
+        num(card, "days"),
+        num(card, "days"),
+        crate::velocity_perf::MIN_SAMPLE
+    );
+    let _ = writeln!(
+        out,
+        "  {:<22} {:>11} {:>11} {:>6}",
+        "", "now", "before", "change"
+    );
+    for row in rows {
+        let unit = str_field(row, "unit");
+        let label = if unit.is_empty() {
+            str_field(row, "label").to_owned()
+        } else {
+            format!("{} ({unit})", str_field(row, "label"))
+        };
+        let change = row["change"].as_f64().map_or_else(String::new, |c| {
+            format!("{:+}%", (c * 100.0).round() as i64)
+        });
+        let verdict = match str_field(row, "verdict") {
+            "regressed" => "  REGRESSED",
+            "improved" => "  improved",
+            _ => "",
+        };
+        let cell = |value: &str, n: &str| match (row[value].is_number(), row[n].as_u64()) {
+            (true, Some(n)) => format!("{} n={n}", figure(&row[value])),
+            _ => figure(&row[value]),
+        };
+        let line = format!(
+            "  {label:<22} {:>11} {:>11} {change:>6}{verdict}",
+            cell("now", "n_now"),
+            cell("before", "n_before")
+        );
+        let _ = writeln!(out, "{}", line.trim_end());
+    }
 }
 
 fn print_rules(out: &mut dyn Write, page: &Value) {
@@ -263,6 +346,66 @@ mod tests {
             text.contains(
                 "structure check, -1 since 2026-11-15\n  2026-11-20  +0   2  (1 retired)\n"
             ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn text_shows_the_verifying_share_and_marks_regressions() {
+        let page = serde_json::json!({"repo": "/r", "branch": "main", "days": 30, "since": "2026-11-15",
+            "landings": 3, "features": 1, "fixes": 0, "reverts": 0,
+            "matured": {"features": 0, "escaped": 0, "within_24h": 0},
+            "weeks": [
+                {"start": "2026-11-09", "landings": 1, "features": 1, "fixes": 0, "escaped": 0, "within_24h": 0, "spend_usd": null, "verify_usd": null},
+                {"start": "2026-11-16", "landings": 2, "features": 0, "fixes": 0, "escaped": 0, "within_24h": 0, "spend_usd": 40.0, "verify_usd": 10.0}],
+            "reworked": [],
+            "spend": {"from": "2026-11-16", "total_usd": 1250.4, "verifying_usd": 12.5, "reviewer_sessions": 1, "sessions": 9, "rule": "verifying = R"},
+            "scorecard": {"days": 7, "regressed": 1, "rows": [
+                {"key": "gate", "label": "gate median", "unit": "min", "better": "lower", "now": 9.5, "before": 7.0, "n_now": 4, "n_before": 3, "change": 0.357, "verdict": "regressed"},
+                {"key": "landings", "label": "landings", "unit": "", "better": "higher", "now": 4.0, "before": 2.0, "n_now": null, "n_before": null, "change": 1.0, "verdict": "improved"},
+                {"key": "escaped", "label": "escaped fixes", "unit": "", "better": "lower", "now": null, "before": null, "n_now": null, "n_before": null, "change": null, "verdict": null},
+                {"key": "gate_wait", "label": "wait median", "unit": "s", "better": "lower", "now": null, "before": 3.0, "n_now": 0, "n_before": 1, "change": null, "verdict": null},
+                {"key": "cost_per_landing", "label": "cost/landing", "unit": "$", "better": "lower", "now": -0.0, "before": null, "n_now": 1, "n_before": 0, "change": null, "verdict": null}]}});
+        let mut out = Vec::new();
+        print_velocity(&mut out, &page);
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.contains("verifying spend: 0% ($12.50 of $1250 since 2026-11-16; 9 sessions, 1 reviewing)\n  verifying = R\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "scorecard: last 7 days vs the 7 before, 1 regressed (no verdict under n=3)\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("  gate median (min)          9.5 n=4       7 n=3   +36%  REGRESSED\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  landings                         4           2  +100%  improved\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  escaped fixes                    -           -\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  wait median (s)                  -       3 n=1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  cost/landing ($)             0 n=1           -\n"),
+            "{text}"
+        );
+        assert!(!text.contains("n=0") && !text.contains(" -0"), "{text}");
+        assert!(
+            text.contains("2026-11-09          1        1      0       0          0         -"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2026-11-16          2        0      0       0          0       25%"),
             "{text}"
         );
     }

@@ -125,6 +125,7 @@ pub mod usage;
 pub mod util;
 pub mod velocity;
 mod velocity_cli;
+pub mod velocity_perf;
 mod verdict_cli;
 pub mod vscode;
 pub mod vt;

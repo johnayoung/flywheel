@@ -213,7 +213,9 @@ fs.mkdirSync(bin);
 const claudeConfig = path.join(tmp, "claude-config");
 fs.mkdirSync(path.join(claudeConfig, "projects", "e2e"), { recursive: true });
 fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh
-case "$*" in
+prompt=""
+for a in "$@"; do prompt="$a"; done
+case "$prompt" in
 *polish*)
   id=""
   for a in "$@"; do [ "$prev" = "--session-id" ] && id="$a"; prev="$a"; done

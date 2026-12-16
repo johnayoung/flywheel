@@ -4394,6 +4394,204 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
     assert!(held.contains("[hook: scripts/guard.sh:3]"), "{held}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn velocity_shows_the_verifying_spend_share_from_status_lines_and_marks_a_gate_regression() {
+    use flywheel_hub::telemetry::{Draft, What, claude, now_ms};
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("f"), "0\n").unwrap();
+    git(&repo, &["add", "f"]);
+    git(&repo, &["commit", "-q", "-m", "feat: f"]);
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    let rev = hub.claude("rev", None, json!({})).await;
+    rev.turn().await;
+    let (code, out, err) = hub_cli(&hub, &["velocity", "--workspace", "ws", "--json"]).await;
+    assert_eq!(code, 0, "{err}");
+    let page: Value = serde_json::from_str(&out).unwrap();
+    let repo = format!("{}/.git", page["repo"].as_str().unwrap());
+
+    let now = now_ms();
+    let day = 86_400_000;
+    let status = |at: i64, cost: f64, input: u64, output: u64| {
+        claude::status_line(
+            &json!({
+                "context_window": {"total_input_tokens": input, "total_output_tokens": output,
+                    "used_percentage": input as f64 / 10_000.0, "context_window_size": 1_000_000},
+                "cost": {"total_cost_usd": cost}
+            }),
+            at,
+        )
+    };
+    let tool = |at: i64, id: &str, name: &str, summary: &str| {
+        vec![Draft::new(
+            at,
+            What::ToolStarted {
+                id: id.into(),
+                name: name.into(),
+                summary: Some(summary.into()),
+                subagent: None,
+            },
+        )]
+    };
+    let hub_event = |at: i64, event: &str, data: Value| {
+        Draft::new(
+            at,
+            What::Hub {
+                event: event.into(),
+                data,
+            },
+        )
+    };
+    let telemetry = hub.hub.telemetry();
+    telemetry.record(
+        &lead.id,
+        [
+            status(now - 9000, 1.00, 202_363, 57),
+            tool(now - 8000, "t1", "Edit", "/w/src/lib.rs"),
+            status(now - 7000, 1.60, 204_603, 7),
+            tool(now - 6000, "t2", "Bash", "bash -c 'cargo test -p x'"),
+            status(now - 5500, 2.00, 40_000, 973),
+            status(now - 5000, 0.10, 3_000, 4),
+            tool(now - 4800, "t3", "Read", "/w/src/lib.rs"),
+            status(now - 4500, 0.30, 9_000, 216),
+        ]
+        .concat(),
+    );
+    telemetry.record(
+        &rev.id,
+        [
+            status(now - 9000, 0.10, 50_000, 5),
+            status(now - 4000, 0.70, 30_000, 627),
+        ]
+        .concat(),
+    );
+    let gate = |at: i64, held: i64| {
+        hub_event(
+            at,
+            "lease.released",
+            json!({"resource": "cpu:test-suite", "holder": {"session": lead.id}, "granted_at": at - held, "waited_ms": 0}),
+        )
+    };
+    let verdict = |at: i64, passes: bool| {
+        hub_event(
+            at,
+            "verdict.recorded",
+            json!({"repo": repo, "reviewer": rev.id, "round": 1, "passes": passes}),
+        )
+    };
+    let mut drafts: Vec<Draft> = (0..3)
+        .flat_map(|i| {
+            [
+                gate(now - 8 * day - i, 300_000),
+                gate(now - 3000 - i, 600_000),
+            ]
+        })
+        .collect();
+    drafts.extend([verdict(now - 8 * day, false), verdict(now - 2000, true)]);
+    telemetry.record("hub", drafts);
+
+    let (code, out, err) = hub_cli(&hub, &["velocity", "--workspace", "ws", "--json"]).await;
+    assert_eq!(code, 0, "{err}");
+    let page: Value = serde_json::from_str(&out).unwrap();
+    let cents = |v: &Value| v.as_f64().map(|usd| (usd * 100.0).round() as i64);
+    let spend = &page["spend"];
+    assert_eq!(
+        (
+            cents(&spend["total_usd"]),
+            cents(&spend["verifying_usd"]),
+            spend["reviewer_sessions"].as_u64()
+        ),
+        (Some(180), Some(100), Some(1)),
+        "{out}"
+    );
+    let week = page["weeks"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (cents(&week["spend_usd"]), cents(&week["verify_usd"])),
+        (Some(180), Some(100)),
+        "{out}"
+    );
+    let row = |key: &str| {
+        page["scorecard"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["key"] == key)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {key} in {out}"))
+    };
+    assert_eq!(
+        (row("gate")["now"].as_f64(), row("gate")["before"].as_f64()),
+        (Some(10.0), Some(5.0)),
+        "{out}"
+    );
+    assert_eq!(row("gate")["verdict"], "regressed", "{out}");
+    assert_eq!(
+        (
+            row("review_pass")["n_now"].as_u64(),
+            &row("review_pass")["verdict"]
+        ),
+        (Some(1), &Value::Null),
+        "{out}"
+    );
+    assert_eq!(page["scorecard"]["regressed"], 1, "{out}");
+
+    let (code, out, err) = hub_cli(&hub, &["velocity", "--workspace", "ws"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("verifying spend: 55% ($1.00 of $1.80 since "),
+        "{out}"
+    );
+    assert!(
+        out.contains("scorecard: last 7 days vs the 7 before, 1 regressed"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  gate median (min)           10 n=3       5 n=3  +100%  REGRESSED"),
+        "{out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successor_already_holding_every_ruling_still_links_its_lineage() {
+    use flywheel_hub::rulings::{NewRuling, RulingAction};
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    let next = hub.claude("next", None, json!({})).await;
+    next.turn().await;
+    for id in [&lead.id, &next.id] {
+        hub.hub
+            .agent_ruling(
+                id,
+                RulingAction::Record(NewRuling {
+                    text: "No AI trailers.".into(),
+                    topic: Some("trailers".into()),
+                    note: None,
+                    enforced_by: None,
+                }),
+            )
+            .unwrap();
+    }
+    hub.hub.inherit_rulings(&lead.id, &next.id);
+    assert_eq!(hub.hub.rulings(&next.id).len(), 1);
+    let links: Vec<_> = hub
+        .hub
+        .telemetry()
+        .ruling_events()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == flywheel_hub::rulings::INHERITED_EVENT)
+        .map(|e| (e.session, e.body))
+        .collect();
+    assert_eq!(
+        links,
+        [(next.id.clone(), json!({"from": lead.id, "count": 0}))]
+    );
+}
+
 async fn hub_cli(hub: &TestHub, verb: &[&str]) -> (i32, String, String) {
     let url = format!("http://{}", hub.addr);
     let token = hub.hub.token().expose().to_owned();

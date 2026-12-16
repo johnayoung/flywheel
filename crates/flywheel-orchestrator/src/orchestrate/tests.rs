@@ -354,6 +354,13 @@ fn finalize(
     let mut lc = match req.mode {
         RunMode::Fresh => {
             store.save_task(&req.task, now).unwrap();
+            if let Some(seeded) = &seeded {
+                assert_eq!(
+                    seeded.status,
+                    Status::Pending,
+                    "a fresh run may only find the seed drive_under_lease left"
+                );
+            }
             seeded.unwrap_or_else(|| req.lifecycle.clone())
         }
         RunMode::Resume => seeded.unwrap(),
@@ -3987,6 +3994,45 @@ fn sweep_finalizes_claimable_strands_and_reaps_orphans_but_never_a_live_claim() 
         "w-live"
     );
     assert!(f.claims.load_claim("dead").unwrap().is_none());
+}
+
+#[test]
+fn sweep_interrupts_a_seed_stranded_before_its_run_started_but_never_a_live_one() {
+    let f = Fixture::new();
+    let now = t0() + ChronoDuration::seconds(1000);
+    let clock = fixed(now);
+    f.control
+        .create_lifecycle(&Lifecycle::new("dead").with_run_id("run-dead-seed"))
+        .unwrap();
+    f.claims
+        .acquire_claim("dead", "w-dead", t0(), 10.0, &BTreeSet::new())
+        .unwrap();
+    f.control
+        .create_lifecycle(&Lifecycle::new("live").with_run_id("run-live-seed"))
+        .unwrap();
+    f.claims
+        .acquire_claim("live", "w-live", now, 3600.0, &BTreeSet::new())
+        .unwrap();
+    let before = f.lifecycle("run-live-seed");
+    let control: Arc<dyn HarnessStore> = f.control.clone();
+    let (recovered, _) = sweep_expired_leases(
+        &control,
+        f.claims.as_ref(),
+        "sweeper",
+        60.0,
+        0.0,
+        &clock,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(recovered, ["run-dead-seed"]);
+    assert_eq!(f.lifecycle("run-dead-seed").status, Status::Interrupted);
+    assert_eq!(f.lifecycle("run-live-seed"), before);
+    assert_eq!(
+        task_state(f.control.as_ref(), "dead").unwrap().state,
+        TaskState::Interrupted
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

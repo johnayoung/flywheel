@@ -48,6 +48,12 @@ pub fn stranded_run_ids<S: LifecycleStore + ?Sized>(
     Ok(lifecycles.into_iter().rev().map(|lc| lc.run_id).collect())
 }
 
+pub fn seeded_run_ids<S: LifecycleStore + ?Sized>(store: &S) -> Result<Vec<String>, StoreError> {
+    let filter = LifecycleFilter::default().with_statuses([Status::Pending]);
+    let lifecycles = store.list_lifecycles(&filter)?;
+    Ok(lifecycles.into_iter().rev().map(|lc| lc.run_id).collect())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LandingRecordError {
     #[error("{0}")]

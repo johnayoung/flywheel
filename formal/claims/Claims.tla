@@ -266,7 +266,7 @@ StartFresh(w) ==
 ConfirmStart(w) ==
     /\ pc[w] = "seeded"
     /\ LET r == rn[w] IN
-       IF ~lost[w] /\ CanRenew(w)
+       IF ~lost[w] /\ CanRenew(w) /\ runs[r].st = "pending"
        THEN /\ DoRenew(w)
             /\ runs' = [runs EXCEPT ![r].st = "running", ![r].lv = @ + 1]
             /\ lv' = [lv EXCEPT ![w] = runs[r].lv + 1]
@@ -274,9 +274,11 @@ ConfirmStart(w) ==
             /\ concurrent' = concurrent \cup NewPairs(r, tk[w])
             /\ pc' = [pc EXCEPT ![w] = "running"]
             /\ UNCHANGED <<tk, rn, aid, hb, lost, drained, cur>>
-       ELSE IF ~lost[w] /\ ~RenewRefused(w)
+       ELSE IF ~lost[w] /\ ~RenewRefused(w) /\ runs[r].st = "pending"
        THEN FALSE \* version bound reached: truncate
-       ELSE /\ runs' = [runs EXCEPT ![r].st = "interrupted", ![r].lv = @ + 1]
+       ELSE /\ runs' = IF runs[r].st = "pending"
+                       THEN [runs EXCEPT ![r].st = "interrupted", ![r].lv = @ + 1]
+                       ELSE runs
             /\ ReleaseClaim(w)
             /\ Idle(w)
             /\ UNCHANGED <<badStart, concurrent>>
@@ -523,11 +525,13 @@ Crash(w) ==
 
 \* ===================== lease sweep =====================================
 
-\* orch/orchestrate/sweep.rs:218-260 recover_claimable_stranded: for each
-\* RUNNING/VALIDATING lifecycle, acquire with no keys, finalize, release.
+\* orch/orchestrate/sweep.rs:220-270 recover_claimable_stranded: for each
+\* RUNNING/VALIDATING lifecycle and each PENDING one (a seed whose drive never
+\* started the run), acquire with no keys, finalize, release.
 SweepSelect(s, t) ==
     /\ pc[s] = "s_idle"
-    /\ \E r \in RunsOf(t) : runs[r].st = "running" /\ rn' = [rn EXCEPT ![s] = r]
+    /\ \E r \in RunsOf(t) : runs[r].st \in {"running", "pending"}
+                            /\ rn' = [rn EXCEPT ![s] = r]
     /\ pc' = [pc EXCEPT ![s] = "s_sel"]
     /\ tk' = [tk EXCEPT ![s] = t]
     /\ UNCHANGED <<now, claim, runs, nRuns, landed, parked, queue, lock, tok, aid,
@@ -545,12 +549,13 @@ SweepAcquire(s) ==
     /\ UNCHANGED <<now, runs, nRuns, landed, parked, queue, lock, crashes, badStart,
                    badLand, concurrent>>
 
-\* core/harness/ops.rs:84-140 finalize_stranded_lifecycle: status re-read,
-\* RUNNING -> INTERRUPTED under OCC; then sweep.rs:254 release.
+\* core/harness/ops.rs finalize_stranded_lifecycle (RUNNING) or
+\* abandon_seeded_lifecycle (PENDING): status re-read, -> INTERRUPTED under
+\* OCC; then the sweep releases.
 SweepFinalize(s) ==
     /\ pc[s] = "s_claimed"
     /\ LET r == rn[s] IN
-       runs' = IF runs[r].st = "running"
+       runs' = IF runs[r].st \in {"running", "pending"}
                THEN [runs EXCEPT ![r].st = "interrupted", ![r].lv = @ + 1]
                ELSE runs
     /\ ReleaseClaim(s)

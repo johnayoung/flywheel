@@ -296,20 +296,6 @@ impl GitWorktreeSubmitter {
             ));
             return Ok(None);
         }
-        for member in &stack.members {
-            let fence = LandingFence {
-                queue,
-                ticket,
-                entry: &member.entry,
-            };
-            if let Err(err) = self.check_fence(Some(&fence)) {
-                self.log(format!(
-                    "landing batch {id}: {err}; landing its entries one at a time"
-                ));
-                return Ok(None);
-            }
-        }
-
         let mut remap = BTreeMap::new();
         let mut link_base = base_sha.clone();
         let mut stamped = Vec::with_capacity(stack.members.len());
@@ -330,6 +316,19 @@ impl GitWorktreeSubmitter {
         }
         for (member, new_tip) in stack.members.iter().zip(&stamped) {
             git_checked(&member.worktree, &["reset", "--hard", new_tip])?;
+        }
+        for member in &stack.members {
+            let fence = LandingFence {
+                queue,
+                ticket,
+                entry: &member.entry,
+            };
+            if let Err(err) = self.check_fence(Some(&fence)) {
+                self.log(format!(
+                    "landing batch {id}: {err}; landing its entries one at a time"
+                ));
+                return Ok(None);
+            }
         }
         let tip_branch = &stack.members.last().expect("two or more members").branch;
         if !self.ff_merge(tip_branch, &land_ref)? {

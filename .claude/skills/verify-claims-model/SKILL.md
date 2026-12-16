@@ -45,7 +45,7 @@ Edit the action that cites the changed code, keep one code-atomic step = one act
 | Heartbeat | `orchestrate/heartbeat.rs` 58-73, confirm 99-118 |
 | TakeLock, LockTimeout, Drain, Land, Settle | `wt/submitter.rs` submit_queued 1205, land_entry 1255, land_locked 1283 (fence 1383, 1456, 1746), merge_lock 200-250, contain 1812; `wt/submitter/batch.rs` check_fence 33, drain 92, stack_and_verify fence 299-310; `landing_queue.rs` owner_is_live 90-110, enqueue 217, settle 310 |
 | Redrive* | `orchestrate/redrive.rs` 282-381, land_once 182-260 (queued_by 244); `reland.rs` goes through land_once |
-| Sweep* | `orchestrate/sweep.rs` 218-285; `core/harness/ops.rs` finalize_stranded_lifecycle |
+| Sweep* | `orchestrate/sweep.rs` 220-285 (PENDING seeds via abandon_seeded_lifecycle 253); `core/harness/ops.rs` finalize_stranded_lifecycle |
 | Crash | process exit: flock released, claim row and queue entry file stay; pool restarts same id (`wt/pool.rs` 711) |
 
 ## Fixed (each pinned by a Rust test and a `broken/` check)
@@ -62,4 +62,4 @@ Edit the action that cites the changed code, keep one code-atomic step = one act
 
 ## Not covered
 
-Store errors (a claim read error at drain or at the fence leaves the entry queued, unlanded). A crash between the seed and Ready leaves a Pending run the stranded sweep never picks (sweep takes RUNNING/VALIDATING only), so the task stays in progress: a liveness gap, not modeled. Approval, blocked-resume, ready-resume and retry-escalation paths; gate parks; failed/retryable outcomes; prerequisites; clock skew (one global clock); steal grace > 0; per-entry drain reads merged into one step; batch fallback re-check path; worktree content (runs are ids); liveness. Bounds: 2 workers, 1 sweeper, 2 tasks sharing a conflict key (disjoint keys in `MC_lockwait`), lease 2, time 0..3, versions <= 4, acquisitions <= 4, runs <= 3, crashes <= 1.
+Store errors (a claim read error at drain or at the fence leaves the entry queued, unlanded). A crash between the harness's Ready and Running appends leaves a Ready run nothing finalizes (the sweep takes PENDING, RUNNING, VALIDATING), so the task stays in progress: a liveness gap, not modeled. Approval, blocked-resume, ready-resume and retry-escalation paths; gate parks; failed/retryable outcomes; prerequisites; clock skew (one global clock); steal grace > 0; per-entry drain reads merged into one step; batch fallback re-check path; worktree content (runs are ids); liveness. Bounds: 2 workers, 1 sweeper, 2 tasks sharing a conflict key (disjoint keys in `MC_lockwait`), lease 2, time 0..3, versions <= 4, acquisitions <= 4, runs <= 3, crashes <= 1.

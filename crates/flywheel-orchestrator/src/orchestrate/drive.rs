@@ -268,7 +268,8 @@ pub(super) async fn drive_under_lease(
             guard.finish();
             return Err(err.into());
         }
-        if !guard.confirm()? {
+        let confirmed = guard.confirm();
+        if !matches!(confirmed, Ok(true)) {
             if let Err(err) = abandon_seeded_lifecycle(
                 ctx.control.clone(),
                 &seeded.run_id,
@@ -284,6 +285,7 @@ pub(super) async fn drive_under_lease(
                 );
             }
             guard.finish();
+            confirmed?;
             return Err(DriveError::ClaimLost(task_id));
         }
     }

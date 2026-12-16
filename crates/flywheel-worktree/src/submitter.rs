@@ -1232,7 +1232,7 @@ impl GitWorktreeSubmitter {
             };
             let outcome = self.land_locked(req, batch, Some(fence));
             queue.drop_entry(&marked)?;
-            if let Err(SubmitError::Fenced { reason, .. }) = outcome {
+            if let Err(SubmitError::Fenced { reason, dead: true }) = outcome {
                 let reason = format!(
                     "{} left the landing queue unlanded: {reason} (run {} stays DONE for the \
                      existing recovery paths)",

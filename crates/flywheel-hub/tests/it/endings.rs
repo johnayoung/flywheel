@@ -4395,8 +4395,8 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn velocity_shows_the_verifying_token_share_and_marks_a_gate_regression() {
-    use flywheel_hub::telemetry::{Draft, What, now_ms};
+async fn velocity_shows_the_verifying_spend_share_from_status_lines_and_marks_a_gate_regression() {
+    use flywheel_hub::telemetry::{Draft, What, claude, now_ms};
     let mut hub = TestHub::start().await;
     let repo = hub.root.join("repo");
     std::fs::remove_dir_all(repo.join(".git")).unwrap();
@@ -4415,20 +4415,18 @@ async fn velocity_shows_the_verifying_token_share_and_marks_a_gate_regression() 
 
     let now = now_ms();
     let day = 86_400_000;
-    let usage = |at: i64, total: u64| {
-        Draft::new(
+    let status = |at: i64, cost: f64, input: u64, output: u64| {
+        claude::status_line(
+            &json!({
+                "context_window": {"total_input_tokens": input, "total_output_tokens": output,
+                    "used_percentage": input as f64 / 10_000.0, "context_window_size": 1_000_000},
+                "cost": {"total_cost_usd": cost}
+            }),
             at,
-            What::Usage {
-                input: total,
-                output: 0,
-                cache_read: 0,
-                cache_write: 0,
-                cost_usd: None,
-            },
         )
     };
     let tool = |at: i64, id: &str, name: &str, summary: &str| {
-        Draft::new(
+        vec![Draft::new(
             at,
             What::ToolStarted {
                 id: id.into(),
@@ -4436,7 +4434,7 @@ async fn velocity_shows_the_verifying_token_share_and_marks_a_gate_regression() 
                 summary: Some(summary.into()),
                 subagent: None,
             },
-        )
+        )]
     };
     let hub_event = |at: i64, event: &str, data: Value| {
         Draft::new(
@@ -4450,17 +4448,25 @@ async fn velocity_shows_the_verifying_token_share_and_marks_a_gate_regression() 
     let telemetry = hub.hub.telemetry();
     telemetry.record(
         &lead.id,
-        vec![
-            usage(now - 9000, 1000),
+        [
+            status(now - 9000, 1.00, 202_363, 57),
             tool(now - 8000, "t1", "Edit", "/w/src/lib.rs"),
-            usage(now - 7000, 1600),
-            tool(now - 6000, "t2", "Bash", "cargo test -p x"),
-            usage(now - 5000, 2000),
-        ],
+            status(now - 7000, 1.60, 204_603, 7),
+            tool(now - 6000, "t2", "Bash", "bash -c 'cargo test -p x'"),
+            status(now - 5500, 2.00, 40_000, 973),
+            status(now - 5000, 0.10, 3_000, 4),
+            tool(now - 4800, "t3", "Read", "/w/src/lib.rs"),
+            status(now - 4500, 0.30, 9_000, 216),
+        ]
+        .concat(),
     );
     telemetry.record(
         &rev.id,
-        vec![usage(now - 9000, 100), usage(now - 4000, 300)],
+        [
+            status(now - 9000, 0.10, 50_000, 5),
+            status(now - 4000, 0.70, 30_000, 627),
+        ]
+        .concat(),
     );
     let gate = |at: i64, held: i64| {
         hub_event(
@@ -4476,33 +4482,35 @@ async fn velocity_shows_the_verifying_token_share_and_marks_a_gate_regression() 
             json!({"repo": repo, "reviewer": rev.id, "round": 1, "passes": passes}),
         )
     };
-    telemetry.record(
-        "hub",
-        vec![
-            gate(now - 8 * day, 300_000),
-            gate(now - 3000, 600_000),
-            verdict(now - 8 * day, false),
-            verdict(now - 2000, true),
-        ],
-    );
+    let mut drafts: Vec<Draft> = (0..3)
+        .flat_map(|i| {
+            [
+                gate(now - 8 * day - i, 300_000),
+                gate(now - 3000 - i, 600_000),
+            ]
+        })
+        .collect();
+    drafts.extend([verdict(now - 8 * day, false), verdict(now - 2000, true)]);
+    telemetry.record("hub", drafts);
 
     let (code, out, err) = hub_cli(&hub, &["velocity", "--workspace", "ws", "--json"]).await;
     assert_eq!(code, 0, "{err}");
     let page: Value = serde_json::from_str(&out).unwrap();
-    let tokens = &page["tokens"];
+    let cents = |v: &Value| v.as_f64().map(|usd| (usd * 100.0).round() as i64);
+    let spend = &page["spend"];
     assert_eq!(
         (
-            tokens["total"].as_u64(),
-            tokens["verifying"].as_u64(),
-            tokens["reviewer_sessions"].as_u64()
+            cents(&spend["total_usd"]),
+            cents(&spend["verifying_usd"]),
+            spend["reviewer_sessions"].as_u64()
         ),
-        (Some(1200), Some(600), Some(1)),
+        (Some(180), Some(100), Some(1)),
         "{out}"
     );
     let week = page["weeks"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(
-        (week["tokens"].as_u64(), week["verify_tokens"].as_u64()),
-        (Some(1200), Some(600)),
+        (cents(&week["spend_usd"]), cents(&week["verify_usd"])),
+        (Some(180), Some(100)),
         "{out}"
     );
     let row = |key: &str| {
@@ -4520,13 +4528,20 @@ async fn velocity_shows_the_verifying_token_share_and_marks_a_gate_regression() 
         "{out}"
     );
     assert_eq!(row("gate")["verdict"], "regressed", "{out}");
-    assert_eq!(row("review_pass")["verdict"], "improved", "{out}");
+    assert_eq!(
+        (
+            row("review_pass")["n_now"].as_u64(),
+            &row("review_pass")["verdict"]
+        ),
+        (Some(1), &Value::Null),
+        "{out}"
+    );
     assert_eq!(page["scorecard"]["regressed"], 1, "{out}");
 
     let (code, out, err) = hub_cli(&hub, &["velocity", "--workspace", "ws"]).await;
     assert_eq!(code, 0, "{err}");
     assert!(
-        out.contains("verifying tokens: 50% (600 of 1k since "),
+        out.contains("verifying spend: 55% ($1.00 of $1.80 since "),
         "{out}"
     );
     assert!(
@@ -4534,7 +4549,7 @@ async fn velocity_shows_the_verifying_token_share_and_marks_a_gate_regression() 
         "{out}"
     );
     assert!(
-        out.contains("  gate median (min)                   10       5  +100%  REGRESSED"),
+        out.contains("  gate median (min)           10 n=3       5 n=3  +100%  REGRESSED"),
         "{out}"
     );
 }

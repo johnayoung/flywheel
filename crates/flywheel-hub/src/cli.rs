@@ -183,11 +183,11 @@ enum HubCommand {
     /// type, features a later fix reworked (blame of the lines it changed),
     /// escaped (a fix more than 24h after) or fixed within 24h, by week;
     /// the enforced-rule staircase (rulings linked to a check, by day); the
-    /// share of tokens spent verifying (reviewer sessions, tokens after
-    /// test, lint, gate, or review calls), by week; and a scorecard of the
-    /// last 7 days vs the 7 before (landings, escaped fixes, gate time and
-    /// wait, first-round review pass, tokens per landing) marking each
-    /// regression.
+    /// share of spend (USD, sessions in the folder) verifying (reviewer
+    /// sessions, spend after test, lint, gate, or review calls), by week;
+    /// and a scorecard of the last 7 days vs the 7 before (landings,
+    /// escaped fixes, gate time and wait, first-round review pass, cost per
+    /// landing) marking each regression with n of 3 or more.
     Velocity(crate::velocity_cli::VelocityArgs),
     /// Every agent session that waits on you, most urgent first: harness
     /// dialogs (blocked), then turns that ended asking for an answer, a

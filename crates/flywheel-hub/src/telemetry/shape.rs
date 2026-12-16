@@ -1,4 +1,4 @@
-const SHELLS: &[&str] = &[
+pub const SHELLS: &[&str] = &[
     "Bash",
     "shell",
     "local_shell",

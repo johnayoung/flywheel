@@ -500,39 +500,41 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn token_events(
+    pub fn spend_events(
         &self,
         host: &str,
         sessions: &[&str],
         since: i64,
-    ) -> Result<Vec<crate::velocity_perf::TokenEvent>, StoreError> {
-        use crate::velocity_perf::{TokenEvent, TokenKind};
+    ) -> Result<Vec<crate::velocity_perf::SpendEvent>, StoreError> {
+        use crate::velocity_perf::{SpendEvent, SpendKind};
         let mut query = self.conn.prepare_cached(
-            "SELECT session, ts, kind,
-                 CASE kind WHEN 'usage' THEN COALESCE(json_extract(body, '$.input'), 0)
-                     + COALESCE(json_extract(body, '$.output'), 0) END,
-                 CASE kind WHEN 'tool.started' THEN json_extract(body, '$.name') END,
-                 CASE kind WHEN 'tool.started' THEN substr(json_extract(body, '$.summary'), 1, 240) END
-             FROM events
-             WHERE session IN (SELECT value FROM json_each(?3))
-                 AND +kind IN ('usage', 'tool.started', 'turn.started') AND +host = ?1 AND +ts >= ?2
+            "SELECT session, ts, kind, cost, name,
+                 CASE WHEN name IN (SELECT value FROM json_each(?4))
+                     THEN substr(json_extract(body, '$.summary'), 1, 240) END
+             FROM (SELECT session, ts, seq, kind, body,
+                     CASE kind WHEN 'usage' THEN json_extract(body, '$.cost_usd') END AS cost,
+                     CASE kind WHEN 'tool.started' THEN json_extract(body, '$.name') END AS name
+                 FROM events
+                 WHERE session IN (SELECT value FROM json_each(?3))
+                     AND +kind IN ('usage', 'tool.started', 'turn.started')
+                     AND +host = ?1 AND +ts >= ?2)
+             WHERE kind <> 'usage' OR cost IS NOT NULL
              ORDER BY session, ts, seq",
         )?;
         let sessions = serde_json::to_string(sessions).unwrap_or_else(|_| "[]".to_owned());
+        let shells = serde_json::to_string(crate::telemetry::shape::SHELLS)
+            .unwrap_or_else(|_| "[]".to_owned());
         let rows = query
-            .query_map(params![host, since, sessions], |row| {
-                let kind = row.get::<_, String>(2)?;
-                let kind = match kind.as_str() {
-                    "usage" => {
-                        TokenKind::Usage(row.get::<_, Option<i64>>(3)?.unwrap_or(0).max(0) as u64)
-                    }
-                    "tool.started" => TokenKind::Tool {
+            .query_map(params![host, since, sessions, shells], |row| {
+                let kind = match row.get::<_, String>(2)?.as_str() {
+                    "usage" => SpendKind::Cost(row.get::<_, Option<f64>>(3)?.unwrap_or(0.0)),
+                    "tool.started" => SpendKind::Tool {
                         name: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
                         summary: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
                     },
-                    _ => TokenKind::Turn,
+                    _ => SpendKind::Turn,
                 };
-                Ok(TokenEvent {
+                Ok(SpendEvent {
                     session: row.get(0)?,
                     ts: row.get(1)?,
                     kind,

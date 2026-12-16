@@ -9,7 +9,8 @@ pub const SCORE_DAYS: i64 = 7;
 pub const REGRESS_BY: f64 = 0.10;
 const DAY_MS: i64 = 86_400_000;
 const GATE_LEASE: &str = "cpu:test-suite";
-pub const TOKEN_RULE: &str = "verifying = reviewer sessions (request_review, spec review) plus tokens after a test, clippy, check.sh, e2e, or review call until the next call or turn; tokens = uncached input + output; blind: subagents, verifying by reading, checks under other names";
+pub const MIN_SAMPLE: usize = 3;
+pub const SPEND_RULE: &str = "spend = rises in a session's cumulative cost (a drop starts a new baseline); verifying = reviewer sessions plus spend after a test, clippy, check.sh, e2e, or review call until the next call or turn, each rise split evenly over the calls and turns since the previous reading; blind: subagents, unpriced sessions, unequal calls within a reading, verifying by reading, checks under other names";
 const VERIFY_SCRIPTS: &[&str] = &[
     "check.sh",
     "check-slot.sh",
@@ -33,6 +34,7 @@ const RUNNERS: &[&str] = &[
     "uv",
     "npx",
 ];
+const SHELL_PROGRAMS: &[&str] = &["bash", "sh", "zsh", "dash"];
 const WRAPPERS: &[&str] = &["timeout", "time", "env", "nice", "nohup", "exec", "command"];
 const REVIEW_TOOLS: &[&str] = &[
     "request_review",
@@ -41,34 +43,35 @@ const REVIEW_TOOLS: &[&str] = &[
     "spec_review",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TokenKind {
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpendKind {
     Turn,
     Tool { name: String, summary: String },
-    Usage(u64),
+    Cost(f64),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TokenEvent {
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpendEvent {
     pub session: String,
     pub ts: i64,
-    pub kind: TokenKind,
+    pub kind: SpendKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Spent {
     pub session: String,
     pub at: i64,
-    pub tokens: u64,
-    pub verifying: bool,
+    pub usd: f64,
+    pub verifying_usd: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct TokenShare {
+pub struct SpendShare {
     pub from: String,
-    pub total: u64,
-    pub verifying: u64,
+    pub total_usd: f64,
+    pub verifying_usd: f64,
     pub reviewer_sessions: usize,
+    pub sessions: usize,
     pub rule: &'static str,
 }
 
@@ -95,6 +98,8 @@ pub struct Score {
     pub better: Better,
     pub now: Option<f64>,
     pub before: Option<f64>,
+    pub n_now: Option<usize>,
+    pub n_before: Option<usize>,
     pub change: Option<f64>,
     pub verdict: Option<Verdict>,
 }
@@ -128,6 +133,37 @@ fn verify_at(words: &[&str], at: usize) -> bool {
     }
 }
 
+fn command_verifies(words: &[&str]) -> bool {
+    let mut at = 0;
+    while at < words.len() {
+        let word = words[at];
+        let assignment = word.contains('=') && !word.starts_with('-');
+        let duration = at > 0
+            && word
+                .trim_end_matches(['s', 'm'])
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.');
+        if assignment || duration || WRAPPERS.contains(&word) || word.starts_with('-') {
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(first) = words.get(at) else {
+        return false;
+    };
+    let program = first.rsplit('/').next().unwrap_or(first);
+    if SHELL_PROGRAMS.contains(&program) {
+        let rest = words[at + 1..]
+            .iter()
+            .position(|w| !w.starts_with('-'))
+            .map_or(words.len(), |i| at + 1 + i);
+        return command_verifies(&words[rest..]);
+    }
+    verify_at(words, at)
+        || (RUNNERS.contains(&program) && (at + 1..words.len()).any(|j| verify_at(words, j)))
+}
+
 pub fn verifying_call(tool: &str, summary: &str) -> bool {
     if tool.starts_with("mcp__")
         && tool
@@ -148,58 +184,54 @@ pub fn verifying_call(tool: &str, summary: &str) -> bool {
                 .map(|w| w.trim_matches(['"', '\'']))
                 .filter(|w| !w.is_empty())
                 .collect();
-            let mut at = 0;
-            while at < words.len() {
-                let word = words[at];
-                let assignment = word.contains('=') && !word.starts_with('-');
-                let duration = at > 0
-                    && word
-                        .trim_end_matches(['s', 'm'])
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || b == b'.');
-                if assignment || duration || WRAPPERS.contains(&word) || word.starts_with('-') {
-                    at += 1;
-                } else {
-                    break;
-                }
-            }
-            let Some(first) = words.get(at) else {
-                return false;
-            };
-            let program = first.rsplit('/').next().unwrap_or(first);
-            verify_at(&words, at)
-                || (RUNNERS.contains(&program)
-                    && (at + 1..words.len()).any(|j| verify_at(&words, j)))
+            command_verifies(&words)
         })
 }
 
-pub fn spent(events: &[TokenEvent], reviewers: &HashSet<String>) -> Vec<Spent> {
+pub fn spent(events: &[SpendEvent], reviewers: &HashSet<String>) -> Vec<Spent> {
     let mut out = Vec::new();
     let mut session: Option<&str> = None;
-    let mut last: Option<u64> = None;
-    let mut current = false;
+    let mut last: Option<f64> = None;
+    let mut carried = false;
+    let (mut calls, mut verifying_calls) = (0usize, 0usize);
     for event in events {
         if session != Some(event.session.as_str()) {
             session = Some(event.session.as_str());
             last = None;
-            current = false;
+            carried = false;
+            (calls, verifying_calls) = (0, 0);
         }
         match &event.kind {
-            TokenKind::Turn => current = false,
-            TokenKind::Tool { name, summary } => current = verifying_call(name, summary),
-            TokenKind::Usage(total) => {
-                if let Some(prev) = last {
-                    let tokens = if *total >= prev { total - prev } else { *total };
-                    if tokens > 0 {
-                        out.push(Spent {
-                            session: event.session.clone(),
-                            at: event.ts,
-                            tokens,
-                            verifying: current || reviewers.contains(&event.session),
-                        });
-                    }
+            SpendKind::Turn => {
+                carried = false;
+                calls += 1;
+            }
+            SpendKind::Tool { name, summary } => {
+                carried = verifying_call(name, summary);
+                calls += 1;
+                verifying_calls += usize::from(carried);
+            }
+            SpendKind::Cost(cost) => {
+                if let Some(prev) = last
+                    && *cost > prev
+                {
+                    let usd = cost - prev;
+                    let share = if reviewers.contains(&event.session) {
+                        1.0
+                    } else if calls == 0 {
+                        f64::from(u8::from(carried))
+                    } else {
+                        verifying_calls as f64 / calls as f64
+                    };
+                    out.push(Spent {
+                        session: event.session.clone(),
+                        at: event.ts,
+                        usd,
+                        verifying_usd: usd * share,
+                    });
                 }
-                last = Some(*total);
+                last = Some(*cost);
+                (calls, verifying_calls) = (0, 0);
             }
         }
     }
@@ -285,10 +317,17 @@ fn row(
     label: &'static str,
     unit: &'static str,
     better: Better,
-    now: Option<f64>,
-    before: Option<f64>,
+    (now, before): (Option<f64>, Option<f64>),
+    samples: Option<(usize, usize)>,
 ) -> Score {
     let (change, verdict) = judge(now, before, better);
+    let enough = match samples {
+        Some((n_now, n_before)) => n_now >= MIN_SAMPLE && n_before >= MIN_SAMPLE,
+        None => now
+            .into_iter()
+            .chain(before)
+            .any(|n| n >= MIN_SAMPLE as f64),
+    };
     Score {
         key,
         label,
@@ -296,8 +335,10 @@ fn row(
         better,
         now,
         before,
+        n_now: samples.map(|s| s.0),
+        n_before: samples.map(|s| s.1),
         change,
-        verdict,
+        verdict: verdict.filter(|_| enough),
     }
 }
 
@@ -330,60 +371,64 @@ pub fn scorecard(input: &ScoreInput) -> Scorecard {
         (!passes.is_empty())
             .then(|| 100.0 * passes.iter().filter(|p| **p).count() as f64 / passes.len() as f64)
     };
-    let (tokens_now, tokens_before) = p.split(input.spent.iter().map(|s| (s.at, s.tokens)));
-    let per_landing = |tokens: &[u64], landed: Option<f64>| {
+    let (usd_now, usd_before) = p.split(input.spent.iter().map(|s| (s.at, s.usd)));
+    let per_landing = |usd: &[f64], landed: Option<f64>| {
         landed
             .filter(|n| *n > 0.0)
-            .map(|n| tokens.iter().sum::<u64>() as f64 / 1000.0 / n)
+            .map(|n| usd.iter().sum::<f64>() / n)
     };
+    let landings = |n: Option<f64>| n.unwrap_or(0.0) as usize;
     let rows = vec![
         row(
             "landings",
             "landings",
             "",
             Better::Higher,
-            landed_now,
-            landed_before,
+            (landed_now, landed_before),
+            None,
         ),
         row(
             "escaped",
             "escaped fixes",
             "",
             Better::Lower,
-            escaped_now,
-            escaped_before,
+            (escaped_now, escaped_before),
+            None,
         ),
         row(
             "gate",
             "gate median",
             "min",
             Better::Lower,
-            median(gate_now),
-            median(gate_before),
+            (median(gate_now.clone()), median(gate_before.clone())),
+            Some((gate_now.len(), gate_before.len())),
         ),
         row(
             "gate_wait",
             "wait median",
             "s",
             Better::Lower,
-            median(wait_now),
-            median(wait_before),
+            (median(wait_now), median(wait_before)),
+            Some((gate_now.len(), gate_before.len())),
         ),
         row(
             "review_pass",
             "review pass",
             "%",
             Better::Higher,
-            rate(&pass_now),
-            rate(&pass_before),
+            (rate(&pass_now), rate(&pass_before)),
+            Some((pass_now.len(), pass_before.len())),
         ),
         row(
-            "tokens_per_landing",
-            "tokens/landing",
-            "k",
+            "cost_per_landing",
+            "cost/landing",
+            "$",
             Better::Lower,
-            per_landing(&tokens_now, landed_now),
-            per_landing(&tokens_before, landed_before),
+            (
+                per_landing(&usd_now, landed_now),
+                per_landing(&usd_before, landed_before),
+            ),
+            landed_now.map(|_| (landings(landed_now), landings(landed_before))),
         ),
     ];
     Scorecard {
@@ -403,6 +448,15 @@ fn same_repo(body: &serde_json::Value, repo: &Path) -> bool {
         .is_some_and(|r| r == repo || r == repo.join(".git"))
 }
 
+fn in_repo(dir: &Path, repo: &Path) -> bool {
+    let sibling = repo.file_name().map(|name| {
+        let mut name = name.to_os_string();
+        name.push(".worktrees");
+        repo.with_file_name(name)
+    });
+    dir.starts_with(repo) || sibling.is_some_and(|s| dir.starts_with(s))
+}
+
 fn str_at<'a>(body: &'a serde_json::Value, path: &[&str]) -> Option<&'a str> {
     path.iter()
         .try_fold(body, |v, key| v.get(key))
@@ -413,6 +467,7 @@ impl Hub {
     pub(crate) fn add_perf(
         &self,
         workspace: &str,
+        folders: usize,
         page: &mut Velocity,
         now: i64,
     ) -> Result<(), HubError> {
@@ -425,27 +480,49 @@ impl Hub {
         let events = telemetry.kind_events(
             &[
                 "session.created",
+                "session.started",
                 "verdict.recorded",
                 "spec.reviewed",
                 "lease.released",
             ],
             0,
         )?;
-        let mut sessions: HashSet<String> = self
-            .store()
-            .sessions()
-            .iter()
-            .filter(|r| r.workspace_id == workspace)
-            .map(|r| r.id.clone())
-            .collect();
-        for event in events.iter().filter(|e| e.kind == "session.created") {
-            if str_at(&event.body, &["session", "workspace_id"]) == Some(workspace)
-                && let Some(id) = str_at(&event.body, &["session", "id"])
-            {
-                sessions.insert(id.to_owned());
+        let repo = Path::new(&page.repo);
+        let mut in_space = HashSet::new();
+        let mut dirs: HashMap<String, bool> = HashMap::new();
+        let mut saw = |id: &str, dir: &Path| {
+            *dirs.entry(id.to_owned()).or_default() |= in_repo(dir, repo);
+        };
+        for record in self.store().sessions() {
+            if record.workspace_id == workspace {
+                in_space.insert(record.id.clone());
+                saw(&record.id, &record.cwd);
+                if let Some(tree) = &record.worktree {
+                    saw(&record.id, &tree.repo);
+                }
             }
         }
-        let repo = Path::new(&page.repo);
+        for event in &events {
+            match event.kind.as_str() {
+                "session.created"
+                    if str_at(&event.body, &["session", "workspace_id"]) == Some(workspace) =>
+                {
+                    if let Some(id) = str_at(&event.body, &["session", "id"]) {
+                        in_space.insert(id.to_owned());
+                    }
+                }
+                "session.started" => {
+                    if let Some(dir) = str_at(&event.body, &["dir"]) {
+                        saw(&event.session, Path::new(dir));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let sessions: HashSet<String> = in_space
+            .into_iter()
+            .filter(|id| dirs.get(id).copied().unwrap_or(folders == 1))
+            .collect();
         let mut reviewers = HashSet::new();
         let mut reviews = Vec::new();
         let mut gates = Vec::new();
@@ -494,19 +571,17 @@ impl Hub {
         }
         let query_from = since_ms.min(periods.before_from).max(floor_ms);
         let ids: Vec<&str> = sessions.iter().map(String::as_str).collect();
-        let token_events = telemetry.token_events(&ids, query_from)?;
-        let spent = spent(&token_events, &reviewers);
+        let spend_events = telemetry.spend_events(&ids, query_from)?;
+        let spent = spent(&spend_events, &reviewers);
         let in_window: Vec<&Spent> = spent.iter().filter(|s| s.at >= since_ms).collect();
-        let mut by_week: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut by_week: HashMap<String, (f64, f64)> = HashMap::new();
         for s in &in_window {
             let week = monday(local_date(s.at / 1000))
                 .format("%Y-%m-%d")
                 .to_string();
             let entry = by_week.entry(week).or_default();
-            entry.0 += s.tokens;
-            if s.verifying {
-                entry.1 += s.tokens;
-            }
+            entry.0 += s.usd;
+            entry.1 += s.verifying_usd;
         }
         for week in &mut page.weeks {
             let end = NaiveDate::parse_from_str(&week.start, "%Y-%m-%d")
@@ -514,22 +589,19 @@ impl Hub {
                 .unwrap_or_default();
             if end > floor_ms {
                 let (total, verifying) = by_week.get(&week.start).copied().unwrap_or_default();
-                week.tokens = Some(total);
-                week.verify_tokens = Some(verifying);
+                week.spend_usd = Some(total);
+                week.verify_usd = Some(verifying);
             }
         }
-        page.tokens = Some(TokenShare {
+        page.spend = Some(SpendShare {
             from: local_date(since_ms.max(floor_ms) / 1000)
                 .format("%Y-%m-%d")
                 .to_string(),
-            total: in_window.iter().map(|s| s.tokens).sum(),
-            verifying: in_window
-                .iter()
-                .filter(|s| s.verifying)
-                .map(|s| s.tokens)
-                .sum(),
+            total_usd: in_window.iter().map(|s| s.usd).sum(),
+            verifying_usd: in_window.iter().map(|s| s.verifying_usd).sum(),
             reviewer_sessions: reviewers.iter().filter(|r| sessions.contains(*r)).count(),
-            rule: TOKEN_RULE,
+            sessions: sessions.len(),
+            rule: SPEND_RULE,
         });
         let landed_ms: Vec<i64> = page.landed.iter().map(|t| t * 1000).collect();
         let escapes_ms: Vec<i64> = page.escapes.iter().map(|t| t * 1000).collect();
@@ -551,31 +623,43 @@ impl Hub {
 mod tests {
     use super::*;
 
-    fn tool(session: &str, ts: i64, name: &str, summary: &str) -> TokenEvent {
-        TokenEvent {
+    fn tool(session: &str, ts: i64, name: &str, summary: &str) -> SpendEvent {
+        SpendEvent {
             session: session.into(),
             ts,
-            kind: TokenKind::Tool {
+            kind: SpendKind::Tool {
                 name: name.into(),
                 summary: summary.into(),
             },
         }
     }
 
-    fn usage(session: &str, ts: i64, total: u64) -> TokenEvent {
-        TokenEvent {
+    fn cost(session: &str, ts: i64, usd: f64) -> SpendEvent {
+        SpendEvent {
             session: session.into(),
             ts,
-            kind: TokenKind::Usage(total),
+            kind: SpendKind::Cost(usd),
         }
     }
 
-    fn turn(session: &str, ts: i64) -> TokenEvent {
-        TokenEvent {
+    fn turn(session: &str, ts: i64) -> SpendEvent {
+        SpendEvent {
             session: session.into(),
             ts,
-            kind: TokenKind::Turn,
+            kind: SpendKind::Turn,
         }
+    }
+
+    fn cents(spent: Vec<Spent>) -> Vec<(i64, i64)> {
+        spent
+            .into_iter()
+            .map(|s| {
+                (
+                    (s.usd * 100.0).round() as i64,
+                    (s.verifying_usd * 100.0).round() as i64,
+                )
+            })
+            .collect()
     }
 
     #[test]
@@ -587,6 +671,10 @@ mod tests {
                 "cargo clippy -p flywheel-hub --all-targets -- -D warnings",
             ),
             ("Bash", "scripts/check.sh"),
+            ("Bash", "bash scripts/check.sh"),
+            ("Bash", "sh -x scripts/check.sh"),
+            ("Bash", "bash -c 'cargo test -p x'"),
+            ("Bash", "bash -lc \"cd /w && cargo test\""),
             ("Bash", "HUB_E2E=1 scripts/hub-e2e.sh inbox"),
             ("Bash", "scripts/run_silent.sh \"tests\" cargo test -p x"),
             ("Bash", "timeout 600 cargo +stable nextest run"),
@@ -607,6 +695,8 @@ mod tests {
             ("Bash", "cargo check -p flywheel-hub"),
             ("Bash", "cargo fmt"),
             ("Bash", "grep -n \"cargo test\" docs/cli.md"),
+            ("Bash", "bash -c \"grep 'cargo test' docs/cli.md\""),
+            ("Bash", "sh -c 'cat scripts/check.sh'"),
             ("Bash", "sed -n 1,40p scripts/check.sh"),
             ("Edit", "/w/tests/test_ship.py"),
             ("Write", "/w/scripts/check.sh"),
@@ -618,44 +708,81 @@ mod tests {
     }
 
     #[test]
-    fn tokens_after_a_verification_call_count_until_the_next_call_or_turn() {
+    fn spend_after_a_verification_call_counts_until_the_next_call_or_turn() {
         let events = vec![
-            usage("a", 1, 100),
+            cost("a", 1, 1.00),
             tool("a", 2, "Edit", "/w/src/lib.rs"),
-            usage("a", 3, 150),
+            cost("a", 3, 1.50),
             tool("a", 4, "Bash", "cargo test -p x"),
-            usage("a", 5, 190),
-            usage("a", 6, 200),
+            cost("a", 5, 1.90),
+            cost("a", 6, 2.00),
             turn("a", 7),
-            usage("a", 8, 230),
-            tool("a", 9, "Bash", "scripts/check.sh"),
-            usage("a", 10, 20),
+            cost("a", 8, 2.30),
         ];
-        let got: Vec<(u64, bool)> = spent(&events, &HashSet::new())
-            .into_iter()
-            .map(|s| (s.tokens, s.verifying))
-            .collect();
         assert_eq!(
-            got,
-            [(50, false), (40, true), (10, true), (30, false), (20, true)]
+            cents(spent(&events, &HashSet::new())),
+            [(50, 0), (40, 40), (10, 10), (30, 0)]
         );
     }
 
     #[test]
-    fn a_reviewer_sessions_tokens_all_verify_and_sessions_do_not_share_counters() {
+    fn a_reading_splits_its_rise_evenly_over_the_calls_since_the_last_one() {
         let events = vec![
-            usage("a", 1, 100),
-            usage("a", 2, 160),
-            usage("r", 1, 1000),
+            cost("a", 1, 1.00),
+            tool("a", 2, "Bash", "cargo test -p x"),
+            tool("a", 3, "Bash", "cargo test -p y"),
+            tool("a", 4, "Bash", "cat out.log"),
+            tool("a", 5, "Edit", "/w/src/lib.rs"),
+            cost("a", 6, 2.00),
+        ];
+        assert_eq!(cents(spent(&events, &HashSet::new())), [(100, 50)]);
+    }
+
+    #[test]
+    fn a_cost_drop_starts_a_new_baseline_and_adds_nothing() {
+        let events = vec![
+            cost("a", 1, 3.00),
+            cost("a", 2, 3.40),
+            cost("a", 3, 0.20),
+            cost("a", 4, 0.20),
+            cost("a", 5, 0.50),
+        ];
+        assert_eq!(cents(spent(&events, &HashSet::new())), [(40, 0), (30, 0)]);
+    }
+
+    #[test]
+    fn a_reviewer_sessions_spend_all_verifies_and_sessions_do_not_share_counters() {
+        let events = vec![
+            cost("a", 1, 1.00),
+            cost("a", 2, 1.60),
+            cost("r", 1, 10.00),
             tool("r", 2, "Bash", "git diff"),
-            usage("r", 3, 1300),
+            cost("r", 3, 13.00),
         ];
         let reviewers = HashSet::from(["r".to_owned()]);
-        let got: Vec<(String, u64, bool)> = spent(&events, &reviewers)
+        let got: Vec<(String, i64, i64)> = spent(&events, &reviewers)
             .into_iter()
-            .map(|s| (s.session, s.tokens, s.verifying))
+            .map(|s| {
+                (
+                    s.session,
+                    (s.usd * 100.0).round() as i64,
+                    (s.verifying_usd * 100.0).round() as i64,
+                )
+            })
             .collect();
-        assert_eq!(got, [("a".into(), 60, false), ("r".into(), 300, true)]);
+        assert_eq!(got, [("a".into(), 60, 0), ("r".into(), 300, 300)]);
+    }
+
+    #[test]
+    fn sessions_belong_to_the_repo_their_dir_or_sibling_worktree_sits_in() {
+        let repo = Path::new("/c/flywheel");
+        assert!(in_repo(Path::new("/c/flywheel"), repo));
+        assert!(in_repo(Path::new("/c/flywheel/crates"), repo));
+        assert!(in_repo(Path::new("/c/flywheel.worktrees/fix-a"), repo));
+        assert!(in_repo(Path::new("/c/flywheel/.git"), repo));
+        assert!(!in_repo(Path::new("/c/flywheel-site"), repo));
+        assert!(!in_repo(Path::new("/c/infrared.worktrees/x"), repo));
+        assert!(!in_repo(Path::new("/home/u"), repo));
     }
 
     #[test]
@@ -695,45 +822,87 @@ mod tests {
         let periods = Periods::ending(now);
         let recent = now - DAY_MS;
         let older = now - 10 * DAY_MS;
+        let spend = |at: i64, usd: f64| Spent {
+            session: "a".into(),
+            at,
+            usd,
+            verifying_usd: 0.0,
+        };
         let card = scorecard(&ScoreInput {
             periods,
             git_covers: true,
             escapes_cover: false,
-            landed_ms: &[recent, recent, older, older, older, now - 20 * DAY_MS],
-            escapes_ms: &[recent],
-            gates: &[(recent, 600_000.0, 0.0), (older, 300_000.0, 2000.0)],
-            reviews: &[(recent, true), (recent, false), (older, true)],
-            spent: &[
-                Spent {
-                    session: "a".into(),
-                    at: recent,
-                    tokens: 4000,
-                    verifying: false,
-                },
-                Spent {
-                    session: "a".into(),
-                    at: older,
-                    tokens: 9000,
-                    verifying: true,
-                },
+            landed_ms: &[
+                recent,
+                recent,
+                recent,
+                older,
+                older,
+                older,
+                older,
+                now - 20 * DAY_MS,
             ],
+            escapes_ms: &[recent],
+            gates: &[
+                (recent, 600_000.0, 0.0),
+                (recent, 600_000.0, 0.0),
+                (recent, 900_000.0, 0.0),
+                (older, 300_000.0, 2000.0),
+                (older, 300_000.0, 2000.0),
+                (older, 300_000.0, 2000.0),
+            ],
+            reviews: &[(recent, true), (recent, false), (older, true)],
+            spent: &[spend(recent, 6.0), spend(older, 20.0)],
         });
         let by: HashMap<&str, &Score> = card.rows.iter().map(|r| (r.key, r)).collect();
         assert_eq!(
             (by["landings"].now, by["landings"].before),
-            (Some(2.0), Some(3.0))
+            (Some(3.0), Some(4.0))
         );
         assert_eq!(by["landings"].verdict, Some(Verdict::Regressed));
         assert_eq!((by["escaped"].now, by["escaped"].verdict), (None, None));
         assert_eq!((by["gate"].now, by["gate"].before), (Some(10.0), Some(5.0)));
+        assert_eq!((by["gate"].n_now, by["gate"].n_before), (Some(3), Some(3)));
         assert_eq!(by["gate"].verdict, Some(Verdict::Regressed));
         assert_eq!(by["gate_wait"].verdict, Some(Verdict::Improved));
         assert_eq!(
             (by["review_pass"].now, by["review_pass"].before),
             (Some(50.0), Some(100.0))
         );
-        assert_eq!(by["tokens_per_landing"].now, Some(2.0));
-        assert_eq!(by["tokens_per_landing"].verdict, Some(Verdict::Improved));
-        assert_eq!(card.regressed, 3);
+        assert_eq!(
+            (by["review_pass"].n_now, by["review_pass"].verdict),
+            (Some(2), None)
+        );
+        assert_eq!(by["cost_per_landing"].now, Some(2.0));
+        assert_eq!(by["cost_per_landing"].before, Some(5.0));
+        assert_eq!(by["cost_per_landing"].verdict, Some(Verdict::Improved));
+        assert_eq!(card.regressed, 2);
+    }
+
+    #[test]
+    fn a_verdict_needs_three_in_each_sample_or_a_count_of_three() {
+        let now = 100 * DAY_MS;
+        let card = scorecard(&ScoreInput {
+            periods: Periods::ending(now),
+            git_covers: true,
+            escapes_cover: true,
+            landed_ms: &[now - DAY_MS],
+            escapes_ms: &[now - DAY_MS, now - DAY_MS, now - DAY_MS],
+            gates: &[
+                (now - DAY_MS, 600_000.0, 0.0),
+                (now - 9 * DAY_MS, 60_000.0, 0.0),
+            ],
+            reviews: &[(now - DAY_MS, false), (now - 9 * DAY_MS, true)],
+            spent: &[],
+        });
+        let by: HashMap<&str, &Score> = card.rows.iter().map(|r| (r.key, r)).collect();
+        assert_eq!(
+            (by["landings"].change, by["landings"].verdict),
+            (None, None)
+        );
+        assert_eq!(by["escaped"].verdict, Some(Verdict::Regressed));
+        assert_eq!((by["gate"].n_now, by["gate"].verdict), (Some(1), None));
+        assert_eq!(by["review_pass"].verdict, None);
+        assert_eq!(card.regressed, 1);
     }
 }

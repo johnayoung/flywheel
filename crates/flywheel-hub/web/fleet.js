@@ -1092,23 +1092,22 @@ window.FwHubFleet = function (ctx) {
   }
 
   const pct = (part, whole) => (part == null || !whole ? "-" : `${Math.floor((part * 100) / whole)}%`);
-  const kTokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.floor(n / 1e3)}k` : String(n));
   const figure = (v) => (v == null ? "-" : Number.isInteger(v) ? String(v) : v.toFixed(1));
 
-  function tokensSection(page) {
-    const t = page.tokens;
+  function spendSection(page) {
+    const t = page.spend;
     if (!t) return null;
-    return section("Verifying", `Share of tokens spent verifying since ${t.from} (telemetry keeps 30 days). ${t.rule[0].toUpperCase()}${t.rule.slice(1)}.`,
-      [["verifying", 1], ["verifying tokens", 1], ["all tokens", 1], ["reviewer sessions", 1]],
-      [[[pct(t.verifying, t.total), 1], [kTokens(t.verifying), 1], [kTokens(t.total), 1], [String(t.reviewer_sessions), 1]]]);
+    return section("Verifying", `Share of spend (USD) verifying since ${t.from} (telemetry keeps 30 days), sessions in this folder. ${t.rule[0].toUpperCase()}${t.rule.slice(1)}.`,
+      [["verifying", 1], ["verifying spend", 1], ["all spend", 1], ["sessions", 1], ["reviewing", 1]],
+      [[[pct(t.verifying_usd, t.total_usd), 1], [dollars(t.verifying_usd), 1], [dollars(t.total_usd), 1], [String(t.sessions), 1], [String(t.reviewer_sessions), 1]]]);
   }
 
   function scoreSection(page) {
     const card = page.scorecard;
     if (!card) return null;
-    const found = section("Scorecard", `Last ${card.days} days vs the ${card.days} before. Regressed: 10% or more the wrong way (or up from zero). Gate: scripts/check.sh holding cpu:test-suite. Review pass: first rounds. Escaped fixes need 28+ days of window.`,
+    const found = section("Scorecard", `Last ${card.days} days vs the ${card.days} before. Regressed: 10% or more the wrong way (or up from zero); no verdict under n=3 a period (counts: 3 in either). Gate: scripts/check.sh holding cpu:test-suite. Review pass: first rounds. Escaped fixes need 28+ days of window.`,
       [["metric"], ["now", 1], ["before", 1], ["change", 1]],
-      card.rows.map((r) => [[r.unit ? `${r.label} (${r.unit})` : r.label], [figure(r.now), 1], [figure(r.before), 1], [r.change == null ? "" : `${r.change >= 0 ? "+" : ""}${Math.round(r.change * 100)}%`, 1, "fl-score-change"]]));
+      card.rows.map((r) => [[r.unit ? `${r.label} (${r.unit})` : r.label], [figure(r.now) + (r.n_now == null ? "" : ` n=${r.n_now}`), 1], [figure(r.before) + (r.n_before == null ? "" : ` n=${r.n_before}`), 1], [r.change == null ? "" : `${r.change >= 0 ? "+" : ""}${Math.round(r.change * 100)}%`, 1, "fl-score-change"]]));
     found.querySelectorAll("tbody tr").forEach((tr, i) => {
       const verdict = card.rows[i].verdict;
       if (verdict === "regressed" || verdict === "improved") {
@@ -1170,10 +1169,10 @@ window.FwHubFleet = function (ctx) {
       [["landings", 1], ["features", 1], ["fixes", 1], ["reverts", 1]],
       [[[String(page.landings), 1], [String(page.features), 1], [String(page.fixes), 1], [String(page.reverts), 1]]]);
     const rules = rulesSection(page);
-    const tokens = tokensSection(page);
+    const spend = spendSection(page);
     const score = scoreSection(page);
     if (!page.features && !page.fixes) {
-      velocityEl.replaceChildren(...[controls, shipping, rules, tokens, score].filter(Boolean), el("p", { className: "act-empty", textContent: "No feat:/fix: commits in window." }));
+      velocityEl.replaceChildren(...[controls, shipping, rules, spend, score].filter(Boolean), el("p", { className: "act-empty", textContent: "No feat:/fix: commits in window." }));
       return;
     }
     const m = page.matured;
@@ -1181,14 +1180,14 @@ window.FwHubFleet = function (ctx) {
       controls,
       shipping,
       rules,
-      tokens,
+      spend,
       score,
       section("Staying in", `Features that landed 14+ days ago. Escaped: a fix changed or deleted 3+ of their non-.md lines more than 24h after they landed; fixed within 24h: only sooner. Escaped: ${m.escaped} of ${m.features} matured. Lines a fix only inserts are not traced.`,
         [["matured features", 1], ["escaped", 1], ["fixed within 24h", 1], ["no fix", 1]],
         [[[String(m.features), 1], [String(m.escaped), 1, m.escaped ? "fl-warn" : ""], [String(m.within_24h), 1], [String(m.features - m.escaped - m.within_24h), 1]]]),
       section("By week", "Weeks start Monday. Partial: the window covers only part of it. Maturing: features in it are under 14 days old, so more fixes may come.",
         [["week of"], ["landings", 1], ["features", 1], ["fixes", 1], ["escaped", 1], ["within 24h", 1], ["verifying", 1], [""]],
-        page.weeks.slice().reverse().map((w) => [[w.start], [String(w.landings), 1], [String(w.features), 1], [String(w.fixes), 1], [String(w.escaped), 1, w.escaped ? "fl-warn" : ""], [String(w.within_24h), 1], [pct(w.verify_tokens, w.tokens), 1], [[w.partial && "partial", w.maturing && "maturing"].filter(Boolean).join(", ")]])),
+        page.weeks.slice().reverse().map((w) => [[w.start], [String(w.landings), 1], [String(w.features), 1], [String(w.fixes), 1], [String(w.escaped), 1, w.escaped ? "fl-warn" : ""], [String(w.within_24h), 1], [pct(w.verify_usd, w.spend_usd), 1], [[w.partial && "partial", w.maturing && "maturing"].filter(Boolean).join(", ")]])),
       section("Reworked features", "Each later fix (or revert) that changed 3+ of the feature's lines within 14 days: its sha, hours after the feature landed, lines. Subjects: fw hub velocity.",
         [["feature"], ["landed"], [""], ["fixes"]],
         page.reworked.map((r) => [

@@ -291,13 +291,17 @@ impl Telemetry {
         lock(&self.inner.read).kind_events(&self.inner.host, kinds, since)
     }
 
-    pub fn token_events(
+    pub fn spend_events(
         &self,
         sessions: &[&str],
         since: i64,
-    ) -> Result<Vec<crate::velocity_perf::TokenEvent>, StoreError> {
+    ) -> Result<Vec<crate::velocity_perf::SpendEvent>, StoreError> {
         self.flush();
-        lock(&self.inner.read).token_events(&self.inner.host, sessions, since)
+        let mut found = Vec::new();
+        for chunk in sessions.chunks(32) {
+            found.extend(lock(&self.inner.read).spend_events(&self.inner.host, chunk, since)?);
+        }
+        Ok(found)
     }
 
     pub fn latest_per_host(

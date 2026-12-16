@@ -57,8 +57,8 @@ pub struct Week {
     pub within_24h: usize,
     pub maturing: bool,
     pub partial: bool,
-    pub tokens: Option<u64>,
-    pub verify_tokens: Option<u64>,
+    pub spend_usd: Option<f64>,
+    pub verify_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,7 +94,7 @@ pub struct Velocity {
     pub weeks: Vec<Week>,
     pub reworked: Vec<Reworked>,
     pub rules: Rules,
-    pub tokens: Option<crate::velocity_perf::TokenShare>,
+    pub spend: Option<crate::velocity_perf::SpendShare>,
     pub scorecard: Option<crate::velocity_perf::Scorecard>,
     #[serde(skip)]
     pub landed: Vec<i64>,
@@ -303,7 +303,7 @@ impl Hub {
             .map_err(|e| invalid(e.to_string()))?;
         let (marks, lineage) = self.rule_marks(&workspace.id)?;
         found.rules = enforced_rules(&marks, &lineage, since, now);
-        self.add_perf(&workspace.id, &mut found, now)?;
+        self.add_perf(&workspace.id, workspace.folders.len(), &mut found, now)?;
         Ok(found)
     }
 
@@ -746,8 +746,8 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
                 within_24h: 0,
                 maturing: start + chrono::Days::new(7) > maturing_after,
                 partial: start == last || (start == first && first < since_date),
-                tokens: None,
-                verify_tokens: None,
+                spend_usd: None,
+                verify_usd: None,
             },
         );
         start = start + chrono::Days::new(7);
@@ -838,7 +838,7 @@ pub fn velocity(repo: &Path, branch: &str, days: u32, now: i64) -> Result<Veloci
         weeks: weeks.into_values().collect(),
         reworked,
         rules: Rules::default(),
-        tokens: None,
+        spend: None,
         scorecard: None,
         landed: found.iter().map(|(l, _)| l.time).collect(),
         escapes: escapes.into_iter().map(|l| found[l].0.time).collect(),

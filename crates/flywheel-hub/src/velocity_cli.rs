@@ -99,7 +99,7 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
         }
     );
     print_rules(out, page);
-    print_tokens(out, page);
+    print_spend(out, page);
     print_scorecard(out, page);
     if num(page, "features") == 0 && num(page, "fixes") == 0 {
         let _ = writeln!(out, "no feat:/fix: commits in window");
@@ -133,7 +133,7 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
             num(week, "fixes"),
             num(week, "escaped"),
             num(week, "within_24h"),
-            share(&week["verify_tokens"], &week["tokens"]),
+            share(&week["verify_usd"], &week["spend_usd"]),
             if flags.is_empty() {
                 String::new()
             } else {
@@ -180,39 +180,27 @@ pub(crate) fn print_velocity(out: &mut dyn Write, page: &Value) {
 }
 
 fn share(part: &Value, whole: &Value) -> String {
-    match (part.as_u64(), whole.as_u64()) {
-        (Some(part), Some(whole)) if whole > 0 => format!("{}%", part * 100 / whole),
+    match (part.as_f64(), whole.as_f64()) {
+        (Some(part), Some(whole)) if whole > 0.0 => format!("{}%", (part * 100.0 / whole) as u64),
         _ => "-".to_owned(),
     }
 }
 
-fn tokens(n: u64) -> String {
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..1_000_000 => format!("{}k", n / 1_000),
-        _ => format!("{:.1}M", n as f64 / 1e6),
-    }
-}
-
-fn print_tokens(out: &mut dyn Write, page: &Value) {
-    let share_of = &page["tokens"];
-    if !share_of.is_object() {
+fn print_spend(out: &mut dyn Write, page: &Value) {
+    let spend = &page["spend"];
+    if !spend.is_object() {
         return;
     }
-    let reviewers = num(share_of, "reviewer_sessions");
+    let reviewers = num(spend, "reviewer_sessions");
     let _ = writeln!(
         out,
-        "verifying tokens: {} ({} of {} since {}; {reviewers} reviewer {})\n  {}",
-        share(&share_of["verifying"], &share_of["total"]),
-        tokens(num(share_of, "verifying")),
-        tokens(num(share_of, "total")),
-        str_field(share_of, "from"),
-        if reviewers == 1 {
-            "session"
-        } else {
-            "sessions"
-        },
-        str_field(share_of, "rule")
+        "verifying spend: {} ({} of {} since {}; {} sessions, {reviewers} reviewing)\n  {}",
+        share(&spend["verifying_usd"], &spend["total_usd"]),
+        crate::util::dollars(spend["verifying_usd"].as_f64().unwrap_or(0.0)),
+        crate::util::dollars(spend["total_usd"].as_f64().unwrap_or(0.0)),
+        str_field(spend, "from"),
+        num(spend, "sessions"),
+        str_field(spend, "rule")
     );
 }
 
@@ -233,13 +221,14 @@ fn print_scorecard(out: &mut dyn Write, page: &Value) {
     let regressed = num(card, "regressed");
     let _ = writeln!(
         out,
-        "scorecard: last {} days vs the {} before, {regressed} regressed",
+        "scorecard: last {} days vs the {} before, {regressed} regressed (no verdict under n={})",
         num(card, "days"),
-        num(card, "days")
+        num(card, "days"),
+        crate::velocity_perf::MIN_SAMPLE
     );
     let _ = writeln!(
         out,
-        "  {:<30} {:>7} {:>7} {:>6}",
+        "  {:<22} {:>11} {:>11} {:>6}",
         "", "now", "before", "change"
     );
     for row in rows {
@@ -257,10 +246,14 @@ fn print_scorecard(out: &mut dyn Write, page: &Value) {
             "improved" => "  improved",
             _ => "",
         };
+        let cell = |value: &str, n: &str| match row[n].as_u64() {
+            Some(n) => format!("{} n={n}", figure(&row[value])),
+            None => figure(&row[value]),
+        };
         let line = format!(
-            "  {label:<30} {:>7} {:>7} {change:>6}{verdict}",
-            figure(&row["now"]),
-            figure(&row["before"])
+            "  {label:<22} {:>11} {:>11} {change:>6}{verdict}",
+            cell("now", "n_now"),
+            cell("before", "n_before")
         );
         let _ = writeln!(out, "{}", line.trim_end());
     }
@@ -363,35 +356,37 @@ mod tests {
             "landings": 3, "features": 1, "fixes": 0, "reverts": 0,
             "matured": {"features": 0, "escaped": 0, "within_24h": 0},
             "weeks": [
-                {"start": "2026-11-09", "landings": 1, "features": 1, "fixes": 0, "escaped": 0, "within_24h": 0, "tokens": null, "verify_tokens": null},
-                {"start": "2026-11-16", "landings": 2, "features": 0, "fixes": 0, "escaped": 0, "within_24h": 0, "tokens": 4000, "verify_tokens": 1000}],
+                {"start": "2026-11-09", "landings": 1, "features": 1, "fixes": 0, "escaped": 0, "within_24h": 0, "spend_usd": null, "verify_usd": null},
+                {"start": "2026-11-16", "landings": 2, "features": 0, "fixes": 0, "escaped": 0, "within_24h": 0, "spend_usd": 40.0, "verify_usd": 10.0}],
             "reworked": [],
-            "tokens": {"from": "2026-11-16", "total": 2_500_000, "verifying": 500_000, "reviewer_sessions": 1, "rule": "verifying = R"},
+            "spend": {"from": "2026-11-16", "total_usd": 1250.4, "verifying_usd": 12.5, "reviewer_sessions": 1, "sessions": 9, "rule": "verifying = R"},
             "scorecard": {"days": 7, "regressed": 1, "rows": [
-                {"key": "gate", "label": "gate median", "unit": "min", "better": "lower", "now": 9.5, "before": 7.0, "change": 0.357, "verdict": "regressed"},
-                {"key": "landings", "label": "landings", "unit": "", "better": "higher", "now": 4.0, "before": 2.0, "change": 1.0, "verdict": "improved"},
-                {"key": "escaped", "label": "escaped fixes", "unit": "", "better": "lower", "now": null, "before": null, "change": null, "verdict": null}]}});
+                {"key": "gate", "label": "gate median", "unit": "min", "better": "lower", "now": 9.5, "before": 7.0, "n_now": 4, "n_before": 3, "change": 0.357, "verdict": "regressed"},
+                {"key": "landings", "label": "landings", "unit": "", "better": "higher", "now": 4.0, "before": 2.0, "n_now": null, "n_before": null, "change": 1.0, "verdict": "improved"},
+                {"key": "escaped", "label": "escaped fixes", "unit": "", "better": "lower", "now": null, "before": null, "n_now": null, "n_before": null, "change": null, "verdict": null}]}});
         let mut out = Vec::new();
         print_velocity(&mut out, &page);
         let text = String::from_utf8(out).unwrap();
         assert!(
-            text.contains("verifying tokens: 20% (500k of 2.5M since 2026-11-16; 1 reviewer session)\n  verifying = R\n"),
+            text.contains("verifying spend: 0% ($12.50 of $1250 since 2026-11-16; 9 sessions, 1 reviewing)\n  verifying = R\n"),
             "{text}"
         );
         assert!(
-            text.contains("scorecard: last 7 days vs the 7 before, 1 regressed\n"),
+            text.contains(
+                "scorecard: last 7 days vs the 7 before, 1 regressed (no verdict under n=3)\n"
+            ),
             "{text}"
         );
         assert!(
-            text.contains("  gate median (min)                  9.5       7   +36%  REGRESSED\n"),
+            text.contains("  gate median (min)          9.5 n=4       7 n=3   +36%  REGRESSED\n"),
             "{text}"
         );
         assert!(
-            text.contains("  landings                             4       2  +100%  improved\n"),
+            text.contains("  landings                         4           2  +100%  improved\n"),
             "{text}"
         );
         assert!(
-            text.contains("  escaped fixes                        -       -\n"),
+            text.contains("  escaped fixes                    -           -\n"),
             "{text}"
         );
         assert!(

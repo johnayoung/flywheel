@@ -1373,11 +1373,27 @@ impl Hub {
             .into());
         }
         if record.spec.state != specs::SpecState::Approved {
-            return Err(StateError::Invalid(format!(
-                "spec {} is not approved: it has no build to withdraw",
-                record.spec.name
-            ))
-            .into());
+            let reviews = self
+                .specs
+                .withdraw_unapproved(id, now_ms())
+                .map_err(spec_err)?
+                .map_err(StateError::Conflict)?;
+            for r in &reviews {
+                if let Some(start) = r.start_id.as_deref() {
+                    self.drop_start_key(start);
+                }
+                if let Some(sid) = r.session_id.as_deref() {
+                    self.stop_session(sid);
+                }
+            }
+            self.spec_changed(
+                id,
+                "spec.build",
+                None,
+                json!({ "spec": id, "withdrawn": true }),
+            );
+            self.emit(HubEvent::Sessions);
+            return self.spec_view(id);
         }
         let tasks = self
             .specs

@@ -969,6 +969,56 @@ impl Hub {
         Ok(json!({ "session": session }))
     }
 
+    pub(crate) fn agent_spec_resume(
+        self: &Arc<Self>,
+        session: &str,
+        args: &Value,
+    ) -> Result<String, HubError> {
+        let wanted = args
+            .get("spec")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| StateError::Invalid("spec is missing".into()))?;
+        let from = self.store().session(session)?.clone();
+        if !from.runs_agent() {
+            return Err(StateError::Invalid(format!(
+                "{} is not an agent session: only an agent starts sessions",
+                from.name
+            ))
+            .into());
+        }
+        if self.start_policy(&from) == StartPolicy::Off {
+            return Err(StateError::Invalid(format!(
+                "starting sessions is off for {}: ask the operator to resume the spec",
+                from.name
+            ))
+            .into());
+        }
+        let record = self
+            .specs
+            .list()
+            .map_err(spec_err)?
+            .into_iter()
+            .find(|r| r.spec.id == wanted || r.spec.name == wanted)
+            .ok_or_else(|| StateError::NotFound(format!("spec {wanted}")))?;
+        if record.spec.session_id.as_deref() == Some(session) {
+            return Err(StateError::Conflict(format!(
+                "you are the author of spec {}: keep drafting it",
+                record.spec.name
+            ))
+            .into());
+        }
+        let view = self.spec_resume(&record.spec.id)?;
+        let name = view["session"]["name"].as_str().unwrap_or_default();
+        Ok(format!(
+            "{}\nSpec {} resumed in session {name}; it revises the draft with the review's \
+             findings. Watch session={name} state=done.",
+            json!({ "session": view["session"]["id"], "name": name }),
+            record.spec.name
+        ))
+    }
+
     pub fn spec_resume(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
         let record = self.specs.get(id).map_err(spec_err)?;
         if record.spec.state.is_locked() {

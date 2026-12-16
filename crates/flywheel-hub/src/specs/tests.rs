@@ -732,9 +732,18 @@ fn the_landing_rules_note_names_what_the_project_set_and_nothing_otherwise() {
 }
 
 const SPEC_STATECHART: &[(&str, &[&str])] = &[
-    ("asking", &["asking", "writing", "ready", "approved"]),
-    ("writing", &["asking", "writing", "ready", "approved"]),
-    ("ready", &["asking", "writing", "ready", "approved"]),
+    (
+        "asking",
+        &["asking", "writing", "ready", "approved", "withdrawn"],
+    ),
+    (
+        "writing",
+        &["asking", "writing", "ready", "approved", "withdrawn"],
+    ),
+    (
+        "ready",
+        &["asking", "writing", "ready", "approved", "withdrawn"],
+    ),
     ("approved", &["writing", "withdrawn"]),
     ("withdrawn", &[]),
 ];
@@ -805,7 +814,7 @@ fn the_move_tables_are_the_statechart_and_the_store_triggers_follow_them() {
     for name in ["spec_state_moves", "spec_task_state_moves"] {
         assert!(stored.contains(name), "trigger {name} missing: {stored}");
     }
-    assert_eq!(SCHEMA, 10, "{bump}");
+    assert_eq!(SCHEMA, 11, "{bump}");
 }
 
 fn approved_spec(store: &SpecStore, dir: &Path, tasks: &[&str], now: i64) -> String {

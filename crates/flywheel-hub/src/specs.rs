@@ -10,7 +10,7 @@ pub mod cleanup;
 pub mod review;
 
 pub const SPECS_FILE: &str = "specs.db";
-const SCHEMA: i64 = 10;
+const SCHEMA: i64 = 11;
 pub const MAX_BATCH: usize = 5;
 pub const MAX_QUESTIONS: usize = 10;
 pub const MIN_OPTIONS: usize = 2;
@@ -193,7 +193,7 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
     if from < 9 {
         conn.execute_batch(cleanup::DDL)?;
     }
-    if from < 10 {
+    if from < 11 {
         conn.execute_batch(&moves_ddl())?;
     }
     Ok(())
@@ -271,7 +271,7 @@ impl SpecState {
     pub fn can_move(self, to: Self) -> bool {
         match (self, to) {
             (Self::Approved, Self::Writing | Self::Withdrawn) => true,
-            (Self::Approved | Self::Withdrawn, _) | (_, Self::Withdrawn) => false,
+            (Self::Approved | Self::Withdrawn, _) => false,
             _ => true,
         }
     }

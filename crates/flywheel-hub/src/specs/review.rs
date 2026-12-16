@@ -394,6 +394,34 @@ impl SpecStore {
 }
 
 impl SpecStore {
+    pub fn withdraw_unapproved(&self, id: &str, now: i64) -> Res<Result<Vec<DraftReview>, String>> {
+        self.transaction(|tx| {
+            let spec =
+                super::read_spec(tx, id)?.ok_or_else(|| super::not_found(format!("spec {id}")))?;
+            if spec.state.is_locked() {
+                return Ok(Err(format!(
+                    "spec {} is {}: only an unapproved spec withdraws this way",
+                    spec.name,
+                    spec.state.as_str()
+                )));
+            }
+            let live: Vec<DraftReview> = tx
+                .prepare(&format!(
+                    "SELECT {COLUMNS} FROM spec_reviews WHERE spec_id = ?1 \
+                     AND state IN (?2, ?3)"
+                ))?
+                .query_map(params![id, STARTING, REVIEWING], review_row)?
+                .collect::<Result<_, _>>()?;
+            tx.execute(
+                "UPDATE spec_reviews SET state = ?2, reason = ?3, start_id = NULL, \
+                 updated_at = ?4 WHERE spec_id = ?1 AND state IN (?5, ?6)",
+                params![id, NONE, "the spec was withdrawn", now, STARTING, REVIEWING],
+            )?;
+            super::set_state(tx, id, super::SpecState::Withdrawn)?;
+            Ok(Ok(live))
+        })
+    }
+
     pub fn author_hold(&self, session: &str) -> Res<Option<(String, String)>> {
         let Some(spec) = self.bound(session)? else {
             return Ok(None);

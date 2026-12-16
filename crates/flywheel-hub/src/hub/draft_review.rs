@@ -77,7 +77,9 @@ impl Hub {
             .draft_reviews(&record.spec.id)
             .unwrap_or_default()
             .into_iter()
-            .find(|r| Some(r.version) == latest && r.reason.as_deref() == Some(review::REVISING));
+            .find(|r| {
+                Some(r.version) == latest && r.state == review::DONE && !r.findings.is_empty()
+            });
         if let Some(r) = owed {
             out.push_str("\n\n");
             out.push_str(&review::revise_prompt(&record.spec.name, &r));

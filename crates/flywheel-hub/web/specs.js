@@ -265,8 +265,13 @@ window.FwHubSpecs = function (ctx) {
     if (failed) {
       return `<div class="sp-trouble"><span class="dot blocked"></span><span><b>Not delivered:</b> ${esc(failed)} Answers are saved.</span><button type="button" class="text-btn" data-sp-resume>resume</button></div>`;
     }
-    if ((ph === "ready" && !ui.edit[r.spec.id]) || live(r)) return "";
-    return `<div class="sp-trouble"><span class="dot blocked"></span><span><b>Session stopped.</b> Answers are saved.</span><button type="button" class="text-btn" data-sp-resume>resume</button></div>`;
+    if (live(r)) return "";
+    const drop = (label) => `<button type="button" class="text-btn" data-sp-withdraw>${label}</button>`;
+    if (ph === "ready") {
+      if (ui.edit[r.spec.id]) return "";
+      return `<div class="sp-trouble"><span class="dot blocked"></span><span><b>No session is revising this draft.</b></span><button type="button" class="text-btn" data-sp-resume>Revise</button>${drop("Withdraw")}</div>`;
+    }
+    return `<div class="sp-trouble"><span class="dot blocked"></span><span><b>Session stopped.</b> Answers are saved.</span><button type="button" class="text-btn" data-sp-resume>resume</button>${drop("withdraw")}</div>`;
   }
   function pendingTrouble(p) {
     if (sessionLive(p.session, true)) return "";
@@ -883,7 +888,9 @@ window.FwHubSpecs = function (ctx) {
       confirm({
         kicker: "withdraw",
         title: `Withdraw ${r.spec.name}?`,
-        body: "No further task starts, a running builder is stopped (its worktree is kept), and the files of its unlanded tasks are removed. What landed stays.",
+        body: r.spec.state === "approved"
+          ? "No further task starts, a running builder is stopped (its worktree is kept), and the files of its unlanded tasks are removed. What landed stays."
+          : "The spec is closed without a build: its session can end and a running draft review stops. Withdrawn is final; start a new spec to try again.",
         ok: "Withdraw",
         tone: "plain",
       }).then((yes) => yes && act(r, "withdraw", undefined, () => toast(`${r.spec.name}: withdrawn.`)));

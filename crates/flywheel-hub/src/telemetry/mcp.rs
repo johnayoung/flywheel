@@ -29,6 +29,7 @@ pub const SPEC_ASK_TOOL: &str = "spec_ask";
 pub const SPEC_DRAFT_TOOL: &str = "spec_draft";
 pub const BUILD_REPORT_TOOL: &str = "build_report";
 pub const SPEC_REVIEW_TOOL: &str = "spec_review";
+pub const SPEC_RESUME_TOOL: &str = "spec_resume";
 
 pub const TOOLS: &[&str] = &[
     TOOL,
@@ -58,6 +59,7 @@ pub const TOOLS: &[&str] = &[
     SPEC_DRAFT_TOOL,
     BUILD_REPORT_TOOL,
     SPEC_REVIEW_TOOL,
+    SPEC_RESUME_TOOL,
 ];
 
 pub fn qualified_tools() -> Vec<String> {
@@ -169,6 +171,9 @@ pub trait Host {
         Err("this hub keeps no specs".into())
     }
     fn spec_review(&self, _args: &Value) -> Result<String, String> {
+        Err("this hub keeps no specs".into())
+    }
+    fn spec_resume(&self, _args: &Value) -> Result<String, String> {
         Err("this hub keeps no specs".into())
     }
     fn handoff(
@@ -1080,6 +1085,24 @@ fn build_report_tool() -> Value {
     })
 }
 
+fn spec_resume_tool() -> Value {
+    json!({
+        "name": SPEC_RESUME_TOOL,
+        "title": "Resume an orphaned spec",
+        "description": "Take over an unapproved spec whose author session is gone: starts a new \
+                        author session bound to the spec, carrying the interview so far and the \
+                        latest draft review's findings, and returns its name. Refused while the \
+                        author runs, or when the spec is approved or withdrawn.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec": { "type": "string", "description": "The spec's name or id." }
+            },
+            "required": ["spec"]
+        }
+    })
+}
+
 fn spec_review_tool() -> Value {
     json!({
         "name": SPEC_REVIEW_TOOL,
@@ -1331,6 +1354,7 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 spec_draft_tool(),
                 build_report_tool(),
                 spec_review_tool(),
+                spec_resume_tool(),
             ] })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str);
@@ -1642,6 +1666,11 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 Ok(match host.build_report(args) {
                     Ok(said) => text_result(said, false),
                     Err(why) => text_result(format!("Not recorded: {why}"), true),
+                })
+            } else if name == Some(SPEC_RESUME_TOOL) {
+                Ok(match host.spec_resume(args) {
+                    Ok(said) => text_result(said, false),
+                    Err(why) => text_result(format!("Not resumed: {why}"), true),
                 })
             } else if name == Some(SPEC_REVIEW_TOOL) {
                 Ok(match host.spec_review(args) {

@@ -4,13 +4,14 @@ Every `fw hub` verb, flag, and file (`docs_drift.rs` checks). Front door: [hub](
 
 ## Conventions
 
-- `SESSION` / `WS`: id, unique id prefix, or name (exact name beats prefix; `activity` also takes names its journal or a machine knows).
+- `SESSION` / `WS`: id, unique id prefix, or name (exact name beats prefix).
 - A closed output pipe (`| head -1`) ends a verb quietly (exit 0).
-- Exit codes: 0 ok, 1 failed, 2 bad usage/config, 3 no hub for the state dir, 4 handoff refused (incompatible), 5 hub busy (retry). `doctor`, `tls`, `config` work hubless (exit 0), saying so.
+- Exit codes: 0 ok, 1 failed, 2 bad usage/config, 3 no hub for the state dir, 4 handoff refused, 5 busy (retry). `doctor`, `tls`, `config` work hubless (exit 0), saying so.
 - Every verb but `report` and `role` takes `--state-dir DIR` (default `$FLYWHEEL_HOME/hub`).
 - `{remote}` = `[--url URL] [--token T] [--fingerprint SHA256]`: a hub elsewhere; prefer `FW_HUB_TOKEN` (argv is world-readable).
 - `{machine}` = `[--machine NAME]`: a machine registered on that hub, via its proxy; `{at}` = `{remote} {machine}`.
 - `{serve}` = the [serve flags](#serve-flags).
+- `{target}` = `--name N [--role R] [--exact]|--text S|--testid I|--attr K=V|--css S`.
 
 ## Verbs
 
@@ -18,9 +19,9 @@ Server and lifecycle:
 
 ```bash
 fw hub start {serve} [--timeout SECS] [--handoff [--relaunch MODE]]  # detached; prints login URLs; --handoff exits as upgrade
-fw hub stop [--timeout SECS] [--force]  # exit 3 none running
+fw hub stop [--timeout SECS] [--force]
 fw hub upgrade [--binary PATH] [--allow-restart] [--timeout SECS] [--relaunch MODE]  # exit 1: failed, hub carries on; 3-5
-fw hub status [--json]  # exit 3 not running, 1 not answering
+fw hub status [--json]  # 1: not answering
 fw hub logs [--follow|-f] [--lines|-n N]  # -n 0: all
 fw hub serve {serve} [--handoff]  # foreground
 fw hub install-service {serve} [--name N] [--force] [--print]  # systemd user unit, Type=notify
@@ -53,7 +54,7 @@ Sessions:
 fw hub ls [--label K[=V]]... [--needs] [--filter WORDS] [--json] {at}  # K=A|B: any of
 fw hub new WS [--kind shell|claude|codex] [--folder PATH|LABEL] [--name N] [--create] [--worktree TASK] [--base REF] [--json] {at} [-- ARGV...]
     [--prompt TEXT|-] [--model M] [--permission-mode P] [--approval A] [--sandbox S] [--template NAME]
-    [--resume ID | --continue]  # agents: resume one of the folder's conversations (no --prompt, --worktree)
+    [--resume ID | --continue]  # agents: a folder's conversation (no --prompt, --worktree)
     [--account NAME]  # claude: that account's token, not the CLI login
     [--no-build-budget]  # outside the compile pool and test thread cap
     [--label K=V]...
@@ -209,6 +210,25 @@ fw hub autopilot FOLDER approve RUN [--gate N] [--attempt N] [--yes] [--json] {a
 fw hub autopilot FOLDER deny RUN [--feedback TEXT] [--gate N] [--attempt N] [--yes] [--json] {at}
 ```
 
+Browser driving, isolated unless `--hub`:
+
+```bash
+fw hub drive VERB [--dir D] [--json]
+fw hub drive launch [--viewport V] [--headed] [--hub URL [--token-file F]]
+fw hub drive doctor
+fw hub drive open ROUTE
+fw hub drive click {target}  # phone: a finger tap
+fw hub drive type TEXT [{target}] [--submit]
+fw hub drive select OPTION {target}
+fw hub drive press KEY
+fw hub drive wait {target} [--gone] [--timeout MS]
+fw hub drive snapshot [{target}]
+fw hub drive screenshot PATH [{target}] [--full]
+fw hub drive viewport desktop|phone|WxH
+fw hub drive eval JS
+fw hub drive stop [--keep-hub]
+```
+
 ### Verb notes
 
 | Verb | |
@@ -236,7 +256,7 @@ Taken by `serve`, `start`, `install-service`; each sets its row's [hub.toml](#hu
 | `--tls` | `auto` (local name-constrained CA), `off`, or `CERT,KEY` (PEM files) |
 | `--tls-name` | extra private name, IP, or network (at most /8) for the local CA; repeatable |
 | `--tls-allow-public-name` | a public `--tls-name` you own; repeatable; warned |
-| `--scrollback-lines` | per session, max 1M cells (~14 MiB at 5000 x 120) |
+| `--scrollback-lines` | per session, max 1M cells |
 | `--no-restore` | drop pending restores for good |
 | `--no-agent-resume` | restore agents as fresh shells |
 | `--no-flywheel` | no Flywheel panel, Promote, or task fan-out |
@@ -361,7 +381,7 @@ warn_size = "5GiB"         # flag a session's dir past this
 | `server.tls` | `--tls` | `"off"` (CERT,KEY absolute) | restart |
 | `server.tls_names` | `--tls-name` | `[]` (private only) | restart |
 | `server.tls_public_names` | `--tls-allow-public-name` | `[]` | restart |
-| `server.login_days` | `--login-days` | `30` (1-365; new logins, and each at its next use) | live |
+| `server.login_days` | `--login-days` | `30` (1-365) | live |
 | `sessions.scrollback_lines` | `--scrollback-lines` | `5000` (new sessions) | live |
 | `sessions.restore` | `--no-restore` | `true` | restart |
 | `sessions.agent_resume` | `--no-agent-resume` | `true` | restart |
@@ -371,7 +391,7 @@ warn_size = "5GiB"         # flag a session's dir past this
 | `worktrees.branch_prefix` | `--worktree-branch-prefix` | `""` | live |
 | `import.root` | `--import-root` | `"~/code"` | live |
 | `flywheel.enabled` | `--no-flywheel` | `true` | restart |
-| `agents.claude.model` | - | none (fills launches naming none) | live |
+| `agents.claude.model` | - | none | live |
 | `agents.claude.permission_mode` | - | none | live |
 | `agents.codex.model` | - | none | live |
 | `agents.codex.approval` | - | none | live |
@@ -417,7 +437,7 @@ The hub's own values win (jobserver pair together). Unheld: refilled.
 
 **Build sweep:** linked worktrees' `target/` (Cargo, git-ignored); hub build dirs; in `roots` (2 deep) `CACHEDIR.TAG` caches (idle 1h), untagged targets' profiles;
 ended sessions' Cargo targets, `node_modules`, venvs, Go modules, `.scratch-wiped-*`; eval `target/*`, `validate/*/*` unless `validate.lock` held; in all/folders' `target/incremental/`: units' older sessions, idle ones whole.
-Kept: what a live session/process uses (cwd, files, maps, mounts; `incremental/`: cargo/rustc), a root `.fw-keep-build` (line 1: RFC 3339 expiry), idle under `merged_idle` (`stale_idle`: unmerged worktrees, units), anything unsure. Rechecked per delete, oldest first, every 10m.
+Kept: what a live process uses, a root `.fw-keep-build` (line 1: RFC 3339 expiry), idle under `merged_idle` (`stale_idle`: unmerged worktrees, units), anything unsure. Rechecked per delete, oldest first, every 10m.
 
 ## notify.toml
 
@@ -455,7 +475,7 @@ command = ["./summarize.py"]  # optional: else the top-level one
 
 `Alt ,` or the sidebar gear; stored by the hub (`settings.json`), any kept for **this device** only.
 
-Sections: Appearance, Terminal, Keyboard, Notifications, Agents, Plugins, Digest (writes hub.toml `[digest]`), Server (hub.toml, read-only).
+Sections: Appearance, Terminal, Keyboard, Notifications, Agents, Plugins, Digest, Server (read-only).
 
 **Key bindings**: up to 4 per action, `mod+...+key`. Refused (422): keys the browser/OS keep (`ctrl+w`, `ctrl+t`, `alt+tab`, `meta+`), keys terminals need (no modifier, `ctrl+c`, `ctrl+d`), duplicates per scope.
 
@@ -463,7 +483,7 @@ Sections: Appearance, Terminal, Keyboard, Notifications, Agents, Plugins, Digest
 
 In a terminal (fixed): **Shift+Enter** types `^J` (a new prompt line in agents). **Ctrl+C** copies a selection (none: `^C`); **Ctrl+V** pastes (image-only clipboard: `^V`, for Claude Code).
 
-`session.reference` (`alt+i`) puts another session into the focused one, unsent: a reference its agent reads live (`fw hub read <id> --source recent --lines 200`, same machine), or its last 200 lines.
+`session.reference` puts another session into the focused one, unsent: a live-read reference (`fw hub read <id> --source recent --lines 200`, same machine), or its last 200 lines.
 
 Defaults, all rebindable (Settings > Keyboard). `mod` = Ctrl (Cmd on macOS); `alt` = Alt (Ctrl Option on macOS); `prefix.*` keys follow `prefix.arm` when on.
 
@@ -543,7 +563,6 @@ Also: `F2`/double-click renames, `Delete` closes a focused sidebar row.
 | `FW_HUB_TOKEN` | token for `{remote}` verbs |
 | `FW_HUB_MACHINE_SECRET` | `machine add` secret |
 | `FLYWHEEL_PG_DSN`, `DATABASE_URL` | Flywheel panel Postgres DSN |
-| `BROWSER` | `fw hub open`'s opener |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | transcripts/rollouts (`~/.claude`, `~/.codex`) |
 | set in sessions | `FLYWHEEL_HUB_SESSION`, `FLYWHEEL_HUB_WORKSPACE`, `TERM=xterm-256color`; agents `FLYWHEEL_HUB_REPORT_SOCKET`, `FLYWHEEL_HUB_REPORT_SECRET`, `FLYWHEEL_ARTIFACTS`, `FLYWHEEL_SCRATCH`; a Claude session with an account `CLAUDE_CODE_OAUTH_TOKEN`, minus the outranking `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` |
 
@@ -551,7 +570,7 @@ Also: `F2`/double-click renames, `Delete` closes a focused sidebar row.
 
 All files 0600, the dir 0700.
 
-- `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>` (`scratch/` wiped at its process's exit, not hub stop/relaunch; the rest kept to `artifacts rm`).
-- `server.json`, `serve.lock`, `report.sock`, `handoff.sock` (address, lock, sockets); `hub.log[.1..3]`.
+- `token`; `logins.json` (login-cookie digests); `state.json` (the workspace model; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>` (`scratch/` wiped at its process's exit, not hub stop/relaunch; the rest kept to `artifacts rm`).
+- `server.json`, `serve.lock`, `report.sock`, `handoff.sock`; `hub.log[.1..3]`.
 - `machines.json` (plaintext credentials), `peers.json`, `shares.json` (digests); `commands/<id>.json` (blocks, replies, usage), `usage-archive.json` (removed sessions').
 - `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/` (detection overrides), `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `loops.json`, `loops/`; `open-<id>.html`; `claude-accounts/<name>.token`.

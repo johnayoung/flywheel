@@ -211,6 +211,16 @@ fn reference_documents_every_verb_and_flag() {
         };
         let flags = long_flags(cmd);
         let mut covered = BTreeSet::new();
+        if let Some(group) = path.rsplit_once(' ').and_then(|(up, _)| by_path.get(up)) {
+            let named = flags_in(group);
+            covered.extend(
+                cmd.get_arguments()
+                    .filter(|arg| arg.is_global_set())
+                    .filter_map(|arg| arg.get_long())
+                    .filter(|long| named.contains(*long))
+                    .map(str::to_owned),
+            );
+        }
         let state_dir = flags.contains("state-dir");
         if state_dir == matches!(path.as_str(), "report" | "role") {
             errors.push(format!(
@@ -219,9 +229,13 @@ fn reference_documents_every_verb_and_flag() {
             ));
         }
         covered.insert("state-dir".to_owned());
-        let markers: [(&str, &[&str]); 3] = [
+        let markers: [(&str, &[&str]); 4] = [
             ("{remote}", &["url", "token", "fingerprint"]),
             ("{machine}", &["machine"]),
+            (
+                "{target}",
+                &["name", "role", "exact", "text", "testid", "attr", "css"],
+            ),
             ("{serve}", &[]),
         ];
         for (marker, set) in markers {

@@ -96,7 +96,7 @@ Per workspace: tabs of split trees, one session per pane, stored on the hub; act
 - Title, favicon count blocked, done; `#session=<id>` survives reloads. A dropped or silent (no pong in 6 s) socket keeps the screen and reconnects (2-10 s), catching up.
 - Keys typed while down wait (`N queued`), sent in order once back; dropped (said) if the session changed. Unacked 500 ms: `sending…`. Assets: gzipped, `?v=`-addressed, cached for good.
 - Drawers share the stage's right edge; phones: sheets. First run: import offers, a 30 s tour. Themes: auto, dark, light.
-- Vendored (`web/vendor/`, licensed): xterm.js 6.0.0 (+ fit, web-links, search); JetBrains Mono 2.304, JuliaMono for gaps.
+- Vendored (`web/vendor/`, licensed): xterm.js (+ fit, web-links, search), JetBrains Mono, JuliaMono for gaps.
 
 ## Phone
 

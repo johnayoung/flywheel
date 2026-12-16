@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +9,114 @@ pub const MAX_NOTE_CHARS: usize = 200;
 pub const MAX_TOPIC_CHARS: usize = 64;
 pub const BRIEF_MAX_CHARS: usize = 6000;
 pub const SHORT_CHARS: usize = 100;
+pub const MAX_POINTER_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EnforcementKind {
+    Hook,
+    Lint,
+    Test,
+    Structure,
+    Judgment,
+}
+
+impl EnforcementKind {
+    pub const NAMES: [&'static str; 5] = ["hook", "lint", "test", "structure", "judgment"];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hook => "hook",
+            Self::Lint => "lint",
+            Self::Test => "test",
+            Self::Structure => "structure",
+            Self::Judgment => "judgment",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, RulingError> {
+        Ok(match value.trim().to_ascii_lowercase().as_str() {
+            "hook" => Self::Hook,
+            "lint" => Self::Lint,
+            "test" => Self::Test,
+            "structure" => Self::Structure,
+            "judgment" => Self::Judgment,
+            _ => {
+                return Err(RulingError(format!(
+                    "enforced_by {value:?}: one of {}",
+                    Self::NAMES.join(", ")
+                )));
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Enforcement {
+    pub kind: EnforcementKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer: Option<String>,
+}
+
+impl Enforcement {
+    pub fn tag(&self) -> String {
+        match &self.pointer {
+            Some(pointer) => format!("[{}: {pointer}]", self.kind.as_str()),
+            None => format!("[{}]", self.kind.as_str()),
+        }
+    }
+}
+
+pub fn pointer_path(pointer: &str) -> &str {
+    let end = pointer
+        .find(|c: char| c == ':' || c == '#' || c.is_whitespace())
+        .unwrap_or(pointer.len());
+    &pointer[..end]
+}
+
+pub fn check_enforcement(given: &Enforcement, folder: &Path) -> Result<Enforcement, RulingError> {
+    let pointer = trimmed(given.pointer.as_deref());
+    if let Some(p) = &pointer
+        && p.chars().count() > MAX_POINTER_CHARS
+    {
+        return Err(RulingError(format!(
+            "a pointer is at most {MAX_POINTER_CHARS} characters: a path, optionally :line or \
+             ::test_name"
+        )));
+    }
+    let kind = given.kind;
+    if kind == EnforcementKind::Judgment {
+        return Ok(Enforcement { kind, pointer });
+    }
+    let Some(p) = pointer else {
+        return Err(RulingError(format!(
+            "enforced_by {}: give pointer, the path of the check under your folder {} (e.g. \
+             scripts/guard.sh); a ruling left to judgment is enforced_by judgment",
+            kind.as_str(),
+            folder.display()
+        )));
+    };
+    let path = pointer_path(&p);
+    let missing = || {
+        RulingError(format!(
+            "pointer {p:?}: {path:?} does not exist under your folder {}; land the check first, \
+             then link it",
+            folder.display()
+        ))
+    };
+    if path.is_empty() {
+        return Err(missing());
+    }
+    let root = folder.canonicalize().map_err(|_| missing())?;
+    let target = root.join(path).canonicalize().map_err(|_| missing())?;
+    if !target.starts_with(&root) {
+        return Err(missing());
+    }
+    Ok(Enforcement {
+        kind,
+        pointer: Some(p),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ruling {
@@ -18,6 +128,8 @@ pub struct Ruling {
     pub note: Option<String>,
     pub by: String,
     pub at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced_by: Option<Enforcement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -29,6 +141,7 @@ pub struct NewRuling {
     pub text: String,
     pub topic: Option<String>,
     pub note: Option<String>,
+    pub enforced_by: Option<Enforcement>,
 }
 
 fn trimmed(value: Option<&str>) -> Option<String> {
@@ -58,6 +171,7 @@ fn one_line_note(value: Option<&str>) -> Option<String> {
 pub enum RulingAction {
     Record(NewRuling),
     Retire(String),
+    Link(String, Enforcement),
     List,
 }
 
@@ -128,15 +242,16 @@ pub fn record(
         note,
         by: by.to_owned(),
         at,
+        enforced_by: new.enforced_by.clone(),
     };
     let replaced = replaced_at.map(|i| rulings.remove(i));
     rulings.push(ruling.clone());
     Ok((ruling, replaced))
 }
 
-pub fn retire(rulings: &mut Vec<Ruling>, which: &str) -> Result<Ruling, RulingError> {
+fn position(rulings: &[Ruling], which: &str) -> Result<usize, RulingError> {
     let which = which.trim();
-    let at = rulings
+    rulings
         .iter()
         .position(|r| r.id == which)
         .or_else(|| {
@@ -149,8 +264,22 @@ pub fn retire(rulings: &mut Vec<Ruling>, which: &str) -> Result<Ruling, RulingEr
             RulingError(format!(
                 "no ruling has id or topic {which:?} (record_ruling with no arguments lists them)"
             ))
-        })?;
+        })
+}
+
+pub fn retire(rulings: &mut Vec<Ruling>, which: &str) -> Result<Ruling, RulingError> {
+    let at = position(rulings, which)?;
     Ok(rulings.remove(at))
+}
+
+pub fn link(
+    rulings: &mut [Ruling],
+    which: &str,
+    enforcement: Enforcement,
+) -> Result<(Ruling, Option<Enforcement>), RulingError> {
+    let at = position(rulings, which)?;
+    let previous = rulings[at].enforced_by.replace(enforcement);
+    Ok((rulings[at].clone(), previous))
 }
 
 pub fn inherit(rulings: &mut Vec<Ruling>, inherited: &[Ruling]) -> usize {
@@ -191,8 +320,12 @@ fn line(ruling: &Ruling, chars: Option<usize>) -> String {
         .as_ref()
         .map(|n| format!(" -- {n}"))
         .unwrap_or_default();
+    let enforced = ruling
+        .enforced_by
+        .as_ref()
+        .map_or_else(|| "[unenforced]".to_owned(), Enforcement::tag);
     format!(
-        "- {}{topic} \"{text}\"{note} ({}, {})",
+        "- {}{topic} \"{text}\"{note} ({}, {}) {enforced}",
         ruling.id,
         ruling.by,
         ruling.at.format("%Y-%m-%d %H:%M UTC")
@@ -240,6 +373,7 @@ mod tests {
             text: text.to_owned(),
             topic: topic.map(str::to_owned),
             note: None,
+            enforced_by: None,
         }
     }
 
@@ -387,5 +521,120 @@ mod tests {
         assert!(lines[12].contains("shortened"));
         let total: usize = lines.iter().map(|l| l.len() + 1).sum();
         assert!(total < BRIEF_MAX_CHARS + 2000, "{total}");
+    }
+
+    fn enforced(kind: EnforcementKind, pointer: Option<&str>) -> Enforcement {
+        Enforcement {
+            kind,
+            pointer: pointer.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_link_must_point_at_a_check_that_exists_under_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("repo");
+        std::fs::create_dir_all(folder.join("scripts")).unwrap();
+        std::fs::write(folder.join("scripts/guard.sh"), "").unwrap();
+        std::fs::write(dir.path().join("outside.sh"), "").unwrap();
+        let hook = |p: &str| enforced(EnforcementKind::Hook, Some(p));
+        assert_eq!(
+            check_enforcement(&hook(" scripts/guard.sh:12 "), &folder).unwrap(),
+            hook("scripts/guard.sh:12")
+        );
+        assert!(check_enforcement(&hook("tests/it/x.rs::name"), &folder).is_err());
+        let why = check_enforcement(&hook("scripts/nope.sh"), &folder).unwrap_err();
+        assert!(why.0.contains("does not exist under your folder"), "{why}");
+        assert!(check_enforcement(&hook("../outside.sh"), &folder).is_err());
+        let outside = dir.path().join("outside.sh");
+        assert!(check_enforcement(&hook(outside.to_str().unwrap()), &folder).is_err());
+        let why = check_enforcement(&enforced(EnforcementKind::Test, None), &folder).unwrap_err();
+        assert!(why.0.contains("give pointer"), "{why}");
+        assert_eq!(
+            check_enforcement(&enforced(EnforcementKind::Judgment, Some("  ")), &folder).unwrap(),
+            enforced(EnforcementKind::Judgment, None)
+        );
+        assert!(EnforcementKind::parse("Lint").is_ok());
+        assert!(EnforcementKind::parse("prose").is_err());
+    }
+
+    #[test]
+    fn a_link_shows_in_the_lines_and_passes_to_a_successor() {
+        let mut rulings = Vec::new();
+        record(
+            &mut rulings,
+            &new("no target dir", Some("build")),
+            "lead",
+            at(1),
+        )
+        .unwrap();
+        record(
+            &mut rulings,
+            &new("recommend and proceed", None),
+            "lead",
+            at(2),
+        )
+        .unwrap();
+        let checked = NewRuling {
+            enforced_by: Some(enforced(EnforcementKind::Lint, Some("scripts/comments.sh"))),
+            ..new("no comments", None)
+        };
+        record(&mut rulings, &checked, "lead", at(3)).unwrap();
+        let (linked, previous) = link(
+            &mut rulings,
+            "BUILD",
+            enforced(EnforcementKind::Hook, Some("scripts/guard.sh")),
+        )
+        .unwrap();
+        assert_eq!((linked.id.as_str(), previous), ("r1", None));
+        link(
+            &mut rulings,
+            "r2",
+            enforced(EnforcementKind::Judgment, None),
+        )
+        .unwrap();
+        assert!(
+            link(
+                &mut rulings,
+                "r9",
+                enforced(EnforcementKind::Judgment, None)
+            )
+            .is_err()
+        );
+        let shown = lines(&rulings);
+        assert!(
+            shown[0].ends_with("UTC) [hook: scripts/guard.sh]"),
+            "{}",
+            shown[0]
+        );
+        assert!(shown[1].ends_with("UTC) [judgment]"), "{}", shown[1]);
+        assert!(
+            shown[2].ends_with("[lint: scripts/comments.sh]"),
+            "{}",
+            shown[2]
+        );
+        record(&mut rulings, &new("plain", None), "lead", at(4)).unwrap();
+        assert!(lines(&rulings)[3].ends_with("UTC) [unenforced]"));
+        let mut successor = Vec::new();
+        assert_eq!(inherit(&mut successor, &rulings), 4);
+        assert_eq!(successor[0].enforced_by, rulings[0].enforced_by);
+        assert_eq!(successor[3].enforced_by, None);
+    }
+
+    #[test]
+    fn a_ruling_saved_before_links_loads_unchanged() {
+        let old = r#"{"id":"r1","text":"x","by":"lead","at":"2026-11-23T10:01:00Z"}"#;
+        let ruling: Ruling = serde_json::from_str(old).unwrap();
+        assert_eq!(ruling.enforced_by, None);
+        assert_eq!(serde_json::to_string(&ruling).unwrap(), old);
+        let linked = Ruling {
+            enforced_by: Some(enforced(EnforcementKind::Test, Some("tests/it/main.rs"))),
+            ..ruling
+        };
+        let json = serde_json::to_value(&linked).unwrap();
+        assert_eq!(
+            json["enforced_by"],
+            serde_json::json!({"kind": "test", "pointer": "tests/it/main.rs"})
+        );
     }
 }

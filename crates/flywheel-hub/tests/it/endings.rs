@@ -4249,6 +4249,40 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
         .tool(ruling, json!({"text": "x", "retire": "r2"}))
         .await;
     assert!(refused, "{why}");
+    let (refused, why) = lead
+        .tool(
+            ruling,
+            json!({"link": "schema", "enforced_by": "hook", "pointer": "scripts/guard.sh"}),
+        )
+        .await;
+    assert!(
+        refused && why.contains("does not exist under your folder"),
+        "{why}"
+    );
+    let (refused, why) = lead.tool(ruling, json!({"link": "schema"})).await;
+    assert!(refused && why.contains("link needs enforced_by"), "{why}");
+    let (refused, why) = lead
+        .tool(ruling, json!({"link": "r9", "enforced_by": "judgment"}))
+        .await;
+    assert!(refused, "{why}");
+    let scripts = hub.root.join("repo").join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("guard.sh"), "").unwrap();
+    let said = lead
+        .ok(
+            ruling,
+            json!({"link": "Schema", "enforced_by": "hook", "pointer": "scripts/guard.sh:3"}),
+        )
+        .await;
+    assert!(
+        said.starts_with("Linked r3 to [hook: scripts/guard.sh:3]."),
+        "{said}"
+    );
+    assert!(said.contains("[unenforced]"), "{said}");
+    let said = lead
+        .ok(ruling, json!({"link": "r2", "enforced_by": "judgment"}))
+        .await;
+    assert!(!said.contains("[unenforced]"), "{said}");
     let status = top.ok("session_status", json!({"to": "lead"})).await;
     assert!(status.contains("operator rulings it holds: 2"), "{status}");
 
@@ -4275,6 +4309,10 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
         "{compacted}"
     );
     assert!(
+        compacted.contains("[hook: scripts/guard.sh:3]") && compacted.contains("[judgment]"),
+        "{compacted}"
+    );
+    assert!(
         compacted.contains("\"Never merge without a review.\" -- covers workers too (lead,"),
         "{compacted}"
     );
@@ -4297,6 +4335,7 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
     let held = next.ok(ruling, json!({})).await;
     assert!(held.starts_with("Your rulings (2):"), "{held}");
     assert!(held.contains("Never merge without a review."), "{held}");
+    assert!(held.contains("[hook: scripts/guard.sh:3]"), "{held}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

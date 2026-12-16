@@ -746,17 +746,59 @@ fn ruling_tool() -> Value {
                         hands them to your successor, so they hold when your context is \
                         summarized. text: the operator's words, quoted, not your summary. topic: \
                         a short key; a later ruling on it replaces this one. retire: an id or \
-                        topic that no longer holds. No arguments: list them.",
+                        topic that no longer holds. No arguments: list them. A ruling that can be \
+                        checked mechanically should become a check (hook, lint, test), then be \
+                        linked with enforced_by and pointer.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "text": { "type": "string", "description": "The operator's ruling, in their words." },
                 "topic": { "type": "string", "description": "Optional: a short key (schema, merge:phase-2); replaces your ruling on it." },
                 "note": { "type": "string", "description": format!("Optional: one line of your own on what it means for the work, at most {} characters; the hub joins lines and shortens a longer note.", crate::rulings::MAX_NOTE_CHARS) },
-                "retire": { "type": "string", "description": "Optional, instead of text: the id (r3) or topic of a ruling that no longer holds." }
+                "retire": { "type": "string", "description": "Optional, instead of text: the id (r3) or topic of a ruling that no longer holds." },
+                "enforced_by": { "type": "string", "enum": crate::rulings::EnforcementKind::NAMES, "description": "Optional, with text or link: what enforces it; judgment means it stays prose on purpose. Absent: unenforced." },
+                "pointer": { "type": "string", "description": "With enforced_by other than judgment: the check's path under your folder, optionally :line or ::test (scripts/guard.sh); it must exist." },
+                "link": { "type": "string", "description": "Optional, instead of text: the id or topic of a ruling to link to enforced_by and pointer." }
             }
         }
     })
+}
+
+fn ruling_action<'a>(
+    given: &dyn Fn(&str) -> Option<&'a str>,
+) -> Result<crate::rulings::RulingAction, String> {
+    use crate::rulings::{Enforcement, EnforcementKind, NewRuling, RulingAction};
+    let enforced_by = match given("enforced_by") {
+        Some(kind) => Some(Enforcement {
+            kind: EnforcementKind::parse(kind).map_err(|e| e.0)?,
+            pointer: given("pointer").map(str::to_owned),
+        }),
+        None if given("pointer").is_some() => {
+            return Err("pointer goes with enforced_by".into());
+        }
+        None => None,
+    };
+    match (given("text"), given("retire"), given("link")) {
+        (Some(text), None, None) => Ok(RulingAction::Record(NewRuling {
+            text: text.to_owned(),
+            topic: given("topic").map(str::to_owned),
+            note: given("note").map(str::to_owned),
+            enforced_by,
+        })),
+        (None, Some(which), None) if enforced_by.is_none() => {
+            Ok(RulingAction::Retire(which.to_owned()))
+        }
+        (None, None, Some(which)) => match enforced_by {
+            Some(enforcement) => Ok(RulingAction::Link(which.to_owned(), enforcement)),
+            None => Err(format!(
+                "link needs enforced_by ({})",
+                EnforcementKind::NAMES.join(", ")
+            )),
+        },
+        (None, None, None) if enforced_by.is_none() => Ok(RulingAction::List),
+        (None, None, None) => Err("enforced_by goes with text or link".into()),
+        _ => Err("give one of text, retire, or link".into()),
+    }
 }
 
 fn state_tool() -> Value {
@@ -1506,25 +1548,8 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 })
             } else if name == Some(RULING_TOOL) {
                 let given = |key: &str| Some(arg(key).trim()).filter(|v| !v.is_empty());
-                let action = match (given("text"), given("retire")) {
-                    (Some(_), Some(_)) => Err("give text or retire, not both"),
-                    (Some(text), None) => Ok(crate::rulings::RulingAction::Record(
-                        crate::rulings::NewRuling {
-                            text: text.to_owned(),
-                            topic: given("topic").map(str::to_owned),
-                            note: given("note").map(str::to_owned),
-                        },
-                    )),
-                    (None, Some(which)) => {
-                        Ok(crate::rulings::RulingAction::Retire(which.to_owned()))
-                    }
-                    (None, None) => Ok(crate::rulings::RulingAction::List),
-                };
                 Ok(
-                    match action
-                        .map_err(str::to_owned)
-                        .and_then(|a| host.record_ruling(a))
-                    {
+                    match ruling_action(&given).and_then(|a| host.record_ruling(a)) {
                         Ok(said) => text_result(said, false),
                         Err(why) => text_result(format!("Not recorded: {why}"), true),
                     },

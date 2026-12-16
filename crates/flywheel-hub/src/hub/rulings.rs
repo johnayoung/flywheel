@@ -1,3 +1,4 @@
+use super::HubEvent;
 use super::{Hub, HubError};
 use crate::rulings::{self, Ruling, RulingAction, RulingError};
 use crate::state::StateError;
@@ -17,9 +18,16 @@ impl Hub {
     }
 
     pub fn agent_ruling(&self, caller: &str, action: RulingAction) -> Result<String, HubError> {
-        let name = self.store().session(caller)?.name.clone();
+        let (name, folder) = {
+            let store = self.store();
+            let record = store.session(caller)?;
+            (record.name.clone(), record.cwd.clone())
+        };
         let said = match action {
-            RulingAction::Record(new) => {
+            RulingAction::Record(mut new) => {
+                if let Some(given) = &new.enforced_by {
+                    new.enforced_by = Some(rulings::check_enforcement(given, &folder)?);
+                }
                 let now = chrono::Utc::now();
                 let (ruling, replaced) = self.store().update_session(caller, |record| {
                     rulings::record(&mut record.rulings, &new, &name, now)
@@ -32,8 +40,10 @@ impl Hub {
                         "topic": ruling.topic,
                         "text": ruling.text,
                         "replaced": replaced.as_ref().map(|r| &r.id),
+                        "enforced_by": ruling.enforced_by,
                     }),
                 );
+                self.emit(HubEvent::Sessions);
                 match replaced {
                     Some(old) => format!("Recorded {} (replaces {}).", ruling.id, old.id),
                     None => format!("Recorded {}.", ruling.id),
@@ -48,7 +58,31 @@ impl Hub {
                     Some(caller),
                     serde_json::json!({ "ruling": gone.id, "topic": gone.topic, "text": gone.text }),
                 );
+                self.emit(HubEvent::Sessions);
                 format!("Retired {}.", gone.id)
+            }
+            RulingAction::Link(which, given) => {
+                let enforcement = rulings::check_enforcement(&given, &folder)?;
+                let (linked, previous) = self.store().update_session(caller, |record| {
+                    rulings::link(&mut record.rulings, &which, enforcement)
+                })??;
+                self.log_hub_event(
+                    "ruling.linked",
+                    Some(caller),
+                    serde_json::json!({
+                        "ruling": linked.id,
+                        "topic": linked.topic,
+                        "enforced_by": linked.enforced_by,
+                        "previous": previous,
+                    }),
+                );
+                self.emit(HubEvent::Sessions);
+                let tag = linked
+                    .enforced_by
+                    .as_ref()
+                    .map(rulings::Enforcement::tag)
+                    .unwrap_or_default();
+                format!("Linked {} to {tag}.", linked.id)
             }
             RulingAction::List => String::new(),
         };

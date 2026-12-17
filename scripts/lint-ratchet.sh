@@ -76,18 +76,24 @@ jq -r --argjson r "$ratchet_json" --argjson ids "$ids_json" '
   | "\($crate)\t\(.code.code)\t\($s.file_name):\($s.line_start):\($s.column_start)"' "$tmp/out.json" \
   | sort -u >"$tmp/hits"
 
-for c in "${crates[@]}"; do
+for c in "${members[@]}"; do
   for l in "${lints[@]}"; do
     printf '%s %s %s\n' "$c" "$l" "$(awk -F'\t' -v c="$c" -v l="$l" '$1 == c && $2 == l' "$tmp/hits" | wc -l)"
   done
 done | sort >"$tmp/counts"
 
 if ((update)); then
-  awk 'NR == FNR { ran[$1] = 1; next } !($1 in ran)' "$tmp/counts" "$baseline" \
-    | cat - "$tmp/counts" | sort >"$tmp/next"
+  printf '%s\n' "${crates[@]}" >"$tmp/ran"
+  if ((${#scoped[@]})); then
+    awk 'NR == FNR { ran[$1] = 1; next } !($1 in ran)' "$tmp/ran" "$baseline" >"$tmp/kept"
+  else
+    : >"$tmp/kept"
+  fi
+  awk 'NR == FNR { ran[$1] = 1; next } $1 in ran' "$tmp/ran" "$tmp/counts" >"$tmp/wrote"
+  sort "$tmp/kept" "$tmp/wrote" >"$tmp/next"
   cp "$tmp/next" "$baseline"
   echo "  ok   clippy: wrote $baseline"
-  sed 's/^/         /' "$tmp/counts"
+  sed 's/^/         /' "$tmp/wrote"
   exit 0
 fi
 
@@ -122,7 +128,7 @@ while read -r crate lint new; do
       echo "      (none on lines changed since origin/main; first sites:)"
       awk -F'\t' -v c="$crate" -v l="$lint" '$1 == c && $2 == l { print "      " $3 }' "$tmp/hits" | head -n 10
     fi
-  elif ((new < old)); then
+  elif ((new < old)) && printf '%s\n' "${crates[@]}" | grep -qxF -- "$crate"; then
     notices+=("$crate $lint: baseline $old, now $new")
   fi
 done <"$tmp/counts"

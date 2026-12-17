@@ -48,7 +48,7 @@ backpressure wrapper: a clean tree prints one `ok` line per gate; the first
 failing gate dumps only its own output and stops. Set `RUN_SILENT_VERBOSE=1`
 to stream output live. Treat clippy warnings as build failures.
 
-The gate also runs `scripts/layers.sh` (allowed workspace crate edges), `cargo deny` (`deny.toml`), and `scripts/lint-ratchet.sh`: one workspace clippy pass (`-D warnings` semantics) where the lints in `scripts/lint-baseline.txt` (`<crate> <lint> <count>`) may not exceed their per-crate counts. `-p <crate>` (repeatable) runs the identical clippy pass, so it shares the gate's cache, and checks only those crates' counts; lower the baseline with `scripts/lint-ratchet.sh --update [-p <crate>]` when they drop.
+The gate also runs `scripts/layers.sh` (allowed workspace crate edges), `cargo deny` (`deny.toml`), and `scripts/lint-ratchet.sh`: one workspace clippy pass (`-D warnings` semantics) where the lints in `scripts/lint-baseline.txt` (`<crate> <lint> <count>`) may not exceed their per-crate counts. `-p <crate>` (repeatable) runs the identical clippy pass, so it shares the gate's cache; it still fails on a rise in any crate, and `--update -p <crate>` rewrites only those crates' lines. Lower the baseline with `scripts/lint-ratchet.sh --update [-p <crate>]` when counts drop; moving code between crates is the one case that may move counts from one crate's line to another's.
 
 ## Commit style
 

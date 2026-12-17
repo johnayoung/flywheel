@@ -126,6 +126,7 @@ impl Hub {
         let record = record.clone();
         let end_id = end_id.to_owned();
         let by = by.map(str::to_owned);
+        let fallback = by.clone().zip(ended.clone());
         let spawned = std::thread::Builder::new()
             .name("hub-close".into())
             .spawn(move || {
@@ -168,6 +169,9 @@ impl Hub {
             });
         if let Err(e) = spawned {
             eprintln!("fw hub: session {id}: close not applied: {e}");
+            if let Some((by, (ended, _))) = fallback {
+                self.tell(&by, &format!("{ended} Its close was not applied: {e}."));
+            }
         }
     }
 

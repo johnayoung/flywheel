@@ -550,8 +550,9 @@ fn end_tool() -> Value {
                         what would be lost (processes in its terminal, uncommitted work, which \
                         is never touched). An end that goes as asked sends no message; one \
                         arrives only when it went otherwise (it exited on its own, working \
-                        processes ended with it, work is left at risk, or a close step was \
-                        refused), as one message. To end yourself (your job is done and \
+                        processes ended with it, work is left at risk, a close step was \
+                        refused, it was replaced, or it was closed after sitting idle), as one \
+                        message. To end yourself (your job is done and \
                         nothing waits on you), give to your own name with mode at_rest and no \
                         final_prompt, then finish your turn: you end once it is over and \
                         nothing runs, and your owner is told only if it went otherwise. \

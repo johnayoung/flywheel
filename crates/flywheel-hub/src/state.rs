@@ -403,6 +403,14 @@ pub struct DirtyNote {
     pub dirty: u32,
     pub untracked: u32,
     pub unmerged: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub elsewhere: u32,
+}
+
+impl DirtyNote {
+    pub fn at_risk(&self) -> bool {
+        self.dirty + self.untracked > 0 || self.unmerged > self.elsewhere
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

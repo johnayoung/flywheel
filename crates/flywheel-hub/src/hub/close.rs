@@ -119,6 +119,7 @@ impl Hub {
         choices: CloseChoices,
         end_id: &str,
         by: Option<&str>,
+        ended: Option<(String, bool)>,
     ) {
         let hub = Arc::clone(self);
         let id = record.id.clone();
@@ -129,8 +130,10 @@ impl Hub {
             .name("hub-close".into())
             .spawn(move || {
                 let mut said = Vec::new();
+                let mut failed = false;
                 if !choices.removes_only() {
                     let done = hub.apply_close(&record, &choices, &end_id);
+                    failed |= close_failed(&done);
                     said.push(close_words(&done));
                 }
                 if choices.session == Some(crate::close::SessionChoice::Remove) {
@@ -140,20 +143,28 @@ impl Hub {
                              its history stays in telemetry)",
                             record.cwd.display()
                         ),
-                        Err(e) => format!("kept it on the hub (not removed: {e})"),
+                        Err(e) => {
+                            failed = true;
+                            format!("kept it on the hub (not removed: {e})")
+                        }
                     });
                 }
-                if let Some(by) = by {
-                    hub.tell(
-                        &by,
-                        &format!(
-                            "From the flywheel hub: closed {} (id {}): {}",
-                            record.name,
-                            record.id,
-                            said.join("; ")
-                        ),
-                    );
-                }
+                let Some(by) = by else {
+                    return;
+                };
+                let text = match ended {
+                    Some((ended, unexpected)) if unexpected || failed => {
+                        format!("{ended} Closed it: {}.", said.join("; "))
+                    }
+                    None if failed => format!(
+                        "From the flywheel hub: closed {} (id {}): {}",
+                        record.name,
+                        record.id,
+                        said.join("; ")
+                    ),
+                    _ => return,
+                };
+                hub.tell(&by, &text);
             });
         if let Err(e) = spawned {
             eprintln!("fw hub: session {id}: close not applied: {e}");
@@ -282,6 +293,13 @@ impl Hub {
         let done = self.apply_close(&record, &choices, &crate::state::new_id());
         Ok(serde_json::json!({ "close": done, "text": close_words(&done) }))
     }
+}
+
+fn close_failed(done: &CloseRecord) -> bool {
+    use crate::close::Outcome;
+    matches!(done.worktree, Outcome::Refused { .. })
+        || matches!(done.build, Outcome::Refused { .. })
+        || done.report_error.is_some()
 }
 
 pub fn close_words(done: &CloseRecord) -> String {

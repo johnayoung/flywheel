@@ -616,6 +616,21 @@ fn unmerged(repo: &Path, branch: &str, base: &str) -> Result<u32, String> {
     Ok(out.trim().parse().unwrap_or(0))
 }
 
+pub fn uncontained(repo: &Path, branch: &str, base: &str) -> Result<u32, String> {
+    let branch_ref = format!("refs/heads/{branch}");
+    if !git_ok(repo, &["show-ref", "--verify", "--quiet", &branch_ref]) {
+        return Ok(0);
+    }
+    let base_commit = format!("{base}^{{commit}}");
+    let mut args = vec!["rev-list", "--count", branch_ref.as_str(), "--not"];
+    if git_ok(repo, &["rev-parse", "--verify", "--quiet", &base_commit]) {
+        args.push(base);
+    }
+    let exclude = format!("--exclude={branch}");
+    args.extend([exclude.as_str(), "--branches", "--remotes"]);
+    Ok(git(repo, &args)?.trim().parse().unwrap_or(0))
+}
+
 pub fn removal_check(worktree: &WorktreeRef) -> Result<RemovalCheck, String> {
     let missing = !worktree.path.is_dir();
     let (dirty, untracked) = if missing {
@@ -1206,6 +1221,27 @@ mod tests {
         run(&repo, &["add", "README"]);
         run(&repo, &["commit", "-q", "-m", "init"]);
         repo.canonical().unwrap()
+    }
+
+    #[test]
+    fn unmerged_commits_another_branch_holds_are_not_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(tmp.path());
+        run(&main, &["checkout", "-q", "-b", "feat"]);
+        for file in ["a", "b"] {
+            std::fs::write(main.join(file), "x\n").unwrap();
+            run(&main, &["add", file]);
+            run(&main, &["commit", "-q", "-m", file]);
+        }
+        run(&main, &["checkout", "-q", "main"]);
+        assert_eq!(unmerged(&main, "feat", "main").unwrap(), 2);
+        assert_eq!(uncontained(&main, "feat", "main").unwrap(), 2);
+        run(&main, &["branch", "batch", "feat~1"]);
+        assert_eq!(uncontained(&main, "feat", "main").unwrap(), 1);
+        run(&main, &["update-ref", "refs/remotes/origin/feat", "feat"]);
+        assert_eq!(uncontained(&main, "feat", "main").unwrap(), 0);
+        assert_eq!(uncontained(&main, "feat", "no-such-base").unwrap(), 0);
+        assert_eq!(uncontained(&main, "gone", "main").unwrap(), 0);
     }
 
     #[test]

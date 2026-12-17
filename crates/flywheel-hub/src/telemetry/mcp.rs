@@ -548,10 +548,13 @@ fn end_tool() -> Value {
                         off if it starts asking before it ends; message_session it or watch \
                         session=NAME state=done instead. The reply says \
                         what would be lost (processes in its terminal, uncommitted work, which \
-                        is never touched); the outcome arrives later as a message. To end \
-                        yourself (your job is done and nothing waits on you), give to your own \
-                        name with mode at_rest and no final_prompt, then finish your turn: you \
-                        end once it is over and nothing runs, and your owner hears the outcome. \
+                        is never touched). An end that goes as asked sends no message; one \
+                        arrives only when it went otherwise (it exited on its own, working \
+                        processes ended with it, work is left at risk, or a close step was \
+                        refused), as one message. To end yourself (your job is done and \
+                        nothing waits on you), give to your own name with mode at_rest and no \
+                        final_prompt, then finish your turn: you end once it is over and \
+                        nothing runs, and your owner is told only if it went otherwise. \
                         dry_run: true answers its close checklist and ends \
                         nothing (branch merged into its base?, uncommitted and untracked \
                         files, build output present, other sessions there, which cleanups are \

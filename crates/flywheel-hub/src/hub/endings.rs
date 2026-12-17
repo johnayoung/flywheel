@@ -336,7 +336,14 @@ fn dirty_text(note: &DirtyNote) -> String {
         what.push(plural(note.untracked as usize, "untracked file"));
     }
     if note.unmerged > 0 {
-        what.push(plural(note.unmerged as usize, "commit") + " not merged");
+        let held = if note.elsewhere == 0 {
+            String::new()
+        } else if note.elsewhere >= note.unmerged {
+            ", all on another branch".to_owned()
+        } else {
+            format!(", {} of them on another branch", note.elsewhere)
+        };
+        what.push(plural(note.unmerged as usize, "commit") + " not merged" + &held);
     }
     format!(
         "{}{} has {}",
@@ -462,12 +469,25 @@ impl Hub {
     fn end_losses(&self, record: &SessionRecord) -> (Vec<ProcessNote>, Option<DirtyNote>) {
         let killed = self.end_processes(record);
         let dirty = match &record.worktree {
-            Some(worktree) => git::removal_check(worktree).ok().map(|c| DirtyNote {
-                path: c.path,
-                branch: Some(c.branch),
-                dirty: c.dirty,
-                untracked: c.untracked,
-                unmerged: c.unmerged,
+            Some(worktree) => git::removal_check(worktree).ok().map(|c| {
+                let repo = if worktree.repo.is_dir() {
+                    &worktree.repo
+                } else {
+                    &worktree.path
+                };
+                let alone = if c.unmerged > 0 {
+                    git::uncontained(repo, &c.branch, &c.base).unwrap_or(c.unmerged)
+                } else {
+                    0
+                };
+                DirtyNote {
+                    path: c.path,
+                    branch: Some(c.branch),
+                    dirty: c.dirty,
+                    untracked: c.untracked,
+                    unmerged: c.unmerged,
+                    elsewhere: c.unmerged.saturating_sub(alone),
+                }
             }),
             None if record.cwd.is_dir() => git::status(&record.cwd, None).ok().map(|s| DirtyNote {
                 path: record.cwd.clone(),
@@ -475,6 +495,7 @@ impl Hub {
                 dirty: s.dirty,
                 untracked: s.untracked,
                 unmerged: 0,
+                elsewhere: 0,
             }),
             None => None,
         }
@@ -1023,7 +1044,7 @@ impl Hub {
                  new; once it is over and no tool call, subagent, or background command runs, \
                  this session ends{}.",
                 owner.as_deref().map_or_else(String::new, |o| format!(
-                    " and {} hears the outcome",
+                    " ({} is told only if it goes otherwise)",
                     self.session_name(o)
                 ))
             ),
@@ -1042,8 +1063,8 @@ impl Hub {
             format!("If that has not happened in {wait} minutes, the end is called off and you hear why.")
         } else {
             format!(
-                "If that has not happened in {wait} minutes, nothing changes. The outcome arrives \
-                 as a message."
+                "If that has not happened in {wait} minutes, nothing changes. An end that goes \
+                 as asked sends no message; you hear only if it goes otherwise."
             )
         });
         if paused && final_prompt.is_some() {
@@ -1982,10 +2003,29 @@ impl Hub {
             self.pass_queue(&record.id, successor, held);
         }
         let by = self.end_notice_to(record, ending);
-        if let Some(close) = Self::end_close(record, ending.close.clone(), end.successor.is_some())
-        {
-            self.close_after_end(record, close, &ending.id, by.as_deref());
-        }
+        let words = by
+            .as_ref()
+            .filter(|_| ending.idle_close != Some(FLOW_CLEANUP))
+            .map(|_| self.end_words(record, ending, end, killed));
+        let unexpected = end.successor.is_some()
+            || ending.idle_close.is_some()
+            || !killed
+            || !work_of(&end.killed).is_empty()
+            || end.dirty.as_ref().is_some_and(DirtyNote::at_risk);
+        let close = Self::end_close(record, ending.close.clone(), end.successor.is_some());
+        let tell_now = match close {
+            Some(close) => {
+                self.close_after_end(
+                    record,
+                    close,
+                    &ending.id,
+                    by.as_deref(),
+                    words.map(|said| (said, unexpected)),
+                );
+                None
+            }
+            None => words.filter(|_| unexpected),
+        };
         eprintln!(
             "fw hub: session {}: ended (request {}){}",
             record.id,
@@ -2021,9 +2061,18 @@ impl Hub {
                 )],
             );
         }
-        let Some(by) = by.filter(|_| ending.idle_close != Some(FLOW_CLEANUP)) else {
-            return;
-        };
+        if let (Some(by), Some(said)) = (by, tell_now) {
+            self.tell(by, &said);
+        }
+    }
+
+    fn end_words(
+        &self,
+        record: &SessionRecord,
+        ending: &Ending,
+        end: &EndRecord,
+        killed: bool,
+    ) -> String {
         let head = match &end.successor {
             Some(successor) => format!(
                 "{} (id {}) is replaced by {} (id {}): it started (opened by you, continuing {}'s \
@@ -2061,7 +2110,7 @@ impl Hub {
         if let Some(dirty) = &end.dirty {
             said.push_str(&format!(" Left as it was: {}.", dirty_text(dirty)));
         }
-        self.tell(by, &said);
+        said
     }
 
     fn call_off(&self, record: &SessionRecord, why: &str) {
@@ -2655,6 +2704,7 @@ mod tests {
                 dirty: 2,
                 untracked: 1,
                 unmerged: 3,
+                elsewhere: 0,
             }),
         );
         assert!(said.contains("7 npm run dev"), "{said}");

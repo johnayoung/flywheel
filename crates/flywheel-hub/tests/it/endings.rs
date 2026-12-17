@@ -1463,12 +1463,7 @@ async fn a_reviewer_worktree_stays_when_kept_or_shared_with_a_live_session() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_requested_reviewer_is_not_the_author_of_the_head_it_was_cut_at() {
     let mut hub = TestHub::start().await;
-    let repo = hub.root.join("repo");
-    std::fs::remove_dir_all(repo.join(".git")).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    std::fs::write(repo.join("f"), "0\n").unwrap();
-    git(&repo, &["add", "f"]);
-    git(&repo, &["commit", "-q", "-m", "init"]);
+    let repo = repo_with_commit(&hub, "init").unwrap();
     let base = git(&repo, &["rev-parse", "HEAD"]);
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
@@ -1946,7 +1941,6 @@ async fn an_end_closes_its_worktree_only_when_nothing_is_lost() {
     let ended = format!("worker (id {}) ended (end request ", worker.id);
     hub.told(&lead, &ended).await;
     lead.typed_has("Closed it: worktree removed").await;
-    sleep(WOULD_HAVE).await;
     let typed = lead.typed();
     assert_eq!(
         typed.matches(&format!("(id {})", worker.id)).count(),
@@ -1975,41 +1969,44 @@ async fn an_end_closes_its_worktree_only_when_nothing_is_lost() {
     log_has(&hub, "close", &["close.checked", "close.recorded"]).await;
 }
 
-async fn worktree_repo(hub: &TestHub) -> PathBuf {
+fn repo_with_commit(hub: &TestHub, message: &str) -> std::io::Result<PathBuf> {
     let repo = hub.root.join("repo");
-    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    std::fs::remove_dir_all(repo.join(".git"))?;
     git(&repo, &["init", "-q", "-b", "main"]);
-    std::fs::write(repo.join("f"), "0\n").unwrap();
+    std::fs::write(repo.join("f"), "0\n")?;
     git(&repo, &["add", "f"]);
-    git(&repo, &["commit", "-q", "-m", "init"]);
-    repo
+    git(&repo, &["commit", "-q", "-m", message]);
+    Ok(repo)
 }
 
-async fn commit_in_worktree(hub: &TestHub, agent: &Agent, file: &str) -> PathBuf {
+async fn commit_in_worktree(hub: &TestHub, agent: &Agent, file: &str) -> std::io::Result<PathBuf> {
     let view = hub.session(&agent.id).await;
-    let wt = PathBuf::from(view["worktree"]["path"].as_str().unwrap());
-    std::fs::write(wt.join(file), "work\n").unwrap();
+    let wt = view["worktree"]["path"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(|| std::io::Error::other(format!("no worktree: {view}")))?;
+    std::fs::write(wt.join(file), "work\n")?;
     git(&wt, &["add", file]);
     git(&wt, &["commit", "-q", "-m", file]);
-    wt
+    Ok(wt)
 }
 
 async fn close_done(hub: &TestHub, sid: &str) -> Value {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let view = hub.session(sid).await;
-        if !view["ended"]["close"].is_null() {
-            return view["ended"]["close"].clone();
+    support::eventually_async("a close recorded", WAIT, async || {
+        let close = hub.session(sid).await["ended"]["close"].clone();
+        if close.is_null() {
+            Err(close)
+        } else {
+            Ok(close)
         }
-        assert!(Instant::now() < deadline, "no close recorded: {view}");
-        sleep(Duration::from_millis(100)).await;
-    }
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_end_that_goes_as_asked_tells_its_caller_nothing() {
     let mut hub = TestHub::start().await;
-    let repo = worktree_repo(&hub).await;
+    let repo = repo_with_commit(&hub, "init").unwrap();
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let folded = hub
@@ -2022,7 +2019,7 @@ async fn an_end_that_goes_as_asked_tells_its_caller_nothing() {
     for agent in [&lead, &folded] {
         agent.turn().await;
     }
-    let wt = commit_in_worktree(&hub, &folded, "f.txt").await;
+    let wt = commit_in_worktree(&hub, &folded, "f.txt").await.unwrap();
     git(&repo, &["branch", "batch", "feat-f"]);
 
     lead.ok(
@@ -2045,7 +2042,7 @@ async fn an_end_that_goes_as_asked_tells_its_caller_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_end_that_leaves_work_at_risk_tells_its_caller_once() {
     let mut hub = TestHub::start().await;
-    worktree_repo(&hub).await;
+    repo_with_commit(&hub, "init").unwrap();
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let messy = hub
@@ -2058,7 +2055,7 @@ async fn an_end_that_leaves_work_at_risk_tells_its_caller_once() {
     for agent in [&lead, &messy] {
         agent.turn().await;
     }
-    let wt = commit_in_worktree(&hub, &messy, "m.txt").await;
+    let wt = commit_in_worktree(&hub, &messy, "m.txt").await.unwrap();
     std::fs::write(wt.join("notes.md"), "unsaved").unwrap();
 
     lead.ok(
@@ -2075,7 +2072,6 @@ async fn an_end_that_leaves_work_at_risk_tells_its_caller_once() {
     let ended = format!("messy (id {}) ended (end request ", messy.id);
     hub.told(&lead, &ended).await;
     lead.typed_has("Closed it: worktree refused").await;
-    sleep(WOULD_HAVE).await;
     let typed = lead.typed();
     assert_eq!(
         typed.matches(&format!("(id {})", messy.id)).count(),
@@ -2721,21 +2717,16 @@ async fn a_session_ends_itself_after_its_turn_and_its_owner_hears() {
         "it runs out its turn"
     );
     worker.hook("Stop", json!({})).await;
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let (status, _) = hub
-            .call(
-                reqwest::Method::GET,
-                &format!("/api/sessions/{}", worker.id),
-                None,
-            )
-            .await;
+    support::eventually_async("the worker off the hub", WAIT, async || {
+        let path = format!("/api/sessions/{}", worker.id);
+        let (status, _) = hub.call(reqwest::Method::GET, &path, None).await;
         if status == StatusCode::NOT_FOUND {
-            break;
+            Ok(())
+        } else {
+            Err(status)
         }
-        assert!(Instant::now() < deadline, "worker stayed on the hub");
-        sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await;
     hub.not_told(&lead, "removed it from the hub").await;
     let kinds = hub.kinds(&worker.id).await;
     assert!(kinds.iter().any(|k| k == "session.ended"), "{kinds:?}");
@@ -4577,12 +4568,7 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
 async fn velocity_shows_the_verifying_spend_share_from_status_lines_and_marks_a_gate_regression() {
     use flywheel_hub::telemetry::{Draft, What, claude, now_ms};
     let mut hub = TestHub::start().await;
-    let repo = hub.root.join("repo");
-    std::fs::remove_dir_all(repo.join(".git")).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    std::fs::write(repo.join("f"), "0\n").unwrap();
-    git(&repo, &["add", "f"]);
-    git(&repo, &["commit", "-q", "-m", "feat: f"]);
+    repo_with_commit(&hub, "feat: f").unwrap();
     let lead = hub.claude("lead", None, json!({})).await;
     lead.turn().await;
     let rev = hub.claude("rev", None, json!({})).await;
@@ -4792,12 +4778,7 @@ async fn hub_cli(hub: &TestHub, verb: &[&str]) -> (i32, String, String) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rulings_are_listed_with_their_link_and_the_unenforced_counted() {
     let mut hub = TestHub::start().await;
-    let repo = hub.root.join("repo");
-    std::fs::remove_dir_all(repo.join(".git")).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    std::fs::write(repo.join("f"), "0\n").unwrap();
-    git(&repo, &["add", "f"]);
-    git(&repo, &["commit", "-q", "-m", "feat: f"]);
+    repo_with_commit(&hub, "feat: f").unwrap();
     let top = hub.claude("top", None, json!({})).await;
     hub.policy(&top, "allowed").await;
     let lead = hub.claude("lead", Some(&top), json!({})).await;

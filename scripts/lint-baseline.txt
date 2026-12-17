@@ -1,7 +1,56 @@
-clippy::allow_attributes_without_reason 57
-clippy::disallowed_methods 707
-clippy::expect_used 282
-clippy::let_underscore_must_use 1601
-clippy::print_stdout 8
-clippy::unwrap_used 2115
-clippy::wildcard_enum_match_arm 341
+flywheel clippy::allow_attributes_without_reason 3
+flywheel clippy::disallowed_methods 82
+flywheel clippy::expect_used 23
+flywheel clippy::let_underscore_must_use 278
+flywheel clippy::print_stdout 1
+flywheel clippy::unwrap_used 831
+flywheel clippy::wildcard_enum_match_arm 33
+flywheel-agents clippy::allow_attributes_without_reason 2
+flywheel-agents clippy::disallowed_methods 9
+flywheel-agents clippy::expect_used 8
+flywheel-agents clippy::let_underscore_must_use 16
+flywheel-agents clippy::print_stdout 0
+flywheel-agents clippy::unwrap_used 10
+flywheel-agents clippy::wildcard_enum_match_arm 6
+flywheel-container clippy::allow_attributes_without_reason 1
+flywheel-container clippy::disallowed_methods 9
+flywheel-container clippy::expect_used 1
+flywheel-container clippy::let_underscore_must_use 19
+flywheel-container clippy::print_stdout 0
+flywheel-container clippy::unwrap_used 19
+flywheel-container clippy::wildcard_enum_match_arm 1
+flywheel-core clippy::allow_attributes_without_reason 5
+flywheel-core clippy::disallowed_methods 55
+flywheel-core clippy::expect_used 60
+flywheel-core clippy::let_underscore_must_use 42
+flywheel-core clippy::print_stdout 3
+flywheel-core clippy::unwrap_used 334
+flywheel-core clippy::wildcard_enum_match_arm 69
+flywheel-eval clippy::allow_attributes_without_reason 3
+flywheel-eval clippy::disallowed_methods 10
+flywheel-eval clippy::expect_used 34
+flywheel-eval clippy::let_underscore_must_use 24
+flywheel-eval clippy::print_stdout 0
+flywheel-eval clippy::unwrap_used 28
+flywheel-eval clippy::wildcard_enum_match_arm 6
+flywheel-hub clippy::allow_attributes_without_reason 27
+flywheel-hub clippy::disallowed_methods 494
+flywheel-hub clippy::expect_used 89
+flywheel-hub clippy::let_underscore_must_use 1138
+flywheel-hub clippy::print_stdout 0
+flywheel-hub clippy::unwrap_used 831
+flywheel-hub clippy::wildcard_enum_match_arm 149
+flywheel-orchestrator clippy::allow_attributes_without_reason 13
+flywheel-orchestrator clippy::disallowed_methods 27
+flywheel-orchestrator clippy::expect_used 48
+flywheel-orchestrator clippy::let_underscore_must_use 27
+flywheel-orchestrator clippy::print_stdout 4
+flywheel-orchestrator clippy::unwrap_used 31
+flywheel-orchestrator clippy::wildcard_enum_match_arm 62
+flywheel-worktree clippy::allow_attributes_without_reason 3
+flywheel-worktree clippy::disallowed_methods 21
+flywheel-worktree clippy::expect_used 19
+flywheel-worktree clippy::let_underscore_must_use 57
+flywheel-worktree clippy::print_stdout 0
+flywheel-worktree clippy::unwrap_used 31
+flywheel-worktree clippy::wildcard_enum_match_arm 15

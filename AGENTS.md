@@ -16,11 +16,11 @@ Flywheel is a Rust orchestration loop for AI coding agents; the product is the `
 ## Working here
 
 - Gate: `scripts/check.sh` (scoped to changes; `CHECK_FULL=1` for all). Wrap other long commands in `scripts/run_silent.sh "<desc>" <command>`.
-- Many agents share this CPU: iterate with `cargo check -p <crate>`, `cargo clippy -p <crate> --all-targets`, filtered tests; `cargo build` only for a binary you need. Never edit `Cargo.lock` or Cargo/rustc config without asking.
+- Many agents share this CPU: iterate with `cargo check -p <crate>`, `scripts/lint-ratchet.sh -p <crate>` (shares the gate's clippy cache), filtered tests; `cargo build` only for a binary you need. Never edit `Cargo.lock` or Cargo/rustc config without asking.
 - Files over ~800 lines: serena `get_symbols_overview` / `find_symbol`, not a whole-file read.
 - After editing Rust, by role:
   - Default: `scripts/check.sh` green before reporting done.
-  - Hub session started by another session: `cargo fmt`, `cargo clippy -p <crate> --all-targets -- -D warnings`, targeted tests; the lead runs `check.sh` and one review per milestone before landing.
+  - Hub session started by another session: `cargo fmt`, `scripts/lint-ratchet.sh -p <crate>`, targeted tests; the lead runs `check.sh` and one review per milestone before landing.
   - Flywheel worker run (prompt asks for a `<!-- LOOP_STATUS -->` envelope): same scoped checks plus the task's graders; never `check.sh`.
 
 ## Rules

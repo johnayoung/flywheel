@@ -3,7 +3,7 @@ version = 2
 yanked = "deny"
 ignore = [
   { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained with no maintained successor release; used across the workspace and by rusqlite's chrono feature, so dropping it means replacing the date/time library" },
-  { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained with no maintained successor release; comes in with chrono and goes when chrono is replaced" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained with no maintained successor release; direct flywheel-hub dependency used for digest time zones; clearing it means replacing the time-zone handling" },
   { id = "RUSTSEC-2024-0436", reason = "paste unmaintained with no patched release; proc-macro dep of ratatui, goes when ratatui drops it" },
   { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained with no patched release; dev-only dep of flywheel-hub, not shipped in the binary" },
 ]

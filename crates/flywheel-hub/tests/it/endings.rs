@@ -2921,6 +2921,86 @@ fn urlencode(text: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successor_is_woken_with_the_default_children_prompt_and_told_who_armed_the_rest() {
+    use flywheel_hub::watch::DEFAULT_CHILDREN_PROMPT;
+    let mut hub = TestHub::start().await;
+    std::fs::write(hub.root.join("repo").join("state.txt"), "healthy\n").unwrap();
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    worker.turn().await;
+    lead.ok(
+        "watch",
+        json!({"filter": "children state=done|blocked|failed",
+               "prompt": "None should be out now; I used all 40 session starts."}),
+    )
+    .await;
+    lead.ok(
+        "watch",
+        json!({"check": "cat state.txt", "every": "1m", "prompt": "Production moved: look."}),
+    )
+    .await;
+    check_ran(&hub, &lead, 1).await;
+    lead.ok(
+        "save_state",
+        json!({"text": "Decided: land batch 17 first."}),
+    )
+    .await;
+
+    let next = hub
+        .post(
+            &format!("/api/sessions/{}/continue", lead.id),
+            json!({"prompt": "Goal: carry on.", "name": "lead 2"}),
+        )
+        .await;
+    let lead2 = hub.agent(&next);
+    lead2.env(None).await;
+    let argv = std::fs::read_to_string(
+        hub.root
+            .join("log")
+            .join(format!("claude-{}.argv", lead2.id)),
+    )
+    .unwrap();
+    assert!(
+        argv.contains("1 session answers to you (list_sessions mine: true)"),
+        "{argv}"
+    );
+    assert!(!argv.contains(&worker.id), "{argv}");
+    assert!(argv.contains("lead's watches, now yours"), "{argv}");
+    assert!(argv.contains(": \"Production moved: look.\""), "{argv}");
+    assert!(!argv.contains("40 session starts"), "{argv}");
+    assert!(argv.contains("Decided: land batch 17 first."), "{argv}");
+
+    let watches = hub.get(&format!("/api/watches?session={}", lead2.id)).await;
+    let watches = watches["watches"].as_array().unwrap().clone();
+    let moved = watches
+        .iter()
+        .find(|w| w["filter"]["children"] == lead2.id.as_str() && w["by"] == lead.id.as_str())
+        .expect("the children watch moved");
+    assert_eq!(moved["prompt"], DEFAULT_CHILDREN_PROMPT, "{moved}");
+    assert!(moved["inherited_from"].is_null(), "{moved}");
+    let check = watches
+        .iter()
+        .find(|w| w["check"].is_object())
+        .expect("the check watch moved");
+    assert_eq!(check["inherited_from"], "lead", "{check}");
+    assert_eq!(check["by"], lead.id.as_str(), "{check}");
+
+    lead2.turn().await;
+    worker.turn().await;
+    hub.told(&lead2, "A session you started moved").await;
+    hub.not_told(&lead2, "40 session starts").await;
+
+    let id = check["id"].as_str().unwrap().to_owned();
+    std::fs::write(hub.root.join("repo").join("state.txt"), "degraded\n").unwrap();
+    hub.post(&format!("/api/watches/{id}/run"), json!({})).await;
+    hub.told(&lead2, "Production moved: look.").await;
+    hub.told(&lead2, "(Armed by lead at ").await;
+    hub.told(&lead2, "before you took over its work").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
@@ -2973,9 +3053,10 @@ async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
         "{argv}"
     );
     assert!(
-        argv.contains(&format!("- worker (id {}), ", worker.id)),
+        argv.contains("1 session answers to you (list_sessions mine: true)"),
         "{argv}"
     );
+    assert!(!argv.contains(&worker.id), "{argv}");
     let watches = hub.get(&format!("/api/watches?session={}", lead2.id)).await;
     assert_eq!(
         watches["watches"][0]["filter"]["children"],

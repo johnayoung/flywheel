@@ -142,7 +142,7 @@ impl Hub {
                 ))
             })?,
         };
-        let prompt = match self.handover_brief(&from.id) {
+        let prompt = match self.handover_brief(&from.id, true) {
             Some(brief) => format!("{}\n\n{brief}", prompt.trim_end()),
             None => prompt,
         };

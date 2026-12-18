@@ -391,9 +391,11 @@ fn handoff_tool() -> Value {
         "description": "Propose continuing this work in a fresh agent session (same directory, \
                         model, and account), for when this conversation is long or the next \
                         phase deserves a clean context. Write the new session's complete first \
-                        prompt: it has none of this conversation, so say the goal, what is done, \
-                        what is next, where things are, and the rules to keep. The operator starts \
-                        it with one click; then end your turn.",
+                        prompt: it has none of this conversation, so say the goal, decisions \
+                        and why, what is in flight, and what is next; leave out what it can \
+                        deduce (git state, file lists, command output, anything a tool call or \
+                        the repo answers). The hub adds your rulings, saved state, and watches. \
+                        The operator starts it with one click; then end your turn.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -613,7 +615,9 @@ fn replace_tool() -> Value {
                         permission options, only model may change; its folder and worktree \
                         unless you give others; opened by you, continuing the old one's work), \
                         then the old one ends. Write the new session's complete first prompt: it \
-                        has none of the old conversation. It counts as a session you start (it \
+                        has none of the old conversation, so give only what it cannot deduce \
+                        (decisions and why, what is in flight, next steps), not git state, file \
+                        lists, or command output. It counts as a session you start (it \
                         may wait for the operator's approval). If the old one does not come to \
                         rest within wait_minutes, nothing changes. The outcome arrives as a \
                         message. To go on with your own work in a fresh context, replace \
@@ -819,8 +823,8 @@ fn state_tool() -> Value {
                         never grows like a notes file; every save is kept, so history: N reads \
                         the past ones back instead of a log you append to. The hub says it \
                         again after each compaction and hands it to your successor. Leave out \
-                        what git, the board, or your rulings already hold. No arguments: read \
-                        it back.",
+                        what a tool call or the repo answers (git state, file lists, command \
+                        output) and what your rulings hold. No arguments: read it back.",
         "inputSchema": {
             "type": "object",
             "properties": {

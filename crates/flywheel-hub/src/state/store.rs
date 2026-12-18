@@ -1042,6 +1042,7 @@ impl HubStore {
             .ok_or_else(|| StateError::NotFound(format!("watch {id}")))?;
         let previous = self.doc.watches[at].clone();
         self.doc.watches[at].prompt = prompt.to_owned();
+        self.doc.watches[at].inherited_from = None;
         self.doc.watches[at].window_secs = window_secs;
         if pace_secs.is_some() {
             self.doc.watches[at].pace_secs = pace_secs;
@@ -1080,6 +1081,11 @@ impl HubStore {
         Ok(gone)
     }
 
+    fn session_name_or_id(&self, id: &str) -> String {
+        self.session(id)
+            .map_or_else(|_| id.to_owned(), |r| r.name.clone())
+    }
+
     pub fn move_time_watches(
         &mut self,
         from: &str,
@@ -1088,12 +1094,13 @@ impl HubStore {
     ) -> Result<Vec<crate::watch::Watch>, StateError> {
         let room =
             per_owner.saturating_sub(self.doc.watches.iter().filter(|w| w.owner == to).count());
+        let armer = self.session_name_or_id(from);
         let previous = self.doc.watches.clone();
         let mut moved = Vec::new();
         for watch in &mut self.doc.watches {
             if moved.len() < room && watch.owner == from && watch.time.is_some() {
                 watch.owner = to.to_owned();
-                watch.by = Some(to.to_owned());
+                watch.inherited_from.get_or_insert_with(|| armer.clone());
                 watch.batch = None;
                 moved.push(watch.clone());
             }
@@ -1112,6 +1119,7 @@ impl HubStore {
         per_owner: usize,
     ) -> Result<Vec<crate::watch::Watch>, StateError> {
         let previous = self.doc.watches.clone();
+        let armer = self.session_name_or_id(from);
         let mut room =
             per_owner.saturating_sub(self.doc.watches.iter().filter(|w| w.owner == to).count());
         let mut moved = Vec::new();
@@ -1121,7 +1129,8 @@ impl HubStore {
                 kept.push(watch);
                 continue;
             }
-            if watch.filter.children.as_deref() == Some(from) {
+            let children = watch.filter.children.as_deref() == Some(from);
+            if children {
                 watch.filter.children = Some(to.to_owned());
             }
             let duplicate = watch.time.is_none()
@@ -1139,7 +1148,12 @@ impl HubStore {
             }
             room -= 1;
             watch.owner = to.to_owned();
-            watch.by = Some(to.to_owned());
+            if children && watch.time.is_none() {
+                watch.prompt = crate::watch::DEFAULT_CHILDREN_PROMPT.to_owned();
+                watch.inherited_from = None;
+            } else {
+                watch.inherited_from.get_or_insert_with(|| armer.clone());
+            }
             watch.batch = None;
             moved.push(watch.clone());
             kept.push(watch);

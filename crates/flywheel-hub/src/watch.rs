@@ -112,6 +112,8 @@ pub struct Watch {
     pub time: Option<TimeTrigger>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<crate::check::Check>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_from: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,12 +235,25 @@ impl Watch {
         format!("w{}", &self.id[..7.min(self.id.len())])
     }
 
+    fn armed(&self) -> String {
+        let Some(name) = &self.inherited_from else {
+            return String::new();
+        };
+        format!(
+            "\n(Armed by {name} at {}, before you took over its work: if this prompt no longer \
+             holds, watch with id {} and a new prompt, or unwatch it.)",
+            self.created_at.format("%Y-%m-%d %H:%M UTC"),
+            self.short()
+        )
+    }
+
     pub fn text(&self, batch: &Batch) -> String {
         if let (Some(check), Some(time)) = (&self.check, &self.time) {
             let count = batch.lines.len() + batch.more as usize;
             return format!(
-                "{}\n\n[watch {}: the hub ran `{}` in {} {} (on {})]{}\n{}\n",
+                "{}{}\n\n[watch {}: the hub ran `{}` in {} {} (on {})]{}\n{}\n",
                 self.prompt.trim_end(),
+                self.armed(),
                 self.short(),
                 check.command,
                 check.dir.display(),
@@ -255,8 +270,9 @@ impl Watch {
         if let Some(time) = &self.time {
             let count = batch.lines.len() + batch.more as usize;
             return format!(
-                "{}\n\n[watch {}, {}] due {}{}\n",
+                "{}{}\n\n[watch {}, {}] due {}{}\n",
                 self.prompt.trim_end(),
+                self.armed(),
                 self.short(),
                 time.words(),
                 batch.lines.join(", "),
@@ -269,8 +285,9 @@ impl Watch {
         }
         let count = batch.lines.len() + batch.more as usize + batch.folded as usize;
         let mut text = format!(
-            "{}\n\n[watch {} on `{}`] {count} event{} (cursor {} .. {}):\n",
+            "{}{}\n\n[watch {} on `{}`] {count} event{} (cursor {} .. {}):\n",
             self.prompt.trim_end(),
+            self.armed(),
             self.short(),
             self.filter,
             if count == 1 { "" } else { "s" },
@@ -566,6 +583,7 @@ impl Hub {
             batch: None,
             time,
             check,
+            inherited_from: None,
         };
         self.store()
             .add_watch(watch.clone(), MAX_PER_OWNER, MAX_PER_HUB)?;
@@ -1497,6 +1515,7 @@ mod time_tests {
                 next: at(0),
             }),
             check: None,
+            inherited_from: None,
         };
         let batch = Batch {
             item: "i".into(),
@@ -1512,6 +1531,22 @@ mod time_tests {
             text.starts_with(
                 "check\n\n[watch wabcdef0, every 6h] due a, b (2 times while this waited)"
             ),
+            "{text}"
+        );
+        let inherited = Watch {
+            inherited_from: Some("mm-11".into()),
+            ..watch
+        };
+        let text = inherited.text(&batch);
+        assert!(
+            text.starts_with(&format!(
+                "check\n(Armed by mm-11 at {}, before you took over its work",
+                at(0).format("%Y-%m-%d %H:%M UTC")
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("[watch wabcdef0, every 6h] due a, b"),
             "{text}"
         );
     }
@@ -1547,6 +1582,7 @@ mod pace_tests {
             batch: None,
             time: None,
             check: None,
+            inherited_from: None,
         }
     }
 

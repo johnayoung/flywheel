@@ -1,8 +1,24 @@
 use super::Hub;
 use crate::state::SessionState;
 
-const BRIEF_CHILDREN: usize = 20;
 const BRIEF_TITLE_CHARS: usize = 120;
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn trigger(watch: &crate::watch::Watch) -> String {
+    match &watch.time {
+        Some(time) if watch.check.is_some() => format!(
+            "check `{}` {}",
+            watch.check.as_ref().map_or("", |c| c.command.as_str()),
+            time.words()
+        ),
+        Some(time) => time.words(),
+        None if watch.pace() > 0 => format!("on `{}`, pace {}s", watch.filter, watch.pace()),
+        None => format!("on `{}`", watch.filter),
+    }
+}
 
 impl Hub {
     fn controlled_by(&self, from: &str) -> Vec<crate::state::SessionRecord> {
@@ -16,33 +32,49 @@ impl Hub {
             .collect()
     }
 
-    pub(crate) fn handover_brief(&self, from: &str) -> Option<String> {
+    fn leads_line(count: usize, tail: &str) -> String {
+        format!(
+            "{count} session{} answer{} to you (list_sessions mine: true); {tail}",
+            if count == 1 { "" } else { "s" },
+            if count == 1 { "s" } else { "" },
+        )
+    }
+
+    pub(crate) fn handover_brief(&self, from: &str, filters_move: bool) -> Option<String> {
         let name = self.store().session(from).ok()?.name.clone();
-        let children = self.controlled_by(from);
+        let children = self.controlled_by(from).len();
         let ask = self
             .telemetry()
             .snapshot(from)
             .and_then(|snap| snap.ask)
             .filter(|ask| ask.prompt.is_none());
+        let watches: Vec<_> = self
+            .watches(Some(from))
+            .into_iter()
+            .filter(|w| w.filter.children.is_none() && (filters_move || w.time.is_some()))
+            .collect();
         let rulings = self.ruling_lines(
             from,
             &format!("The operator's rulings {name} recorded (now yours; they still hold):"),
         );
         let state = self.state_lines(from, &format!("{name}'s saved state (now yours)"));
-        if children.is_empty() && ask.is_none() && rulings.is_empty() && state.is_empty() {
+        if children == 0
+            && ask.is_none()
+            && watches.is_empty()
+            && rulings.is_empty()
+            && state.is_empty()
+        {
             return None;
         }
         let mut lines = vec![format!("--- Handed over by the hub from {name} ---")];
-        if !children.is_empty() {
-            lines.push(
-                "These sessions now answer to you; each one's report (its closing message) \
-                 reaches you through your children watch, so end your turn to wait:"
-                    .to_owned(),
-            );
-            lines.extend(self.child_lines(&children));
-            lines.push(format!(
-                "Their messages to {name} reach you, and the hub refuses {name}'s calls on the \
-                 work: no need to tell them you lead now."
+        if children > 0 {
+            lines.push(Self::leads_line(
+                children,
+                &format!(
+                    "their reports reach you through your children watch (end your turn to \
+                     wait) and their messages to {name} reach you: no need to tell them you \
+                     lead now."
+                ),
             ));
         }
         if let Some(ask) = ask {
@@ -51,36 +83,22 @@ impl Hub {
                 ask.text
             ));
         }
+        if !watches.is_empty() {
+            lines.push(format!(
+                "{name}'s watches, now yours (each wakes you with its prompt; unwatch a stale one):"
+            ));
+            for watch in &watches {
+                lines.push(format!(
+                    "- {} {}: \"{}\"",
+                    watch.short(),
+                    trigger(watch),
+                    one_line(&watch.prompt)
+                ));
+            }
+        }
         lines.extend(rulings);
         lines.extend(state);
         Some(lines.join("\n"))
-    }
-
-    fn child_lines(&self, children: &[crate::state::SessionRecord]) -> Vec<String> {
-        let mut lines = Vec::new();
-        for child in children.iter().take(BRIEF_CHILDREN) {
-            let state = self
-                .agent_status(&child.id)
-                .map_or_else(|| "unknown".to_owned(), |s| s.state.as_str().to_owned());
-            let on = self
-                .telemetry()
-                .snapshot(&child.id)
-                .and_then(|snap| snap.turn_title)
-                .filter(|t| !t.trim().is_empty())
-                .map(|t| {
-                    let short: String = t.chars().take(BRIEF_TITLE_CHARS).collect();
-                    format!(": {short}")
-                })
-                .unwrap_or_default();
-            lines.push(format!("- {} (id {}), {state}{on}", child.name, child.id));
-        }
-        if children.len() > BRIEF_CHILDREN {
-            lines.push(format!(
-                "- and {} more (list_sessions mine: true)",
-                children.len() - BRIEF_CHILDREN
-            ));
-        }
-        lines
     }
 
     pub(crate) fn restores_on(&self, report: &crate::report::Report) -> Option<String> {
@@ -107,13 +125,12 @@ impl Hub {
                 prefix, prefix, prefix
             ),
         ];
-        let children = self.controlled_by(id);
-        if !children.is_empty() {
-            lines.push(
-                "Sessions you lead (their reports reach you through your children watch):"
-                    .to_owned(),
-            );
-            lines.extend(self.child_lines(&children));
+        let children = self.controlled_by(id).len();
+        if children > 0 {
+            lines.push(Self::leads_line(
+                children,
+                "their reports reach you through your children watch.",
+            ));
         }
         let watches = self.watches(Some(id));
         if !watches.is_empty() {
@@ -121,22 +138,15 @@ impl Hub {
                 "Your watches (a stale prompt: watch with its id and a new prompt):".to_owned(),
             );
             for watch in &watches {
-                let on = match &watch.time {
-                    Some(time) => time.words(),
-                    None if watch.pace() > 0 => {
-                        format!("on `{}`, pace {}s", watch.filter, watch.pace())
-                    }
-                    None => format!("on `{}`", watch.filter),
-                };
-                let prompt: String = watch
-                    .prompt
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                let prompt: String = one_line(&watch.prompt)
                     .chars()
                     .take(BRIEF_TITLE_CHARS)
                     .collect();
-                lines.push(format!("- {} {on}: \"{prompt}\"", watch.short()));
+                lines.push(format!(
+                    "- {} {}: \"{prompt}\"",
+                    watch.short(),
+                    trigger(watch)
+                ));
             }
         }
         if let Some(ask) = self

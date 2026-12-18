@@ -147,7 +147,7 @@ Per agent session, prompts the hub types itself, in order: `fw hub queue add api
 
 **Watches** (`fw hub watch add lead --on 'children state=done|failed' --prompt ...`, `watch`/`unwatch` tools, the Queue drawer): a match queues the prompt, events, cursors into the owner. Stuck lease: `children kind=lease`. Re-arming replaces.
 Matches within `--window` (3 s) or while it waits join it. A child's newest replaces its older. `--pace` holds finished turns (default 0); asking, blocked, failed, a child's check firing, or a child dying (not a relaunch or a requested end) wakes at once.
-Never its own events, nor a turn that only acknowledged its `message_session` `fyi` (no work); ends with its owner. Time watches (`--at`, `--every` 5m+) fire by clock, survive restarts, and pass to the owner's successor.
+Never its own events, nor a turn that only acknowledged its `message_session` `fyi` (no work); ends with its owner. Time watches (`--at`, `--every` 5m+) fire by clock, survive restarts, and pass to the owner's successor, whose wake names who armed them and when (`inherited_from`); a passed children watch gets the default prompt.
 **Checks** (`--check CMD`, `--every` 1m+): the hub runs it; wakes on `--check-on` `change` (default), `fail`, `pass` (once), or expired credentials, also a Needs you row (**Logged in** reruns it).
 
 **Leases** (`lease` tool, `fw hub lease`): shared or exclusive, a ttl, a fair line per resource; a wait past 50 s: granted by prompt. Ends: release, ttl, holder end, `break`. An exclusive ask inside its holder fails at once.
@@ -181,8 +181,8 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 - **Needs you** (sidebar, `fw hub inbox`/`holds`/`needs`): blocked, `asking` (closing question, `ask_operator`); cards: session pane, sheet (heading; `J` `K`), start screen. Holds: kind (`needs_input` `awaiting_approval` `permission` `gate` `spec`) + cause; alike ones fold. Kept: `fw hub decisions`.
 - **Pinned answer**: a turn you prompted pins its closing message over the terminal.
 - **Inbox**: an ask answered before (same cause, 7d) offers **Same answer**; **Later** snoozes it an hour hub-wide (`holds --snooze`).
-- **Handoffs**: the `handoff` tool (`prompt`, `name`?, `reason`?) saves one: a Needs you row to **Start** (**Review** edits) or **Dismiss**. `fw hub continue SESSION [--handoff ID]` starts one, linked; refused while a successor runs unless `--another`; its queue moves there.
-- **Compaction**: Claude compacts at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); after, the hub restores children, watches, open ask, rulings, saved state, a reload hint.
+- **Handoffs**: the `handoff` tool (`prompt`, `name`?, `reason`?) saves one: a Needs you row to **Start** (**Review** edits) or **Dismiss**. `fw hub continue SESSION [--handoff ID]` starts one, linked; refused while a successor runs unless `--another`; its queue moves there. Its prompt adds only what it cannot look up: led count, open ask, passed watches, rulings, saved state.
+- **Compaction**: Claude compacts at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); after, the hub restores a children count, watches, open ask, rulings, saved state, a reload hint.
 - **Mid-turn**: a lead's message to its working child, or any `priority` one, goes in at once: Claude Enter (next tool call; `priority` or Haiku: Ctrl-X Ctrl-S on CLI 2.1.281+, else after the turn), Codex Enter (steer). Never while ending, compacting, typed into; others wait.
 - **Fencing**: while a successor runs, the old session may only read, message it, hand off, end; messages to it go there.
 - **Rulings** (`record_ruling`: `topic` replaces, `retire` drops, `link`+`enforced_by`+`pointer` names the check; unlinked: debt (inspector, `fw hub rulings`)) and **saved state** (`save_state`: 6000 chars) pass on handoff.

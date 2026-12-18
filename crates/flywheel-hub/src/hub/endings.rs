@@ -1905,7 +1905,9 @@ impl Hub {
         let mut request = self.start_request(record, &pending)?;
         let operator_owned = record.owner.as_deref() == Some(OPERATOR_OWNER);
         request.top_level = operator_owned;
-        if let (Some(prompt), Some(brief)) = (&request.prompt, self.handover_brief(&record.id)) {
+        if let (Some(prompt), Some(brief)) =
+            (&request.prompt, self.handover_brief(&record.id, false))
+        {
             request.prompt = Some(format!("{}\n\n{brief}", prompt.trim_end()));
         }
         let starter = if by == record.id {

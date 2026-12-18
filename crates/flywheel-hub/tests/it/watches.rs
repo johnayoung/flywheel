@@ -627,9 +627,10 @@ async fn a_compacted_lead_gets_its_children_watches_and_ask_back() {
         "{brief}"
     );
     assert!(
-        brief.contains(&format!("- c1 (id {})", child.id)),
+        brief.contains("1 session answers to you (list_sessions mine: true)"),
         "{brief}"
     );
+    assert!(!brief.contains(&child.id), "{brief}");
     assert!(brief.contains("Your watches (a stale prompt"), "{brief}");
     assert!(
         brief.contains("`: \"Review each report, then merge.\""),
@@ -640,5 +641,5 @@ async fn a_compacted_lead_gets_its_children_watches_and_ask_back() {
     let alone = hook_context(&child, "SessionStart", json!({ "source": "compact" }))
         .await
         .unwrap();
-    assert!(!alone.contains("Sessions you lead"), "{alone}");
+    assert!(!alone.contains("answers to you"), "{alone}");
 }

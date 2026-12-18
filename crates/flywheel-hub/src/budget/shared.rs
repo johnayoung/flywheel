@@ -1,11 +1,44 @@
 use crate::util::Canonical;
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 pub const ENV: &str = "CARGO_BUILD_BUILD_DIR";
+pub const BASEDIRS_ENV: &str = "SCCACHE_BASEDIRS";
 pub const DIR: &str = "builds";
 
-pub fn for_cwd(state_dir: &Path, cwd: &Path) -> Option<PathBuf> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shared {
+    pub worktree: PathBuf,
+    pub dir: PathBuf,
+}
+
+impl Shared {
+    pub fn env(&self, basedirs: Option<&OsStr>) -> Vec<(String, String)> {
+        let mut bases: Vec<PathBuf> = basedirs
+            .map(|v| {
+                std::env::split_paths(v)
+                    .filter(|p| p.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for own in [&self.worktree, &self.dir] {
+            if !bases.contains(own) {
+                bases.push(own.clone());
+            }
+        }
+        let mut env = vec![(ENV.to_owned(), self.dir.to_string_lossy().into_owned())];
+        if let Ok(joined) = std::env::join_paths(&bases) {
+            env.push((
+                BASEDIRS_ENV.to_owned(),
+                joined.to_string_lossy().into_owned(),
+            ));
+        }
+        env
+    }
+}
+
+pub fn for_cwd(state_dir: &Path, cwd: &Path) -> Option<Shared> {
     let answer = |args: &[&str]| -> Option<PathBuf> {
         match crate::git::git_answer(cwd, args) {
             Ok((true, out)) => PathBuf::from(out.trim()).canonical().ok(),
@@ -18,7 +51,8 @@ pub fn for_cwd(state_dir: &Path, cwd: &Path) -> Option<PathBuf> {
     if git_dir == common || !top.join("Cargo.toml").is_file() {
         return None;
     }
-    Some(dir_for(state_dir, &top))
+    let dir = dir_for(state_dir, &top);
+    Some(Shared { worktree: top, dir })
 }
 
 pub fn dir_for(state_dir: &Path, worktree: &Path) -> PathBuf {
@@ -116,9 +150,11 @@ mod tests {
             None,
             "a main checkout keeps its own"
         );
-        let shared = for_cwd(&state, &one).expect("a linked worktree gets one");
-        assert_eq!(for_cwd(&state, &one.join("src")), Some(shared.clone()));
-        let other = for_cwd(&state, &two).expect("so does its sibling");
+        let found = for_cwd(&state, &one).expect("a linked worktree gets one");
+        assert_eq!(for_cwd(&state, &one.join("src")), Some(found.clone()));
+        assert_eq!(found.worktree, one.canonical().unwrap());
+        let shared = found.dir.clone();
+        let other = for_cwd(&state, &two).expect("so does its sibling").dir;
         assert_ne!(
             shared, other,
             "cargo judges freshness by mtime, so two checkouts never share one"
@@ -150,5 +186,26 @@ mod tests {
         assert!(forget(&state, &top).is_some_and(|s| s.starts_with("deleted")));
         assert!(!shared.exists());
         assert_eq!(forget(&state, &top), None, "nothing left to delete");
+    }
+
+    #[test]
+    fn sccache_learns_both_paths_that_differ_between_worktrees() {
+        let shared = Shared {
+            worktree: PathBuf::from("/code/repo.worktrees/a"),
+            dir: PathBuf::from("/state/builds/a-0123456789ab"),
+        };
+        let both = "/code/repo.worktrees/a:/state/builds/a-0123456789ab";
+        assert_eq!(
+            shared.env(None),
+            vec![
+                (ENV.to_owned(), "/state/builds/a-0123456789ab".to_owned()),
+                (BASEDIRS_ENV.to_owned(), both.to_owned()),
+            ]
+        );
+        let kept = shared.env(Some(OsStr::new("/code:relative:/code/repo.worktrees/a")));
+        assert_eq!(
+            kept[1].1, "/code:/code/repo.worktrees/a:/state/builds/a-0123456789ab",
+            "the operator's own dirs stay first; relative entries and duplicates drop"
+        );
     }
 }

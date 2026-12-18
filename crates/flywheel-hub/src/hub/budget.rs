@@ -43,16 +43,20 @@ impl Hub {
             return Vec::new();
         }
         let mut env = self.budget.env_for(explicit);
-        let named =
-            |key: &str| std::env::var_os(key).is_some() || explicit.iter().any(|(k, _)| k == key);
+        let value = |key: &str| {
+            explicit
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| std::ffi::OsString::from(v))
+                .or_else(|| std::env::var_os(key))
+        };
         if self.budget.config().enabled
-            && !named(crate::budget::shared::ENV)
-            && let Some(dir) = crate::budget::shared::for_cwd(&self.options.state_dir, &record.cwd)
+            && value(crate::budget::shared::ENV).is_none()
+            && let Some(shared) =
+                crate::budget::shared::for_cwd(&self.options.state_dir, &record.cwd)
         {
-            env.push((
-                crate::budget::shared::ENV.to_owned(),
-                dir.to_string_lossy().into_owned(),
-            ));
+            env.extend(shared.env(value(crate::budget::shared::BASEDIRS_ENV).as_deref()));
         }
         env
     }

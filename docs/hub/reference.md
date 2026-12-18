@@ -32,7 +32,7 @@ Taken by `serve`, `start`, `install-service`; each sets its row's [hub.toml](#hu
 <!-- generated: hub-toml -->
 
 **Build budget:** sessions get `MAKEFLAGS`/`CARGO_MAKEFLAGS` (`-j<jobs> --jobserver-auth=fifo:<state-dir>/build-jobserver.fifo`, `jobs - 1` tokens) and `RUST_TEST_THREADS`/`NEXTEST_TEST_THREADS`;
-in a Cargo linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<worktree>-<hash>` (deleted with it; bins: `target/`).
+in a Cargo linked worktree, `CARGO_BUILD_BUILD_DIR=<state-dir>/builds/<worktree>-<hash>` (deleted with it; bins: `target/`) and `SCCACHE_BASEDIRS` += worktree, build dir (sccache 0.21+ keys match across worktrees).
 The hub's own values win (jobserver pair together). Unheld: refilled.
 
 **Build sweep:** linked worktrees' `target/` (Cargo, git-ignored); hub build dirs; in `roots` (2 deep) `CACHEDIR.TAG` caches (idle 1h), untagged targets' profiles;

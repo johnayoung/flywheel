@@ -361,6 +361,7 @@ async fn a_lead_starts_hears_and_ends_a_child_on_another_machine() {
     support::typed_has(&kid.typed, "Use version 3.").await;
 
     kid.turn("REPORT: done, branch kid pushed. Merge it?").await;
+    lead.turn("read the start report").await;
     support::typed_has(&lead.typed, "REPORT: done, branch kid pushed").await;
 
     let said = lead

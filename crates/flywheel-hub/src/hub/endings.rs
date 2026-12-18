@@ -1518,7 +1518,13 @@ impl Hub {
         let Some(after) = self.tunables().agent_starts.close_idle_after else {
             return;
         };
-        let spared = self.specs.open_spec_sessions().unwrap_or_default();
+        let spared = match self.specs.open_spec_sessions() {
+            Ok(spared) => spared,
+            Err(e) => {
+                eprintln!("fw hub: idle close: skipped, open specs unreadable: {e}");
+                return;
+            }
+        };
         let candidates: Vec<(SessionRecord, SessionRecord)> = {
             let store = self.store();
             let sessions = store.sessions();

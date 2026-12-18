@@ -5641,13 +5641,14 @@ async fn idle_close_spares_the_session_of_an_open_spec() {
     let mut tunables = hub.hub.tunables();
     tunables.agent_starts.close_idle_after = Some(Duration::from_secs(2));
     hub.hub.set_tunables(tunables);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while hub.session_view(&control).await.is_some() {
-        assert!(Instant::now() < deadline, "the idle rule never closed it");
-        hub.rest(&agent).await;
-        hub.rest(&control_agent).await;
-        tokio::time::sleep(Duration::from_secs(4)).await;
-    }
+    hub.rest(&agent).await;
+    hub.rest(&control_agent).await;
+    support::eventually_async(
+        "the idle rule to close the control session",
+        Duration::from_secs(60),
+        async || hub.session_view(&control).await.is_none(),
+    )
+    .await;
     tokio::time::sleep(Duration::from_secs(4)).await;
     let view = hub.session_view(&child).await.expect("the spec session");
     assert_eq!(view["state"], "running", "{view}");

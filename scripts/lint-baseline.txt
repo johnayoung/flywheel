@@ -34,7 +34,7 @@ flywheel-eval clippy::print_stdout 0
 flywheel-eval clippy::unwrap_used 28
 flywheel-eval clippy::wildcard_enum_match_arm 6
 flywheel-hub clippy::allow_attributes_without_reason 27
-flywheel-hub clippy::disallowed_methods 494
+flywheel-hub clippy::disallowed_methods 493
 flywheel-hub clippy::expect_used 89
 flywheel-hub clippy::let_underscore_must_use 1138
 flywheel-hub clippy::print_stdout 0

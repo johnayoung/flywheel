@@ -824,9 +824,13 @@ async fn pause_resume_holds_and_stalls_that_surface() {
     agent.typed_becomes(&want).await;
 
     agent.turn().await;
-    hub.add(&agent.id, "never typed into a dead agent", None)
-        .await;
     hub.post(&format!("/api/sessions/{}/kill", agent.id), json!({}))
+        .await;
+    support::eventually_async("the killed agent's exit", WAIT, async || {
+        hub.session(&agent.id).await["state"] == "exited"
+    })
+    .await;
+    hub.add(&agent.id, "never typed into a dead agent", None)
         .await;
     let stalled = lifecycle(&mut events, "queue.stalled").await;
     assert!(

@@ -75,8 +75,8 @@ struct AddArgs {
     #[arg(long, value_name = "SECS")]
     window: Option<u32>,
     /// Hold matches that only say a session finished this many seconds
-    /// before queueing them (default 300 for `children`, else 0); one that
-    /// asks, blocks, or fails queues at once.
+    /// before queueing them (default 0); one that asks, blocks, or fails
+    /// queues at once.
     #[arg(long, value_name = "SECS")]
     pace: Option<u32>,
     /// Match events after this cursor (default: from now).

@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_WINDOW_SECS: u32 = 3;
 pub const MAX_WINDOW_SECS: u32 = 3600;
-pub const DEFAULT_CHILDREN_PACE_SECS: u32 = 300;
 const PACED_STATES: [&str; 3] = ["done", "idle", "background"];
 pub const MAX_PER_OWNER: usize = 20;
 pub const MAX_PER_HUB: usize = 2000;
@@ -227,11 +226,7 @@ pub fn parse_at(raw: &str, now: DateTime<Utc>) -> Result<DateTime<Utc>, String> 
 
 impl Watch {
     pub fn pace(&self) -> u32 {
-        self.pace_secs.unwrap_or(if self.filter.children.is_some() {
-            DEFAULT_CHILDREN_PACE_SECS
-        } else {
-            0
-        })
+        self.pace_secs.unwrap_or(0)
     }
 
     pub fn short(&self) -> String {
@@ -1603,18 +1598,26 @@ mod pace_tests {
     }
 
     #[test]
-    fn a_children_watch_holds_finished_turns_for_its_pace() {
+    fn a_children_watch_wakes_on_a_finished_child_after_the_window() {
         let lead = watch(true, None);
-        assert_eq!(lead.pace(), DEFAULT_CHILDREN_PACE_SECS);
-        let done = [moved("done"), moved("done")];
-        assert!(!due(&lead, &done, 10 * SEC), "a report waits for others");
-        assert!(due(&lead, &done, 300 * SEC), "but never past its pace");
+        assert_eq!(lead.pace(), 0);
+        let done = [moved("done")];
+        assert!(!due(&lead, &done, SEC), "within the window");
+        assert!(due(&lead, &done, 3 * SEC), "after the window");
         assert!(!due(&lead, &[], 400 * SEC), "nothing gathered wakes nobody");
     }
 
     #[test]
+    fn an_explicit_pace_holds_finished_turns() {
+        let lead = watch(true, Some(300));
+        let done = [moved("done"), moved("done")];
+        assert!(!due(&lead, &done, 10 * SEC), "a report waits for others");
+        assert!(due(&lead, &done, 300 * SEC), "but never past its pace");
+    }
+
+    #[test]
     fn asking_blocked_or_failed_wakes_at_once_with_the_held_ones() {
-        let lead = watch(true, None);
+        let lead = watch(true, Some(300));
         for urgent in ["asking", "blocked", "failed", "ended"] {
             let rows = [moved("done"), moved(urgent)];
             assert!(!due(&lead, &rows, SEC), "{urgent}: within the window");
@@ -1624,7 +1627,7 @@ mod pace_tests {
 
     #[test]
     fn a_waiting_prompt_takes_finished_turns_at_once() {
-        let mut lead = watch(true, None);
+        let mut lead = watch(true, Some(300));
         lead.batch = Some(Batch {
             item: "i".into(),
             lines: vec!["earlier".into()],

@@ -632,10 +632,10 @@ async fn a_compacted_lead_gets_its_children_watches_and_ask_back() {
     );
     assert!(brief.contains("Your watches (a stale prompt"), "{brief}");
     assert!(
-        brief.contains("pace 300s: \"Review each report, then merge.\""),
+        brief.contains("`: \"Review each report, then merge.\""),
         "{brief}"
     );
-    assert!(brief.contains("pace 300s"), "{brief}");
+    assert!(!brief.contains(", pace "), "{brief}");
     assert!(brief.contains("Should I deploy 665691e6?"), "{brief}");
     let alone = hook_context(&child, "SessionStart", json!({ "source": "compact" }))
         .await

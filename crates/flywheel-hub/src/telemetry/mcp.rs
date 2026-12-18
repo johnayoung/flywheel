@@ -845,9 +845,9 @@ fn watch_tool() -> Value {
                         kind=review|pr|queue|lease (event kinds or families; children \
                         kind=lease catches a stuck lease they wait on), or labels (team=web). \
                         Example: \"children state=done|blocked|failed\". A children watch \
-                        holds sessions that only finished a turn up to pace_secs (default \
-                        300) so several arrive at once; one that asks, blocks, or fails \
-                        wakes you at once, the held ones with it. Your own events never \
+                        wakes you window_secs after a child finishes, asks, blocks, or \
+                        fails; pace_secs holds ones that only finished a turn that long so \
+                        several arrive at once. Your own events never \
                         match. By time instead of filter: at (\"2026-11-23T12:00Z\" or \
                         \"+36h\") wakes you once; every (\"6h\", at least 5m) wakes you \
                         repeatedly; a time watch survives hub restarts and passes to your \
@@ -880,7 +880,7 @@ fn watch_tool() -> Value {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 3600,
-                    "description": "Optional: hold matches that only say a session finished this long before waking you. Default 300 for children, else 0; 0 wakes on every one."
+                    "description": "Optional: hold matches that only say a session finished this long before waking you. Default 0: wakes on every one; one that asks, blocks, or fails wakes you at once."
                 }
             },
             "required": ["prompt"]

@@ -146,7 +146,7 @@ Per agent session, prompts the hub types itself, in order: `fw hub queue add api
 | Order | drag, up/down, `queue move`; pending editable; 50 pending, 64 KiB each |
 
 **Watches** (`fw hub watch add lead --on 'children state=done|failed' --prompt ...`, `watch`/`unwatch` tools, the Queue drawer): a match queues the prompt, events, cursors into the owner. Stuck lease: `children kind=lease`. Re-arming replaces.
-Matches within `--window` (3 s) or while it waits join it. Children watches hold finished turns `--pace` (300 s), a child's newest replacing its older; asking, blocked, failed, a child's check firing, or a child dying (not a relaunch or a requested end) wakes at once.
+Matches within `--window` (3 s) or while it waits join it. A child's newest replaces its older. `--pace` holds finished turns (default 0); asking, blocked, failed, a child's check firing, or a child dying (not a relaunch or a requested end) wakes at once.
 Never its own events, nor a turn that only acknowledged its `message_session` `fyi` (no work); ends with its owner. Time watches (`--at`, `--every` 5m+) fire by clock, survive restarts, and pass to the owner's successor.
 **Checks** (`--check CMD`, `--every` 1m+): the hub runs it; wakes on `--check-on` `change` (default), `fail`, `pass` (once), or expired credentials, also a Needs you row (**Logged in** reruns it).
 

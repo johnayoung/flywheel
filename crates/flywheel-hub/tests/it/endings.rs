@@ -2034,7 +2034,8 @@ async fn an_end_that_goes_as_asked_tells_its_caller_nothing() {
     let close = close_done(&hub, &folded.id).await;
     assert_eq!(close["worktree"]["outcome"], "done", "{close}");
     assert!(!wt.exists());
-    hub.not_told(&lead, &folded.id).await;
+    hub.not_told(&lead, &format!("folded (id {}) ended", folded.id))
+        .await;
     let kinds = hub.kinds(&folded.id).await;
     assert!(kinds.iter().any(|k| k == "session.ended"), "{kinds:?}");
 }
@@ -2664,7 +2665,8 @@ async fn a_session_its_starter_ends_or_replaces_leaves_the_hub() {
     lead.ok("end_session", json!({"to": "done", "mode": "at_rest"}))
         .await;
     gone(done.id.clone()).await;
-    hub.not_told(&lead, &done.id).await;
+    hub.not_told(&lead, &format!("done (id {}) ended", done.id))
+        .await;
     let kinds = hub.kinds(&done.id).await;
     assert!(kinds.iter().any(|k| k == "session.ended"), "{kinds:?}");
     lead.ok(

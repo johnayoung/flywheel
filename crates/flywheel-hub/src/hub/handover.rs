@@ -123,7 +123,10 @@ impl Hub {
             for watch in &watches {
                 let on = match &watch.time {
                     Some(time) => time.words(),
-                    None => format!("on `{}`, pace {}s", watch.filter, watch.pace()),
+                    None if watch.pace() > 0 => {
+                        format!("on `{}`, pace {}s", watch.filter, watch.pace())
+                    }
+                    None => format!("on `{}`", watch.filter),
                 };
                 let prompt: String = watch
                     .prompt

@@ -3,8 +3,16 @@ use crate::state::SessionState;
 
 const BRIEF_TITLE_CHARS: usize = 120;
 
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+fn watch_line(watch: &crate::watch::Watch) -> String {
+    let prompt: String = watch
+        .prompt
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(BRIEF_TITLE_CHARS)
+        .collect();
+    format!("- {} {}: \"{prompt}\"", watch.short(), trigger(watch))
 }
 
 fn trigger(watch: &crate::watch::Watch) -> String {
@@ -87,14 +95,7 @@ impl Hub {
             lines.push(format!(
                 "{name}'s watches, now yours (each wakes you with its prompt; unwatch a stale one):"
             ));
-            for watch in &watches {
-                lines.push(format!(
-                    "- {} {}: \"{}\"",
-                    watch.short(),
-                    trigger(watch),
-                    one_line(&watch.prompt)
-                ));
-            }
+            lines.extend(watches.iter().map(watch_line));
         }
         lines.extend(rulings);
         lines.extend(state);
@@ -137,17 +138,7 @@ impl Hub {
             lines.push(
                 "Your watches (a stale prompt: watch with its id and a new prompt):".to_owned(),
             );
-            for watch in &watches {
-                let prompt: String = one_line(&watch.prompt)
-                    .chars()
-                    .take(BRIEF_TITLE_CHARS)
-                    .collect();
-                lines.push(format!(
-                    "- {} {}: \"{prompt}\"",
-                    watch.short(),
-                    trigger(watch)
-                ));
-            }
+            lines.extend(watches.iter().map(watch_line));
         }
         if let Some(ask) = self
             .telemetry()

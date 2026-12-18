@@ -2938,7 +2938,7 @@ async fn a_successor_is_woken_with_the_default_children_prompt_and_told_who_arme
     .await;
     lead.ok(
         "watch",
-        json!({"check": "cat state.txt", "every": "1m", "prompt": "Production moved: look."}),
+        json!({"check": "cat state.txt", "every": "1m", "prompt": format!("Production moved: look. {}", "Then page the on-call. ".repeat(10))}),
     )
     .await;
     check_ran(&hub, &lead, 1).await;
@@ -2968,7 +2968,15 @@ async fn a_successor_is_woken_with_the_default_children_prompt_and_told_who_arme
     );
     assert!(!argv.contains(&worker.id), "{argv}");
     assert!(argv.contains("lead's watches, now yours"), "{argv}");
-    assert!(argv.contains(": \"Production moved: look.\""), "{argv}");
+    assert!(
+        argv.contains(": \"Production moved: look. Then page"),
+        "{argv}"
+    );
+    assert_eq!(
+        argv.matches("Then page the on-call.").count(),
+        4,
+        "a watch prompt is capped in the brief: {argv}"
+    );
     assert!(!argv.contains("40 session starts"), "{argv}");
     assert!(argv.contains("Decided: land batch 17 first."), "{argv}");
 
@@ -2998,6 +3006,117 @@ async fn a_successor_is_woken_with_the_default_children_prompt_and_told_who_arme
     hub.told(&lead2, "Production moved: look.").await;
     hub.told(&lead2, "(Armed by lead at ").await;
     hub.told(&lead2, "before you took over its work").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_children_wake_waiting_at_handover_reaches_the_successor_with_the_default_prompt() {
+    use flywheel_hub::watch::DEFAULT_CHILDREN_PROMPT;
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    worker.turn().await;
+    let watches = hub.get(&format!("/api/watches?session={}", lead.id)).await;
+    let id = watches["watches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["filter"]["children"] == lead.id.as_str())
+        .expect("the hub armed a children watch")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    lead.ok(
+        "watch",
+        json!({"id": id, "prompt": "None should be out now; I used all 40 session starts."}),
+    )
+    .await;
+    lead.hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "go"}))
+        .await;
+    worker
+        .hook(
+            "Stop",
+            json!({"last_assistant_message": "Outcome: batch 9 landed at abc123."}),
+        )
+        .await;
+    hub.told(&lead, "Outcome: batch 9 landed at abc123.").await;
+    assert!(
+        hub.queue(&lead.id)
+            .await
+            .to_string()
+            .contains("40 session starts"),
+        "the custom wake waits for the busy lead"
+    );
+
+    lead.ok(
+        "handoff",
+        json!({"prompt": "Goal: carry on.", "name": "lead 2", "reason": "Long context"}),
+    )
+    .await;
+    let next = hub
+        .post(&format!("/api/sessions/{}/continue", lead.id), json!({}))
+        .await;
+    let lead2 = hub.agent(&next);
+    lead2.env(None).await;
+    lead2.turn().await;
+    lead2.typed_has("Outcome: batch 9 landed at abc123.").await;
+    let typed = lead2.typed();
+    assert!(typed.contains(DEFAULT_CHILDREN_PROMPT), "{typed}");
+    assert!(!typed.contains("40 session starts"), "{typed}");
+    hub.not_told(&lead2, "40 session starts").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successor_gets_one_children_watch_however_many_its_predecessor_armed() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    worker.turn().await;
+    lead.ok(
+        "watch",
+        json!({"filter": "children state=done|blocked|failed", "prompt": "Any end: merge."}),
+    )
+    .await;
+    lead.ok(
+        "watch",
+        json!({"filter": "children state=done", "prompt": "Done: review it."}),
+    )
+    .await;
+
+    let next = hub
+        .post(
+            &format!("/api/sessions/{}/continue", lead.id),
+            json!({"prompt": "Goal: carry on.", "name": "lead 2"}),
+        )
+        .await;
+    let lead2 = hub.agent(&next);
+    lead2.env(None).await;
+    lead2.turn().await;
+    let watches = hub.get(&format!("/api/watches?session={}", lead2.id)).await;
+    let children = watches["watches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["filter"]["children"] == lead2.id.as_str())
+        .count();
+    assert_eq!(children, 1, "{watches}");
+
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "go"}))
+        .await;
+    worker
+        .hook(
+            "Stop",
+            json!({"last_assistant_message": "Outcome: batch 4 landed at def456."}),
+        )
+        .await;
+    lead2.typed_has("Outcome: batch 4 landed at def456.").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

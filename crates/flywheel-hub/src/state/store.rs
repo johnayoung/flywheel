@@ -1119,6 +1119,7 @@ impl HubStore {
         per_owner: usize,
     ) -> Result<Vec<crate::watch::Watch>, StateError> {
         let previous = self.doc.watches.clone();
+        let previous_queue = self.doc.queues.get(from).cloned();
         let armer = self.session_name_or_id(from);
         let mut room =
             per_owner.saturating_sub(self.doc.watches.iter().filter(|w| w.owner == to).count());
@@ -1129,16 +1130,28 @@ impl HubStore {
                 kept.push(watch);
                 continue;
             }
-            let children = watch.filter.children.as_deref() == Some(from);
+            let children = watch.time.is_none() && watch.filter.children.as_deref() == Some(from);
             if children {
                 watch.filter.children = Some(to.to_owned());
+                watch.prompt = crate::watch::DEFAULT_CHILDREN_PROMPT.to_owned();
+                watch.inherited_from = None;
+                if let (Some(batch), Some(queue)) = (&watch.batch, self.doc.queues.get_mut(from))
+                    && let Some(item) = queue.items.iter_mut().find(|i| {
+                        i.id == batch.item && matches!(i.state, crate::queue::ItemState::Pending)
+                    })
+                {
+                    item.text = watch.text(batch);
+                }
             }
             let duplicate = watch.time.is_none()
                 && kept
                     .iter()
                     .chain(previous.iter())
                     .any(|w: &crate::watch::Watch| {
-                        w.owner == to && w.time.is_none() && w.filter == watch.filter
+                        w.owner == to
+                            && w.time.is_none()
+                            && (w.filter == watch.filter
+                                || (children && w.filter.children.as_deref() == Some(to)))
                     });
             if duplicate || room == 0 {
                 if !duplicate {
@@ -1148,10 +1161,7 @@ impl HubStore {
             }
             room -= 1;
             watch.owner = to.to_owned();
-            if children && watch.time.is_none() {
-                watch.prompt = crate::watch::DEFAULT_CHILDREN_PROMPT.to_owned();
-                watch.inherited_from = None;
-            } else {
+            if !children {
                 watch.inherited_from.get_or_insert_with(|| armer.clone());
             }
             watch.batch = None;
@@ -1159,10 +1169,16 @@ impl HubStore {
             kept.push(watch);
         }
         self.doc.watches = kept;
-        if self.doc.watches == previous {
+        if self.doc.watches == previous && self.doc.queues.get(from) == previous_queue.as_ref() {
             return Ok(moved);
         }
-        self.save_or_rollback(|doc| doc.watches = previous)?;
+        let from = from.to_owned();
+        self.save_or_rollback(|doc| {
+            doc.watches = previous;
+            if let Some(queue) = previous_queue {
+                doc.queues.insert(from, queue);
+            }
+        })?;
         Ok(moved)
     }
 

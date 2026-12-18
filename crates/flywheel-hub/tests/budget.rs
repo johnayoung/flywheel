@@ -2,6 +2,7 @@
 
 mod support;
 
+use flywheel_hub::budget::shared::{BASEDIRS_ENV, ENV as BUILD_DIR_ENV, dir_for};
 use flywheel_hub::budget::{BudgetConfig, FIFO_FILE, VARS};
 use flywheel_hub::state::WorkspaceInput;
 use flywheel_hub::{CreateSession, Hub, HubOptions};
@@ -80,7 +81,8 @@ fn sans_ids(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
 }
 
 #[test]
-fn sessions_take_the_budget_unless_the_hub_env_or_the_session_says_otherwise() {
+fn sessions_take_the_budget_unless_the_hub_env_or_the_session_says_otherwise() -> std::io::Result<()>
+{
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("repo");
     std::fs::create_dir_all(&folder).unwrap();
@@ -164,4 +166,114 @@ fn sessions_take_the_budget_unless_the_hub_env_or_the_session_says_otherwise() {
         preset.get("NEXTEST_TEST_THREADS"),
         Some(&theirs("NEXTEST_TEST_THREADS").unwrap_or_else(|| "3".to_owned()))
     );
+    drop(hub);
+    linked_worktrees_get_a_build_dir_and_sccache_learns_it(dir.path(), on)
+}
+
+fn git(dir: &Path, args: &[&str]) -> std::io::Result<()> {
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@t")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@t")
+        .output()?
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+    Ok(())
+}
+
+fn linked_worktrees_get_a_build_dir_and_sccache_learns_it(
+    root: &Path,
+    on: BudgetConfig,
+) -> std::io::Result<()> {
+    let main = root.join("cargo-main");
+    std::fs::create_dir_all(main.join("src"))?;
+    git(&main, &["init", "-q", "-b", "main"])?;
+    std::fs::write(main.join("Cargo.toml"), "[package]\nname = \"x\"\n")?;
+    std::fs::write(main.join("src/lib.rs"), "")?;
+    git(&main, &["add", "."])?;
+    git(&main, &["commit", "-q", "-m", "c"])?;
+    git(&main, &["worktree", "add", "-q", "-b", "wt", "../cargo-wt"])?;
+    let linked = std::fs::canonicalize(root.join("cargo-wt"))?;
+    let wt = linked.display().to_string();
+    let run = |name: &str, budget: BudgetConfig, opt_in: Option<bool>| -> std::io::Result<_> {
+        let hub = open(&root.join(name), budget);
+        let state = std::fs::canonicalize(root.join(name).join("state"))?;
+        let ws = workspace(&hub, &linked);
+        let got = session_env(&hub, &ws, &root.join(format!("env-{name}")), opt_in);
+        hub.shutdown(Duration::from_secs(5));
+        drop(hub);
+        let dir = dir_for(&state, &linked).display().to_string();
+        Ok((got, dir))
+    };
+    let pair = |got: &BTreeMap<String, String>| {
+        (
+            got.get(BUILD_DIR_ENV).cloned(),
+            got.get(BASEDIRS_ENV).cloned(),
+        )
+    };
+    // SAFETY: the only test in this binary; no hub is open, so no other
+    // thread reads the environment while it changes.
+    unsafe {
+        std::env::remove_var(BUILD_DIR_ENV);
+        std::env::remove_var(BASEDIRS_ENV);
+    }
+
+    let (got, dir) = run("wt-fresh", on, None)?;
+    assert_eq!(
+        pair(&got),
+        (Some(dir.clone()), Some(format!("{wt}:{dir}"))),
+        "a linked cargo worktree gets its own build dir, and sccache both paths"
+    );
+
+    // SAFETY: as above.
+    unsafe { std::env::set_var(BASEDIRS_ENV, format!("/op/cache:relative:{wt}")) };
+    let (got, dir) = run("wt-merged", on, None)?;
+    assert_eq!(
+        pair(&got),
+        (Some(dir.clone()), Some(format!("/op/cache:{wt}:{dir}"))),
+        "the hub env's absolute dirs stay first; relative entries and duplicates drop"
+    );
+
+    // SAFETY: as above.
+    unsafe { std::env::set_var(BUILD_DIR_ENV, "/op/build") };
+    let (got, _) = run("wt-preset", on, None)?;
+    assert_eq!(
+        pair(&got),
+        (
+            Some("/op/build".to_owned()),
+            Some(format!("/op/cache:relative:{wt}"))
+        ),
+        "a build dir in the hub env stands, and sccache keeps its own dirs"
+    );
+
+    // SAFETY: as above.
+    unsafe {
+        std::env::remove_var(BUILD_DIR_ENV);
+        std::env::remove_var(BASEDIRS_ENV);
+    }
+    let (got, _) = run("wt-out", on, Some(false))?;
+    assert_eq!(
+        pair(&got),
+        (None, None),
+        "a session that opts out gets neither"
+    );
+    let (got, _) = run(
+        "wt-off",
+        BudgetConfig {
+            enabled: false,
+            ..on
+        },
+        None,
+    )?;
+    assert_eq!(
+        pair(&got),
+        (None, None),
+        "a hub with the budget off adds neither"
+    );
+    Ok(())
 }

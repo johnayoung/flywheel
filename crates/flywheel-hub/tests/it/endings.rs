@@ -2034,8 +2034,7 @@ async fn an_end_that_goes_as_asked_tells_its_caller_nothing() {
     let close = close_done(&hub, &folded.id).await;
     assert_eq!(close["worktree"]["outcome"], "done", "{close}");
     assert!(!wt.exists());
-    hub.not_told(&lead, &format!("folded (id {}) ended", folded.id))
-        .await;
+    hub.not_told(&lead, "end request ").await;
     let kinds = hub.kinds(&folded.id).await;
     assert!(kinds.iter().any(|k| k == "session.ended"), "{kinds:?}");
 }
@@ -2665,8 +2664,7 @@ async fn a_session_its_starter_ends_or_replaces_leaves_the_hub() {
     lead.ok("end_session", json!({"to": "done", "mode": "at_rest"}))
         .await;
     gone(done.id.clone()).await;
-    hub.not_told(&lead, &format!("done (id {}) ended", done.id))
-        .await;
+    hub.not_told(&lead, "end request ").await;
     let kinds = hub.kinds(&done.id).await;
     assert!(kinds.iter().any(|k| k == "session.ended"), "{kinds:?}");
     lead.ok(
@@ -3068,6 +3066,35 @@ async fn a_children_wake_waiting_at_handover_reaches_the_successor_with_the_defa
     assert!(typed.contains(DEFAULT_CHILDREN_PROMPT), "{typed}");
     assert!(!typed.contains("40 session starts"), "{typed}");
     hub.not_told(&lead2, "40 session starts").await;
+    told_once_by_the_next_report(&lead2, &worker, "Outcome: batch 9 landed at abc123.").await;
+}
+
+async fn told_once_by_the_next_report(lead: &Agent, worker: &Agent, report: &str) {
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "again"}))
+        .await;
+    worker
+        .hook(
+            "Stop",
+            json!({"last_assistant_message": "Outcome: the next batch landed at 0ff1ce."}),
+        )
+        .await;
+    let next = "Outcome: the next batch landed at 0ff1ce.";
+    let mut taken = 0;
+    let typed = support::eventually_async("the next report", WAIT, async || {
+        let typed = lead.typed();
+        if typed.len() > taken {
+            taken = typed.len();
+            lead.turn().await;
+        }
+        if typed.contains(next) {
+            Ok(typed)
+        } else {
+            Err(typed)
+        }
+    })
+    .await;
+    assert_eq!(typed.matches(report).count(), 1, "{typed}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3117,6 +3144,7 @@ async fn a_successor_gets_one_children_watch_however_many_its_predecessor_armed(
         )
         .await;
     lead2.typed_has("Outcome: batch 4 landed at def456.").await;
+    told_once_by_the_next_report(&lead2, &worker, "Outcome: batch 4 landed at def456.").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

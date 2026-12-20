@@ -7,6 +7,15 @@ const ASK_CHARS: usize = 300;
 const WATCHES_CHARS: usize = 700;
 const PLAN_CHARS: usize = 400;
 const STATE_MIN_TEXT: usize = 80;
+const GOAL_CHARS: usize = 1500;
+
+pub(crate) fn goal_of(prompt: &str) -> String {
+    if prompt.chars().count() <= GOAL_CHARS {
+        return prompt.to_owned();
+    }
+    let cut: String = prompt.chars().take(GOAL_CHARS).collect();
+    format!("{} (shortened)", cut.trim_end())
+}
 
 fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
@@ -101,7 +110,12 @@ impl Hub {
         )
     }
 
-    pub(crate) fn handover_brief(&self, from: &str, filters_move: bool) -> Option<String> {
+    pub(crate) fn handover_brief(
+        &self,
+        from: &str,
+        filters_move: bool,
+        with_goal: bool,
+    ) -> Option<String> {
         let name = self.store().session(from).ok()?.name.clone();
         let children = self.controlled_by(from).len();
         let ask = self
@@ -116,17 +130,20 @@ impl Hub {
             .collect();
         let plan = self.open_steps(from);
         let passed: Vec<_> = self.rulings(from).into_iter().filter(|r| !r.once).collect();
-        let state = self
+        let (state, first_prompt) = self
             .store()
             .session(from)
-            .ok()
-            .and_then(|r| r.work_state.clone());
+            .map(|r| (r.work_state.clone(), r.first_prompt.clone()))
+            .unwrap_or_default();
+        let goal = first_prompt
+            .filter(|_| with_goal && plan.is_empty() && passed.is_empty() && state.is_none());
         if children == 0
             && ask.is_none()
             && watches.is_empty()
             && plan.is_empty()
             && passed.is_empty()
             && state.is_none()
+            && goal.is_none()
         {
             return None;
         }
@@ -174,6 +191,12 @@ impl Hub {
                 PLAN_CHARS,
             ));
         }
+        if let Some(goal) = goal {
+            lines.push(format!(
+                "{name} saved no state, plan or rulings; its first prompt, for the goal:"
+            ));
+            lines.push(goal);
+        }
         let room = HANDOVER_MAX_CHARS.saturating_sub(section_chars(&lines));
         let rulings_heading =
             format!("The operator's rulings {name} recorded (now yours; they still hold):");
@@ -214,7 +237,7 @@ impl Hub {
     }
 
     pub(crate) fn handoff_prompt(&self, from: &str, prompt: &str) -> String {
-        match self.handover_brief(from, true) {
+        match self.handover_brief(from, true, false) {
             Some(brief) => format!("{}\n\n{brief}", prompt.trim_end()),
             None => prompt.to_owned(),
         }

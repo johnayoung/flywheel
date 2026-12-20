@@ -228,6 +228,8 @@ pub struct SessionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_state: Option<crate::workstate::WorkState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<LastAnswer>,
 }
 

@@ -225,12 +225,23 @@ impl Hub {
             .unwrap_or_else(PoisonError::into_inner);
         let review = request.reviewing.is_some();
         let caller = self.check_limits(caller, review)?;
-        if let Some(prompt) = request.prompt.take().filter(|p| !p.trim().is_empty()) {
-            request.prompt = Some(started_prompt(&caller, &prompt, request.top_level));
+        let goal = request.prompt.take().filter(|p| !p.trim().is_empty());
+        if let Some(prompt) = &goal {
+            request.prompt = Some(started_prompt(&caller, prompt, request.top_level));
         }
         request.opened_by = Some(caller.id.clone());
         let top_level = request.top_level;
         let view = self.create_session(request)?;
+        if let Some(goal) = goal
+            && let Err(e) = self.store().update_session(&view.record.id, |r| {
+                r.first_prompt = Some(super::handover::goal_of(&goal));
+            })
+        {
+            eprintln!(
+                "fw hub: session {}: its first prompt was not kept for a handoff: {e}",
+                view.record.id
+            );
+        }
         if top_level {
             self.refresh_parents();
         }
@@ -1311,6 +1322,7 @@ mod tests {
             handoffs: Vec::new(),
             rulings: Vec::new(),
             work_state: None,
+            first_prompt: None,
             answer: None,
             start_sessions: None,
             start_requests: Vec::new(),

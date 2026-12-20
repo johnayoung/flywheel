@@ -452,7 +452,7 @@ fn start_tool() -> Value {
             "type": "object",
             "properties": {
                 "name": { "type": "string", "description": "A short name for the new session." },
-                "prompt": { "type": "string", "description": format!("The new session's first prompt, at most {HANDOFF_PROMPT_MAX} characters; the hub appends its note.") },
+                "prompt": { "type": "string", "description": "The new session's first prompt, in full." },
                 "folder": {
                     "type": "string",
                     "description": "Optional: one of the workspace's folders or a git worktree of one (adopt_worktree first to have the hub track it), as an absolute path. Default: your own directory, or with workspace the first folder of that workspace."

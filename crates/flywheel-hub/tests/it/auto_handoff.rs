@@ -284,3 +284,281 @@ async fn on_a_large_window_the_token_thresholds_fire_before_the_percent_ones() {
     assert_eq!(small_body["used_tokens"], 130_000, "{small_body}");
     assert_eq!(small_body["threshold_tokens"], 129_200, "{small_body}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spec_builder_or_reviewer_past_hard_at_rest_is_never_handed_off() {
+    use flywheel_hub::specs::SpecStore;
+    use flywheel_hub::specs::build::{PlannedTask, TaskState};
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let builder = hub.claude("builder", Some(&lead), json!({})).await;
+    let reviewer = hub.claude("reviewer", Some(&lead), json!({})).await;
+    let plain = hub.claude("plain", Some(&lead), json!({})).await;
+    for agent in [&lead, &builder, &reviewer, &plain] {
+        agent.turn().await;
+    }
+    let specs = SpecStore::new(&hub.root.join("state"));
+    let task = |id: &str| PlannedTask {
+        id: id.into(),
+        milestone: "M1".into(),
+        part: None,
+        goal: "g".into(),
+        notes: String::new(),
+        checks: Vec::new(),
+        prerequisites: Vec::new(),
+    };
+    specs
+        .set_tasks(
+            "s",
+            &[(task("t1"), "p".into()), (task("t2"), "p".into())],
+            1,
+        )
+        .unwrap();
+    assert!(
+        specs
+            .link_builder("s", "t1", &[TaskState::Pending], &builder.id, 1)
+            .unwrap()
+    );
+    assert!(
+        specs
+            .link_builder("s", "t2", &[TaskState::Pending], "gone", 1)
+            .unwrap()
+    );
+    assert!(
+        specs
+            .move_task(
+                "s",
+                "t2",
+                &[TaskState::Building],
+                TaskState::Review,
+                None,
+                1
+            )
+            .unwrap()
+    );
+    assert!(specs.link_reviewer("s", "t2", &reviewer.id, 1).unwrap());
+
+    for agent in [&builder, &reviewer, &plain] {
+        context(agent, 90.0).await;
+    }
+    warned(&plain, "180k tokens (90%, past the hard threshold of 150k").await;
+    handed_off(&hub, &plain, "plain-2").await;
+    kept(&hub, &builder, "builder-2").await;
+    kept(&hub, &reviewer, "reviewer-2").await;
+    assert!(!builder.typed().contains(WARNED), "{}", builder.typed());
+    assert!(!reviewer.typed().contains(WARNED), "{}", reviewer.typed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_saved_nothing_hands_its_first_prompt_on_shortened() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let short = hub
+        .claude(
+            "short",
+            Some(&lead),
+            json!({"prompt": "Goal: port the parser."}),
+        )
+        .await;
+    let long_prompt = format!("Goal: rewrite the lexer. {}", "x".repeat(2_000));
+    let long = hub
+        .claude("long", Some(&lead), json!({"prompt": long_prompt}))
+        .await;
+    let saved = hub
+        .claude("saved", Some(&lead), json!({"prompt": "Goal: hidden."}))
+        .await;
+    for agent in [&lead, &short, &long, &saved] {
+        agent.turn().await;
+    }
+    saved
+        .ok("save_state", json!({"text": "Next: ship it."}))
+        .await;
+
+    for agent in [&short, &long, &saved] {
+        context(agent, 90.0).await;
+    }
+    let argv_of = async |agent: &Agent, successor: &str| {
+        let next = handed_off(&hub, agent, successor).await;
+        std::fs::read_to_string(hub.agent(&next).path("argv")).unwrap()
+    };
+    for agent in [&short, &long, &saved] {
+        agent.typed_has(WARNED).await;
+        agent.turn().await;
+    }
+    let argv = argv_of(&short, "short-2").await;
+    assert!(
+        argv.contains("short saved no state, plan or rulings; its first prompt, for the goal:"),
+        "{argv:?}"
+    );
+    assert!(argv.contains("Goal: port the parser."), "{argv:?}");
+
+    let argv = argv_of(&long, "long-2").await;
+    let head = "Goal: rewrite the lexer. ";
+    let kept_part = format!("{head}{}", "x".repeat(1_500 - head.len()));
+    assert!(
+        argv.contains(&format!("{kept_part} (shortened)")),
+        "{argv:?}"
+    );
+    assert!(!argv.contains(&format!("{kept_part}x")), "{argv:?}");
+    let note = argv.split("--- Handed over by the hub").nth(1).unwrap();
+    assert!(
+        note.chars().count() < flywheel_hub::hub::HANDOVER_MAX_CHARS,
+        "{note}"
+    );
+
+    let argv = argv_of(&saved, "saved-2").await;
+    assert!(argv.contains("Next: ship it."), "{argv:?}");
+    assert!(!argv.contains("Goal: hidden."), "{argv:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_handoff_while_a_queued_message_is_being_delivered() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    context(&worker, 90.0).await;
+    worker.hook("Stop", json!({})).await;
+    worker.typed_has(WARNED).await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "saving"}))
+        .await;
+    lead.ok(
+        "message_session",
+        json!({"to": "worker", "text": "Also check the docs."}),
+    )
+    .await;
+    let queued = hub.queue(&worker.id).await.to_string();
+    assert!(queued.contains("Also check the docs."), "{queued}");
+    worker.hook("Stop", json!({})).await;
+    worker.typed_has("Also check the docs.").await;
+    kept(&hub, &worker, "worker-2").await;
+
+    worker.turn().await;
+    handed_off(&hub, &worker, "worker-2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_handoff_while_the_operator_types_into_the_session() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    worker.turn().await;
+    context(&worker, 90.0).await;
+    worker.typed_has(WARNED).await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "saving"}))
+        .await;
+    hub.post(
+        &format!("/api/sessions/{}/input", worker.id),
+        json!({ "data": "eu-we" }),
+    )
+    .await;
+    worker.typed_has("eu-we").await;
+    worker.hook("Stop", json!({})).await;
+    kept(&hub, &worker, "worker-2").await;
+    let queued = hub.queue(&worker.id).await;
+    assert!(
+        queued["items"].as_array().is_none_or(|items| items
+            .iter()
+            .all(|i| i["state"] != "pending" && i["state"] != "sending")),
+        "only the typing holds it: {queued}"
+    );
+
+    hub.post(
+        &format!("/api/sessions/{}/input", worker.id),
+        json!({ "data": "st\r" }),
+    )
+    .await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "eu-west"}))
+        .await;
+    worker.hook("Stop", json!({})).await;
+    handed_off(&hub, &worker, "worker-2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_replace_racing_the_auto_handoff_yields_one_successor() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    hub.policy(&worker, "allowed").await;
+    lead.turn().await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    context(&worker, 90.0).await;
+    let said = worker
+        .ok(
+            "replace_session",
+            json!({"to": "worker", "name": "mine", "prompt": "Goal: carry on.", "session": "keep"}),
+        )
+        .await;
+    assert!(said.starts_with("Replacing yourself with mine"), "{said}");
+    worker.hook("Stop", json!({})).await;
+    hub.ended(&worker.id).await;
+    let mine = hub
+        .named("mine")
+        .await
+        .expect("the manual successor started");
+    assert_eq!(mine["continues"], worker.id.as_str(), "{mine}");
+    let successors = async || {
+        let sessions = hub.get("/api/sessions").await;
+        let continuing: Vec<Value> = sessions["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["continues"] == worker.id.as_str())
+            .cloned()
+            .collect();
+        continuing
+    };
+    let second = timeout(
+        WOULD_HAVE,
+        support::eventually_async("a second successor", WAIT, async || {
+            successors().await.len() > 1
+        }),
+    )
+    .await;
+    assert!(second.is_err(), "{:?}", successors().await);
+    let log = hub.get("/api/log?filter=kind%3Dhandoff&limit=100").await;
+    let auto: Vec<&Value> = log["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| {
+            e["kind"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("handoff.auto"))
+        })
+        .collect();
+    assert!(auto.is_empty(), "{auto:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successor_name_already_taken_counts_on_to_the_next_free_one() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    let taken = hub.claude("worker-2", Some(&lead), json!({})).await;
+    for agent in [&lead, &worker, &taken] {
+        agent.turn().await;
+    }
+    context(&worker, 90.0).await;
+    warned(&worker, "180k tokens (90%, past the hard threshold of 150k").await;
+    let next = handed_off(&hub, &worker, "worker-3").await;
+    assert_eq!(next["name"], "worker-3", "{next}");
+    let still = hub.session(&taken.id).await;
+    assert_eq!(still["name"], "worker-2", "{still}");
+    assert!(still["continues"].is_null(), "{still}");
+}

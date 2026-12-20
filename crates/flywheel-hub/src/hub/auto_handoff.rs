@@ -101,12 +101,19 @@ impl Hub {
         if !config.auto {
             return;
         }
+        let spared = match self.specs.open_spec_sessions() {
+            Ok(spared) => spared,
+            Err(e) => {
+                eprintln!("fw hub: auto handoff: skipped, open specs unreadable: {e}");
+                return;
+            }
+        };
         let candidates: Vec<SessionRecord> = {
             let store = self.store();
             let sessions = store.sessions();
             sessions
                 .iter()
-                .filter(|s| running_agent(s) && s.ending.is_none())
+                .filter(|s| running_agent(s) && s.ending.is_none() && !spared.contains(&s.id))
                 .filter(|s| {
                     !sessions.iter().any(|c| {
                         c.continues.as_deref() == Some(s.id.as_str())
@@ -127,7 +134,7 @@ impl Hub {
             };
             let soft = effective_limit(config.soft_tokens, config.soft_pct, context.window);
             let hard = effective_limit(config.hard_tokens, config.hard_pct, context.window);
-            if context.used < soft {
+            if context.used < soft || self.spec_bound(&record.id) {
                 continue;
             }
             let (threshold, limit) = if context.used >= hard {
@@ -150,9 +157,30 @@ impl Hub {
             }
             self.auto_handoffs().tried.insert(record.id.clone());
             if let Err(e) = self.begin_auto_handoff(&record, auto.clone()) {
-                self.auto_handoff_failed(&record, &auto, &e.to_string());
+                if self.superseded(&record.id) {
+                    self.auto_handoffs().tried.remove(&record.id);
+                } else {
+                    self.auto_handoff_failed(&record, &auto, &e.to_string());
+                }
             }
         }
+    }
+
+    fn spec_bound(&self, id: &str) -> bool {
+        !matches!(self.specs.task_of_builder(id), Ok(None))
+            || !matches!(self.specs.task_of_reviewer(id), Ok(None))
+    }
+
+    fn superseded(&self, id: &str) -> bool {
+        let ended = match self.store().session(id) {
+            Ok(record) => {
+                record.ending.is_some()
+                    || record.ended.is_some()
+                    || record.state != SessionState::Running
+            }
+            Err(_) => true,
+        };
+        ended || self.successor_of(id).is_some()
     }
 
     fn warn_context(&self, record: &SessionRecord, auto: &AutoHandoff) {

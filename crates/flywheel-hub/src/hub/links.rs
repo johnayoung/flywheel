@@ -162,6 +162,18 @@ impl Hub {
         }
         if !another {
             let store = self.store();
+            if let Some(next) = store
+                .session(&from.id)?
+                .ending
+                .as_ref()
+                .and_then(|e| e.replace.as_ref())
+            {
+                return Err(StateError::Conflict(format!(
+                    "{} is already being handed off to {}: wait for it, or start another anyway",
+                    from.name, next.name
+                ))
+                .into());
+            }
             let running: Vec<&str> = store
                 .sessions()
                 .iter()
@@ -218,6 +230,7 @@ impl Hub {
             handoffs: Vec::new(),
             rulings: Vec::new(),
             work_state: None,
+            first_prompt: Some(super::handover::goal_of(&prompt)),
             answer: None,
             start_sessions: None,
             start_requests: Vec::new(),

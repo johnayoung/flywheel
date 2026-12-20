@@ -1920,7 +1920,7 @@ impl Hub {
         let auto = successor.auto.clone();
         if let (Some(prompt), Some(brief)) = (
             &request.prompt,
-            self.handover_brief(&record.id, auto.is_some()),
+            self.handover_brief(&record.id, auto.is_some(), auto.is_some()),
         ) {
             request.prompt = Some(format!("{}\n\n{brief}", prompt.trim_end()));
         }
@@ -2571,6 +2571,7 @@ mod tests {
             handoffs: Vec::new(),
             rulings: Vec::new(),
             work_state: None,
+            first_prompt: None,
             answer: None,
             start_sessions: None,
             start_requests: Vec::new(),

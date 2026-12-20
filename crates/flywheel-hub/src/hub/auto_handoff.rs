@@ -4,8 +4,9 @@ use super::{Hub, HubError};
 use crate::queue::ItemState;
 use crate::state::{AutoHandoff, EndMode, SessionRecord, SessionState, Successor};
 use crate::telemetry::event::ItemStatus;
-use crate::telemetry::reduce::{Detail, WorkSource};
-use std::collections::HashSet;
+use crate::telemetry::now_ms;
+use crate::telemetry::reduce::{Detail, WorkSource, WorkStatus};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const NAME_CHARS: usize = 90;
@@ -14,6 +15,7 @@ const NAME_CHARS: usize = 90;
 pub(crate) struct AutoHandoffs {
     warned: HashSet<String>,
     tried: HashSet<String>,
+    over: HashMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +63,22 @@ pub(crate) fn first_line(predecessor: &str, auto: &AutoHandoff) -> String {
         kilo(auto.used),
         auto.pct
     )
+}
+
+fn worked_since(detail: &Detail, seen: i64) -> bool {
+    detail
+        .work
+        .iter()
+        .filter(|w| w.source == WorkSource::Turn)
+        .any(|w| w.status == WorkStatus::Active || w.finished.is_some_and(|at| at > seen))
+}
+
+fn plan_open(detail: &Detail) -> bool {
+    detail
+        .plans
+        .iter()
+        .find(|p| p.owner.is_none())
+        .is_some_and(|p| p.items.iter().any(|i| i.status.is_open()))
 }
 
 fn step_done_in_last_turn(detail: &Detail) -> bool {
@@ -113,7 +131,12 @@ impl Hub {
             let sessions = store.sessions();
             sessions
                 .iter()
-                .filter(|s| running_agent(s) && s.ending.is_none() && !spared.contains(&s.id))
+                .filter(|s| {
+                    running_agent(s)
+                        && s.ending.is_none()
+                        && s.stale.is_none()
+                        && !spared.contains(&s.id)
+                })
                 .filter(|s| {
                     !sessions.iter().any(|c| {
                         c.continues.as_deref() == Some(s.id.as_str())
@@ -134,7 +157,22 @@ impl Hub {
             };
             let soft = effective_limit(config.soft_tokens, config.soft_pct, context.window);
             let hard = effective_limit(config.hard_tokens, config.hard_pct, context.window);
-            if context.used < soft || self.spec_bound(&record.id) {
+            if context.used < soft {
+                self.auto_handoffs().over.remove(&record.id);
+                continue;
+            }
+            if self.spec_bound(&record.id) {
+                continue;
+            }
+            let seen = *self
+                .auto_handoffs()
+                .over
+                .entry(record.id.clone())
+                .or_insert_with(now_ms);
+            let Some(detail) = self.telemetry().detail(None, &record.id) else {
+                continue;
+            };
+            if !worked_since(&detail, seen) || self.lead_owns(&record, &detail) {
                 continue;
             }
             let (threshold, limit) = if context.used >= hard {
@@ -152,7 +190,7 @@ impl Hub {
             if self.auto_handoffs().tried.contains(&record.id) {
                 continue;
             }
-            if !self.at_boundary(&record, threshold) {
+            if !self.at_boundary(&record, threshold, &detail) {
                 continue;
             }
             self.auto_handoffs().tried.insert(record.id.clone());
@@ -169,6 +207,15 @@ impl Hub {
     fn spec_bound(&self, id: &str) -> bool {
         !matches!(self.specs.task_of_builder(id), Ok(None))
             || !matches!(self.specs.task_of_reviewer(id), Ok(None))
+    }
+
+    fn lead_owns(&self, record: &SessionRecord, detail: &Detail) -> bool {
+        detail.snapshot.status != "failed"
+            && !plan_open(detail)
+            && record
+                .opened_by
+                .as_deref()
+                .is_some_and(|lead| self.store().session(lead).is_ok_and(running_agent))
     }
 
     fn superseded(&self, id: &str) -> bool {
@@ -201,15 +248,8 @@ impl Hub {
         );
     }
 
-    fn at_boundary(&self, record: &SessionRecord, threshold: Threshold) -> bool {
-        if self.at_rest(record, true).is_err() {
-            return false;
-        }
-        if self
-            .telemetry()
-            .snapshot(&record.id)
-            .is_some_and(|snap| snap.ask.is_some())
-        {
+    fn at_boundary(&self, record: &SessionRecord, threshold: Threshold, detail: &Detail) -> bool {
+        if self.at_rest(record, true).is_err() || detail.snapshot.ask.is_some() {
             return false;
         }
         if self.store().queue(&record.id).is_some_and(|q| {
@@ -221,10 +261,7 @@ impl Hub {
         }
         match threshold {
             Threshold::Hard => true,
-            Threshold::Soft => self
-                .telemetry()
-                .detail(None, &record.id)
-                .is_none_or(|detail| step_done_in_last_turn(&detail)),
+            Threshold::Soft => step_done_in_last_turn(detail),
         }
     }
 

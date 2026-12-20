@@ -1942,9 +1942,13 @@ impl Hub {
             starter
         };
         let continues = record.id.clone();
+        let goal = auto.as_ref().map(|_| record.first_prompt.clone());
         self.store().update_session(&new_id, |r| {
             r.owner = owner;
             r.continues = Some(continues);
+            if let Some(goal) = goal {
+                r.first_prompt = goal;
+            }
         })?;
         match &auto {
             Some(auto) => {

@@ -24,6 +24,17 @@ async fn context_of(agent: &Agent, pct: f64, window: u64) {
     assert!(sent.is_ok(), "the status line reaches the hub: {sent:?}");
 }
 
+async fn over(agent: &Agent, pct: f64) {
+    over_of(agent, pct, 200_000).await;
+}
+
+async fn over_of(agent: &Agent, pct: f64, window: u64) {
+    agent
+        .hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    context_of(agent, pct, window).await;
+}
+
 async fn progress_turn(agent: &Agent, items: Value) {
     agent
         .hook("UserPromptSubmit", json!({"prompt": "work"}))
@@ -39,10 +50,11 @@ fn steps(first: &str, second: &str) -> Value {
     json!([{"title": "Build A", "status": first}, {"title": "Build B", "status": second}])
 }
 
-async fn warned(agent: &Agent, head: &str) {
-    agent
-        .typed_has(&format!("Context at {head}): {WARNED}"))
-        .await;
+async fn warned(hub: &TestHub, agent: &Agent, head: &str) {
+    let warning = format!("Context at {head}): {WARNED}");
+    hub.told(agent, &warning).await;
+    agent.hook("Stop", json!({})).await;
+    agent.typed_has(&warning).await;
     assert_eq!(
         agent.typed().matches(WARNED).count(),
         1,
@@ -62,7 +74,16 @@ async fn kept(hub: &TestHub, agent: &Agent, successor: &str) {
 }
 
 async fn handed_off(hub: &TestHub, agent: &Agent, successor: &str) -> Value {
-    hub.gone(&agent.id).await;
+    let path = format!("/api/sessions/{}", agent.id);
+    support::eventually_async("the handoff", WAIT, async || {
+        let (status, view) = hub.call(reqwest::Method::GET, &path, None).await;
+        if status == StatusCode::NOT_FOUND || !view["ended"].is_null() {
+            Ok(())
+        } else {
+            Err(view)
+        }
+    })
+    .await;
     let Some(next) = hub.named(successor).await else {
         panic!("{successor} did not start");
     };
@@ -94,8 +115,13 @@ async fn past_soft_a_session_is_warned_once_and_handed_off_after_a_finished_step
         .ok("save_state", json!({"text": "Next: land B on main."}))
         .await;
 
-    context(&worker, 55.0).await;
-    warned(&worker, "110k tokens (55%, past the soft threshold of 100k").await;
+    over(&worker, 55.0).await;
+    warned(
+        &hub,
+        &worker,
+        "110k tokens (55%, past the soft threshold of 100k",
+    )
+    .await;
     kept(&hub, &worker, "worker-2").await;
 
     context(&worker, 60.0).await;
@@ -138,27 +164,27 @@ async fn past_hard_any_rest_hands_off_but_never_an_open_tool_or_an_open_ask() {
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let busy = hub.claude("busy", Some(&lead), json!({})).await;
-    let asker = hub.claude("asker-4", Some(&lead), json!({})).await;
+    let asker = hub.claude("asker-4", None, json!({})).await;
     lead.turn().await;
     progress_turn(&busy, steps("in_progress", "pending")).await;
     asker.turn().await;
 
-    context(&busy, 80.0).await;
-    busy.typed_has("Context at 160k tokens (80%, past the hard threshold of 150k)")
-        .await;
-    busy.hook("UserPromptSubmit", json!({"prompt": "test"}))
-        .await;
+    over(&busy, 80.0).await;
+    hub.told(
+        &busy,
+        "Context at 160k tokens (80%, past the hard threshold of 150k)",
+    )
+    .await;
     let call = json!({"tool_name": "Bash", "tool_use_id": "t1",
                       "tool_input": {"command": "cargo test"}});
     busy.hook("PreToolUse", call).await;
 
-    context(&asker, 90.0).await;
-    asker
-        .typed_has("Context at 180k tokens (90%, past the hard threshold of 150k)")
-        .await;
-    asker
-        .hook("UserPromptSubmit", json!({"prompt": "ask"}))
-        .await;
+    over(&asker, 90.0).await;
+    hub.told(
+        &asker,
+        "Context at 180k tokens (90%, past the hard threshold of 150k)",
+    )
+    .await;
     let ask = json!({"tool_name": "mcp__flywheel__ask_operator", "tool_use_id": "a1",
         "tool_input": {"kind": "answer", "text": "One fact before I ship.",
             "questions": [{"theme": "Ship", "text": "Ship today?", "type": "confirm",
@@ -188,6 +214,8 @@ async fn past_hard_any_rest_hands_off_but_never_an_open_tool_or_an_open_ask() {
     )
     .await;
     busy.hook("Stop", json!({})).await;
+    busy.typed_has(WARNED).await;
+    busy.turn().await;
     let next = handed_off(&hub, &busy, "busy-2").await;
     let events = handoff_events(&hub).await;
     assert_eq!(events.len(), 1, "{events:?}");
@@ -204,8 +232,8 @@ async fn no_context_reading_or_handoff_auto_off_hands_nothing_off() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
-    let blind = hub.claude("blind", Some(&lead), json!({})).await;
-    let full = hub.claude("full", Some(&lead), json!({})).await;
+    let blind = hub.claude("blind", None, json!({})).await;
+    let full = hub.claude("full", None, json!({})).await;
     for agent in [&lead, &blind, &full] {
         agent.turn().await;
     }
@@ -220,7 +248,13 @@ async fn no_context_reading_or_handoff_auto_off_hands_nothing_off() {
 
     tunables.handoff.auto = true;
     hub.hub.set_tunables(tunables);
-    warned(&full, "190k tokens (95%, past the hard threshold of 150k").await;
+    over(&full, 95.0).await;
+    warned(
+        &hub,
+        &full,
+        "190k tokens (95%, past the hard threshold of 150k",
+    )
+    .await;
     handed_off(&hub, &full, "full-2").await;
     kept(&hub, &blind, "blind-2").await;
     assert!(!blind.typed().contains(WARNED), "{}", blind.typed());
@@ -240,14 +274,30 @@ async fn on_a_large_window_the_token_thresholds_fire_before_the_percent_ones() {
         progress_turn(agent, steps("in_progress", "pending")).await;
     }
 
-    context_of(&under, 19.0, 1_000_000).await;
-    context_of(&soft, 21.0, 1_000_000).await;
-    context_of(&hard, 36.0, 1_000_000).await;
-    context_of(&small, 130_000.0 / 258_400.0 * 100.0, 258_400).await;
+    over_of(&under, 19.0, 1_000_000).await;
+    over_of(&soft, 21.0, 1_000_000).await;
+    over_of(&hard, 36.0, 1_000_000).await;
+    over_of(&small, 130_000.0 / 258_400.0 * 100.0, 258_400).await;
 
-    warned(&soft, "210k tokens (21%, past the soft threshold of 200k").await;
-    warned(&small, "130k tokens (50%, past the soft threshold of 129k").await;
-    warned(&hard, "360k tokens (36%, past the hard threshold of 350k").await;
+    under.hook("Stop", json!({})).await;
+    warned(
+        &hub,
+        &soft,
+        "210k tokens (21%, past the soft threshold of 200k",
+    )
+    .await;
+    warned(
+        &hub,
+        &small,
+        "130k tokens (50%, past the soft threshold of 129k",
+    )
+    .await;
+    warned(
+        &hub,
+        &hard,
+        "360k tokens (36%, past the hard threshold of 350k",
+    )
+    .await;
     let next = handed_off(&hub, &hard, "hard-2").await;
     kept(&hub, &soft, "soft-2").await;
     kept(&hub, &small, "small-2").await;
@@ -292,9 +342,9 @@ async fn a_spec_builder_or_reviewer_past_hard_at_rest_is_never_handed_off() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
-    let builder = hub.claude("builder", Some(&lead), json!({})).await;
-    let reviewer = hub.claude("reviewer", Some(&lead), json!({})).await;
-    let plain = hub.claude("plain", Some(&lead), json!({})).await;
+    let builder = hub.claude("builder", None, json!({})).await;
+    let reviewer = hub.claude("reviewer", None, json!({})).await;
+    let plain = hub.claude("plain", None, json!({})).await;
     for agent in [&lead, &builder, &reviewer, &plain] {
         agent.turn().await;
     }
@@ -340,9 +390,17 @@ async fn a_spec_builder_or_reviewer_past_hard_at_rest_is_never_handed_off() {
     assert!(specs.link_reviewer("s", "t2", &reviewer.id, 1).unwrap());
 
     for agent in [&builder, &reviewer, &plain] {
-        context(agent, 90.0).await;
+        over(agent, 90.0).await;
     }
-    warned(&plain, "180k tokens (90%, past the hard threshold of 150k").await;
+    for agent in [&builder, &reviewer] {
+        agent.hook("Stop", json!({})).await;
+    }
+    warned(
+        &hub,
+        &plain,
+        "180k tokens (90%, past the hard threshold of 150k",
+    )
+    .await;
     handed_off(&hub, &plain, "plain-2").await;
     kept(&hub, &builder, "builder-2").await;
     kept(&hub, &reviewer, "reviewer-2").await;
@@ -356,18 +414,14 @@ async fn a_session_that_saved_nothing_hands_its_first_prompt_on_shortened() {
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let short = hub
-        .claude(
-            "short",
-            Some(&lead),
-            json!({"prompt": "Goal: port the parser."}),
-        )
+        .claude("short", None, json!({"prompt": "Goal: port the parser."}))
         .await;
     let long_prompt = format!("Goal: rewrite the lexer. {}", "x".repeat(2_000));
     let long = hub
-        .claude("long", Some(&lead), json!({"prompt": long_prompt}))
+        .claude("long", None, json!({"prompt": long_prompt}))
         .await;
     let saved = hub
-        .claude("saved", Some(&lead), json!({"prompt": "Goal: hidden."}))
+        .claude("saved", None, json!({"prompt": "Goal: hidden."}))
         .await;
     for agent in [&lead, &short, &long, &saved] {
         agent.turn().await;
@@ -377,15 +431,19 @@ async fn a_session_that_saved_nothing_hands_its_first_prompt_on_shortened() {
         .await;
 
     for agent in [&short, &long, &saved] {
-        context(agent, 90.0).await;
+        over(agent, 90.0).await;
     }
     let argv_of = async |agent: &Agent, successor: &str| {
         let next = handed_off(&hub, agent, successor).await;
         std::fs::read_to_string(hub.agent(&next).path("argv")).unwrap()
     };
     for agent in [&short, &long, &saved] {
-        agent.typed_has(WARNED).await;
-        agent.turn().await;
+        warned(
+            &hub,
+            agent,
+            "180k tokens (90%, past the hard threshold of 150k",
+        )
+        .await;
     }
     let argv = argv_of(&short, "short-2").await;
     assert!(
@@ -420,10 +478,9 @@ async fn no_handoff_while_a_queued_message_is_being_delivered() {
     hub.policy(&lead, "allowed").await;
     let worker = hub.claude("worker", Some(&lead), json!({})).await;
     lead.turn().await;
-    worker
-        .hook("UserPromptSubmit", json!({"prompt": "work"}))
-        .await;
-    context(&worker, 90.0).await;
+    progress_turn(&worker, steps("in_progress", "pending")).await;
+    over(&worker, 90.0).await;
+    hub.told(&worker, WARNED).await;
     worker.hook("Stop", json!({})).await;
     worker.typed_has(WARNED).await;
     worker
@@ -451,8 +508,10 @@ async fn no_handoff_while_the_operator_types_into_the_session() {
     hub.policy(&lead, "allowed").await;
     let worker = hub.claude("worker", Some(&lead), json!({})).await;
     lead.turn().await;
-    worker.turn().await;
-    context(&worker, 90.0).await;
+    progress_turn(&worker, steps("in_progress", "pending")).await;
+    over(&worker, 90.0).await;
+    hub.told(&worker, WARNED).await;
+    worker.hook("Stop", json!({})).await;
     worker.typed_has(WARNED).await;
     worker
         .hook("UserPromptSubmit", json!({"prompt": "saving"}))
@@ -493,10 +552,8 @@ async fn a_manual_replace_racing_the_auto_handoff_yields_one_successor() {
     let worker = hub.claude("worker", Some(&lead), json!({})).await;
     hub.policy(&worker, "allowed").await;
     lead.turn().await;
-    worker
-        .hook("UserPromptSubmit", json!({"prompt": "work"}))
-        .await;
-    context(&worker, 90.0).await;
+    progress_turn(&worker, steps("in_progress", "pending")).await;
+    over(&worker, 90.0).await;
     let said = worker
         .ok(
             "replace_session",
@@ -551,14 +608,120 @@ async fn a_successor_name_already_taken_counts_on_to_the_next_free_one() {
     hub.policy(&lead, "allowed").await;
     let worker = hub.claude("worker", Some(&lead), json!({})).await;
     let taken = hub.claude("worker-2", Some(&lead), json!({})).await;
-    for agent in [&lead, &worker, &taken] {
+    for agent in [&lead, &taken] {
         agent.turn().await;
     }
-    context(&worker, 90.0).await;
-    warned(&worker, "180k tokens (90%, past the hard threshold of 150k").await;
+    progress_turn(&worker, steps("in_progress", "pending")).await;
+    over(&worker, 90.0).await;
+    warned(
+        &hub,
+        &worker,
+        "180k tokens (90%, past the hard threshold of 150k",
+    )
+    .await;
     let next = handed_off(&hub, &worker, "worker-3").await;
     assert_eq!(next["name"], "worker-3", "{next}");
     let still = hub.session(&taken.id).await;
     assert_eq!(still["name"], "worker-2", "{still}");
     assert!(still["continues"].is_null(), "{still}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_already_past_the_threshold_at_rest_waits_for_its_next_turn() {
+    let mut hub = TestHub::start().await;
+    let idle = hub.claude("idle", None, json!({})).await;
+    let mut tunables = hub.hub.tunables();
+    tunables.handoff.auto = false;
+    hub.hub.set_tunables(tunables.clone());
+    over(&idle, 90.0).await;
+    idle.hook("Stop", json!({})).await;
+
+    tunables.handoff.auto = true;
+    hub.hub.set_tunables(tunables);
+    kept(&hub, &idle, "idle-2").await;
+    assert!(!idle.typed().contains(WARNED), "{}", idle.typed());
+
+    idle.hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    warned(
+        &hub,
+        &idle,
+        "180k tokens (90%, past the hard threshold of 150k",
+    )
+    .await;
+    handed_off(&hub, &idle, "idle-2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_worker_of_a_running_lead_is_left_to_its_lead() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let done = hub.claude("done", Some(&lead), json!({})).await;
+    let midway = hub.claude("midway", Some(&lead), json!({})).await;
+    lead.turn().await;
+    progress_turn(&done, steps("completed", "completed")).await;
+    progress_turn(&midway, steps("in_progress", "pending")).await;
+
+    over(&done, 90.0).await;
+    over(&midway, 90.0).await;
+    done.hook("Stop", json!({})).await;
+    warned(
+        &hub,
+        &midway,
+        "180k tokens (90%, past the hard threshold of 150k",
+    )
+    .await;
+    handed_off(&hub, &midway, "midway-2").await;
+    kept(&hub, &done, "done-2").await;
+    assert!(!done.typed().contains(WARNED), "{}", done.typed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_waiting_on_a_relaunch_is_never_handed_off() {
+    let mut hub = TestHub::start().await;
+    let held = hub.claude("held", None, json!({})).await;
+    held.turn().await;
+    hub.hub.set_never_relaunch(&held.id, true).unwrap();
+    let (marked, _) = hub.hub.mark_stale("0.0.1");
+    assert_eq!(marked, 1);
+    assert!(!hub.session(&held.id).await["stale"].is_null());
+
+    over(&held, 90.0).await;
+    held.hook("Stop", json!({})).await;
+    held.turn().await;
+    kept(&hub, &held, "held-2").await;
+    assert!(!held.typed().contains(WARNED), "{}", held.typed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chained_auto_successor_hands_on_the_original_goal() {
+    let mut hub = TestHub::start().await;
+    let first = hub
+        .claude("first", None, json!({"prompt": "Goal: port the parser."}))
+        .await;
+    first.turn().await;
+    over(&first, 90.0).await;
+    let head = "180k tokens (90%, past the hard threshold of 150k";
+    warned(&hub, &first, head).await;
+    let next = handed_off(&hub, &first, "first-2").await;
+    let second = hub.agent(&next);
+    std::fs::write(&second.transcript, "").unwrap();
+    second.env(None).await;
+    second.turn().await;
+    over(&second, 90.0).await;
+    warned(&hub, &second, head).await;
+    let third = handed_off(&hub, &second, "first-3").await;
+    let argv = std::fs::read_to_string(hub.agent(&third).path("argv")).unwrap();
+    assert!(
+        argv.contains(
+            "first-2 saved no state, plan or rulings; its first prompt, for the goal:\nGoal: port \
+             the parser."
+        ),
+        "{argv:?}"
+    );
+    assert!(
+        !argv.contains("automatic context handoff from first "),
+        "{argv:?}"
+    );
 }

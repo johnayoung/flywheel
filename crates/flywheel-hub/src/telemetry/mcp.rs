@@ -5,6 +5,7 @@ pub const SERVER_NAME: &str = "flywheel";
 pub const TOOL: &str = "report_progress";
 pub const ASK_TOOL: &str = "ask_operator";
 pub const HANDOFF_TOOL: &str = "handoff";
+pub const HANDOFF_PROMPT_MAX: usize = 1500;
 pub const LIST_TOOL: &str = "list_sessions";
 pub const MESSAGE_TOOL: &str = "message_session";
 pub const START_TOOL: &str = "start_session";
@@ -388,18 +389,22 @@ fn handoff_tool() -> Value {
     json!({
         "name": HANDOFF_TOOL,
         "title": "Hand off to a new session",
-        "description": "Propose continuing this work in a fresh agent session (same directory, \
-                        model, and account), for when this conversation is long or the next \
-                        phase deserves a clean context. Write the new session's complete first \
-                        prompt: it has none of this conversation, so say the goal, decisions \
-                        and why, what is in flight, and what is next; leave out what it can \
-                        deduce (git state, file lists, command output, anything a tool call or \
-                        the repo answers). The hub adds your rulings, saved state, and watches. \
-                        The operator starts it with one click; then end your turn.",
+        "description": format!("Propose continuing this work in a fresh agent session (same \
+                        directory, model, and account), for when this conversation is long or \
+                        the next phase deserves a clean context. Write the new session's first \
+                        prompt, at most {HANDOFF_PROMPT_MAX} characters: the goal and what only \
+                        you know that the hub does not add. The hub appends a short note (at \
+                        most {} characters) with your rulings, saved state, open plan steps, \
+                        watches, children, and open ask, so do not restate them; leave out \
+                        anything a tool call or the repo answers. The result shows the whole \
+                        first prompt the new session gets and its size: retire stale rulings or \
+                        save a shorter state before you end your turn if it carries what no \
+                        longer holds. The operator starts it with one click.",
+                        crate::hub::HANDOVER_MAX_CHARS),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "prompt": { "type": "string", "description": "The new session's first prompt, in full." },
+                "prompt": { "type": "string", "description": format!("The new session's first prompt, at most {HANDOFF_PROMPT_MAX} characters; the hub appends its note.") },
                 "name": { "type": "string", "description": "Optional: a short name for the new session." },
                 "reason": { "type": "string", "description": "One line: why hand off now." }
             },
@@ -447,7 +452,7 @@ fn start_tool() -> Value {
             "type": "object",
             "properties": {
                 "name": { "type": "string", "description": "A short name for the new session." },
-                "prompt": { "type": "string", "description": "The new session's first prompt, in full." },
+                "prompt": { "type": "string", "description": format!("The new session's first prompt, at most {HANDOFF_PROMPT_MAX} characters; the hub appends its note.") },
                 "folder": {
                     "type": "string",
                     "description": "Optional: one of the workspace's folders or a git worktree of one (adopt_worktree first to have the hub track it), as an absolute path. Default: your own directory, or with workspace the first folder of that workspace."
@@ -629,7 +634,7 @@ fn replace_tool() -> Value {
             "properties": {
                 "to": { "type": "string", "description": "The session to retire: its name or id." },
                 "name": { "type": "string", "description": "A short name for the new session." },
-                "prompt": { "type": "string", "description": "The new session's first prompt, in full." },
+                "prompt": { "type": "string", "description": format!("The new session's first prompt, at most {HANDOFF_PROMPT_MAX} characters; the hub appends its note.") },
                 "final_prompt": { "type": "string", "description": "The old session's last prompt, in full. Required unless you replace yourself." },
                 "model": { "type": "string", "description": "Optional: the new session's model. Default: the old one's." },
                 "folder": {
@@ -753,8 +758,9 @@ fn ruling_tool() -> Value {
                         a decision): the hub says your rulings again after each compaction and \
                         hands them to your successor, so they hold when your context is \
                         summarized. text: the operator's words, quoted, not your summary. topic: \
-                        a short key; a later ruling on it replaces this one. retire: an id or \
-                        topic that no longer holds. No arguments: list them. A ruling that can be \
+                        a short key; a later ruling on it replaces this one. scope once: it \
+                        holds for this session only (a one-off call, this task's go-ahead) and \
+                        is not handed on. retire: an id or topic that no longer holds. No arguments: list them. A ruling that can be \
                         checked mechanically should become a check (hook, lint, test), then be \
                         linked with enforced_by and pointer.",
         "inputSchema": {
@@ -762,6 +768,7 @@ fn ruling_tool() -> Value {
             "properties": {
                 "text": { "type": "string", "description": "The operator's ruling, in their words." },
                 "topic": { "type": "string", "description": "Optional: a short key (schema, merge:phase-2); replaces your ruling on it." },
+                "scope": { "type": "string", "enum": crate::rulings::SCOPES, "description": "Optional, with text: once holds for this session only, dropped at handover; passes_on (the default) hands it to your successor." },
                 "note": { "type": "string", "description": format!("Optional: one line of your own on what it means for the work, at most {} characters; the hub joins lines and shortens a longer note.", crate::rulings::MAX_NOTE_CHARS) },
                 "retire": { "type": "string", "description": "Optional, instead of text: the id (r3) or topic of a ruling that no longer holds." },
                 "enforced_by": { "type": "string", "enum": crate::rulings::EnforcementKind::NAMES, "description": "Optional, with text or link: what enforces it; judgment means it stays prose on purpose. Absent: unenforced." },
@@ -786,12 +793,20 @@ fn ruling_action<'a>(
         }
         None => None,
     };
+    let once = match given("scope") {
+        None => false,
+        Some(scope) => crate::rulings::parse_scope(scope).map_err(|e| e.0)?,
+    };
+    if given("scope").is_some() && given("text").is_none() {
+        return Err("scope goes with text".into());
+    }
     match (given("text"), given("retire"), given("link")) {
         (Some(text), None, None) => Ok(RulingAction::Record(NewRuling {
             text: text.to_owned(),
             topic: given("topic").map(str::to_owned),
             note: given("note").map(str::to_owned),
             enforced_by,
+            once,
         })),
         (None, Some(which), None) => match enforced_by {
             None => Ok(RulingAction::Retire(which.to_owned())),
@@ -822,13 +837,13 @@ fn state_tool() -> Value {
                         save replaces the last (send the whole state, not what changed), so it \
                         never grows like a notes file; every save is kept, so history: N reads \
                         the past ones back instead of a log you append to. The hub says it \
-                        again after each compaction and hands it to your successor. Leave out \
-                        what a tool call or the repo answers (git state, file lists, command \
-                        output) and what your rulings hold. No arguments: read it back.",
+                        again after each compaction and hands it to your successor (shortened \
+                        there if long). Leave out what a tool call, the repo, your plan \
+                        (report_progress), or your rulings answer. No arguments: read it back.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "text": { "type": "string", "description": "The whole current state, at most 6000 characters." },
+                "text": { "type": "string", "description": format!("The whole current state, at most {} characters.", crate::workstate::MAX_CHARS) },
                 "history": { "type": "integer", "description": "Optional, without text: read back your last N saves (at most 20), each in full, newest first; a successor's include its predecessor's." }
             }
         }
@@ -1418,8 +1433,19 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 Ok(text_result(format!("Refused: {why}"), true))
             } else if name == Some(HANDOFF_TOOL) {
                 let given = |key: &str| Some(arg(key)).filter(|v| !v.trim().is_empty());
-                Ok(if arg("prompt").trim().is_empty() {
+                let chars = arg("prompt").trim().chars().count();
+                Ok(if chars == 0 {
                     text_result("Give the new session's whole prompt.", true)
+                } else if chars > HANDOFF_PROMPT_MAX {
+                    text_result(
+                        format!(
+                            "Not handed off: the prompt is {chars} characters, at most \
+                             {HANDOFF_PROMPT_MAX}. Keep the goal and what only you know; the hub \
+                             appends your rulings, saved state, plan, and watches, and the new \
+                             session reads the repo and its tools itself."
+                        ),
+                        true,
+                    )
                 } else {
                     match host.handoff(arg("prompt"), given("name"), given("reason")) {
                         Ok(said) => text_result(said, false),
@@ -2189,6 +2215,23 @@ mod tests {
         assert_eq!(
             ruling_from(&[("text", "x"), ("retire", "r1")]).unwrap_err(),
             "give one of text, retire, or link"
+        );
+    }
+
+    #[test]
+    fn record_ruling_takes_a_scope_only_with_text() {
+        let once = |args| match ruling_from(args) {
+            Ok(crate::rulings::RulingAction::Record(new)) => Ok(new.once),
+            Ok(other) => panic!("{other:?}"),
+            Err(why) => Err(why),
+        };
+        assert_eq!(once(&[("text", "x")]), Ok(false));
+        assert_eq!(once(&[("text", "x"), ("scope", "once")]), Ok(true));
+        assert_eq!(once(&[("text", "x"), ("scope", "passes_on")]), Ok(false));
+        assert!(once(&[("text", "x"), ("scope", "forever")]).is_err());
+        assert_eq!(
+            ruling_from(&[("retire", "r1"), ("scope", "once")]).unwrap_err(),
+            "scope goes with text"
         );
     }
 }

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-pub const MAX_CHARS: usize = 6000;
+pub const MAX_CHARS: usize = 1500;
 pub const HISTORY_MAX: usize = 20;
 pub const SAVED_EVENT: &str = "state.saved";
 pub const INHERITED_EVENT: &str = "state.inherited";
@@ -21,9 +21,10 @@ pub fn validate(text: &str) -> Result<String, String> {
     let chars = text.chars().count();
     if chars > MAX_CHARS {
         return Err(format!(
-            "{chars} characters, at most {MAX_CHARS}: keep only the current state (decisions, \
-             in flight, next), not its history; what git, the board, or your rulings hold is \
-             not needed here"
+            "{chars} characters, at most {MAX_CHARS}: keep only what nothing else holds \
+             (decisions and why, what is in flight, what is next); leave out anything a tool \
+             call, the repo, your plan (report_progress), or your rulings answer, and the \
+             history (every save is kept)"
         ));
     }
     Ok(text.to_owned())
@@ -48,7 +49,7 @@ mod tests {
         assert_eq!(validate("  next: land M2 \n").unwrap(), "next: land M2");
         assert!(validate(" ").is_err());
         let long = "x".repeat(MAX_CHARS + 1);
-        assert!(validate(&long).unwrap_err().contains("at most 6000"));
+        assert!(validate(&long).unwrap_err().contains("at most 1500"));
         assert!(validate(&"x".repeat(MAX_CHARS)).is_ok());
     }
 

@@ -4625,6 +4625,7 @@ async fn each_ruling_change_tells_the_board_and_a_dropped_link_is_named() {
             topic: Some("build".into()),
             note: None,
             enforced_by,
+            once: false,
         })
     };
     let hook = Enforcement {
@@ -4966,6 +4967,7 @@ async fn a_successor_already_holding_every_ruling_still_links_its_lineage() {
                     topic: Some("trailers".into()),
                     note: None,
                     enforced_by: None,
+                    once: false,
                 }),
             )
             .unwrap();
@@ -5130,7 +5132,7 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
     let said = lead
         .ok(save, json!({"text": "Decided: v1 schema. Next: migrate."}))
         .await;
-    assert!(said.starts_with("Saved (34 of 6000 chars)."), "{said}");
+    assert!(said.starts_with("Saved (34 of 1500 chars)."), "{said}");
     let said = lead
         .ok(
             save,
@@ -5164,8 +5166,11 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
     );
     assert_eq!(api["history"].as_array().unwrap().len(), 2, "{api}");
     assert_eq!(api["history"][1]["by"], "lead", "{api}");
-    let (refused, why) = lead.tool(save, json!({"text": "x".repeat(6001)})).await;
-    assert!(refused && why.contains("at most 6000"), "{why}");
+    let (refused, why) = lead.tool(save, json!({"text": "x".repeat(1501)})).await;
+    assert!(
+        refused && why.contains("at most 1500") && why.contains("a tool call"),
+        "{why}"
+    );
     let status = top.ok("session_status", json!({"to": "lead"})).await;
     assert!(
         status.contains("\nsaved state: 70 chars, saved just now by lead"),
@@ -5220,6 +5225,94 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
     );
     assert!(past.contains("by lead-2 ---\nLanded v2."), "{past}");
     assert!(past.contains("by lead ---\nDecided: v1 schema"), "{past}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handover_note_stays_short_drops_once_rulings_and_is_shown_to_the_one_handing_off() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    let ruling = "record_ruling";
+    lead.ok(
+        ruling,
+        json!({"text": "Skip the flaky test this run only.", "scope": "once"}),
+    )
+    .await;
+    for n in 2..=40 {
+        lead.ok(
+            ruling,
+            json!({"text": format!("Rule {n}: {}", "keep it so. ".repeat(80))}),
+        )
+        .await;
+    }
+    let (refused, why) = lead
+        .tool(ruling, json!({"retire": "r2", "scope": "once"}))
+        .await;
+    assert!(refused && why.contains("scope goes with text"), "{why}");
+    let listed = lead.ok(ruling, json!({})).await;
+    assert!(listed.starts_with("Your rulings (40):"), "{listed}");
+    assert!(listed.contains("- r1 (once) \"Skip the flaky"), "{listed}");
+    lead.ok("save_state", json!({"text": "s".repeat(1500)}))
+        .await;
+    lead.hook(
+        "PreToolUse",
+        json!({"tool_name": "mcp__flywheel__report_progress", "tool_use_id": "p1",
+               "tool_input": {"items": [
+                   {"title": "Write the parser", "status": "completed"},
+                   {"title": "Wire the CLI", "status": "in_progress"},
+                   {"title": "Land it", "status": "pending"}]}}),
+    )
+    .await;
+
+    let (refused, why) = lead
+        .tool("handoff", json!({"prompt": "g".repeat(1501)}))
+        .await;
+    assert!(refused && why.contains("at most 1500"), "{why}");
+    let goal = "Goal: finish the parser.";
+    let said = lead
+        .ok("handoff", json!({"prompt": goal, "name": "lead 2"}))
+        .await;
+    let (head, rest) = said
+        .split_once(&format!("\n\n{goal}"))
+        .unwrap_or_else(|| panic!("{said}"));
+    let composed = format!("{goal}{rest}");
+    assert!(
+        head.contains(&format!("({} chars;", composed.chars().count())),
+        "{said}"
+    );
+    let note = composed.split_once("\n\n").unwrap().1;
+    assert!(
+        note.starts_with("--- Handed over by the hub from lead ---"),
+        "{note}"
+    );
+    assert!(note.chars().count() <= 3000, "{}", note.chars().count());
+    assert!(
+        note.contains("Wire the CLI (in progress); Land it"),
+        "{note}"
+    );
+    assert!(!note.contains("Write the parser"), "{note}");
+    assert!(!note.contains("flaky"), "{note}");
+    assert!(note.contains("\"Rule 40: keep it so."), "{note}");
+    assert!(note.contains("older left out: record_ruling"), "{note}");
+    assert!(
+        note.contains("save_state with history: 1 reads it in full"),
+        "{note}"
+    );
+
+    let next = hub
+        .post(&format!("/api/sessions/{}/continue", lead.id), json!({}))
+        .await;
+    let lead2 = hub.agent(&next);
+    lead2.env(None).await;
+    let prompt = argv(&lead2).join("\n");
+    assert!(prompt.contains("older left out: record_ruling"), "{prompt}");
+    assert!(!prompt.contains("flaky"), "{prompt}");
+    lead2.turn().await;
+    let held = lead2.ok(ruling, json!({})).await;
+    assert!(held.starts_with("Your rulings (39):"), "{held}");
+    assert!(!held.contains("flaky"), "{held}");
+    let state = lead2.ok("save_state", json!({"history": 1})).await;
+    assert!(state.contains(&"s".repeat(1500)), "{state}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

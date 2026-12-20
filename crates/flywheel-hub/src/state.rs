@@ -358,6 +358,10 @@ pub struct Successor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoHandoff {
     pub pct: u32,
+    #[serde(default)]
+    pub used: u64,
+    #[serde(default)]
+    pub limit: u64,
     pub threshold: String,
 }
 

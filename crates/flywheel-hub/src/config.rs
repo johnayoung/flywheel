@@ -263,6 +263,8 @@ pub struct HandoffSection {
     pub auto: Option<bool>,
     pub soft_pct: Option<u32>,
     pub hard_pct: Option<u32>,
+    pub soft_tokens: Option<u64>,
+    pub hard_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -270,6 +272,8 @@ pub struct Handoff {
     pub auto: bool,
     pub soft_pct: u32,
     pub hard_pct: u32,
+    pub soft_tokens: u64,
+    pub hard_tokens: u64,
 }
 
 impl Default for Handoff {
@@ -278,6 +282,8 @@ impl Default for Handoff {
             auto: true,
             soft_pct: 50,
             hard_pct: 75,
+            soft_tokens: 200_000,
+            hard_tokens: 350_000,
         }
     }
 }
@@ -565,6 +571,8 @@ pub const KEYS: &[(&str, Apply)] = &[
     ("handoff.auto", Apply::Live),
     ("handoff.soft_pct", Apply::Live),
     ("handoff.hard_pct", Apply::Live),
+    ("handoff.soft_tokens", Apply::Live),
+    ("handoff.hard_tokens", Apply::Live),
     ("specs.models.spec", Apply::Live),
     ("specs.models.review", Apply::Live),
     ("specs.models.build", Apply::Live),
@@ -691,6 +699,8 @@ impl Effective {
             "handoff.auto" => json!(self.handoff.auto),
             "handoff.soft_pct" => json!(self.handoff.soft_pct),
             "handoff.hard_pct" => json!(self.handoff.hard_pct),
+            "handoff.soft_tokens" => json!(self.handoff.soft_tokens),
+            "handoff.hard_tokens" => json!(self.handoff.hard_tokens),
             "specs.models.spec" => json!(self.spec_models.spec),
             "specs.models.review" => json!(self.spec_models.review),
             "specs.models.build" => json!(self.spec_models.build),
@@ -1450,6 +1460,9 @@ fn resolve_spec_models(
     }
 }
 
+const HANDOFF_TOKENS_MIN: u64 = 1_000;
+const HANDOFF_TOKENS_MAX: u64 = 100_000_000;
+
 fn resolve_handoff(
     section: &HandoffSection,
     sources: &mut Vec<(&'static str, Source)>,
@@ -1481,10 +1494,43 @@ fn resolve_handoff(
     } else {
         (soft_pct, hard_pct)
     };
+    let mut tokens = |key: &'static str, value: Option<u64>, default: u64| {
+        source(key, value.is_some());
+        match value {
+            None => default,
+            Some(n) if (HANDOFF_TOKENS_MIN..=HANDOFF_TOKENS_MAX).contains(&n) => n,
+            Some(n) => {
+                errors.push(format!(
+                    "{key}: {n} is outside {HANDOFF_TOKENS_MIN}..={HANDOFF_TOKENS_MAX}"
+                ));
+                default
+            }
+        }
+    };
+    let soft_tokens = tokens(
+        "handoff.soft_tokens",
+        section.soft_tokens,
+        defaults.soft_tokens,
+    );
+    let hard_tokens = tokens(
+        "handoff.hard_tokens",
+        section.hard_tokens,
+        defaults.hard_tokens,
+    );
+    let (soft_tokens, hard_tokens) = if soft_tokens > hard_tokens {
+        errors.push(format!(
+            "handoff.soft_tokens: {soft_tokens} is above handoff.hard_tokens {hard_tokens}"
+        ));
+        (defaults.soft_tokens, defaults.hard_tokens)
+    } else {
+        (soft_tokens, hard_tokens)
+    };
     Handoff {
         auto: section.auto.unwrap_or(defaults.auto),
         soft_pct,
         hard_pct,
+        soft_tokens,
+        hard_tokens,
     }
 }
 
@@ -2069,6 +2115,8 @@ close_idle_after = "1h"    # or "off"
 auto = true
 soft_pct = 50              # context %: warn, then hand off after a finished step
 hard_pct = 75              # context %: hand off at any rest
+soft_tokens = 200000       # or this many tokens, whichever is lower
+hard_tokens = 350000
 
 [specs.models]             # model per role
 spec = "opus"

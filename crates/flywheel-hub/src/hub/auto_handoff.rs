@@ -31,6 +31,14 @@ impl Threshold {
     }
 }
 
+pub(crate) fn effective_limit(tokens: u64, pct: u32, window: u64) -> u64 {
+    tokens.min(window.saturating_mul(u64::from(pct)) / 100)
+}
+
+pub(crate) fn kilo(tokens: u64) -> String {
+    format!("{}k", (tokens + 500) / 1000)
+}
+
 pub(crate) fn successor_name(name: &str, taken: &[&str]) -> String {
     let (stem, n) = match name.rsplit_once('-') {
         Some((stem, n)) if !stem.is_empty() && n.parse::<u32>().is_ok() => {
@@ -48,8 +56,9 @@ pub(crate) fn successor_name(name: &str, taken: &[&str]) -> String {
 
 pub(crate) fn first_line(predecessor: &str, auto: &AutoHandoff) -> String {
     format!(
-        "From the flywheel hub: automatic context handoff from {predecessor} (at {}% of its \
-         context window); you continue its work.",
+        "From the flywheel hub: automatic context handoff from {predecessor} (at {} tokens, {}% \
+         of its context window); you continue its work.",
+        kilo(auto.used),
         auto.pct
     )
 }
@@ -108,51 +117,58 @@ impl Hub {
                 .collect()
         };
         for record in candidates {
-            let Some(pct) = self
+            let Some(context) = self
                 .telemetry()
                 .snapshot(&record.id)
                 .and_then(|snap| snap.context)
                 .filter(|c| c.window > 0)
-                .map(|c| c.pct)
             else {
                 continue;
             };
-            if pct < f64::from(config.soft_pct) {
+            let soft = effective_limit(config.soft_tokens, config.soft_pct, context.window);
+            let hard = effective_limit(config.hard_tokens, config.hard_pct, context.window);
+            if context.used < soft {
                 continue;
             }
-            let shown = pct.round().clamp(0.0, 100.0) as u32;
-            self.warn_context(&record, shown);
+            let (threshold, limit) = if context.used >= hard {
+                (Threshold::Hard, hard)
+            } else {
+                (Threshold::Soft, soft)
+            };
+            let auto = AutoHandoff {
+                pct: context.pct.round().clamp(0.0, 100.0) as u32,
+                used: context.used,
+                limit,
+                threshold: threshold.as_str().to_owned(),
+            };
+            self.warn_context(&record, &auto);
             if self.auto_handoffs().tried.contains(&record.id) {
                 continue;
             }
-            let threshold = if pct >= f64::from(config.hard_pct) {
-                Threshold::Hard
-            } else {
-                Threshold::Soft
-            };
             if !self.at_boundary(&record, threshold) {
                 continue;
             }
             self.auto_handoffs().tried.insert(record.id.clone());
-            let auto = AutoHandoff {
-                pct: shown,
-                threshold: threshold.as_str().to_owned(),
-            };
             if let Err(e) = self.begin_auto_handoff(&record, auto.clone()) {
                 self.auto_handoff_failed(&record, &auto, &e.to_string());
             }
         }
     }
 
-    fn warn_context(&self, record: &SessionRecord, pct: u32) {
+    fn warn_context(&self, record: &SessionRecord, auto: &AutoHandoff) {
         if !self.auto_handoffs().warned.insert(record.id.clone()) {
             return;
         }
         self.tell(
             &record.id,
             &format!(
-                "From the flywheel hub: Context at {pct}%: save_state now if your state changed; \
-                 the hub hands you off at your next boundary."
+                "From the flywheel hub: Context at {} tokens ({}%, past the {} threshold of {}): \
+                 save_state now if your state changed; the hub hands you off at your next \
+                 boundary.",
+                kilo(auto.used),
+                auto.pct,
+                auto.threshold,
+                kilo(auto.limit)
             ),
         );
     }
@@ -246,7 +262,9 @@ impl Hub {
                 "successor": successor,
                 "successor_name": self.session_name(successor),
                 "context_pct": auto.pct,
+                "used_tokens": auto.used,
                 "threshold": auto.threshold,
+                "threshold_tokens": auto.limit,
                 "prompt_chars": prompt_chars,
             }),
         );
@@ -268,7 +286,9 @@ impl Hub {
             serde_json::json!({
                 "predecessor": record.id,
                 "context_pct": auto.pct,
+                "used_tokens": auto.used,
                 "threshold": auto.threshold,
+                "threshold_tokens": auto.limit,
                 "error": why,
             }),
         );
@@ -292,5 +312,15 @@ mod tests {
         assert_eq!(successor_name("lead", &[]), "lead-2");
         assert_eq!(successor_name("lead", &["lead-2"]), "lead-3");
         assert_eq!(successor_name("-7", &[]), "-7-2");
+    }
+
+    #[test]
+    fn the_lower_of_the_token_and_percent_limits_fires() {
+        assert_eq!(effective_limit(200_000, 50, 1_000_000), 200_000);
+        assert_eq!(effective_limit(350_000, 75, 1_000_000), 350_000);
+        assert_eq!(effective_limit(200_000, 50, 258_400), 129_200);
+        assert_eq!(effective_limit(350_000, 75, 258_400), 193_800);
+        assert_eq!(kilo(129_200), "129k");
+        assert_eq!(kilo(209_600), "210k");
     }
 }

@@ -107,6 +107,12 @@ pub const KEY_DOCS: &[(&str, &str, &str)] = &[
     ("handoff.auto", "", "`true`"),
     ("handoff.soft_pct", "", "`50` (1-100; context %)"),
     ("handoff.hard_pct", "", "`75` (at least soft_pct)"),
+    (
+        "handoff.soft_tokens",
+        "",
+        "`200000` (1000-100000000; lower of it and soft_pct fires)",
+    ),
+    ("handoff.hard_tokens", "", "`350000` (at least soft_tokens)"),
     ("specs.models.spec", "", "`\"opus\"`"),
     ("specs.models.review", "", "`\"fable\"`"),
     ("specs.models.build", "", "`\"sonnet\"`"),

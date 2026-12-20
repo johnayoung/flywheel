@@ -52,6 +52,7 @@ impl Hub {
                         "text": ruling.text,
                         "replaced": replaced.as_ref().map(|r| &r.id),
                         "enforced_by": ruling.enforced_by,
+                        "once": ruling.once,
                         "workspace": workspace,
                     }),
                 );

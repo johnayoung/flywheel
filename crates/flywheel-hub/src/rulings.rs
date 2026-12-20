@@ -9,6 +9,7 @@ pub const MAX_NOTE_CHARS: usize = 200;
 pub const MAX_TOPIC_CHARS: usize = 64;
 pub const BRIEF_MAX_CHARS: usize = 6000;
 pub const SHORT_CHARS: usize = 100;
+const LEFT_OUT_ROOM: usize = 160;
 pub const MAX_POINTER_CHARS: usize = 200;
 pub const RECORDED_EVENT: &str = "ruling.recorded";
 pub const LINKED_EVENT: &str = "ruling.linked";
@@ -135,6 +136,8 @@ pub struct Ruling {
     pub at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enforced_by: Option<Enforcement>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -155,6 +158,20 @@ pub struct NewRuling {
     pub topic: Option<String>,
     pub note: Option<String>,
     pub enforced_by: Option<Enforcement>,
+    pub once: bool,
+}
+
+pub const SCOPES: [&str; 2] = ["once", "passes_on"];
+
+pub fn parse_scope(value: &str) -> Result<bool, RulingError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "once" => Ok(true),
+        "passes_on" => Ok(false),
+        _ => Err(RulingError(format!(
+            "scope {value:?}: one of {}",
+            SCOPES.join(", ")
+        ))),
+    }
 }
 
 fn trimmed(value: Option<&str>) -> Option<String> {
@@ -256,6 +273,7 @@ pub fn record(
         by: by.to_owned(),
         at,
         enforced_by: new.enforced_by.clone(),
+        once: new.once,
     };
     let replaced = replaced_at.map(|i| rulings.remove(i));
     rulings.push(ruling.clone());
@@ -297,7 +315,7 @@ pub fn link(
 
 pub fn inherit(rulings: &mut Vec<Ruling>, inherited: &[Ruling]) -> usize {
     let mut added = 0;
-    for ruling in inherited {
+    for ruling in inherited.iter().filter(|r| !r.once) {
         if rulings.len() >= MAX_RULINGS {
             break;
         }
@@ -321,6 +339,7 @@ fn line(ruling: &Ruling, chars: Option<usize>) -> String {
         .as_ref()
         .map(|t| format!(" [{t}]"))
         .unwrap_or_default();
+    let once = if ruling.once { " (once)" } else { "" };
     let text = match chars {
         Some(n) if ruling.text.chars().count() > n => {
             let cut: String = ruling.text.chars().take(n).collect();
@@ -338,7 +357,7 @@ fn line(ruling: &Ruling, chars: Option<usize>) -> String {
         .as_ref()
         .map_or_else(|| "[unenforced]".to_owned(), Enforcement::tag);
     format!(
-        "- {}{topic} \"{text}\"{note} ({}, {}) {enforced}",
+        "- {}{topic}{once} \"{text}\"{note} ({}, {}) {enforced}",
         ruling.id,
         ruling.by,
         ruling.at.format("%Y-%m-%d %H:%M UTC")
@@ -371,6 +390,45 @@ pub fn lines(rulings: &[Ruling]) -> Vec<String> {
     out
 }
 
+fn chars(lines: &[String]) -> usize {
+    lines.iter().map(|l| l.chars().count() + 1).sum()
+}
+
+pub fn lines_within(rulings: &[Ruling], budget: usize) -> Vec<String> {
+    let full: Vec<String> = rulings.iter().map(|r| line(r, None)).collect();
+    if chars(&full) <= budget {
+        return full;
+    }
+    let room = budget.saturating_sub(LEFT_OUT_ROOM);
+    let mut out = Vec::new();
+    let mut used = 0;
+    let mut shortened = 0;
+    for ruling in rulings.iter().rev() {
+        let whole = line(ruling, None);
+        let short = line(ruling, Some(SHORT_CHARS));
+        let chosen = if used + whole.chars().count() < room {
+            whole
+        } else if used + short.chars().count() < room {
+            shortened += 1;
+            short
+        } else {
+            break;
+        };
+        used += chosen.chars().count() + 1;
+        out.push(chosen);
+    }
+    out.reverse();
+    let left_out = rulings.len() - out.len();
+    let tail = format!(
+        "({shortened} shortened, {left_out} older left out: record_ruling with no arguments lists \
+         them all in full; retire the ones that no longer hold.)"
+    );
+    if used + tail.chars().count() < budget {
+        out.push(tail);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +445,7 @@ mod tests {
             topic: topic.map(str::to_owned),
             note: None,
             enforced_by: None,
+            once: false,
         }
     }
 
@@ -534,6 +593,50 @@ mod tests {
         assert!(lines[12].contains("shortened"));
         let total: usize = lines.iter().map(|l| l.len() + 1).sum();
         assert!(total < BRIEF_MAX_CHARS + 2000, "{total}");
+    }
+
+    #[test]
+    fn a_once_ruling_is_not_inherited_and_loads_absent_as_passing_on() {
+        let mut old = Vec::new();
+        let once = NewRuling {
+            once: true,
+            ..new("skip the flaky test today", None)
+        };
+        record(&mut old, &once, "lead", at(1)).unwrap();
+        record(&mut old, &new("no merges on friday", None), "lead", at(2)).unwrap();
+        assert!(
+            lines(&old)[0].starts_with("- r1 (once) \"skip"),
+            "{:?}",
+            lines(&old)
+        );
+        let mut mine = Vec::new();
+        assert_eq!(inherit(&mut mine, &old), 1);
+        assert_eq!(mine[0].text, "no merges on friday");
+        let stored = r#"{"id":"r1","text":"x","by":"lead","at":"2026-11-23T10:01:00Z"}"#;
+        assert!(!serde_json::from_str::<Ruling>(stored).unwrap().once);
+        let json = serde_json::to_value(&old[0]).unwrap();
+        assert_eq!(json["once"], true);
+    }
+
+    #[test]
+    fn lines_within_never_pass_the_budget_and_say_what_is_left_out() {
+        let mut rulings = Vec::new();
+        for n in 0..MAX_RULINGS as u32 {
+            let text = format!("{n} {}", "y".repeat(900));
+            record(&mut rulings, &new(&text, None), "lead", at(n % 60)).unwrap();
+        }
+        for budget in [0, 50, 200, 1200, 2500] {
+            let shown = lines_within(&rulings, budget);
+            assert!(chars(&shown) <= budget, "{budget}: {}", chars(&shown));
+        }
+        let shown = lines_within(&rulings, 2500);
+        let newest = &shown[shown.len() - 2];
+        assert!(newest.starts_with("- r40 \"39 yyy"), "{newest}");
+        assert!(!newest.contains("(shortened)"), "{newest}");
+        assert!(shown[0].contains("(shortened)"), "{}", shown[0]);
+        assert!(shown.last().unwrap().contains("older left out"));
+        let few = &rulings[..2];
+        assert_eq!(lines_within(few, usize::MAX), lines(few));
     }
 
     fn enforced(kind: EnforcementKind, pointer: Option<&str>) -> Enforcement {

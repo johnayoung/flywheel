@@ -509,12 +509,17 @@ impl mcp::Host for AgentHost {
                     .join(", ")
             ),
         };
+        let composed = self.hub.handoff_prompt(&self.session, &kept.prompt);
         Ok(format!(
             "Handoff {hid} is saved on the operator's Needs-you list; they start the new session \
-             from it.{replaced} End your turn now. If it does not show in Needs you, the operator \
-             can run: fw hub continue {session} --handoff {hid}",
+             from it.{replaced} If it does not show in Needs you, the operator can run: fw hub \
+             continue {session} --handoff {hid}\n\nThe new session's first prompt as it stands \
+             now ({chars} chars; the hub adds your current rulings, saved state, plan, and \
+             watches when it starts). If it carries what no longer holds, retire those rulings \
+             or save a shorter state now; then end your turn.\n\n{composed}",
             hid = kept.id,
             session = self.session,
+            chars = composed.chars().count(),
         ))
     }
 }

@@ -142,10 +142,7 @@ impl Hub {
                 ))
             })?,
         };
-        let prompt = match self.handover_brief(&from.id, true) {
-            Some(brief) => format!("{}\n\n{brief}", prompt.trim_end()),
-            None => prompt,
-        };
+        let prompt = self.handoff_prompt(&from.id, &prompt);
         let prompt = agent::validate_prompt(Some(&prompt))
             .map_err(StateError::Invalid)?
             .ok_or_else(|| StateError::Invalid("the prompt is empty".into()))?;

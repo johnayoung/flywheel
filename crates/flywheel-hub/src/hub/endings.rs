@@ -792,6 +792,7 @@ impl Hub {
             prompt,
             folder,
             worktree,
+            auto: None,
         };
         let mut pending = successor_start(&target, &successor);
         self.resolve_in_worktree(&mut pending)?;
@@ -865,7 +866,7 @@ impl Hub {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn begin_end(
+    pub(super) fn begin_end(
         &self,
         target: &SessionRecord,
         by: &SessionRecord,
@@ -1754,6 +1755,11 @@ impl Hub {
                             ending.successor = Some(id);
                         }
                         Err(e) => {
+                            if let Some(auto) =
+                                ending.replace.as_ref().and_then(|r| r.auto.as_ref())
+                            {
+                                self.auto_handoff_failed(record, auto, &e.to_string());
+                            }
                             self.call_off(record, &format!("its successor did not start: {e}"));
                             return;
                         }
@@ -1911,11 +1917,14 @@ impl Hub {
         let mut request = self.start_request(record, &pending)?;
         let operator_owned = record.owner.as_deref() == Some(OPERATOR_OWNER);
         request.top_level = operator_owned;
-        if let (Some(prompt), Some(brief)) =
-            (&request.prompt, self.handover_brief(&record.id, false))
-        {
+        let auto = successor.auto.clone();
+        if let (Some(prompt), Some(brief)) = (
+            &request.prompt,
+            self.handover_brief(&record.id, auto.is_some()),
+        ) {
             request.prompt = Some(format!("{}\n\n{brief}", prompt.trim_end()));
         }
+        let prompt_chars = request.prompt.as_deref().map_or(0, |p| p.chars().count());
         let starter = if by == record.id {
             self.session_owner(&record.id)?
                 .filter(|o| self.store().session(o).is_ok_and(running_agent))
@@ -1937,10 +1946,18 @@ impl Hub {
             r.owner = owner;
             r.continues = Some(continues);
         })?;
-        self.inherit_rulings(&record.id, &new_id);
-        self.inherit_state(&record.id, &new_id);
-        self.refresh_parents();
-        self.emit(HubEvent::Sessions);
+        match &auto {
+            Some(auto) => {
+                self.hand_over(&record.id, &new_id);
+                self.auto_handoff_started(record, &new_id, auto, prompt_chars);
+            }
+            None => {
+                self.inherit_rulings(&record.id, &new_id);
+                self.inherit_state(&record.id, &new_id);
+                self.refresh_parents();
+                self.emit(HubEvent::Sessions);
+            }
+        }
         Ok(new_id)
     }
 
@@ -2450,7 +2467,7 @@ fn request_kind(pending: &PendingEnd) -> &'static str {
     }
 }
 
-fn successor_start(record: &SessionRecord, successor: &Successor) -> PendingStart {
+pub(super) fn successor_start(record: &SessionRecord, successor: &Successor) -> PendingStart {
     let mut launch = record.launch.clone().unwrap_or_default();
     if let Some(model) = &successor.model {
         launch.model = Some(model.clone());

@@ -1,5 +1,8 @@
 use crate::support;
 
+#[path = "auto_handoff.rs"]
+mod auto_handoff;
+
 use flywheel_hub::agent::{SECRET_HEADER, SESSION_HEADER, claude_project_dir_name};
 use flywheel_hub::report;
 use flywheel_hub::{Hub, HubOptions, ServerOptions, serve};

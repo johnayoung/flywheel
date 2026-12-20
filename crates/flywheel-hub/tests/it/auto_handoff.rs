@@ -678,6 +678,29 @@ async fn a_finished_worker_of_a_running_lead_is_left_to_its_lead() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_planless_worker_of_a_running_lead_is_handed_off_only_past_hard() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let soft = hub.claude("soft", Some(&lead), json!({})).await;
+    let hard = hub.claude("hard", Some(&lead), json!({})).await;
+    lead.turn().await;
+
+    over(&soft, 55.0).await;
+    over(&hard, 90.0).await;
+    soft.hook("Stop", json!({})).await;
+    warned(
+        &hub,
+        &hard,
+        "180k tokens (90%, past the hard threshold of 150k",
+    )
+    .await;
+    handed_off(&hub, &hard, "hard-2").await;
+    kept(&hub, &soft, "soft-2").await;
+    assert!(!soft.typed().contains(WARNED), "{}", soft.typed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_waiting_on_a_relaunch_is_never_handed_off() {
     let mut hub = TestHub::start().await;
     let held = hub.claude("held", None, json!({})).await;

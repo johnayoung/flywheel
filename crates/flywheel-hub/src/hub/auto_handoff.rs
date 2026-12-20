@@ -73,12 +73,11 @@ fn worked_since(detail: &Detail, seen: i64) -> bool {
         .any(|w| w.status == WorkStatus::Active || w.finished.is_some_and(|at| at > seen))
 }
 
-fn plan_open(detail: &Detail) -> bool {
+fn own_plan(detail: &Detail) -> Option<&crate::telemetry::reduce::Plan> {
     detail
         .plans
         .iter()
-        .find(|p| p.owner.is_none())
-        .is_some_and(|p| p.items.iter().any(|i| i.status.is_open()))
+        .find(|p| p.owner.is_none() && !p.items.is_empty())
 }
 
 fn step_done_in_last_turn(detail: &Detail) -> bool {
@@ -172,14 +171,14 @@ impl Hub {
             let Some(detail) = self.telemetry().detail(None, &record.id) else {
                 continue;
             };
-            if !worked_since(&detail, seen) || self.lead_owns(&record, &detail) {
-                continue;
-            }
             let (threshold, limit) = if context.used >= hard {
                 (Threshold::Hard, hard)
             } else {
                 (Threshold::Soft, soft)
             };
+            if !worked_since(&detail, seen) || self.lead_owns(&record, &detail, threshold) {
+                continue;
+            }
             let auto = AutoHandoff {
                 pct: context.pct.round().clamp(0.0, 100.0) as u32,
                 used: context.used,
@@ -209,9 +208,12 @@ impl Hub {
             || !matches!(self.specs.task_of_reviewer(id), Ok(None))
     }
 
-    fn lead_owns(&self, record: &SessionRecord, detail: &Detail) -> bool {
+    fn lead_owns(&self, record: &SessionRecord, detail: &Detail, threshold: Threshold) -> bool {
         detail.snapshot.status != "failed"
-            && !plan_open(detail)
+            && match own_plan(detail) {
+                Some(plan) => !plan.items.iter().any(|i| i.status.is_open()),
+                None => threshold == Threshold::Soft,
+            }
             && record
                 .opened_by
                 .as_deref()

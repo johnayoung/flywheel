@@ -96,7 +96,11 @@ pub const KEY_DOCS: &[(&str, &str, &str)] = &[
     ("leases.stuck_after", "", "`\"1h\"` (1s-24h)"),
     ("agent_starts.policy", "", "`\"ask\"`"),
     ("agent_starts.max_running", "", "`10` (1-1000)"),
-    ("agent_starts.max_total", "", "`40` (1-1000)"),
+    (
+        "agent_starts.max_total",
+        "",
+        "`40` (1-1000; reviews not counted)",
+    ),
     ("agent_starts.max_depth", "", "`3` (1-20)"),
     ("agent_starts.max_hub", "", "`40` (1-1000)"),
     ("agent_starts.close_idle_after", "", "`\"1h\"` (`\"off\"`)"),

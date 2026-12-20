@@ -1383,6 +1383,68 @@ async fn a_requested_review_starts_a_reviewer_child_at_the_head() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_review_start_skips_the_lifetime_cap_but_not_the_running_cap() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let mut shas = Vec::new();
+    for n in 0..3 {
+        std::fs::write(repo.join("f"), format!("{n}\n")).unwrap();
+        git(&repo, &["add", "f"]);
+        git(&repo, &["commit", "-q", "-m", &format!("c{n}")]);
+        shas.push(git(&repo, &["rev-parse", "HEAD"]));
+    }
+    let lead = hub.claude("lead", None, json!({})).await;
+    lead.turn().await;
+    hub.policy(&lead, "allowed").await;
+    let limit = |change: &dyn Fn(&mut flywheel_hub::config::AgentStarts)| {
+        let mut tunables = hub.hub.tunables();
+        change(&mut tunables.agent_starts);
+        hub.hub.set_tunables(tunables);
+    };
+    let made = || async { hub.session(&lead.id).await["starts_made"].clone() };
+
+    lead.ok(
+        "start_session",
+        json!({"name": "worker", "prompt": "Goal: x"}),
+    )
+    .await;
+    assert_eq!(made().await, 1);
+    limit(&|l| l.max_total = 1);
+    let (error, said) = lead
+        .tool(
+            "start_session",
+            json!({"name": "more", "prompt": "Goal: y"}),
+        )
+        .await;
+    assert!(error && said.contains("agent_starts.max_total"), "{said}");
+
+    let said = lead
+        .ok("request_review", json!({"base": shas[0], "head": shas[1]}))
+        .await;
+    assert!(said.starts_with("Started reviewer review-"), "{said}");
+    assert_eq!(made().await, 1, "a review start is not counted");
+    let (error, said) = lead
+        .tool(
+            "start_session",
+            json!({"name": "more", "prompt": "Goal: y"}),
+        )
+        .await;
+    assert!(error && said.contains("agent_starts.max_total"), "{said}");
+
+    limit(&|l| {
+        l.max_total = 40;
+        l.max_running = 2;
+    });
+    let (error, said) = lead
+        .tool("request_review", json!({"base": shas[1], "head": shas[2]}))
+        .await;
+    assert!(error && said.contains("agent_starts.max_running"), "{said}");
+    assert_eq!(made().await, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reviewer_worktree_stays_when_kept_or_shared_with_a_live_session() {
     let mut hub = TestHub::start().await;
     let repo = hub.root.join("repo");

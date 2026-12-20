@@ -66,6 +66,7 @@ fn over_limit(
     limits: &AgentStarts,
     away: usize,
     pending: usize,
+    review: bool,
 ) -> Option<String> {
     if caller.labels.contains_key(crate::labels::PARENT_HUB) {
         return Some(format!(
@@ -88,7 +89,7 @@ fn over_limit(
         ));
     }
     let made = caller.starts_made as usize + pending;
-    if made >= limits.max_total {
+    if !review && made >= limits.max_total {
         return Some(format!(
             "limit agent_starts.max_total ({}) reached: {} has started {made} sessions",
             limits.max_total, caller.name
@@ -182,12 +183,16 @@ impl Hub {
     }
 
     pub(super) fn check_start_limits(&self, id: &str) -> Result<SessionRecord, HubError> {
+        self.check_limits(id, false)
+    }
+
+    fn check_limits(&self, id: &str, review: bool) -> Result<SessionRecord, HubError> {
         let limits = self.tunables().agent_starts;
         let caller = self.store().session(id)?.clone();
         let away = self.remote_running(&caller);
         let pending = self.remote_in_flight(id);
         let store = self.store();
-        match over_limit(&caller, store.sessions(), &limits, away, pending) {
+        match over_limit(&caller, store.sessions(), &limits, away, pending, review) {
             Some(why) => Err(refused(why)),
             None => Ok(caller),
         }
@@ -218,7 +223,8 @@ impl Hub {
             .start_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let caller = self.check_start_limits(caller)?;
+        let review = request.reviewing.is_some();
+        let caller = self.check_limits(caller, review)?;
         if let Some(prompt) = request.prompt.take().filter(|p| !p.trim().is_empty()) {
             request.prompt = Some(started_prompt(&caller, &prompt, request.top_level));
         }
@@ -228,7 +234,9 @@ impl Hub {
         if top_level {
             self.refresh_parents();
         }
-        let _ = self.store().count_start(&caller.id);
+        if !review {
+            let _ = self.store().count_start(&caller.id);
+        }
         self.ensure_children_watch(&caller.id);
         Ok(view)
     }
@@ -411,7 +419,7 @@ impl Hub {
                 Ok(Opened::Started(Box::new(view)))
             }
             StartPolicy::Ask => {
-                self.check_start_limits(&from.id)?;
+                self.check_limits(&from.id, pending.reviewing.is_some())?;
                 self.store().add_start_request(&from.id, pending.clone())?;
                 self.emit(HubEvent::Sessions);
                 Ok(Opened::Waiting {
@@ -1344,7 +1352,7 @@ mod tests {
             record("b", Some("lead"), true),
         ];
         says(
-            over_limit(&lead, &sessions, &limits(), 0, 0),
+            over_limit(&lead, &sessions, &limits(), 0, 0, false),
             "agent_starts.max_running",
         );
         let sessions = vec![
@@ -1352,13 +1360,13 @@ mod tests {
             record("a", Some("lead"), true),
             record("b", Some("lead"), false),
         ];
-        assert_eq!(over_limit(&lead, &sessions, &limits(), 0, 0), None);
+        assert_eq!(over_limit(&lead, &sessions, &limits(), 0, 0, false), None);
         says(
-            over_limit(&lead, &sessions, &limits(), 1, 0),
+            over_limit(&lead, &sessions, &limits(), 1, 0, false),
             "agent_starts.max_running",
         );
         says(
-            over_limit(&lead, &sessions, &limits(), 0, 1),
+            over_limit(&lead, &sessions, &limits(), 0, 1, false),
             "agent_starts.max_running",
         );
         let mut remote = record("remote", None, true);
@@ -1366,22 +1374,26 @@ mod tests {
             .labels
             .insert(crate::labels::PARENT_HUB.to_owned(), "a".repeat(32));
         says(
-            over_limit(&remote, &[remote.clone()], &limits(), 0, 0),
+            over_limit(&remote, &[remote.clone()], &limits(), 0, 0, false),
             "started from another machine",
         );
         let mut spent = lead.clone();
         spent.starts_made = 3;
         says(
-            over_limit(&spent, &[spent.clone()], &limits(), 0, 0),
+            over_limit(&spent, &[spent.clone()], &limits(), 0, 0, false),
             "agent_starts.max_total",
+        );
+        assert_eq!(
+            over_limit(&spent, &[spent.clone()], &limits(), 0, 0, true),
+            None
         );
         let mid = record("mid", Some("lead"), true);
         let low = record("low", Some("mid"), true);
         let chain = vec![lead.clone(), mid.clone(), low.clone()];
         assert_eq!(depth_of(&low, &chain), 2);
-        assert_eq!(over_limit(&mid, &chain, &limits(), 0, 0), None);
+        assert_eq!(over_limit(&mid, &chain, &limits(), 0, 0, false), None);
         says(
-            over_limit(&low, &chain, &limits(), 0, 0),
+            over_limit(&low, &chain, &limits(), 0, 0, false),
             "agent_starts.max_depth",
         );
         let other = record("other", None, true);
@@ -1393,7 +1405,7 @@ mod tests {
             record("x4", Some("q"), true),
         ];
         says(
-            over_limit(&other, &busy, &limits(), 0, 0),
+            over_limit(&other, &busy, &limits(), 0, 0, false),
             "agent_starts.max_hub",
         );
     }

@@ -47,6 +47,8 @@ pub struct FileConfig {
     #[serde(default)]
     pub agent_starts: AgentStartsSection,
     #[serde(default)]
+    pub handoff: HandoffSection,
+    #[serde(default)]
     pub specs: SpecsSection,
     #[serde(default)]
     pub digest: crate::digest::DigestSection,
@@ -255,6 +257,31 @@ pub struct AgentStartsSection {
     pub close_idle_after: Option<DurationSetting>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffSection {
+    pub auto: Option<bool>,
+    pub soft_pct: Option<u32>,
+    pub hard_pct: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Handoff {
+    pub auto: bool,
+    pub soft_pct: u32,
+    pub hard_pct: u32,
+}
+
+impl Default for Handoff {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            soft_pct: 50,
+            hard_pct: 75,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AgentStarts {
     pub policy: crate::state::StartPolicy,
@@ -442,6 +469,7 @@ pub struct Tunables {
     pub queue_typing_quiet: Duration,
     pub login_days: u32,
     pub agent_starts: AgentStarts,
+    pub handoff: Handoff,
     pub spec_models: SpecModels,
     pub lead_instructions: Option<String>,
     pub worker_model: Option<String>,
@@ -475,6 +503,7 @@ pub struct Effective {
     pub lease_stuck: (Duration, Duration),
     pub login_days: u32,
     pub agent_starts: AgentStarts,
+    pub handoff: Handoff,
     pub spec_models: SpecModels,
     pub digest: crate::digest::DigestConfig,
     pub telemetry_upstream: Option<String>,
@@ -533,6 +562,9 @@ pub const KEYS: &[(&str, Apply)] = &[
     ("agent_starts.max_depth", Apply::Live),
     ("agent_starts.max_hub", Apply::Live),
     ("agent_starts.close_idle_after", Apply::Live),
+    ("handoff.auto", Apply::Live),
+    ("handoff.soft_pct", Apply::Live),
+    ("handoff.hard_pct", Apply::Live),
     ("specs.models.spec", Apply::Live),
     ("specs.models.review", Apply::Live),
     ("specs.models.build", Apply::Live),
@@ -573,6 +605,7 @@ impl Effective {
             queue_typing_quiet: self.queue_typing_quiet,
             login_days: self.login_days,
             agent_starts: self.agent_starts,
+            handoff: self.handoff,
             spec_models: self.spec_models.clone(),
             lead_instructions: self.lead_instructions.clone(),
             worker_model: self.worker_model.clone(),
@@ -655,6 +688,9 @@ impl Effective {
                     .close_idle_after
                     .map_or_else(|| "off".to_owned(), crate::share::format_ttl)
             ),
+            "handoff.auto" => json!(self.handoff.auto),
+            "handoff.soft_pct" => json!(self.handoff.soft_pct),
+            "handoff.hard_pct" => json!(self.handoff.hard_pct),
             "specs.models.spec" => json!(self.spec_models.spec),
             "specs.models.review" => json!(self.spec_models.review),
             "specs.models.build" => json!(self.spec_models.build),
@@ -1228,6 +1264,7 @@ pub fn resolve(
         ),
     );
     let agent_starts = resolve_agent_starts(&file.agent_starts, &mut sources, &mut errors);
+    let handoff = resolve_handoff(&file.handoff, &mut sources, &mut errors);
     let spec_models = resolve_spec_models(file.specs.models.as_ref(), &mut sources, &mut errors);
     let days_in = |key: &str, days: u32, errors: &mut Vec<String>| {
         use crate::auth::{MAX_LOGIN_DAYS, MIN_LOGIN_DAYS};
@@ -1377,6 +1414,7 @@ pub fn resolve(
         lease_stuck,
         login_days,
         agent_starts,
+        handoff,
         spec_models,
         digest,
         sources,
@@ -1409,6 +1447,44 @@ fn resolve_spec_models(
         spec: one("specs.models.spec", given.spec, defaults.spec),
         review: one("specs.models.review", given.review, defaults.review),
         build: one("specs.models.build", given.build, defaults.build),
+    }
+}
+
+fn resolve_handoff(
+    section: &HandoffSection,
+    sources: &mut Vec<(&'static str, Source)>,
+    errors: &mut Vec<String>,
+) -> Handoff {
+    let defaults = Handoff::default();
+    let mut source = |key: &'static str, set: bool| {
+        sources.push((key, if set { Source::File } else { Source::Default }));
+    };
+    source("handoff.auto", section.auto.is_some());
+    let mut pct = |key: &'static str, value: Option<u32>, default: u32| {
+        source(key, value.is_some());
+        match value {
+            None => default,
+            Some(n) if (1..=100).contains(&n) => n,
+            Some(n) => {
+                errors.push(format!("{key}: {n} is outside 1..=100"));
+                default
+            }
+        }
+    };
+    let soft_pct = pct("handoff.soft_pct", section.soft_pct, defaults.soft_pct);
+    let hard_pct = pct("handoff.hard_pct", section.hard_pct, defaults.hard_pct);
+    let (soft_pct, hard_pct) = if soft_pct > hard_pct {
+        errors.push(format!(
+            "handoff.soft_pct: {soft_pct} is above handoff.hard_pct {hard_pct}"
+        ));
+        (defaults.soft_pct, defaults.hard_pct)
+    } else {
+        (soft_pct, hard_pct)
+    };
+    Handoff {
+        auto: section.auto.unwrap_or(defaults.auto),
+        soft_pct,
+        hard_pct,
     }
 }
 
@@ -1988,6 +2064,11 @@ max_total = 40
 max_depth = 3              # opened-by chain length
 max_hub = 40               # agent-started, hub-wide
 close_idle_after = "1h"    # or "off"
+
+[handoff]                  # the hub hands a session to a fresh one at a boundary
+auto = true
+soft_pct = 50              # context %: warn, then hand off after a finished step
+hard_pct = 75              # context %: hand off at any rest
 
 [specs.models]             # model per role
 spec = "opus"

@@ -182,6 +182,7 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 - **Pinned answer**: a turn you prompted pins its closing message over the terminal.
 - **Inbox**: an ask answered before (same cause, 7d) offers **Same answer**; **Later** snoozes it an hour hub-wide (`holds --snooze`).
 - **Handoffs**: the `handoff` tool (`prompt`, `name`?, `reason`?) saves one: a Needs you row to **Start** (**Review** edits) or **Dismiss**. `fw hub continue SESSION [--handoff ID]` starts one, linked; refused while a successor runs unless `--another`; its queue moves there. Its prompt adds only what it cannot look up: led count, open ask, passed watches, rulings, saved state.
+- **Auto handoff** (`handoff.*` in hub.toml): past `soft_pct` context a session is told once to `save_state`; at rest with no ask or queued message, after a finished step (past `hard_pct`: any rest), the hub replaces it with `NAME-N`; event `handoff.auto`.
 - **Compaction**: Claude compacts at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); after, the hub restores a children count, watches, open ask, rulings, saved state, a reload hint.
 - **Mid-turn**: a lead's message to its working child, or any `priority` one, goes in at once: Claude Enter (next tool call; `priority` or Haiku: Ctrl-X Ctrl-S on CLI 2.1.281+, else after the turn), Codex Enter (steer). Never while ending, compacting, typed into; others wait.
 - **Fencing**: while a successor runs, the old session may only read, message it, hand off, end; messages to it go there.

@@ -114,6 +114,7 @@ pub(super) fn serve_cmd(
     options.queue_typing_quiet = effective.queue_typing_quiet;
     options.lease_stuck = effective.lease_stuck;
     options.agent_starts = effective.agent_starts;
+    options.handoff = effective.handoff;
     options.spec_models = effective.spec_models.clone();
     options.lead_instructions = effective.lead_instructions.clone();
     options.worker_model = effective.worker_model.clone();

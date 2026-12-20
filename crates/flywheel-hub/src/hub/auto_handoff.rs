@@ -1,0 +1,296 @@
+use super::endings::DEFAULT_WAIT_MINUTES;
+use super::starts::running_agent;
+use super::{Hub, HubError};
+use crate::queue::ItemState;
+use crate::state::{AutoHandoff, EndMode, SessionRecord, SessionState, Successor};
+use crate::telemetry::event::ItemStatus;
+use crate::telemetry::reduce::{Detail, WorkSource};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
+
+const NAME_CHARS: usize = 90;
+
+#[derive(Debug, Default)]
+pub(crate) struct AutoHandoffs {
+    warned: HashSet<String>,
+    tried: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Threshold {
+    Soft,
+    Hard,
+}
+
+impl Threshold {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Soft => "soft",
+            Self::Hard => "hard",
+        }
+    }
+}
+
+pub(crate) fn successor_name(name: &str, taken: &[&str]) -> String {
+    let (stem, n) = match name.rsplit_once('-') {
+        Some((stem, n)) if !stem.is_empty() && n.parse::<u32>().is_ok() => {
+            (stem, n.parse::<u32>().unwrap_or(1))
+        }
+        _ => (name, 1),
+    };
+    let stem: String = stem.chars().take(NAME_CHARS).collect();
+    let stem = stem.trim_end();
+    (n.saturating_add(1)..)
+        .map(|k| format!("{stem}-{k}"))
+        .find(|candidate| !taken.contains(&candidate.as_str()))
+        .unwrap_or_else(|| format!("{stem}-{}", n.saturating_add(1)))
+}
+
+pub(crate) fn first_line(predecessor: &str, auto: &AutoHandoff) -> String {
+    format!(
+        "From the flywheel hub: automatic context handoff from {predecessor} (at {}% of its \
+         context window); you continue its work.",
+        auto.pct
+    )
+}
+
+fn step_done_in_last_turn(detail: &Detail) -> bool {
+    let Some(plan) = detail.plans.iter().find(|p| p.owner.is_none()) else {
+        return true;
+    };
+    if plan.items.is_empty()
+        || plan
+            .items
+            .iter()
+            .all(|i| matches!(i.status, ItemStatus::Done | ItemStatus::Cancelled))
+    {
+        return true;
+    }
+    let Some(turn_start) = detail
+        .work
+        .iter()
+        .filter(|w| w.source == WorkSource::Turn)
+        .map(|w| w.started)
+        .max()
+    else {
+        return false;
+    };
+    plan.items
+        .iter()
+        .any(|i| i.status == ItemStatus::Done && i.finished.is_some_and(|at| at >= turn_start))
+}
+
+impl Hub {
+    fn auto_handoffs(&self) -> std::sync::MutexGuard<'_, AutoHandoffs> {
+        self.auto_handoffs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn auto_handoff_tick(self: &Arc<Self>) {
+        let config = self.tunables().handoff;
+        if !config.auto {
+            return;
+        }
+        let candidates: Vec<SessionRecord> = {
+            let store = self.store();
+            let sessions = store.sessions();
+            sessions
+                .iter()
+                .filter(|s| running_agent(s) && s.ending.is_none())
+                .filter(|s| {
+                    !sessions.iter().any(|c| {
+                        c.continues.as_deref() == Some(s.id.as_str())
+                            && c.state == SessionState::Running
+                    })
+                })
+                .cloned()
+                .collect()
+        };
+        for record in candidates {
+            let Some(pct) = self
+                .telemetry()
+                .snapshot(&record.id)
+                .and_then(|snap| snap.context)
+                .filter(|c| c.window > 0)
+                .map(|c| c.pct)
+            else {
+                continue;
+            };
+            if pct < f64::from(config.soft_pct) {
+                continue;
+            }
+            let shown = pct.round().clamp(0.0, 100.0) as u32;
+            self.warn_context(&record, shown);
+            if self.auto_handoffs().tried.contains(&record.id) {
+                continue;
+            }
+            let threshold = if pct >= f64::from(config.hard_pct) {
+                Threshold::Hard
+            } else {
+                Threshold::Soft
+            };
+            if !self.at_boundary(&record, threshold) {
+                continue;
+            }
+            self.auto_handoffs().tried.insert(record.id.clone());
+            let auto = AutoHandoff {
+                pct: shown,
+                threshold: threshold.as_str().to_owned(),
+            };
+            if let Err(e) = self.begin_auto_handoff(&record, auto.clone()) {
+                self.auto_handoff_failed(&record, &auto, &e.to_string());
+            }
+        }
+    }
+
+    fn warn_context(&self, record: &SessionRecord, pct: u32) {
+        if !self.auto_handoffs().warned.insert(record.id.clone()) {
+            return;
+        }
+        self.tell(
+            &record.id,
+            &format!(
+                "From the flywheel hub: Context at {pct}%: save_state now if your state changed; \
+                 the hub hands you off at your next boundary."
+            ),
+        );
+    }
+
+    fn at_boundary(&self, record: &SessionRecord, threshold: Threshold) -> bool {
+        if self.at_rest(record, true).is_err() {
+            return false;
+        }
+        if self
+            .telemetry()
+            .snapshot(&record.id)
+            .is_some_and(|snap| snap.ask.is_some())
+        {
+            return false;
+        }
+        if self.store().queue(&record.id).is_some_and(|q| {
+            q.items
+                .iter()
+                .any(|i| matches!(i.state, ItemState::Pending | ItemState::Sending { .. }))
+        }) {
+            return false;
+        }
+        match threshold {
+            Threshold::Hard => true,
+            Threshold::Soft => self
+                .telemetry()
+                .detail(None, &record.id)
+                .is_none_or(|detail| step_done_in_last_turn(&detail)),
+        }
+    }
+
+    fn begin_auto_handoff(
+        self: &Arc<Self>,
+        record: &SessionRecord,
+        auto: AutoHandoff,
+    ) -> Result<(), HubError> {
+        let name = {
+            let store = self.store();
+            let taken: Vec<&str> = store.sessions().iter().map(|s| s.name.as_str()).collect();
+            successor_name(&record.name, &taken)
+        };
+        let name = crate::state::validate_name(&name)?;
+        let successor = Successor {
+            name,
+            model: None,
+            prompt: first_line(&record.name, &auto),
+            folder: None,
+            worktree: None,
+            auto: Some(auto),
+        };
+        let mut pending = super::endings::successor_start(record, &successor);
+        self.resolve_in_worktree(&mut pending)?;
+        self.start_request(record, &pending)?;
+        let owner = self.session_owner(&record.id)?;
+        let close =
+            (owner.is_some() && record.opened_by == owner).then(|| crate::close::CloseChoices {
+                session: Some(crate::close::SessionChoice::Remove),
+                ..Default::default()
+            });
+        let close = self.close_choices(record, close)?;
+        self.begin_end(
+            record,
+            record,
+            EndMode::AtRest,
+            None,
+            DEFAULT_WAIT_MINUTES,
+            Some(successor),
+            close,
+            None,
+        )?;
+        eprintln!(
+            "fw hub: session {}: context high: the hub hands it off",
+            record.id
+        );
+        Ok(())
+    }
+
+    pub(super) fn auto_handoff_started(
+        &self,
+        record: &SessionRecord,
+        successor: &str,
+        auto: &AutoHandoff,
+        prompt_chars: usize,
+    ) {
+        self.log_hub_event(
+            "handoff.auto",
+            Some(&record.id),
+            serde_json::json!({
+                "predecessor": record.id,
+                "predecessor_name": record.name,
+                "successor": successor,
+                "successor_name": self.session_name(successor),
+                "context_pct": auto.pct,
+                "threshold": auto.threshold,
+                "prompt_chars": prompt_chars,
+            }),
+        );
+    }
+
+    pub(super) fn auto_handoff_failed(
+        &self,
+        record: &SessionRecord,
+        auto: &AutoHandoff,
+        why: &str,
+    ) {
+        eprintln!(
+            "fw hub: session {}: automatic handoff failed, it keeps running: {why}",
+            record.id
+        );
+        self.log_hub_event(
+            "handoff.auto_failed",
+            Some(&record.id),
+            serde_json::json!({
+                "predecessor": record.id,
+                "context_pct": auto.pct,
+                "threshold": auto.threshold,
+                "error": why,
+            }),
+        );
+    }
+}
+
+pub(crate) fn new_state() -> Mutex<AutoHandoffs> {
+    Mutex::new(AutoHandoffs::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_successor_name_counts_up_its_dash_number() {
+        assert_eq!(
+            successor_name("velocity-enhancements-2", &[]),
+            "velocity-enhancements-3"
+        );
+        assert_eq!(successor_name("lead", &[]), "lead-2");
+        assert_eq!(successor_name("lead", &["lead-2"]), "lead-3");
+        assert_eq!(successor_name("-7", &[]), "-7-2");
+    }
+}

@@ -351,6 +351,14 @@ pub struct Successor {
     pub folder: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<WorktreeRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<AutoHandoff>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoHandoff {
+    pub pct: u32,
+    pub threshold: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

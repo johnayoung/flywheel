@@ -1,3 +1,4 @@
+mod auto_handoff;
 mod budget;
 mod capture;
 pub mod changes;
@@ -96,6 +97,7 @@ pub struct HubOptions {
     pub queue_typing_quiet: Duration,
     pub login_days: u32,
     pub agent_starts: crate::config::AgentStarts,
+    pub handoff: crate::config::Handoff,
     pub spec_models: crate::config::SpecModels,
     pub lead_instructions: Option<String>,
     pub worker_model: Option<String>,
@@ -146,6 +148,7 @@ impl HubOptions {
             queue_typing_quiet: crate::queue::DEFAULT_TYPING_QUIET,
             login_days: crate::auth::DEFAULT_LOGIN_DAYS,
             agent_starts: crate::config::AgentStarts::default(),
+            handoff: crate::config::Handoff::default(),
             spec_models: crate::config::SpecModels::default(),
             lead_instructions: None,
             worker_model: None,
@@ -522,6 +525,7 @@ pub struct Hub {
     builds: spec_build::BuildRuntime,
     capture: telemetry::Capture,
     audit: std::sync::OnceLock<crate::audit::AuditRecorder>,
+    auto_handoffs: Mutex<auto_handoff::AutoHandoffs>,
     _serve_lock: ServeLock,
 }
 
@@ -585,6 +589,7 @@ impl Hub {
             queue_typing_quiet: options.queue_typing_quiet,
             login_days: options.login_days,
             agent_starts: options.agent_starts,
+            handoff: options.handoff,
             spec_models: options.spec_models.clone(),
             lead_instructions: options.lead_instructions.clone(),
             worker_model: options.worker_model.clone(),
@@ -634,6 +639,7 @@ impl Hub {
             specs: crate::specs::SpecStore::new(&options.state_dir),
             builds: spec_build::BuildRuntime::opened_at(crate::telemetry::now_ms()),
             capture: telemetry::Capture::load(&options.state_dir),
+            auto_handoffs: auto_handoff::new_state(),
             commands: CommandBook::new(
                 options.claude_config_dir.clone(),
                 options.codex_home.clone(),

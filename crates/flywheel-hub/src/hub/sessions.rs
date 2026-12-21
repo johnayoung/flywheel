@@ -1011,6 +1011,9 @@ impl Hub {
         let _ = self.store().mark_exited(id, exit);
         if !stopping && !relaunching {
             self.refresh_parents();
+            if super::ended::led_ended(id, self.store().sessions()) {
+                self.ended.call_for_recheck();
+            }
             self.drop_watches_of(id);
             self.drop_leases_of(id);
             self.wipe_scratch_of(id);
@@ -1062,9 +1065,21 @@ impl Hub {
     }
 
     pub fn remove_session(&self, id: &str) -> Result<(), HubError> {
+        self.remove_session_if(id, |_| true).map(|_| ())
+    }
+
+    pub(super) fn remove_session_if(
+        &self,
+        id: &str,
+        still: impl FnOnce(&SessionRecord) -> bool,
+    ) -> Result<bool, HubError> {
         let described = self.event_session(id);
-        let ending = self.store().session(id).ok().cloned();
         let mut store = self.store();
+        let ending = store.session(id).ok().cloned();
+        if ending.as_ref().is_some_and(|r| !still(r)) {
+            return Ok(false);
+        }
+        let led = super::ended::led_ended(id, store.sessions());
         let queued = store
             .queue(id)
             .map_or(0, crate::queue::SessionQueue::pending_count);
@@ -1086,6 +1101,9 @@ impl Hub {
             self.ending_removed(&record);
         }
         self.refresh_parents();
+        if led {
+            self.ended.call_for_recheck();
+        }
         if let Some(session) = live {
             forget(&session);
         }
@@ -1119,7 +1137,7 @@ impl Hub {
             }
             self.emit_lifecycle("session.removed", serde_json::json!({ "session": session }));
         }
-        Ok(())
+        Ok(true)
     }
 }
 

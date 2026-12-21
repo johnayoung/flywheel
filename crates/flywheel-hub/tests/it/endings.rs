@@ -7740,3 +7740,81 @@ async fn an_operator_end_that_goes_as_asked_drops_off_but_not_one_at_risk_or_a_k
         assert_eq!(hub.session(id).await["state"], "exited", "{id} stays");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leads_end_drops_its_landed_workers_and_keeps_the_unlanded_and_the_asking() {
+    let mut hub = TestHub::start().await;
+    let repo = repo_with_commit(&hub, "init").unwrap();
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let landed = hub
+        .claude("landed", Some(&lead), json!({"worktree": {"task": "a"}}))
+        .await;
+    let unlanded = hub
+        .claude("unlanded", Some(&lead), json!({"worktree": {"task": "b"}}))
+        .await;
+    let shared = hub.claude("shared", Some(&lead), json!({})).await;
+    let asking = hub.claude("asking", Some(&lead), json!({})).await;
+    for agent in [&lead, &landed, &unlanded, &shared, &asking] {
+        agent.turn().await;
+    }
+    commit_in_worktree(&hub, &landed, "a.txt").await.unwrap();
+    commit_in_worktree(&hub, &unlanded, "b.txt").await.unwrap();
+    std::fs::write(repo.join("draft.md"), "the lead's").unwrap();
+    for name in ["landed", "unlanded", "shared"] {
+        lead.ok("end_session", json!({"to": name, "mode": "at_rest"}))
+            .await;
+    }
+    hub.gone(&shared.id).await;
+    for id in [&landed.id, &unlanded.id] {
+        assert_eq!(hub.ended(id).await["ended"]["dirty"]["unmerged"], 1);
+    }
+    asking
+        .hook("UserPromptSubmit", json!({"prompt": "deploy"}))
+        .await;
+    ask_operator(&asking, "Which region should the relay run in?").await;
+    state_is(&hub, &asking.id, "asking").await;
+    hub.hub.operator_kill(&asking.id).unwrap();
+    hub.ended(&asking.id).await;
+
+    git(&repo, &["merge", "-q", "--ff-only", "a"]);
+    lead.hook("UserPromptSubmit", json!({"prompt": "finish"}))
+        .await;
+    lead.ok("end_session", json!({"to": "lead"})).await;
+    lead.hook("Stop", json!({})).await;
+    hub.gone(&landed.id).await;
+    let view = hub.session(&unlanded.id).await;
+    assert_eq!(view["ended"]["dirty"]["unmerged"], 1, "{view}");
+    assert!(repo.join("draft.md").exists());
+
+    let lead_id = lead.id.clone();
+    let asking_id = asking.id.clone();
+    let hub = hub
+        .restart(|doc| {
+            let record = doc["sessions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s["id"] == asking_id.as_str())
+                .unwrap();
+            record["ended"]["by"] = json!({"kind": "session", "id": lead_id});
+            record["ended"]["mode"] = json!("at_rest");
+            record["ended"]["dirty"] = json!({"path": record["cwd"], "dirty": 1,
+                                              "untracked": 0, "unmerged": 0});
+        })
+        .await;
+    hub.hub.recheck_ended();
+    for id in [&unlanded.id, &asking.id] {
+        assert_eq!(hub.session(id).await["state"], "exited", "{id} stays");
+    }
+    git(&repo, &["merge", "-q", "-m", "land b", "b"]);
+    support::eventually_async("the landed worker to leave", WAIT, async || {
+        hub.hub.recheck_ended();
+        if hub.named("unlanded").await.is_none() {
+            Ok(())
+        } else {
+            Err("still on the hub")
+        }
+    })
+    .await;
+}

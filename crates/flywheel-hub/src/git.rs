@@ -582,9 +582,19 @@ pub fn status(dir: &Path, base: Option<&str>) -> Result<GitStatus, String> {
     Ok(status)
 }
 
+fn has_ref(repo: &Path, full: &str) -> Result<bool, String> {
+    let there = repo
+        .try_exists()
+        .map_err(|e| format!("cannot read {}: {e}", repo.display()))?;
+    if !there {
+        return Ok(false);
+    }
+    git_answer(repo, &["show-ref", "--verify", "--quiet", full]).map(|(found, _)| found)
+}
+
 fn unmerged(repo: &Path, branch: &str, base: &str) -> Result<u32, String> {
     let branch_ref = format!("refs/heads/{branch}");
-    if !git_ok(repo, &["show-ref", "--verify", "--quiet", &branch_ref]) {
+    if !has_ref(repo, &branch_ref)? {
         return Ok(0);
     }
     let out = if git_ok(
@@ -618,7 +628,7 @@ fn unmerged(repo: &Path, branch: &str, base: &str) -> Result<u32, String> {
 
 pub fn uncontained(repo: &Path, branch: &str, base: &str) -> Result<u32, String> {
     let branch_ref = format!("refs/heads/{branch}");
-    if !git_ok(repo, &["show-ref", "--verify", "--quiet", &branch_ref]) {
+    if !has_ref(repo, &branch_ref)? {
         return Ok(0);
     }
     let base_commit = format!("{base}^{{commit}}");
@@ -631,8 +641,18 @@ pub fn uncontained(repo: &Path, branch: &str, base: &str) -> Result<u32, String>
     Ok(git(repo, &args)?.trim().parse().unwrap_or(0))
 }
 
+pub fn in_checkout(dir: &Path) -> bool {
+    dir.ancestors().any(|at| {
+        let git = at.join(".git");
+        match std::fs::read_dir(&git) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(_) => !matches!(git.try_exists(), Ok(false)),
+        }
+    })
+}
+
 pub fn removal_check(worktree: &WorktreeRef) -> Result<RemovalCheck, String> {
-    let missing = !worktree.path.is_dir();
+    let missing = matches!(worktree.path.try_exists(), Ok(false));
     let (dirty, untracked) = if missing {
         (0, 0)
     } else {

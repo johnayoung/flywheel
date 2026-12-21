@@ -419,6 +419,8 @@ pub struct DirtyNote {
     pub unmerged: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub elsewhere: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<String>,
 }
@@ -426,7 +428,7 @@ pub struct DirtyNote {
 impl DirtyNote {
     pub fn at_risk(&self) -> bool {
         self.unreadable.is_some()
-            || self.dirty + self.untracked > 0
+            || (!self.shared && self.dirty + self.untracked > 0)
             || self.unmerged > self.elsewhere
     }
 }

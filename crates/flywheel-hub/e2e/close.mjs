@@ -180,6 +180,62 @@ try {
   await page.waitForSelector("#dlg-close", { state: "hidden", timeout: SETTLE_MS });
   check(!fs.existsSync(plain), "the adopted worktree is removed (clean, nothing lost)");
   check((await api("GET", "/api/changes")).changes.length === 0, "and no longer tracked");
+
+  const lead = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "lead", cols: 100, rows: 30 });
+  await api("PUT", `/api/sessions/${lead.id}/start-policy`, { policy: "allowed" });
+  const workers = [];
+  for (const name of ["left-a", "left-b"]) {
+    const worker = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name, opened_by: lead.id, cols: 100, rows: 30 });
+    await api("POST", `/api/sessions/${worker.id}/kill`);
+    workers.push(worker);
+  }
+  const mine = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "shell", name: "mine", command: ["true"], cols: 100, rows: 30 });
+  for (const s of [...workers, mine]) await until(`${s.name} exits`, async () => (await api("GET", `/api/sessions/${s.id}`)).state === "exited");
+  await api("DELETE", `/api/sessions/${lead.id}`);
+  const gone = workers.map((w) => w.id);
+  await page.waitForFunction(({ id, gone }) => !sessionById(id) && gone.every((g) => sessionById(g)?.state === "exited"), { id: lead.id, gone }, { timeout: SETTLE_MS });
+  const list = () => page.evaluate((gone) => ({
+    folds: [...document.querySelectorAll("#workspaces .fold-line")].map((l) => l.textContent),
+    rows: [...document.querySelectorAll("#workspaces li.session")].map((r) => r.dataset.id).filter((id) => gone.includes(id)),
+  }), gone);
+  const fold = page.locator("#workspaces .session-fold[data-id^='ended:lead-gone:'] .fold-line");
+  const foldedOnce = (s) => s.rows.length === 0 && s.folds.length === 1 && /^2 ended/.test(s.folds[0]) && /left-a/.test(s.folds[0]) && /left-b/.test(s.folds[0]);
+  let seen = await list();
+  check(foldedOnce(seen), `workspace: ended workers of a removed lead are one folded line (${JSON.stringify(seen)})`);
+  check(await page.locator(`#workspaces li.session[data-id="${mine.id}"]`).count() === 1, "an ended session the operator started stays a row");
+  const offset = await fold.evaluate((line, id) => {
+    const row = document.querySelector(`#workspaces li.session[data-id="${id}"]`);
+    const mid = (node) => node.getBoundingClientRect().left + node.getBoundingClientRect().width / 2;
+    const left = (node) => node.getBoundingClientRect().left;
+    return { dot: mid(line.querySelector(".dot")) - mid(row.querySelector(".dot")), label: left(line.querySelector("b")) - left(row.querySelector(".session-name")) };
+  }, mine.id);
+  check(Math.abs(offset.dot) < 1 && Math.abs(offset.label) < 1, `its dot and label line up with the rows (${JSON.stringify(offset)})`);
+  await fold.click();
+  check((await list()).rows.length === 2, "the line opens to its sessions");
+  await fold.click();
+  await page.evaluate((id) => openSession(id), gone[1]);
+  await page.waitForFunction((id) => state.attached === id, gone[1], { timeout: SETTLE_MS });
+  seen = await list();
+  check(seen.rows.length === 1 && seen.rows[0] === gone[1], `the attached one stays in sight while folded (${JSON.stringify(seen)})`);
+  await page.evaluate((id) => openSession(id), busy.id);
+  await page.waitForFunction((id) => state.attached === id, busy.id, { timeout: SETTLE_MS });
+  await page.fill("#list-filter", "left-");
+  check((await list()).rows.length === 2, "the filter finds them");
+  await page.fill("#list-filter", "");
+  await page.evaluate(() => {
+    pickScope("all");
+    state.restingOpen = true;
+    render();
+  });
+  for (const by of ["", "@workspace", "@lead"]) {
+    await page.evaluate((key) => setGroupBy(key), by);
+    seen = await list();
+    check(foldedOnce(seen), `Everything ${by || "by state"}: one folded line (${JSON.stringify(seen)})`);
+  }
+  await page.evaluate(() => setGroupBy(""));
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fits = await fold.evaluate((l) => ({ height: l.getBoundingClientRect().height, over: l.scrollWidth > l.clientWidth }));
+  check(fits.height >= 44 && fits.height < 60 && !fits.over, `phone: the line is one row a finger can hit (${JSON.stringify(fits)})`);
 } catch (error) {
   console.error(error);
   failures.push(String(error));

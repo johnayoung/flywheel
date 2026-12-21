@@ -329,6 +329,8 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<Ask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<Ask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<i64>,
     pub last_ts: i64,
     pub turns: u32,
@@ -1493,6 +1495,7 @@ impl SessionState {
             } else {
                 self.held.clone()
             },
+            unanswered: self.ask.clone().filter(|_| self.ended),
             started: self.started,
             last_ts: self.last_ts,
             turns: self.turns,

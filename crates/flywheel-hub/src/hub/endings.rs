@@ -306,9 +306,12 @@ pub(super) fn drops_off(end: &EndRecord) -> bool {
 }
 
 fn unkept_drops_off(end: &EndRecord) -> bool {
+    (end.successor.is_some() || end.by.session().is_some()) && nothing_at_risk(end)
+}
+
+fn nothing_at_risk(end: &EndRecord) -> bool {
     let owned_on = |d: &DirtyNote| end.handed_on && d.unreadable.is_none();
-    (end.successor.is_some() || end.by.session().is_some())
-        && work_of(&end.killed).is_empty()
+    work_of(&end.killed).is_empty()
         && !end
             .dirty
             .as_ref()
@@ -316,13 +319,22 @@ fn unkept_drops_off(end: &EndRecord) -> bool {
         && !end.close.as_ref().is_some_and(super::close::close_failed)
 }
 
+pub(super) fn operator_end_drops_off(end: &EndRecord) -> bool {
+    end.by == Actor::Operator
+        && end.mode != EndMode::Force
+        && end.kept == Some(false)
+        && nothing_at_risk(end)
+}
+
+pub(super) fn exited_cleanly(record: &SessionRecord) -> bool {
+    matches!(
+        &record.state,
+        SessionState::Exited { exit, .. } if exit.signal.is_none() && exit.code == Some(0)
+    )
+}
+
 fn legacy_drops_off(record: &SessionRecord, end: &EndRecord) -> bool {
-    end.kept.is_none()
-        && matches!(
-            &record.state,
-            SessionState::Exited { exit, .. } if exit.signal.is_none() && exit.code == Some(0)
-        )
-        && unkept_drops_off(end)
+    end.kept.is_none() && exited_cleanly(record) && unkept_drops_off(end)
 }
 
 fn helpers_text(killed: &[ProcessNote]) -> Option<String> {
@@ -493,7 +505,10 @@ impl Hub {
         }
     }
 
-    fn end_losses(&self, record: &SessionRecord) -> (Vec<ProcessNote>, Option<DirtyNote>) {
+    pub(super) fn end_losses(
+        &self,
+        record: &SessionRecord,
+    ) -> (Vec<ProcessNote>, Option<DirtyNote>) {
         let killed = self.end_processes(record);
         let dirty = match &record.worktree {
             Some(worktree) => Some(match git::removal_check(worktree) {
@@ -610,9 +625,26 @@ impl Hub {
         Ok(())
     }
 
-    fn open_ask(&self, target: &SessionRecord) -> Option<String> {
+    pub(super) fn open_ask(&self, target: &SessionRecord) -> Option<String> {
         self.declared_ask(target)
             .map(|hold| Self::ask_headline(&hold))
+    }
+
+    pub(super) fn ask_left_open(&self, record: &SessionRecord) -> bool {
+        self.telemetry()
+            .detail(None, &record.id)
+            .is_some_and(|detail| {
+                let snap = detail.snapshot;
+                snap.continued_by.is_none()
+                    && snap
+                        .ask
+                        .as_ref()
+                        .or(snap.unanswered.as_ref())
+                        .is_some_and(|ask| {
+                            ask.source == "declared"
+                                && ask.kind != crate::telemetry::event::AskKind::Handoff
+                        })
+            })
     }
 
     fn declared_ask(&self, target: &SessionRecord) -> Option<crate::holds::Hold> {
@@ -2286,7 +2318,7 @@ impl Hub {
                 matches!(s.state, SessionState::Exited { .. })
                     && s.ending.is_none()
                     && s.ended.as_ref().is_some_and(|e| {
-                        drops_off(e) || (legacy_drops_off(s, e) && self.open_ask(s).is_none())
+                        drops_off(e) || (legacy_drops_off(s, e) && !self.ask_left_open(s))
                     })
             })
             .map(|s| s.id.clone())

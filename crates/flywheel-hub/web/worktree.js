@@ -370,7 +370,7 @@ window.FwHubWorktree = function (ctx) {
           build: buildClean.checked ? "clean" : "keep",
           report: report.value.trim() || null,
         });
-        settled = { closed: true, forget: forget.checked, text: done.text };
+        settled = { closed: true, forget: forget.checked, dropped: !!done.dropped, text: done.text };
         cl.close("done");
       } catch (error) {
         status.textContent = `${error.message}`;

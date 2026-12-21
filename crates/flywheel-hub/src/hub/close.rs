@@ -257,6 +257,19 @@ impl Hub {
             ))
             .into());
         }
+        let mut end = EndRecord {
+            by: Actor::Operator,
+            at: Utc::now(),
+            mode: EndMode::AtRest,
+            killed: Vec::new(),
+            dirty: None,
+            successor: None,
+            by_name: None,
+            successor_name: None,
+            close: None,
+            kept: Some(true),
+            handed_on: false,
+        };
         if record.state == SessionState::Running {
             if record.runs_agent() {
                 self.at_rest(&record, false).map_err(|why| {
@@ -275,26 +288,23 @@ impl Hub {
                     StateError::Conflict(format!("{} is not at rest ({why})", fresh.name))
                 })?;
             }
+            let (killed, dirty) = self.end_losses(&fresh);
+            end.kept = Some(self.open_ask(&fresh).is_some());
+            end.dirty = dirty;
             self.note_ending(id, &crate::state::Actor::Operator);
-            self.kill_session(id)?;
+            self.hang_up_with_its_work(&fresh, &killed)?;
+            end.killed = killed;
             drop(turn);
+        } else {
+            end.dirty = self.end_losses(&record).1;
+            end.kept =
+                Some(!super::endings::exited_cleanly(&record) || self.ask_left_open(&record));
         }
-        let end = EndRecord {
-            by: Actor::Operator,
-            at: Utc::now(),
-            mode: EndMode::AtRest,
-            killed: Vec::new(),
-            dirty: None,
-            successor: None,
-            by_name: None,
-            successor_name: None,
-            close: None,
-            kept: Some(false),
-            handed_on: false,
-        };
+        let mut ours = false;
         self.store().update_session(id, |r| {
             if r.ended.is_none() {
-                r.ended = Some(end);
+                r.ended = Some(end.clone());
+                ours = true;
             }
         })?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -306,7 +316,23 @@ impl Hub {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let done = self.apply_close(&record, &choices, &crate::state::new_id());
-        Ok(serde_json::json!({ "close": done, "text": close_words(&done) }))
+        end.close = Some(done.clone());
+        let mut text = close_words(&done);
+        let dropped = ours
+            && choices.session != Some(crate::close::SessionChoice::Keep)
+            && super::endings::operator_end_drops_off(&end)
+            && match self.remove_session(id) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("fw hub: session {id}: ended, but not dropped: {e}");
+                    self.keep_ended(id);
+                    false
+                }
+            };
+        if dropped {
+            text.push_str("; removed it from the hub");
+        }
+        Ok(serde_json::json!({ "close": done, "text": text, "dropped": dropped }))
     }
 }
 

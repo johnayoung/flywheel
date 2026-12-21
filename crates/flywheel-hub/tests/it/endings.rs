@@ -7536,9 +7536,18 @@ async fn ended_sessions_left_from_before_drop_when_the_hub_starts() {
     let killed = hub.claude("killed", None, json!({})).await;
     let failed = hub.claude("failed", None, json!({})).await;
     let signaled = hub.claude("signaled", None, json!({})).await;
-    for agent in [&lead, &early, &kept, &killed, &failed, &signaled] {
+    let asking = hub.claude("asking", None, json!({})).await;
+    let closed = hub.claude("closed", None, json!({})).await;
+    for agent in [
+        &lead, &early, &kept, &killed, &failed, &signaled, &asking, &closed,
+    ] {
         agent.turn().await;
     }
+    asking
+        .hook("UserPromptSubmit", json!({"prompt": "deploy"}))
+        .await;
+    ask_operator(&asking, "Which region should the relay run in?").await;
+    state_is(&hub, &asking.id, "asking").await;
     for name in ["early", "kept", "failed", "signaled"] {
         lead.ok(
             "end_session",
@@ -7549,10 +7558,13 @@ async fn ended_sessions_left_from_before_drop_when_the_hub_starts() {
     for id in [&early.id, &kept.id, &failed.id, &signaled.id] {
         assert_eq!(hub.ended(id).await["ended"]["kept"], true);
     }
-    hub.hub.operator_kill(&killed.id).unwrap();
-    hub.ended(&killed.id).await;
+    for id in [&killed.id, &asking.id, &closed.id] {
+        hub.hub.operator_kill(id).unwrap();
+        hub.ended(id).await;
+    }
 
     let early_id = early.id.clone();
+    let (lead_id, asking_id, closed_id) = (lead.id.clone(), asking.id.clone(), closed.id.clone());
     let legacy: Vec<(String, Value)> = vec![
         (early.id.clone(), json!({"code": 0, "signal": null})),
         (failed.id.clone(), json!({"code": 1, "signal": null})),
@@ -7561,6 +7573,8 @@ async fn ended_sessions_left_from_before_drop_when_the_hub_starts() {
             json!({"code": null, "signal": "Terminated"}),
         ),
         (killed.id.clone(), json!({"code": 0, "signal": null})),
+        (asking.id.clone(), json!({"code": 0, "signal": null})),
+        (closed.id.clone(), json!({"code": 0, "signal": null})),
     ];
     let hub = hub
         .restart(|doc| {
@@ -7573,6 +7587,12 @@ async fn ended_sessions_left_from_before_drop_when_the_hub_starts() {
                 record["ended"].as_object_mut().unwrap().remove("kept");
                 record["code"] = exit["code"].clone();
                 record["signal"] = exit["signal"].clone();
+                if *id == asking_id {
+                    record["ended"]["by"] = json!({"kind": "session", "id": lead_id});
+                }
+                if *id == asking_id || *id == closed_id {
+                    record["ended"]["mode"] = json!("at_rest");
+                }
             }
         })
         .await;
@@ -7584,8 +7604,19 @@ async fn ended_sessions_left_from_before_drop_when_the_hub_starts() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "dropped at start");
-    for id in [&kept.id, &killed.id, &failed.id, &signaled.id] {
-        assert_eq!(hub.session(id).await["state"], "exited", "{id} stays");
+    for id in [
+        &kept.id,
+        &killed.id,
+        &failed.id,
+        &signaled.id,
+        &asking.id,
+        &closed.id,
+    ] {
+        let (status, view) = hub
+            .call(reqwest::Method::GET, &format!("/api/sessions/{id}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{id} left the hub: {view}");
+        assert_eq!(view["state"], "exited", "{view}");
     }
     assert!(
         hub.kinds(&early_id)
@@ -7593,4 +7624,67 @@ async fn ended_sessions_left_from_before_drop_when_the_hub_starts() {
             .iter()
             .any(|k| k == "session.ended")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operator_end_that_goes_as_asked_drops_off_but_not_one_at_risk_or_a_kill() {
+    let mut hub = TestHub::start().await;
+    repo_with_commit(&hub, "init").unwrap();
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let clean = hub.claude("clean", None, json!({})).await;
+    let unlanded = hub
+        .claude(
+            "unlanded",
+            Some(&lead),
+            json!({"worktree": {"task": "feat-o"}}),
+        )
+        .await;
+    let killed = hub.claude("killed", None, json!({})).await;
+    for agent in [&lead, &clean, &unlanded, &killed] {
+        agent.turn().await;
+    }
+    let close = async |id: &str| {
+        support::eventually_async("the session at rest", WAIT, async || {
+            let (status, done) = hub
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/api/sessions/{id}/close"),
+                    Some(json!({})),
+                )
+                .await;
+            if status == StatusCode::OK {
+                Ok(done)
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT, "{done}");
+                Err(done)
+            }
+        })
+        .await
+    };
+
+    let done = close(&clean.id).await;
+    assert_eq!(done["dropped"], true, "{done}");
+    hub.gone(&clean.id).await;
+
+    commit_in_worktree(&hub, &unlanded, "o.txt").await.unwrap();
+    let done = close(&unlanded.id).await;
+    assert_eq!(done["dropped"], false, "{done}");
+    let view = hub.ended(&unlanded.id).await;
+    assert_eq!(view["ended"]["by"], json!({"kind": "operator"}));
+    assert_eq!(view["ended"]["dirty"]["unmerged"], 1, "{view}");
+
+    hub.call(
+        reqwest::Method::POST,
+        &format!("/api/sessions/{}/kill", killed.id),
+        None,
+    )
+    .await;
+    let view = hub.ended(&killed.id).await;
+    assert_eq!(view["ended"]["by"], json!({"kind": "operator"}));
+
+    let hub = hub.restart(|_| {}).await;
+    for id in [&unlanded.id, &killed.id] {
+        assert_eq!(hub.session(id).await["state"], "exited", "{id} stays");
+    }
 }

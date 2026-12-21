@@ -94,7 +94,7 @@ async function closeSession(id) {
     if (!how) return;
     if (how.closed) {
       if (how.text) commands.toast(`Closed ${session.name}: ${how.text}`, { timeout: 9000 });
-      if (!how.forget) return refresh();
+      if (!how.forget || how.dropped) return refresh();
     } else if (how.kill && how.remove) {
       query = "?remove_worktree=true";
     }

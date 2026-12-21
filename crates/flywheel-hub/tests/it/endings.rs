@@ -4234,6 +4234,58 @@ async fn relaunch_now_stops_what_an_idle_agent_left_running() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operator_close_leaves_work_outside_the_terminal_running_and_the_session_on_the_hub() {
+    let mut hub = TestHub::start().await;
+    std::fs::write(hub.root.join("log/spawn-next"), "").unwrap();
+    let agent = hub.claude("server", None, json!({})).await;
+    let job: u32 = std::fs::read_to_string(agent.path("bg"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = |pid: u32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.contains(") Z "))
+    };
+    agent.turn().await;
+
+    let done = support::eventually_async("the session at rest", WAIT, async || {
+        let (status, done) = hub
+            .call(
+                reqwest::Method::POST,
+                &format!("/api/sessions/{}/close", agent.id),
+                Some(json!({})),
+            )
+            .await;
+        if status == StatusCode::OK {
+            Ok(done)
+        } else {
+            assert_eq!(status, StatusCode::CONFLICT, "{done}");
+            Err(done)
+        }
+    })
+    .await;
+    assert_eq!(done["dropped"], false, "{done}");
+    let view = hub.ended(&agent.id).await;
+    assert_eq!(view["ended"]["by"], json!({"kind": "operator"}), "{view}");
+    assert_eq!(view["ended"]["kept"], true, "{view}");
+    assert!(
+        view["ended"]["killed"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|p| p["pid"] != job),
+        "{view}"
+    );
+    let gone = timeout(WOULD_HAVE, hub.gone(&agent.id)).await;
+    assert!(gone.is_err(), "the Close dropped it off the hub");
+    assert!(alive(job), "the Close killed the job outside the terminal");
+    let stopped = std::process::Command::new("kill")
+        .arg(job.to_string())
+        .status();
+    assert!(stopped.as_ref().is_ok_and(|s| s.success()), "{stopped:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_report_inside_an_open_turn_does_not_relaunch_it() {
     let mut hub = TestHub::start().await;
     let agent = hub.claude("thinking", None, json!({})).await;

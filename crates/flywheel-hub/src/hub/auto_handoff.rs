@@ -152,10 +152,14 @@ fn plan_open(detail: &Detail) -> Option<bool> {
     own_plan(detail).map(|plan| plan.items.iter().any(|i| i.status.is_open()))
 }
 
+fn lead_owns_at_rest(detail: &Detail, warned: bool) -> bool {
+    plan_open(detail).map_or(!warned, |open| !open)
+}
+
 fn lead_owns(detail: &Detail, threshold: Threshold, warned: bool) -> bool {
     let status = detail.snapshot.status.as_str();
     match threshold {
-        Threshold::Hard => status == "done" && plan_open(detail).map_or(!warned, |open| !open),
+        Threshold::Hard => status == "done" && lead_owns_at_rest(detail, warned),
         Threshold::Soft => match status {
             "working" | "done" => true,
             "failed" => false,
@@ -261,7 +265,7 @@ impl Hub {
                 limit,
                 threshold: threshold.as_str().to_owned(),
             };
-            if !led || threshold == Threshold::Hard {
+            if !led || (threshold == Threshold::Hard && !lead_owns_at_rest(&detail, true)) {
                 self.warn_context(&record, &auto);
             }
             if self.auto_handoffs().tried.contains(&record.id) {

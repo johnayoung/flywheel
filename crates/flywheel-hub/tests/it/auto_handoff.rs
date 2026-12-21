@@ -813,6 +813,43 @@ async fn a_led_worker_done_past_hard_is_kept_only_if_its_plan_is_finished() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_led_worker_past_its_finished_plan_is_not_warned_of_a_handoff_it_will_not_get() {
+    let mut hub = pinned(None).await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let busy = hub.claude("busy", Some(&lead), json!({})).await;
+    let beyond = hub.claude("beyond", Some(&lead), json!({})).await;
+    lead.turn().await;
+    progress_turn(&busy, steps("completed", "in_progress")).await;
+    progress_turn(&beyond, steps("completed", "completed")).await;
+
+    over(&busy, 90.0).await;
+    over(&beyond, 90.0).await;
+    support::eventually_async("the workers working", WAIT, async || {
+        let states = json!([
+            hub.session(&busy.id).await["agent"]["state"],
+            hub.session(&beyond.id).await["agent"]["state"],
+        ]);
+        if states
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|s| s == "working")
+        {
+            Ok(())
+        } else {
+            Err(states)
+        }
+    })
+    .await;
+    warned(&hub, &busy, HARD_90).await;
+    beyond.hook("Stop", json!({})).await;
+    handed_off(&hub, &busy, "busy-2").await;
+    kept(&hub, &beyond, "beyond-2").await;
+    assert!(!beyond.typed().contains(WARNED), "{}", beyond.typed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_of_a_lead_that_was_handed_off_still_belongs_to_the_lead() {
     let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;

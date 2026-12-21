@@ -70,6 +70,7 @@ pub enum Merged {
     Ancestor,
     PatchEquivalent { commits: u32 },
     Unmerged { commits: u32 },
+    BaseMissing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +175,9 @@ pub fn checklist(
         .or_else(|| status.as_ref().and_then(|s| s.branch.clone()));
     let base = worktree.map(|w| w.base.clone());
     let merged = worktree.and_then(|w| {
+        if !git::resolves(&w.repo, &w.base) {
+            return Some(Merged::BaseMissing);
+        }
         let check = git::removal_check(w).ok()?;
         if check.unmerged == 0 {
             return Some(Merged::Ancestor);
@@ -260,6 +264,11 @@ impl Checklist {
                 ),
                 Merged::Unmerged { commits } => {
                     format!("- NOT merged: {commits} commit(s) {base} lacks (the branch is kept)")
+                }
+                Merged::BaseMissing => {
+                    format!(
+                        "- base {base} does not resolve: cannot tell merged (the branch is kept)"
+                    )
                 }
             });
         }
@@ -512,6 +521,53 @@ mod tests {
         let list = checklist(&w2.path, Some(&w2), Vec::new());
         assert_eq!(list.merged, Some(Merged::PatchEquivalent { commits: 1 }));
         assert!(!list.removes_branch);
+    }
+
+    #[test]
+    fn a_base_that_does_not_resolve_says_the_branch_is_kept_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = fixture(dir.path());
+        git(&w.repo, &["merge", "-q", "--ff-only", "feat"]);
+        git(&w.repo, &["branch", "-q", "backup", "feat"]);
+        w.base = "gone-base".into();
+        let list = checklist(&w.path, Some(&w), Vec::new());
+        assert_eq!(list.merged, Some(Merged::BaseMissing));
+        assert!(!list.removes_branch);
+        let said = list.text();
+        assert!(
+            said.contains(
+                "- base gone-base does not resolve: cannot tell merged (the branch is kept)"
+            ),
+            "{said}"
+        );
+        assert!(
+            said.contains("- remove: allowed (its branch is kept)"),
+            "{said}"
+        );
+        assert!(!said.contains("deleted"), "{said}");
+        let done = apply(
+            &remove_and_clean(),
+            &w.path,
+            Some(&w),
+            Vec::new(),
+            dir.path(),
+            "x",
+            None,
+            0,
+        );
+        assert!(
+            matches!(&done.worktree, Outcome::Done { detail } if detail.contains("branch feat kept")),
+            "{done:?}"
+        );
+        assert!(!w.path.exists());
+        assert!(
+            crate::git::git_answer(
+                &w.repo,
+                &["show-ref", "--verify", "--quiet", "refs/heads/feat"]
+            )
+            .unwrap()
+            .0
+        );
     }
 
     #[test]

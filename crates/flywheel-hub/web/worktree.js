@@ -292,7 +292,8 @@ window.FwHubWorktree = function (ctx) {
       const m = list.merged;
       row(m.state === "ancestor" ? `merged into ${list.base}`
         : m.state === "patch_equivalent" ? `merged into ${list.base} by patch (${m.commits} squashed or rebased in); the branch is kept`
-          : `not merged: ${m.commits} commit(s) ${list.base} lacks; the branch is kept`, m.state === "unmerged");
+          : m.state === "base_missing" ? `base ${list.base} does not resolve; the branch is kept`
+            : `not merged: ${m.commits} commit(s) ${list.base} lacks; the branch is kept`, m.state !== "ancestor" && m.state !== "patch_equivalent");
     }
     row(`${list.dirty} uncommitted change(s), ${list.untracked_count} untracked`, list.dirty + list.untracked_count > 0);
     for (const u of list.untracked || []) {

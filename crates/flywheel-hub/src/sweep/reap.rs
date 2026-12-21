@@ -272,7 +272,7 @@ fn judge(
                 crate::util::plural(commits as usize, "commit")
             ));
         }
-        None => {
+        Some(Merged::BaseMissing) | None => {
             return Err((
                 Reason::Uncertain,
                 format!(

@@ -49,10 +49,10 @@ fs.writeFileSync(path.join(repo, "README"), "x");
 git("add", ".");
 git("-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", "commit", "-q", "-m", "init");
 const state = path.join(tmp, "state");
-const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", "0", "--no-flywheel"], {
-  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw, LAUNCHES: launches },
-  stdio: ["ignore", "ignore", "inherit"],
-});
+const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw, LAUNCHES: launches, FLYWHEEL_HOME: path.join(tmp, "fwhome") };
+for (const k of Object.keys(env)) if (k.startsWith("FLYWHEEL_") && k !== "FLYWHEEL_HOME") delete env[k];
+execFileSync(fw, ["init", "--no-skills"], { cwd: repo, env, stdio: "ignore" });
+const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", "0"], { env, stdio: ["ignore", "ignore", "inherit"] });
 
 const draft = {
   name: "Staged",
@@ -106,7 +106,8 @@ try {
     );
     const list = args.split("\n");
     const mcp = JSON.parse(list[list.indexOf("--mcp-config") + 1]);
-    return { args, env, headers: mcp.mcpServers.flywheel.headers };
+    const pid = Number(found.slice(0, -4).split("-").pop());
+    return { args, list, env, pid, headers: mcp.mcpServers.flywheel.headers };
   };
   const tool = async (agent, name, argumentsObj) => {
     const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
@@ -179,6 +180,24 @@ try {
   ).then(() => true, () => false);
   check(shown, "the card shows the spec under Withdrawn");
   await page.screenshot({ path: path.join(out, "withdrawn.png") });
+
+  const third = await writtenSpec("approvable");
+  await page.locator(`[data-sp-pick="${third.id}"]`).click();
+  await page.locator("[data-sp-approve]").click();
+  await page.locator("#confirm-ok").click();
+  const builder = await launch().catch(() => null);
+  check(!!builder && !builder.args.includes("--disable-slash-commands") && builder.list[builder.list.indexOf("--model") + 1] === "opus", "Approve starts a build session as a lead on opus");
+  const approved = await api("GET", `/api/specs/${third.id}`);
+  check(approved.spec.state === "approved" && !!approved.spec.export_path && fs.existsSync(approved.spec.export_path), "Approve exports the spec");
+  const badge = page.locator(".sp-review .sp-task-note");
+  const working = await page.waitForFunction(() => document.querySelector(".sp-review .sp-task-note")?.textContent === "working", null, { timeout: 15000 }).then(() => true, () => false);
+  check(working, `a running build session reads working (${await badge.textContent().catch(() => "")})`);
+  await page.screenshot({ path: path.join(out, "build-working.png") });
+  if (builder) process.kill(builder.pid, "SIGKILL");
+  await until("the build session stops", async () => !(await api("GET", `/api/specs/${third.id}`)).build?.live, 30000).catch(() => {});
+  const stopped = await page.waitForFunction(() => document.querySelector(".sp-review .sp-task-note")?.textContent === "not running", null, { timeout: 15000 }).then(() => true, () => false);
+  check(stopped, `a build session that stopped reads not running (${await badge.textContent().catch(() => "")})`);
+  await page.screenshot({ path: path.join(out, "build-not-running.png") });
 } finally {
   if (browser) await browser.close();
   hub.kill("SIGTERM");

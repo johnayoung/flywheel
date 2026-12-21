@@ -1050,7 +1050,7 @@ async fn approve_exports_the_spec_and_starts_one_top_level_build_session_with_le
         "{args:?}"
     );
     assert!(!builder.env.contains_key("CLAUDE_CODE_DISABLE_AUTO_MEMORY"));
-    assert_eq!(model_of(&args), Some("sonnet"), "{args:?}");
+    assert_eq!(model_of(&args), Some("opus"), "{args:?}");
     assert!(
         args.iter()
             .any(|a| a.contains(&format!("Build the approved spec dark-mode at {export}"))),
@@ -1225,7 +1225,7 @@ fn role_models_come_from_hub_toml_keys() {
             none.spec_models.spec.as_str(),
             none.spec_models.build.as_str()
         ),
-        ("opus", "sonnet")
+        ("opus", "opus")
     );
     let set = load("[specs.models]\nbuild = \"haiku\"\n").unwrap();
     assert_eq!(set.spec_models.spec, "opus");

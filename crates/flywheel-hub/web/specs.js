@@ -392,13 +392,13 @@ window.FwHubSpecs = function (ctx) {
   }
 
   const sessionLink = (s) => (s ? `<button type="button" class="text-btn" data-sp-session="${esc(s.id)}">${esc(s.name)}</button> <span class="pm-kind">${esc(s.model || "default model")}</span>` : "");
-  const buildLive = (r) => !!r.build && sessionLive(r.build.id, r.build.live);
+  const buildLive = (r) => !!r.build && !!r.build.live && sessionLive(r.build.id, true);
 
   function whatNow(r, ph) {
     if (ph === "withdrawn") return "Withdrawn";
     if (ph === "approved") {
       if (buildLive(r)) return "Approved: its build session is working; nothing needed from you";
-      if (r.build) return "Approved: its build session ended";
+      if (r.build) return "Approved: its build session is not running";
       return "Approved: no build session is running";
     }
     if (ph === "ready") return "Ready for you to approve";
@@ -418,7 +418,7 @@ window.FwHubSpecs = function (ctx) {
     if (ph === "withdrawn") {
       foot = `<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" disabled>Withdrawn</button></div>`;
     } else if (ph === "approved") {
-      const build = r.build ? `<div class="sp-review"><span class="field-label">Build session</span><span class="sp-task-note">${buildLive(r) ? "working" : "ended"}</span><span class="sp-task-sess">${sessionLink(r.build)}</span></div>` : "";
+      const build = r.build ? `<div class="sp-review"><span class="field-label">Build session</span><span class="sp-task-note">${buildLive(r) ? "working" : "not running"}</span><span class="sp-task-sess">${sessionLink(r.build)}</span></div>` : "";
       foot = `${r.spec.export_path ? `<p class="sp-note">Exported to <code>${esc(r.spec.export_path)}</code>.</p>` : ""}${build}
         <div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab ghost" data-sp-reopen${off(r.reopenable)}>Reopen</button><button type="button" class="slab ghost" data-sp-withdraw${off(true)}>Withdraw</button><button type="button" class="slab" data-sp-build${off(!buildLive(r))}>Start build</button></div>`;
     } else if (ph === "ready") {

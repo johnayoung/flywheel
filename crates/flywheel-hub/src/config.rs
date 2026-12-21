@@ -78,14 +78,12 @@ pub struct SpecsSection {
 #[serde(deny_unknown_fields)]
 pub struct SpecModelsSection {
     pub spec: Option<String>,
-    pub review: Option<String>,
     pub build: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SpecModels {
     pub spec: String,
-    pub review: String,
     pub build: String,
 }
 
@@ -93,8 +91,7 @@ impl Default for SpecModels {
     fn default() -> Self {
         Self {
             spec: "opus".into(),
-            review: "fable".into(),
-            build: "sonnet".into(),
+            build: "opus".into(),
         }
     }
 }
@@ -102,7 +99,6 @@ impl Default for SpecModels {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecRole {
     Spec,
-    Review,
     Build,
 }
 
@@ -110,7 +106,6 @@ impl SpecModels {
     pub fn of(&self, role: SpecRole) -> &str {
         match role {
             SpecRole::Spec => &self.spec,
-            SpecRole::Review => &self.review,
             SpecRole::Build => &self.build,
         }
     }
@@ -575,7 +570,6 @@ pub const KEYS: &[(&str, Apply)] = &[
     ("handoff.soft_tokens", Apply::Live),
     ("handoff.hard_tokens", Apply::Live),
     ("specs.models.spec", Apply::Live),
-    ("specs.models.review", Apply::Live),
     ("specs.models.build", Apply::Live),
     ("digest.times", Apply::Live),
     ("digest.timezone", Apply::Live),
@@ -704,7 +698,6 @@ impl Effective {
             "handoff.soft_tokens" => json!(self.handoff.soft_tokens),
             "handoff.hard_tokens" => json!(self.handoff.hard_tokens),
             "specs.models.spec" => json!(self.spec_models.spec),
-            "specs.models.review" => json!(self.spec_models.review),
             "specs.models.build" => json!(self.spec_models.build),
             "digest.times" => json!(self.digest.times_text()),
             "digest.timezone" => json!(self.digest.timezone.name()),
@@ -1466,7 +1459,6 @@ fn resolve_spec_models(
     };
     SpecModels {
         spec: one("specs.models.spec", given.spec, defaults.spec),
-        review: one("specs.models.review", given.review, defaults.review),
         build: one("specs.models.build", given.build, defaults.build),
     }
 }
@@ -2123,8 +2115,7 @@ hard_pct = 95              # context %: hand off at any rest
 
 [specs.models]             # model per role
 spec = "opus"
-review = "fable"
-build = "sonnet"
+build = "opus"
 
 [digest]                   # scheduled summaries; off until times are set
 times = ["08:00", "18:00"] # local times in timezone

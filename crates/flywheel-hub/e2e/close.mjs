@@ -203,6 +203,13 @@ try {
   let seen = await list();
   check(foldedOnce(seen), `workspace: ended workers of a removed lead are one folded line (${JSON.stringify(seen)})`);
   check(await page.locator(`#workspaces li.session[data-id="${mine.id}"]`).count() === 1, "an ended session the operator started stays a row");
+  const offset = await fold.evaluate((line, id) => {
+    const row = document.querySelector(`#workspaces li.session[data-id="${id}"]`);
+    const mid = (node) => node.getBoundingClientRect().left + node.getBoundingClientRect().width / 2;
+    const left = (node) => node.getBoundingClientRect().left;
+    return { dot: mid(line.querySelector(".dot")) - mid(row.querySelector(".dot")), label: left(line.querySelector("b")) - left(row.querySelector(".session-name")) };
+  }, mine.id);
+  check(Math.abs(offset.dot) < 1 && Math.abs(offset.label) < 1, `its dot and label line up with the rows (${JSON.stringify(offset)})`);
   await fold.click();
   check((await list()).rows.length === 2, "the line opens to its sessions");
   await fold.click();

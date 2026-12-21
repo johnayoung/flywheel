@@ -140,15 +140,11 @@ impl Hub {
             if started.elapsed() >= PASS_LIMIT || self.queue_runtime().is_stopped() {
                 break;
             }
-            {
-                let mut seen = self.ended.seen();
-                seen.last = Some(record.id.clone());
-                if seen.closing.contains(&record.id) {
-                    continue;
-                }
-            }
-            if self.recheck_one(&record) {
+            let closing = self.ended.seen().closing.contains(&record.id);
+            if !closing && self.recheck_one(&record) {
                 dropped.push(record.id);
+            } else {
+                self.ended.seen().last = Some(record.id);
             }
         }
         dropped
@@ -435,6 +431,47 @@ mod tests {
         assert_eq!(rig.left(&own).untracked, 1);
         assert_eq!(rig.left(&given).untracked, 1);
         assert!(rig.repo.join("draft").exists());
+        rig.done();
+    }
+
+    #[test]
+    fn a_checkout_git_cannot_read_keeps_its_session_and_a_plain_folder_does_not() {
+        let rig = Rig::new();
+        std::fs::write(rig.repo.join("draft"), "unsaved").unwrap();
+        let own = rig.worker(None, |r| r.opened_by = None);
+        let nested = rig.repo.join("sub");
+        std::fs::create_dir(&nested).unwrap();
+        let below = rig.worker(None, |r| {
+            r.opened_by = None;
+            r.cwd = nested;
+        });
+        let folder = rig.dir.path().join("plain");
+        std::fs::create_dir(&folder).unwrap();
+        let plain = rig.worker(None, |r| {
+            r.opened_by = None;
+            r.cwd = folder;
+        });
+        std::fs::write(rig.repo.join(".git/index"), "garbage").unwrap();
+        let worker = rig.worker(None, |_| {});
+        assert_eq!(rig.hub.recheck_ended(), [plain]);
+        for id in [&own, &below, &worker] {
+            assert!(rig.left(id).unreadable.is_some());
+        }
+        std::fs::remove_file(rig.repo.join(".git/index")).unwrap();
+        rig.hub.recheck_ended();
+        assert_eq!(rig.left(&own).untracked, 1, "read again once git can");
+        assert!(!rig.on_hub(&worker));
+        rig.done();
+    }
+
+    #[test]
+    fn the_next_pass_goes_on_after_the_last_one_that_stayed() {
+        let rig = Rig::new();
+        let unlanded = rig.worktree("unlanded");
+        let stays = rig.worker(Some(&unlanded), |_| {});
+        let leaves = rig.worker(None, |_| {});
+        assert_eq!(rig.hub.recheck_ended(), [leaves]);
+        assert_eq!(rig.hub.ended.seen().last.as_ref(), Some(&stays));
         rig.done();
     }
 

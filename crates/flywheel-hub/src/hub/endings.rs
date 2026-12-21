@@ -539,18 +539,24 @@ impl Hub {
                     }
                 }
             }),
-            None if record.cwd.is_dir() => git::status(&record.cwd, None).ok().map(|s| DirtyNote {
-                path: record.cwd.clone(),
-                branch: s.branch,
-                dirty: s.dirty,
-                untracked: s.untracked,
-                unmerged: 0,
-                elsewhere: 0,
-                shared: record.opened_by.is_some()
-                    && record.owner.as_deref() != Some(OPERATOR_OWNER),
-                unreadable: None,
-            }),
-            None => None,
+            None if matches!(record.cwd.try_exists(), Ok(false)) => None,
+            None => {
+                let left = |branch, dirty, untracked, unreadable| DirtyNote {
+                    path: record.cwd.clone(),
+                    branch,
+                    dirty,
+                    untracked,
+                    unmerged: 0,
+                    elsewhere: 0,
+                    shared: record.opened_by.is_some()
+                        && record.owner.as_deref() != Some(OPERATOR_OWNER),
+                    unreadable,
+                };
+                match git::status(&record.cwd, None) {
+                    Ok(s) => Some(left(s.branch, s.dirty, s.untracked, None)),
+                    Err(why) => git::in_checkout(&record.cwd).then(|| left(None, 0, 0, Some(why))),
+                }
+            }
         }
         .filter(|n| n.unreadable.is_some() || n.dirty + n.untracked + n.unmerged > 0)
     }

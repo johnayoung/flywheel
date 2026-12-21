@@ -641,6 +641,16 @@ pub fn uncontained(repo: &Path, branch: &str, base: &str) -> Result<u32, String>
     Ok(git(repo, &args)?.trim().parse().unwrap_or(0))
 }
 
+pub fn in_checkout(dir: &Path) -> bool {
+    dir.ancestors().any(|at| {
+        let git = at.join(".git");
+        match std::fs::read_dir(&git) {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(_) => !matches!(git.try_exists(), Ok(false)),
+        }
+    })
+}
+
 pub fn removal_check(worktree: &WorktreeRef) -> Result<RemovalCheck, String> {
     let missing = matches!(worktree.path.try_exists(), Ok(false));
     let (dirty, untracked) = if missing {

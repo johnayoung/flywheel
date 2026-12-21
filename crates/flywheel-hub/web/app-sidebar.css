@@ -556,6 +556,8 @@ body.list-hidden .side-list { display: none; }
 .fold-line:hover { color: var(--ink-2); background: var(--bg-3); }
 .fold-line b { flex: none; color: var(--ink-2); font-weight: 600; }
 .fold-line .dot { width: .42rem; height: .42rem; }
+.sessions:not(.kids) > .session-fold > .fold-line { padding-left: 1.29rem; }
+.sessions:not(.kids) > .session-fold .dot { margin-right: .44rem; }
 .fold-names { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
 #sidebar.dense .session { min-height: 1.45rem; padding-top: 0; padding-bottom: 0; }

@@ -288,11 +288,19 @@ impl Hub {
                     StateError::Conflict(format!("{} is not at rest ({why})", fresh.name))
                 })?;
             }
-            let (killed, dirty) = self.end_losses(&fresh);
-            end.kept = Some(self.open_ask(&fresh).is_some());
+            let (found, dirty) = self.end_losses(&fresh);
+            let inside = self
+                .live_session(id)
+                .map(|pty| pty.session_processes())
+                .unwrap_or_default();
+            let (killed, outside): (Vec<_>, Vec<_>) =
+                found.into_iter().partition(|p| inside.contains(&p.pid));
+            end.kept = Some(
+                self.open_ask(&fresh).is_some() || !super::endings::work_of(&outside).is_empty(),
+            );
             end.dirty = dirty;
             self.note_ending(id, &crate::state::Actor::Operator);
-            self.hang_up_with_its_work(&fresh, &killed)?;
+            self.kill_session(id)?;
             end.killed = killed;
             drop(turn);
         } else {

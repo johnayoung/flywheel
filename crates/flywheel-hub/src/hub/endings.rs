@@ -297,7 +297,7 @@ fn hang_up_outside(pids: Vec<(u32, String)>) {
     }
 }
 
-fn work_of(killed: &[ProcessNote]) -> Vec<&ProcessNote> {
+pub(super) fn work_of(killed: &[ProcessNote]) -> Vec<&ProcessNote> {
     killed.iter().filter(|p| !p.helper).collect()
 }
 

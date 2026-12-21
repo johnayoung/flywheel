@@ -1,4 +1,4 @@
-use super::endings::DEFAULT_WAIT_MINUTES;
+use super::endings::{DEFAULT_WAIT_MINUTES, controller, effective_owner};
 use super::starts::running_agent;
 use super::{Hub, HubError};
 use crate::queue::ItemState;
@@ -209,15 +209,27 @@ impl Hub {
     }
 
     fn lead_owns(&self, record: &SessionRecord, detail: &Detail, threshold: Threshold) -> bool {
-        detail.snapshot.status != "failed"
-            && match own_plan(detail) {
-                Some(plan) => !plan.items.iter().any(|i| i.status.is_open()),
-                None => threshold == Threshold::Soft,
-            }
-            && record
-                .opened_by
-                .as_deref()
-                .is_some_and(|lead| self.store().session(lead).is_ok_and(running_agent))
+        let finished = detail.snapshot.status == "done"
+            || (detail.snapshot.status != "failed"
+                && match own_plan(detail) {
+                    Some(plan) => !plan.items.iter().any(|i| i.status.is_open()),
+                    None => threshold == Threshold::Soft,
+                });
+        finished && self.lead_alive(record)
+    }
+
+    fn lead_alive(&self, record: &SessionRecord) -> bool {
+        let store = self.store();
+        let sessions = store.sessions();
+        let Some(lead) = effective_owner(record, sessions) else {
+            return false;
+        };
+        sessions.iter().find(|s| s.id == lead).is_some_and(|s| {
+            running_agent(s)
+                || s.ending
+                    .as_ref()
+                    .is_some_and(|e| e.replace.is_some() || e.successor.is_some())
+        })
     }
 
     fn superseded(&self, id: &str) -> bool {
@@ -290,11 +302,17 @@ impl Hub {
         self.resolve_in_worktree(&mut pending)?;
         self.start_request(record, &pending)?;
         let owner = self.session_owner(&record.id)?;
-        let close =
-            (owner.is_some() && record.opened_by == owner).then(|| crate::close::CloseChoices {
-                session: Some(crate::close::SessionChoice::Remove),
-                ..Default::default()
-            });
+        let opener = {
+            let store = self.store();
+            record
+                .opened_by
+                .clone()
+                .map(|lead| controller(lead, store.sessions()))
+        };
+        let close = (owner.is_some() && opener == owner).then(|| crate::close::CloseChoices {
+            session: Some(crate::close::SessionChoice::Remove),
+            ..Default::default()
+        });
         let close = self.close_choices(record, close)?;
         self.begin_end(
             record,

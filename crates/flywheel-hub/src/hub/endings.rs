@@ -104,7 +104,7 @@ pub(crate) fn effective_parent(
         })
 }
 
-fn controller(start: String, sessions: &[SessionRecord]) -> String {
+pub(crate) fn controller(start: String, sessions: &[SessionRecord]) -> String {
     let mut at = start;
     let mut seen = HashSet::new();
     loop {

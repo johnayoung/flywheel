@@ -107,7 +107,7 @@ async fn past_soft_a_session_is_warned_once_and_handed_off_after_a_finished_step
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
-    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    let worker = hub.claude("worker", None, json!({})).await;
     lead.turn().await;
     let cwd = hub.session(&worker.id).await["cwd"].clone();
     progress_turn(&worker, steps("in_progress", "pending")).await;
@@ -131,7 +131,6 @@ async fn past_soft_a_session_is_warned_once_and_handed_off_after_a_finished_step
 
     progress_turn(&worker, steps("completed", "in_progress")).await;
     let next = handed_off(&hub, &worker, "worker-2").await;
-    assert_eq!(next["owner"], lead.id.as_str());
     assert_eq!(next["cwd"], cwd);
     let argv = std::fs::read_to_string(hub.agent(&next).path("argv")).unwrap();
     assert!(
@@ -163,7 +162,7 @@ async fn past_hard_any_rest_hands_off_but_never_an_open_tool_or_an_open_ask() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
-    let busy = hub.claude("busy", Some(&lead), json!({})).await;
+    let busy = hub.claude("busy", None, json!({})).await;
     let asker = hub.claude("asker-4", None, json!({})).await;
     lead.turn().await;
     progress_turn(&busy, steps("in_progress", "pending")).await;
@@ -265,10 +264,10 @@ async fn on_a_large_window_the_token_thresholds_fire_before_the_percent_ones() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
-    let under = hub.claude("under", Some(&lead), json!({})).await;
-    let soft = hub.claude("soft", Some(&lead), json!({})).await;
-    let hard = hub.claude("hard", Some(&lead), json!({})).await;
-    let small = hub.claude("small", Some(&lead), json!({})).await;
+    let under = hub.claude("under", None, json!({})).await;
+    let soft = hub.claude("soft", None, json!({})).await;
+    let hard = hub.claude("hard", None, json!({})).await;
+    let small = hub.claude("small", None, json!({})).await;
     lead.turn().await;
     for agent in [&under, &soft, &hard, &small] {
         progress_turn(agent, steps("in_progress", "pending")).await;
@@ -476,7 +475,7 @@ async fn no_handoff_while_a_queued_message_is_being_delivered() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
-    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    let worker = hub.claude("worker", None, json!({})).await;
     lead.turn().await;
     progress_turn(&worker, steps("in_progress", "pending")).await;
     over(&worker, 90.0).await;
@@ -506,7 +505,7 @@ async fn no_handoff_while_the_operator_types_into_the_session() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
-    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    let worker = hub.claude("worker", None, json!({})).await;
     lead.turn().await;
     progress_turn(&worker, steps("in_progress", "pending")).await;
     over(&worker, 90.0).await;
@@ -549,7 +548,7 @@ async fn a_manual_replace_racing_the_auto_handoff_yields_one_successor() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
-    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    let worker = hub.claude("worker", None, json!({})).await;
     hub.policy(&worker, "allowed").await;
     lead.turn().await;
     progress_turn(&worker, steps("in_progress", "pending")).await;
@@ -606,7 +605,7 @@ async fn a_successor_name_already_taken_counts_on_to_the_next_free_one() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
-    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    let worker = hub.claude("worker", None, json!({})).await;
     let taken = hub.claude("worker-2", Some(&lead), json!({})).await;
     for agent in [&lead, &taken] {
         agent.turn().await;
@@ -652,6 +651,30 @@ async fn a_session_already_past_the_threshold_at_rest_waits_for_its_next_turn() 
     handed_off(&hub, &idle, "idle-2").await;
 }
 
+async fn warned_then_failed(hub: &TestHub, agent: &Agent, head: &str) {
+    hub.told(agent, &format!("Context at {head}): {WARNED}"))
+        .await;
+    agent.hook("Stop", json!({})).await;
+    agent.typed_has(WARNED).await;
+    support::eventually_async("the warning delivered", WAIT, async || {
+        let queue = hub.session(&agent.id).await["queue"].clone();
+        if queue["last_delivered_at"].is_null() {
+            Err(queue)
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    agent
+        .hook("UserPromptSubmit", json!({"prompt": "go on"}))
+        .await;
+    agent
+        .hook("StopFailure", json!({"error": "server_error"}))
+        .await;
+}
+
+const HARD_90: &str = "180k tokens (90%, past the hard threshold of 150k";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finished_worker_of_a_running_lead_is_left_to_its_lead() {
     let mut hub = TestHub::start().await;
@@ -666,19 +689,15 @@ async fn a_finished_worker_of_a_running_lead_is_left_to_its_lead() {
     over(&done, 90.0).await;
     over(&midway, 90.0).await;
     done.hook("Stop", json!({})).await;
-    warned(
-        &hub,
-        &midway,
-        "180k tokens (90%, past the hard threshold of 150k",
-    )
-    .await;
-    handed_off(&hub, &midway, "midway-2").await;
+    warned_then_failed(&hub, &midway, HARD_90).await;
+    let next = handed_off(&hub, &midway, "midway-2").await;
+    assert_eq!(next["owner"], lead.id.as_str(), "{next}");
     kept(&hub, &done, "done-2").await;
     assert!(!done.typed().contains(WARNED), "{}", done.typed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_planless_worker_of_a_running_lead_is_handed_off_only_past_hard() {
+async fn a_planless_worker_of_a_running_lead_is_handed_off_only_mid_job() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
@@ -688,16 +707,102 @@ async fn a_planless_worker_of_a_running_lead_is_handed_off_only_past_hard() {
 
     over(&soft, 55.0).await;
     over(&hard, 90.0).await;
+    warned_then_failed(&hub, &hard, HARD_90).await;
     soft.hook("Stop", json!({})).await;
-    warned(
-        &hub,
-        &hard,
-        "180k tokens (90%, past the hard threshold of 150k",
-    )
-    .await;
     handed_off(&hub, &hard, "hard-2").await;
     kept(&hub, &soft, "soft-2").await;
     assert!(!soft.typed().contains(WARNED), "{}", soft.typed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_done_past_hard_with_unmarked_steps_is_left_to_its_lead() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let stale = hub.claude("stale", Some(&lead), json!({})).await;
+    lead.turn().await;
+    progress_turn(&stale, steps("completed", "in_progress")).await;
+
+    over(&stale, 90.0).await;
+    warned(&hub, &stale, HARD_90).await;
+    stale
+        .hook("UserPromptSubmit", json!({"prompt": "finish"}))
+        .await;
+    stale
+        .hook(
+            "Stop",
+            json!({"last_assistant_message": "Done: A and B landed on the branch."}),
+        )
+        .await;
+    support::eventually_async("the worker done", WAIT, async || {
+        let state = hub.session(&stale.id).await["agent"]["state"].clone();
+        if state == "done" { Ok(()) } else { Err(state) }
+    })
+    .await;
+    kept(&hub, &stale, "stale-2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_of_a_lead_that_was_handed_off_still_belongs_to_the_lead() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let review = hub.claude("review", Some(&lead), json!({})).await;
+    let pace = hub.claude("pace", None, json!({})).await;
+    pace.turn().await;
+    lead.turn().await;
+    review.turn().await;
+    lead.typed_has("turn.finished").await;
+    lead.turn().await;
+
+    over(&lead, 90.0).await;
+    warned(&hub, &lead, HARD_90).await;
+    let next = handed_off(&hub, &lead, "lead-2").await;
+    let successor = hub.agent(&next);
+    std::fs::write(&successor.transcript, "").unwrap();
+    successor.env(None).await;
+
+    over(&review, 55.0).await;
+    over(&pace, 55.0).await;
+    hub.told(&pace, WARNED).await;
+    review.hook("Stop", json!({})).await;
+    review.turn().await;
+    kept(&hub, &review, "review-2").await;
+    assert!(!review.typed().contains(WARNED), "{}", review.typed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_handed_off_after_its_lead_was_is_removed() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    progress_turn(&worker, steps("in_progress", "pending")).await;
+    lead.typed_has("turn.finished").await;
+    lead.turn().await;
+
+    over(&lead, 90.0).await;
+    warned(&hub, &lead, HARD_90).await;
+    let lead_next = handed_off(&hub, &lead, "lead-2").await;
+    let successor = hub.agent(&lead_next);
+    std::fs::write(&successor.transcript, "").unwrap();
+    successor.env(None).await;
+
+    over(&worker, 90.0).await;
+    warned_then_failed(&hub, &worker, HARD_90).await;
+    let next = handed_off(&hub, &worker, "worker-2").await;
+    assert_eq!(next["owner"], lead_next["id"], "{next}");
+    let path = format!("/api/sessions/{}", worker.id);
+    support::eventually_async("the predecessor removed", WAIT, async || {
+        let (status, view) = hub.call(reqwest::Method::GET, &path, None).await;
+        if status == StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(view)
+        }
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

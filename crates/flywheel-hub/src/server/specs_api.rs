@@ -88,7 +88,7 @@ pub(super) async fn act(
         "discuss" => hub.spec_discuss(&id, &body.qid, &body.text),
         "submit" => hub.spec_submit(&id),
         "resume" => hub.spec_resume(&id),
-        "withdraw" => hub.spec_withdraw(&id),
+        "scrap" => hub.spec_scrap(&id),
         "reopen" => hub.spec_reopen(&id),
         "build" => hub.spec_build(&id),
         "approve" => {
@@ -103,7 +103,7 @@ pub(super) async fn act(
             hub.spec_approve(&id, &crate::hub::ViaProvider(flywheel.provider().as_ref()))
         }
         other => Err(HubError::from(StateError::NotFound(format!(
-            "spec action {other:?} (answer, discuss, submit, approve, build, resume, withdraw, \
+            "spec action {other:?} (answer, discuss, submit, approve, build, resume, scrap, \
              reopen)"
         )))),
     })

@@ -35,7 +35,7 @@ fn fake_claude(dir: &Path) -> PathBuf {
         &format!(
             "#!/bin/sh\n\
              for a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{d}.args.tmp'\n\
-             env > '{d}.env.tmp'\n\
+             FAKE_PID=$$ env > '{d}.env.tmp'\n\
              cp '{d}.env.tmp' \"{d}.env.$FLYWHEEL_HUB_SESSION\"\n\
              mv '{d}.env.tmp' '{d}.env' && mv '{d}.args.tmp' '{d}.args'\n\
              sleep 600\n",
@@ -1282,14 +1282,131 @@ async fn a_build_session_that_ended_is_started_again_and_reopen_waits_for_it_to_
     hub.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn withdraw_locks_the_spec_and_leaves_its_build_session_alone() {
-    let hub = TestHub::start().await;
-    let (id, _, agent) = hub.answered_spec("unbuilt").await;
-    let withdrawn = hub
-        .post(&format!("/api/specs/{id}/withdraw"), json!({}))
+impl TestHub {
+    async fn scrap(&self, id: &str) -> (StatusCode, Value) {
+        self.call(
+            reqwest::Method::POST,
+            &format!("/api/specs/{id}/scrap"),
+            None,
+        )
+        .await
+    }
+
+    async fn asked_spec(&self, name: &str) -> (String, String, Agent) {
+        let (session, agent) = self.spec_session("build it").await;
+        let (failed, said) = self
+            .tool(
+                &agent,
+                "spec_ask",
+                json!({"name": name, "request": "build it",
+                       "questions": [question("q1", "default")]}),
+            )
+            .await;
+        assert!(!failed, "{said}");
+        (spec_id(&said), session, agent)
+    }
+
+    fn spec_rows(&self) -> i64 {
+        let conn =
+            rusqlite::Connection::open(self.dir.path().join("state").join("specs.db")).unwrap();
+        [
+            "specs",
+            "spec_questions",
+            "spec_messages",
+            "spec_drafts",
+            "spec_batches",
+            "spec_posters",
+        ]
+        .iter()
+        .map(|t| {
+            conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        })
+        .sum()
+    }
+
+    async fn spec_holds(&self) -> Value {
+        self.get("/api/holds?kind=spec").await["count"].clone()
+    }
+
+    async fn scrapped(&self, id: &str, session: &str, agent: &Agent) {
+        let (status, out) = self.scrap(id).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        assert_eq!(out["scrapped"], id, "{out}");
+        assert!(self.session_view(session).await.is_none(), "{session}");
+        assert_eq!(self.spec_rows(), 0, "{id} left rows");
+        assert_eq!(self.get("/api/specs").await, json!([]));
+        assert_eq!(self.spec_holds().await, 0);
+        let (status, _) = self
+            .call(reqwest::Method::GET, &format!("/api/specs/{id}"), None)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let process = Path::new("/proc").join(&agent.env["FAKE_PID"]);
+        support::eventually_async("the author to exit", Duration::from_secs(30), async || {
+            !process.exists()
+        })
         .await;
-    assert_eq!(withdrawn["spec"]["state"], "withdrawn", "{withdrawn}");
+        self.fresh();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scrap_in_every_state_before_approve_ends_the_author_and_leaves_no_row() {
+    let hub = TestHub::start().await;
+
+    let (reading, agent) = hub.spec_session("build it").await;
+    assert_eq!(hub.spec_rows(), 1, "its poster is recorded");
+    hub.scrapped(&reading, &reading, &agent).await;
+
+    let (id, session, agent) = hub.asked_spec("asking").await;
+    assert_eq!(hub.view(&id).await["spec"]["state"], "asking");
+    assert_eq!(hub.spec_holds().await, 1);
+    hub.scrapped(&id, &session, &agent).await;
+
+    let (id, session, agent) = hub.answered_spec("writing").await;
+    assert_eq!(hub.view(&id).await["spec"]["state"], "writing");
+    hub.scrapped(&id, &session, &agent).await;
+
+    let (id, session, agent) = hub.ready_spec("ready").await;
+    assert_eq!(hub.view(&id).await["spec"]["state"], "ready");
+    hub.scrapped(&id, &session, &agent).await;
+
+    let (id, session, agent) = hub.ready_spec("reopened").await;
+    let (view, _) = hub.approved(&id).await;
+    hub.ended(view["build"]["id"].as_str().unwrap()).await;
+    hub.post(&format!("/api/specs/{id}/reopen"), json!({}))
+        .await;
+    hub.scrapped(&id, &session, &agent).await;
+
+    let (id, session, agent) = hub.asked_spec("authorless").await;
+    hub.ended(&session).await;
+    assert_eq!(hub.view(&id).await["session"]["live"], false);
+    hub.scrapped(&id, &session, &agent).await;
+
+    let (status, _) = hub.scrap(&id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scrap_is_refused_after_approve_and_touches_nothing() {
+    let hub = TestHub::start().await;
+    let (id, session, _) = hub.ready_spec("built").await;
+    let (view, _) = hub.approved(&id).await;
+    let build = view["build"]["id"].as_str().unwrap().to_owned();
+    for target in [&id, &session] {
+        let (status, body) = hub.scrap(target).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+    assert_eq!(hub.view(&id).await["spec"]["state"], "approved");
+    for sid in [&session, &build] {
+        let record = hub.session_view(sid).await.expect("still there");
+        assert_eq!(record["state"], "running", "{record}");
+    }
+    let (status, _) = hub.scrap(&build).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "a session is no spec");
     let (status, _) = hub
         .call(
             reqwest::Method::POST,
@@ -1297,29 +1414,98 @@ async fn withdraw_locks_the_spec_and_leaves_its_build_session_alone() {
             None,
         )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let (failed, said) = hub
-        .tool(&agent, "spec_draft", json!({ "draft": draft() }))
-        .await;
-    assert!(failed && said.contains("withdrawn"), "{said}");
-    let (status, _) = hub
-        .call(
-            reqwest::Method::POST,
-            &format!("/api/specs/{id}/reopen"),
-            None,
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scrap_and_start_over_starts_a_new_spec_with_the_same_request() {
+    let hub = TestHub::start().await;
+    let (id, first, _) = hub.asked_spec("again").await;
+    let (status, out) = hub.scrap(&id).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["request"], "build it");
+    hub.fresh();
+    let started = hub
+        .post(
+            "/api/specs",
+            json!({"request": out["request"], "folder": out["folder"]}),
         )
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    let (id, _, _) = hub.ready_spec("built").await;
-    let (view, _) = hub.approved(&id).await;
-    let build = view["build"]["id"].as_str().unwrap().to_owned();
-    let withdrawn = hub
-        .post(&format!("/api/specs/{id}/withdraw"), json!({}))
+    assert_ne!(started["session"], first.as_str());
+    let agent = hub.launched().await;
+    assert!(hub.args().iter().any(|a| a.contains("build it")));
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "again", "request": "build it",
+                   "questions": [question("q1", "default")]}),
+        )
         .await;
-    assert_eq!(withdrawn["spec"]["state"], "withdrawn", "{withdrawn}");
-    let record = hub.session_view(&build).await.expect("the build session");
+    assert!(!failed, "the name is free again: {said}");
+    let view = hub.view(&spec_id(&said)).await;
+    assert_ne!(view["spec"]["id"], id.as_str());
+    assert_eq!(view["spec"]["request"], "build it");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scrap_ends_an_authors_successor_but_never_a_session_that_is_no_spec_author() {
+    let hub = TestHub::start().await;
+    let (id, session, agent) = hub.asked_spec("handed-on").await;
+    let name = hub.view(&id).await["session"]["name"].clone();
+    hub.fresh();
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "replace_session",
+            json!({"to": name, "name": "spec-next", "prompt": "Goal: go on with the spec."}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    hub.rest(&agent).await;
+    hub.launched().await;
+    let next = support::eventually_async("the successor", Duration::from_secs(30), async || {
+        hub.get("/api/sessions").await["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["continues"] == session.as_str())
+            .map(|s| s["id"].as_str().unwrap().to_owned())
+    })
+    .await;
+    let (status, out) = hub.scrap(&id).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert!(hub.session_view(&next).await.is_none());
+
+    hub.fresh();
+    let workspace = hub.get("/api/workspaces").await["workspaces"][0]["id"].clone();
+    let lead = hub
+        .post(
+            "/api/sessions",
+            json!({"workspace_id": workspace, "kind": "claude", "name": "lead"}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let agent = hub.launched().await;
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "by-a-lead", "request": "build it",
+                   "questions": [question("q1", "default")]}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let (status, out) = hub.scrap(&spec_id(&said)).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(hub.spec_rows(), 0);
+    let record = hub.session_view(&lead).await.expect("the lead stays");
     assert_eq!(record["state"], "running", "{record}");
+    support::told(&hub, &lead, &["scrapped spec by-a-lead"]).await;
     hub.shutdown().await;
 }
 

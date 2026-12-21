@@ -1,5 +1,5 @@
 use super::starts::{Opened, running_agent};
-use super::{CreateSession, Hub, HubError, HubEvent, SessionView};
+use super::{CreateSession, Hub, HubError, HubEvent, RemoveOptions, SessionView};
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::config::SpecRole;
 use crate::flywheel::FlywheelProvider;
@@ -60,6 +60,10 @@ fn is_start_name(name: &str) -> bool {
     })
 }
 
+fn is_spec_author(record: &SessionRecord) -> bool {
+    record.labels.get(crate::labels::SPEC).map(String::as_str) == Some(crate::labels::SPEC_AUTHOR)
+}
+
 fn spec_session_name(slug: &str) -> String {
     format!("spec-{slug}")
 }
@@ -86,6 +90,7 @@ impl Hub {
 
     pub(crate) fn agent_spec_ask(&self, session: &str, args: &Value) -> Result<String, HubError> {
         let ask = specs::parse_ask(args).map_err(StateError::Invalid)?;
+        let _one = spec_lock();
         let folder = self.store().session(session)?.folder().to_path_buf();
         let asked = self
             .specs
@@ -527,19 +532,77 @@ impl Hub {
         self.spec_view(id)
     }
 
-    pub fn spec_withdraw(&self, id: &str) -> Result<Value, HubError> {
+    pub fn spec_scrap(&self, id: &str) -> Result<Value, HubError> {
         let _one = spec_lock();
-        let spec = self.specs.withdraw(id).map_err(|e| match e {
-            SpecError::Invalid(m) => StateError::Conflict(m).into(),
-            other => spec_err(other),
-        })?;
+        let spec = match self.specs.get(id) {
+            Ok(record) => Some(record.spec),
+            Err(SpecError::NotFound(missing)) => {
+                let asked = self.specs.bound(id).map_err(spec_err)?;
+                if asked.is_none() && !self.store().session(id).is_ok_and(is_spec_author) {
+                    return Err(StateError::NotFound(missing).into());
+                }
+                asked
+            }
+            Err(e) => return Err(spec_err(e)),
+        };
+        if let Some(spec) = spec.as_ref().filter(|s| s.state.is_locked()) {
+            return Err(StateError::Conflict(format!(
+                "spec {} is approved: only a spec that is not approved is scrapped",
+                spec.name
+            ))
+            .into());
+        }
+        let session = spec
+            .as_ref()
+            .map_or(Some(id), |s| s.session_id.as_deref())
+            .map(str::to_owned);
+        for author in session
+            .as_deref()
+            .map_or_else(Vec::new, |s| self.authors(s))
+        {
+            match self.remove_session_with(&author, RemoveOptions::default()) {
+                Ok(_) | Err(HubError::State(StateError::NotFound(_))) => {}
+                Err(e) => return Err(e),
+            }
+            self.specs.unpost(&author).map_err(spec_err)?;
+        }
+        if let Some(spec) = &spec {
+            self.specs.scrap(&spec.id).map_err(spec_err)?;
+            if let Some(kept) = session
+                .as_deref()
+                .filter(|s| self.store().session(s).is_ok_and(running_agent))
+            {
+                let _ = self.to_spec_session(Some(kept), &specs::scrapped_prompt(&spec.name));
+            }
+        }
+        let scrapped = spec.as_ref().map_or(id, |s| s.id.as_str());
         self.spec_changed(
-            id,
-            "spec.withdrawn",
-            spec.session_id.as_deref(),
-            json!({ "spec": id }),
+            scrapped,
+            "spec.scrapped",
+            session.as_deref(),
+            json!({ "spec": scrapped }),
         );
-        self.spec_view(id)
+        Ok(json!({
+            "scrapped": scrapped,
+            "request": spec.as_ref().map(|s| &s.request),
+            "folder": spec.as_ref().map(|s| &s.folder),
+        }))
+    }
+
+    fn authors(&self, first: &str) -> Vec<String> {
+        let store = self.store();
+        let mut line = vec![first.to_owned()];
+        let mut at = 0;
+        while let Some(from) = line.get(at).cloned() {
+            for next in store.sessions() {
+                if next.continues.as_deref() == Some(from.as_str()) && !line.contains(&next.id) {
+                    line.push(next.id.clone());
+                }
+            }
+            at += 1;
+        }
+        line.retain(|id| store.session(id).is_ok_and(is_spec_author));
+        line
     }
 
     pub fn spec_reopen(&self, id: &str) -> Result<Value, HubError> {

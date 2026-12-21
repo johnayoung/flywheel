@@ -244,6 +244,20 @@ fn drafts_are_versioned_and_only_a_thin_what_draft_is_taken() {
             .collect::<Vec<_>>()
     );
     assert_eq!(parse_draft(&many).unwrap().criteria.len(), 20);
+    many["criteria"] = json!(
+        (1..=500)
+            .map(
+                |i| json!({"id": format!("C{i}"), "text": format!("does {i} {}", "x".repeat(1000))})
+            )
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(parse_draft(&many).unwrap().criteria.len(), 500);
+    many["outcome"] = json!("x".repeat(MAX_DRAFT_BYTES));
+    let err = parse_draft(&many).unwrap_err();
+    assert!(
+        err.contains("at most 1048576 are taken") && err.contains("nothing was recorded"),
+        "{err}"
+    );
     let mut checked = draft_json();
     checked["criteria"][0]["check"] = json!({"kind": "command", "how": "cargo test"});
     let err = parse_draft(&checked).unwrap_err();

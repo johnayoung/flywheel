@@ -244,6 +244,8 @@ pub struct CreateSession {
     pub reviewing: Option<String>,
     #[serde(skip)]
     pub spec: bool,
+    #[serde(skip)]
+    pub resumes_spec: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]

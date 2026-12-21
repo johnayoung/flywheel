@@ -11,7 +11,7 @@ pub const MIN_OPTIONS: usize = 2;
 pub const MAX_OPTIONS: usize = 4;
 pub const MAX_FIELD_CHARS: usize = 4000;
 pub const MAX_REQUEST_CHARS: usize = 8000;
-pub const MAX_DRAFT_BYTES: usize = 16 * 1024;
+pub const MAX_DRAFT_BYTES: usize = 1024 * 1024;
 pub const MAX_NAME_CHARS: usize = 64;
 
 pub const ASK_RECORDED: &str =
@@ -690,8 +690,12 @@ pub fn parse_draft(raw: &Value) -> Result<Draft, String> {
     if raw.is_null() {
         return Err("draft is missing".into());
     }
-    if serde_json::to_vec(raw).map_or(0, |v| v.len()) > MAX_DRAFT_BYTES {
-        return Err(format!("draft is larger than {MAX_DRAFT_BYTES} bytes"));
+    let bytes = serde_json::to_vec(raw).map_or(0, |v| v.len());
+    if bytes > MAX_DRAFT_BYTES {
+        return Err(format!(
+            "draft is {bytes} bytes; at most {MAX_DRAFT_BYTES} are taken, and nothing was \
+             recorded: shorten its texts and send it again"
+        ));
     }
     only_fields(raw, &DRAFT_FIELDS, "draft")?;
     if let Some(list) = raw.get("criteria").and_then(Value::as_array) {

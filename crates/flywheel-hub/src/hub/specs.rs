@@ -68,6 +68,25 @@ fn spec_session_name(slug: &str) -> String {
     format!("spec-{slug}")
 }
 
+fn prompt_file_prefix(owner: &str) -> String {
+    format!("spec-prompt-{owner}-")
+}
+
+fn gone_ok(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn entries(dir: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
+    match std::fs::read_dir(dir) {
+        Ok(found) => found.collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
 impl Hub {
     pub(super) fn spec_changed(&self, id: &str, event: &str, session: Option<&str>, data: Value) {
         self.log_hub_event(event, session, data);
@@ -226,6 +245,7 @@ impl Hub {
         let draft = specs::parse_draft(args.get("draft").unwrap_or(&Value::Null))
             .map_err(StateError::Invalid)?;
         let opening = specs::parse_opening(args).map_err(StateError::Invalid)?;
+        let _one = spec_lock();
         let folder = self.store().session(session)?.folder().to_path_buf();
         let specs::Drafted {
             spec,
@@ -350,12 +370,13 @@ impl Hub {
     }
 
     pub fn spec_discuss(&self, id: &str, qid: &str, text: &str) -> Result<Value, HubError> {
+        let _one = spec_lock();
         let (spec, question) = self
             .specs
             .discuss(id, qid, text, now_ms())
             .map_err(spec_err)?;
         let prompt = specs::discussion_prompt(&question, text);
-        let sent = self.to_spec_session(spec.session_id.as_deref(), &prompt);
+        let sent = self.to_spec_session(id, spec.session_id.as_deref(), &prompt);
         self.spec_changed(
             id,
             "spec.discussed",
@@ -368,9 +389,10 @@ impl Hub {
     }
 
     pub fn spec_submit(&self, id: &str) -> Result<Value, HubError> {
+        let _one = spec_lock();
         let (spec, batch, questions) = self.specs.submit(id, now_ms()).map_err(spec_err)?;
         let prompt = specs::answers_prompt(&spec.name, batch, &questions);
-        let sent = self.to_spec_session(spec.session_id.as_deref(), &prompt);
+        let sent = self.to_spec_session(id, spec.session_id.as_deref(), &prompt);
         self.spec_changed(
             id,
             "spec.submitted",
@@ -384,6 +406,7 @@ impl Hub {
 
     pub(super) fn spec_prompt_within(
         &self,
+        owner: &str,
         session: &str,
         prompt: &str,
         max: usize,
@@ -395,15 +418,33 @@ impl Hub {
             |e: std::io::Error| HubError::Internal(format!("writing a long spec prompt: {e}"));
         let dir =
             crate::reports::ensure_artifacts_dir(self.state_dir(), session).map_err(failed)?;
-        let path = dir.join(format!("spec-prompt-{}.md", new_id()));
+        let path = dir.join(format!("{}{}.md", prompt_file_prefix(owner), new_id()));
         crate::auth::write_private(&path, prompt.as_bytes()).map_err(failed)?;
         Ok(specs::file_prompt(&path))
     }
 
-    pub(super) fn to_spec_session(&self, session: Option<&str>, prompt: &str) -> Value {
+    fn delete_prompt_files(&self, owners: &[String]) -> std::io::Result<()> {
+        let prefixes: Vec<String> = owners.iter().map(|o| prompt_file_prefix(o)).collect();
+        let root = self.state_dir().join(crate::reports::ARTIFACTS_DIR);
+        for dir in entries(&root)? {
+            if !dir.file_type()?.is_dir() {
+                continue;
+            }
+            for file in entries(&dir.path())? {
+                let name = file.file_name();
+                let name = name.to_string_lossy();
+                if prefixes.iter().any(|p| name.starts_with(p.as_str())) {
+                    gone_ok(std::fs::remove_file(file.path()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn to_spec_session(&self, spec: &str, session: Option<&str>, prompt: &str) -> Value {
         match session {
             Some(session) => delivered(
-                self.spec_prompt_within(session, prompt, crate::queue::MAX_TEXT_BYTES)
+                self.spec_prompt_within(spec, session, prompt, crate::queue::MAX_TEXT_BYTES)
                     .and_then(|prompt| self.send_or_queue(session, &prompt)),
             ),
             None => json!({ "delivered": false, "error": "the spec has no session" }),
@@ -450,6 +491,7 @@ impl Hub {
             json!({ "spec": id, "path": path, "sha256": sha, "version": draft.version }),
         );
         let _ = self.to_spec_session(
+            id,
             spec.session_id.as_deref(),
             &specs::approved_prompt(&spec.name, draft.version),
         );
@@ -556,23 +598,27 @@ impl Hub {
             .as_ref()
             .map_or(Some(id), |s| s.session_id.as_deref())
             .map(str::to_owned);
-        for author in session
+        let mut owners = session
             .as_deref()
-            .map_or_else(Vec::new, |s| self.authors(s))
-        {
-            match self.remove_session_with(&author, RemoveOptions::default()) {
+            .map_or_else(Vec::new, |s| self.authors(s));
+        for author in &owners {
+            match self.remove_session_with(author, RemoveOptions::default()) {
                 Ok(_) | Err(HubError::State(StateError::NotFound(_))) => {}
                 Err(e) => return Err(e),
             }
-            self.specs.unpost(&author).map_err(spec_err)?;
+            self.specs.unpost(author).map_err(spec_err)?;
         }
+        owners.extend(spec.as_ref().map(|s| s.id.clone()));
+        self.delete_prompt_files(&owners)
+            .map_err(|e| HubError::Internal(format!("deleting the spec's prompt files: {e}")))?;
         if let Some(spec) = &spec {
             self.specs.scrap(&spec.id).map_err(spec_err)?;
             if let Some(kept) = session
                 .as_deref()
                 .filter(|s| self.store().session(s).is_ok_and(running_agent))
             {
-                let _ = self.to_spec_session(Some(kept), &specs::scrapped_prompt(&spec.name));
+                let _ =
+                    self.to_spec_session(&spec.id, Some(kept), &specs::scrapped_prompt(&spec.name));
             }
         }
         let scrapped = spec.as_ref().map_or(id, |s| s.id.as_str());
@@ -630,6 +676,7 @@ impl Hub {
             let _ = std::fs::remove_file(export);
         }
         let sent = self.to_spec_session(
+            id,
             spec.session_id.as_deref(),
             &specs::reopen_prompt(&spec.name, record.draft.as_ref().map(|d| d.version)),
         );
@@ -679,6 +726,7 @@ impl Hub {
         kind: SessionKind,
         name: String,
         prompt: String,
+        resumes: Option<&str>,
     ) -> Result<String, HubError> {
         if !kind.is_agent() {
             return Err(StateError::Invalid(format!(
@@ -696,6 +744,7 @@ impl Hub {
             prompt: Some(prompt),
             launch: self.role_launch(kind, SpecRole::Spec).unwrap_or_default(),
             spec: true,
+            resumes_spec: resumes.map(str::to_owned),
             ..CreateSession::default()
         })?;
         Ok(view.record.id)
@@ -729,6 +778,7 @@ impl Hub {
             kind.unwrap_or(SessionKind::Claude),
             SPEC_SESSION_NAME.to_owned(),
             specs::start_prompt(request),
+            None,
         )?;
         self.specs.post(&session, poster).map_err(spec_err)?;
         self.log_hub_event("spec.started", Some(&session), json!({ "folder": folder }));
@@ -737,6 +787,7 @@ impl Hub {
     }
 
     pub fn spec_resume(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
+        let _one = spec_lock();
         let record = self.specs.get(id).map_err(spec_err)?;
         if record.spec.state.is_locked() {
             return Err(StateError::Invalid(format!(
@@ -768,6 +819,7 @@ impl Hub {
             kind,
             self.unique_session_name(&spec_session_name(&record.spec.name)),
             specs::resume_prompt(&record),
+            Some(id),
         )?;
         if let Err(e) = self
             .specs

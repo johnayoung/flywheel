@@ -109,6 +109,24 @@ impl Hub {
 
     pub fn create_session(
         self: &Arc<Self>,
+        request: CreateSession,
+    ) -> Result<SessionView, HubError> {
+        let id = new_id();
+        let created = self.create_session_as(&id, request);
+        if created.is_err() {
+            let dir = crate::reports::artifacts_dir(&self.options.state_dir, &id);
+            if let Err(e) = std::fs::remove_dir_all(&dir)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!("fw hub: removing {} of a failed start: {e}", dir.display());
+            }
+        }
+        created
+    }
+
+    fn create_session_as(
+        self: &Arc<Self>,
+        id: &str,
         mut request: CreateSession,
     ) -> Result<SessionView, HubError> {
         if let Some(origin) = request.origin.as_deref().map(str::trim) {
@@ -244,9 +262,9 @@ impl Hub {
             .fill(request.kind, &request.launch)
             .validated(request.kind)
             .map_err(StateError::Invalid)?;
-        let id = new_id();
         if let Some(prompt) = request.prompt.as_mut().filter(|_| request.spec) {
-            *prompt = self.spec_prompt_within(&id, prompt, agent::MAX_PROMPT_BYTES)?;
+            let owner = request.resumes_spec.as_deref().unwrap_or(id);
+            *prompt = self.spec_prompt_within(owner, id, prompt, agent::MAX_PROMPT_BYTES)?;
         }
         let prompt =
             agent::validate_prompt(request.prompt.as_deref()).map_err(StateError::Invalid)?;
@@ -288,7 +306,7 @@ impl Hub {
             (None, None) => self.default_session_name(&workspace.id, &command),
         };
         let record = SessionRecord {
-            id,
+            id: id.to_owned(),
             workspace_id: workspace.id.clone(),
             name,
             kind: request.kind,

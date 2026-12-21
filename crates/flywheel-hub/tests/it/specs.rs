@@ -1391,6 +1391,173 @@ async fn scrap_in_every_state_before_approve_ends_the_author_and_leaves_no_row()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_draft_racing_a_scrap_leaves_no_spec_without_its_author() {
+    let hub = TestHub::start().await;
+    for bound in [false, true] {
+        for i in 0..40u64 {
+            hub.fresh();
+            let name = format!("race-{bound}-{i}");
+            let (target, session) = if bound {
+                let (id, session, _) = hub.asked_spec(&name).await;
+                (id, session)
+            } else {
+                let (session, _) = hub.spec_session("build it").await;
+                (session.clone(), session)
+            };
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let (h, g, s) = (Arc::clone(&hub.hub), Arc::clone(&gate), session.clone());
+            let args = json!({"name": name, "request": "build it", "draft": draft()});
+            let drafter = std::thread::spawn(move || {
+                g.wait();
+                std::thread::sleep(Duration::from_micros(i * 50));
+                h.agent_spec_draft(&s, &args).map_err(|e| e.to_string())
+            });
+            gate.wait();
+            let scrap = hub.hub.spec_scrap(&target).map_err(|e| e.to_string());
+            let drafted = drafter.join().unwrap();
+            assert!(scrap.is_ok(), "{name}: {scrap:?}");
+            assert_eq!(
+                hub.get("/api/specs").await,
+                json!([]),
+                "{name}: draft {drafted:?}"
+            );
+            assert!(hub.session_view(&session).await.is_none(), "{name}");
+        }
+    }
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_racing_a_scrap_leaves_no_author_without_its_spec() {
+    let hub = TestHub::start().await;
+    for i in 0..10u64 {
+        hub.fresh();
+        let (id, session, _) = hub.asked_spec(&format!("resumed-{i}")).await;
+        hub.ended(&session).await;
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let (h, g, target) = (Arc::clone(&hub.hub), Arc::clone(&gate), id.clone());
+        let resumer = std::thread::spawn(move || {
+            g.wait();
+            h.spec_resume(&target).map_err(|e| e.to_string())
+        });
+        gate.wait();
+        std::thread::sleep(Duration::from_millis(i));
+        let scrap = hub.hub.spec_scrap(&id).map_err(|e| e.to_string());
+        let resumed = resumer.join().unwrap();
+        assert!(scrap.is_ok(), "{i}: {scrap:?}");
+        assert_eq!(hub.get("/api/specs").await, json!([]), "{i}: {resumed:?}");
+        let sessions = hub.get("/api/sessions").await["sessions"].clone();
+        let running: Vec<&Value> = sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["state"] == "running")
+            .collect();
+        assert!(running.is_empty(), "{i}: {resumed:?} left {running:?}");
+    }
+    hub.shutdown().await;
+}
+
+fn long_request() -> String {
+    "\u{1f6e0}".repeat(8000)
+}
+
+impl TestHub {
+    fn artifact_dirs(&self) -> Vec<PathBuf> {
+        std::fs::read_dir(self.dir.path().join("state/artifacts"))
+            .map(|found| found.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
+
+    fn prompt_files(&self) -> Vec<PathBuf> {
+        self.artifact_dirs()
+            .iter()
+            .flat_map(|dir| std::fs::read_dir(dir).unwrap())
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                name.starts_with("spec-prompt-")
+            })
+            .collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scrap_deletes_the_prompt_files_of_its_spec_and_no_other() {
+    let hub = TestHub::start().await;
+    let (unasked, _) = hub.spec_session(&long_request()).await;
+    let (path, _) = prompt_file(&hub, &unasked);
+    let note = Path::new(&path).with_file_name("notes.md");
+    std::fs::write(&note, "the author's own file").unwrap();
+    let (status, out) = hub.scrap(&unasked).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(hub.prompt_files(), Vec::<PathBuf>::new());
+    assert!(note.exists(), "scrap deletes only the spec's prompts");
+
+    let mut specs = Vec::new();
+    for name in ["kept", "gone"] {
+        let (session, agent) = hub.spec_session("build it").await;
+        let questions: Vec<Value> = (0..20)
+            .map(|i| question(&format!("q{i}"), &format!("theme {i}")))
+            .collect();
+        let (failed, said) = hub
+            .tool(
+                &agent,
+                "spec_ask",
+                json!({"name": name, "request": "build it", "questions": questions}),
+            )
+            .await;
+        assert!(!failed, "{said}");
+        let id = spec_id(&said);
+        for i in 0..20 {
+            hub.post(
+                &format!("/api/specs/{id}/answer"),
+                json!({"qid": format!("q{i}"), "own": "x".repeat(3900)}),
+            )
+            .await;
+        }
+        hub.post(&format!("/api/specs/{id}/submit"), json!({}))
+            .await;
+        specs.push((id, session));
+    }
+    let (kept, _) = prompt_file(&hub, &specs[0].1);
+    let (gone, first) = &specs[1];
+    hub.ended(first).await;
+    hub.fresh();
+    hub.post(&format!("/api/specs/{gone}/resume"), json!({}))
+        .await;
+    hub.launched().await;
+    assert_eq!(hub.prompt_files().len(), 3, "answers, answers, resume");
+    let (status, out) = hub.scrap(gone).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(hub.prompt_files(), [PathBuf::from(kept)]);
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_spec_start_leaves_no_artifacts_dir() {
+    let hub = TestHub::start().await;
+    let before = hub.artifact_dirs();
+    let mode = |bits| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hub.repo, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    mode(0o000);
+    let (status, body) = hub
+        .call(
+            reqwest::Method::POST,
+            "/api/specs",
+            Some(json!({ "request": long_request(), "folder": hub.repo })),
+        )
+        .await;
+    mode(0o755);
+    assert!(!status.is_success(), "{body}");
+    assert_eq!(hub.artifact_dirs(), before, "{body}");
+    assert_eq!(hub.get("/api/sessions").await["sessions"], json!([]));
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn scrap_is_refused_after_approve_and_touches_nothing() {
     let hub = TestHub::start().await;
     let (id, session, _) = hub.ready_spec("built").await;
@@ -1515,8 +1682,8 @@ async fn the_draft_tool_takes_a_thin_what_spec_only() {
     let (_, _, agent) = hub.answered_spec("thin").await;
     let mut many = draft();
     many["criteria"] = json!(
-        (1..=20)
-            .map(|i| json!({"id": format!("C{i}"), "text": "visible"}))
+        (1..=200)
+            .map(|i| json!({"id": format!("C{i}"), "text": format!("visible {}", "x".repeat(500))}))
             .collect::<Vec<_>>()
     );
     let (failed, said) = hub

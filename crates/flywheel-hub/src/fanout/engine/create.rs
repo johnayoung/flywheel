@@ -142,6 +142,7 @@ impl Fanouts {
                 top_level: false,
                 reviewing: None,
                 spec: false,
+                resumes_spec: None,
             });
             let view = match created {
                 Ok(view) => view,

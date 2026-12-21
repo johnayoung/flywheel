@@ -969,6 +969,7 @@ impl Hub {
 
     pub fn set_tunables(&self, tunables: crate::config::Tunables) {
         self.recordings.set_limits(tunables.record_limits);
+        self.auto_handoff_switched(tunables.handoff.auto);
         *self
             .tunables
             .write()

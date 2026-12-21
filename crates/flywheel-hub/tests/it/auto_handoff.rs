@@ -651,26 +651,18 @@ async fn a_session_already_past_the_threshold_at_rest_waits_for_its_next_turn() 
     handed_off(&hub, &idle, "idle-2").await;
 }
 
-async fn warned_then_failed(hub: &TestHub, agent: &Agent, head: &str) {
-    hub.told(agent, &format!("Context at {head}): {WARNED}"))
-        .await;
-    agent.hook("Stop", json!({})).await;
-    agent.typed_has(WARNED).await;
-    support::eventually_async("the warning delivered", WAIT, async || {
-        let queue = hub.session(&agent.id).await["queue"].clone();
-        if queue["last_delivered_at"].is_null() {
-            Err(queue)
-        } else {
-            Ok(())
-        }
-    })
-    .await;
-    agent
-        .hook("UserPromptSubmit", json!({"prompt": "go on"}))
-        .await;
+async fn failed(agent: &Agent) {
     agent
         .hook("StopFailure", json!({"error": "server_error"}))
         .await;
+}
+
+async fn tick(hub: &mut TestHub) -> Agent {
+    let pace = hub.claude("pace", None, json!({})).await;
+    pace.turn().await;
+    over(&pace, 90.0).await;
+    hub.told(&pace, WARNED).await;
+    pace
 }
 
 const HARD_90: &str = "180k tokens (90%, past the hard threshold of 150k";
@@ -689,9 +681,10 @@ async fn a_finished_worker_of_a_running_lead_is_left_to_its_lead() {
     over(&done, 90.0).await;
     over(&midway, 90.0).await;
     done.hook("Stop", json!({})).await;
-    warned_then_failed(&hub, &midway, HARD_90).await;
+    failed(&midway).await;
     let next = handed_off(&hub, &midway, "midway-2").await;
     assert_eq!(next["owner"], lead.id.as_str(), "{next}");
+    assert!(!midway.typed().contains(WARNED), "{}", midway.typed());
     kept(&hub, &done, "done-2").await;
     assert!(!done.typed().contains(WARNED), "{}", done.typed());
 }
@@ -707,9 +700,10 @@ async fn a_planless_worker_of_a_running_lead_is_handed_off_only_mid_job() {
 
     over(&soft, 55.0).await;
     over(&hard, 90.0).await;
-    warned_then_failed(&hub, &hard, HARD_90).await;
+    failed(&hard).await;
     soft.hook("Stop", json!({})).await;
     handed_off(&hub, &hard, "hard-2").await;
+    assert!(!hard.typed().contains(WARNED), "{}", hard.typed());
     kept(&hub, &soft, "soft-2").await;
     assert!(!soft.typed().contains(WARNED), "{}", soft.typed());
 }
@@ -724,10 +718,7 @@ async fn a_worker_done_past_hard_with_unmarked_steps_is_left_to_its_lead() {
     progress_turn(&stale, steps("completed", "in_progress")).await;
 
     over(&stale, 90.0).await;
-    warned(&hub, &stale, HARD_90).await;
-    stale
-        .hook("UserPromptSubmit", json!({"prompt": "finish"}))
-        .await;
+    let _pace = tick(&mut hub).await;
     stale
         .hook(
             "Stop",
@@ -740,6 +731,7 @@ async fn a_worker_done_past_hard_with_unmarked_steps_is_left_to_its_lead() {
     })
     .await;
     kept(&hub, &stale, "stale-2").await;
+    hub.not_told(&stale, WARNED).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -790,7 +782,7 @@ async fn a_worker_handed_off_after_its_lead_was_is_removed() {
     successor.env(None).await;
 
     over(&worker, 90.0).await;
-    warned_then_failed(&hub, &worker, HARD_90).await;
+    failed(&worker).await;
     let next = handed_off(&hub, &worker, "worker-2").await;
     assert_eq!(next["owner"], lead_next["id"], "{next}");
     let path = format!("/api/sessions/{}", worker.id);
@@ -852,4 +844,83 @@ async fn a_chained_auto_successor_hands_on_the_original_goal() {
         !argv.contains("automatic context handoff from first "),
         "{argv:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_threshold_crossed_by_a_status_line_after_the_turn_ended_counts_that_turn() {
+    let mut hub = TestHub::start().await;
+    let late = hub.claude("late", None, json!({})).await;
+    late.turn().await;
+    context(&late, 30.0).await;
+    let _pace = tick(&mut hub).await;
+    late.hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    late.hook("Stop", json!({})).await;
+    context(&late, 90.0).await;
+    warned(&hub, &late, HARD_90).await;
+    handed_off(&hub, &late, "late-2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_back_past_the_threshold_after_compaction_is_warned_again() {
+    let mut hub = TestHub::start().await;
+    let big = hub.claude("big", None, json!({})).await;
+    big.turn().await;
+    over(&big, 90.0).await;
+    hub.told(&big, &format!("Context at {HARD_90}): {WARNED}"))
+        .await;
+    big.hook("Stop", json!({})).await;
+    big.typed_has(WARNED).await;
+    big.hook("UserPromptSubmit", json!({"prompt": "saving"}))
+        .await;
+    context(&big, 30.0).await;
+    let _pace = tick(&mut hub).await;
+    context(&big, 95.0).await;
+    let again = format!("Context at 190k tokens (95%, past the hard threshold of 150k): {WARNED}");
+    hub.told(&big, &again).await;
+    big.hook("Stop", json!({})).await;
+    big.typed_has(&again).await;
+    assert_eq!(big.typed().matches(WARNED).count(), 2, "{}", big.typed());
+    big.turn().await;
+    handed_off(&hub, &big, "big-2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_done_worker_of_an_ended_lead_is_handed_off() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    worker.turn().await;
+    lead.ok(
+        "end_session",
+        json!({"to": "lead", "mode": "at_rest", "close": {"session": "keep"}}),
+    )
+    .await;
+    lead.hook("Stop", json!({})).await;
+    hub.ended(&lead.id).await;
+
+    over(&worker, 90.0).await;
+    warned(&hub, &worker, HARD_90).await;
+    handed_off(&hub, &worker, "worker-2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chained_auto_successor_of_a_promptless_session_hands_on_no_goal() {
+    let mut hub = TestHub::start().await;
+    let bare = hub.claude("bare", None, json!({})).await;
+    bare.turn().await;
+    over(&bare, 90.0).await;
+    warned(&hub, &bare, HARD_90).await;
+    let next = handed_off(&hub, &bare, "bare-2").await;
+    let second = hub.agent(&next);
+    std::fs::write(&second.transcript, "").unwrap();
+    second.env(None).await;
+    second.turn().await;
+    over(&second, 90.0).await;
+    warned(&hub, &second, HARD_90).await;
+    let third = handed_off(&hub, &second, "bare-3").await;
+    let argv = std::fs::read_to_string(hub.agent(&third).path("argv")).unwrap();
+    assert!(!argv.contains("for the goal"), "{argv:?}");
 }

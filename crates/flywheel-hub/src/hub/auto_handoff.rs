@@ -15,7 +15,39 @@ const NAME_CHARS: usize = 90;
 pub(crate) struct AutoHandoffs {
     warned: HashSet<String>,
     tried: HashSet<String>,
-    over: HashMap<String, i64>,
+    marks: HashMap<String, Mark>,
+    since: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Under,
+    Over(i64),
+}
+
+impl AutoHandoffs {
+    fn retain(&mut self, live: &HashSet<String>) {
+        self.warned.retain(|id| live.contains(id));
+        self.tried.retain(|id| live.contains(id));
+        self.marks.retain(|id, _| live.contains(id));
+    }
+
+    fn under(&mut self, id: &str) {
+        self.marks.insert(id.to_owned(), Mark::Under);
+        self.warned.remove(id);
+    }
+
+    fn crossed(&mut self, id: &str, detail: &Detail, reading: i64, since: i64) -> i64 {
+        let seen = match self.marks.get(id) {
+            Some(Mark::Over(seen)) => return *seen,
+            mark => match turn_before(detail, reading) {
+                Some(start) if mark == Some(&Mark::Under) || start >= since => start - 1,
+                _ => now_ms(),
+            },
+        };
+        self.marks.insert(id.to_owned(), Mark::Over(seen));
+        seen
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +105,15 @@ fn worked_since(detail: &Detail, seen: i64) -> bool {
         .any(|w| w.status == WorkStatus::Active || w.finished.is_some_and(|at| at > seen))
 }
 
+fn turn_before(detail: &Detail, at: i64) -> Option<i64> {
+    detail
+        .work
+        .iter()
+        .filter(|w| w.source == WorkSource::Turn && w.started <= at)
+        .map(|w| w.started)
+        .max()
+}
+
 fn own_plan(detail: &Detail) -> Option<&crate::telemetry::reduce::Plan> {
     detail
         .plans
@@ -106,6 +147,17 @@ fn step_done_in_last_turn(detail: &Detail) -> bool {
         .any(|i| i.status == ItemStatus::Done && i.finished.is_some_and(|at| at >= turn_start))
 }
 
+fn lead_owns(detail: &Detail, threshold: Threshold) -> bool {
+    match detail.snapshot.status.as_str() {
+        "working" | "done" => true,
+        "failed" => false,
+        _ => match own_plan(detail) {
+            Some(plan) => !plan.items.iter().any(|i| i.status.is_open()),
+            None => threshold == Threshold::Soft,
+        },
+    }
+}
+
 impl Hub {
     fn auto_handoffs(&self) -> std::sync::MutexGuard<'_, AutoHandoffs> {
         self.auto_handoffs
@@ -113,11 +165,22 @@ impl Hub {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn auto_handoff_switched(&self, auto: bool) {
+        let mut state = self.auto_handoffs();
+        state.since = if auto {
+            state.since.or_else(|| Some(now_ms()))
+        } else {
+            None
+        };
+    }
+
     pub(crate) fn auto_handoff_tick(self: &Arc<Self>) {
         let config = self.tunables().handoff;
         if !config.auto {
+            self.auto_handoffs().since = None;
             return;
         }
+        let since = *self.auto_handoffs().since.get_or_insert_with(now_ms);
         let spared = match self.specs.open_spec_sessions() {
             Ok(spared) => spared,
             Err(e) => {
@@ -125,10 +188,15 @@ impl Hub {
                 return;
             }
         };
-        let candidates: Vec<SessionRecord> = {
+        let (live, candidates): (HashSet<String>, Vec<SessionRecord>) = {
             let store = self.store();
             let sessions = store.sessions();
-            sessions
+            let live = sessions
+                .iter()
+                .filter(|s| running_agent(s))
+                .map(|s| s.id.clone())
+                .collect();
+            let candidates = sessions
                 .iter()
                 .filter(|s| {
                     running_agent(s)
@@ -143,8 +211,10 @@ impl Hub {
                     })
                 })
                 .cloned()
-                .collect()
+                .collect();
+            (live, candidates)
         };
+        self.auto_handoffs().retain(&live);
         for record in candidates {
             let Some(context) = self
                 .telemetry()
@@ -157,26 +227,25 @@ impl Hub {
             let soft = effective_limit(config.soft_tokens, config.soft_pct, context.window);
             let hard = effective_limit(config.hard_tokens, config.hard_pct, context.window);
             if context.used < soft {
-                self.auto_handoffs().over.remove(&record.id);
+                self.auto_handoffs().under(&record.id);
                 continue;
             }
             if self.spec_bound(&record.id) {
                 continue;
             }
-            let seen = *self
-                .auto_handoffs()
-                .over
-                .entry(record.id.clone())
-                .or_insert_with(now_ms);
             let Some(detail) = self.telemetry().detail(None, &record.id) else {
                 continue;
             };
+            let seen = self
+                .auto_handoffs()
+                .crossed(&record.id, &detail, context.at, since);
             let (threshold, limit) = if context.used >= hard {
                 (Threshold::Hard, hard)
             } else {
                 (Threshold::Soft, soft)
             };
-            if !worked_since(&detail, seen) || self.lead_owns(&record, &detail, threshold) {
+            let led = self.lead_alive(&record);
+            if !worked_since(&detail, seen) || (led && lead_owns(&detail, threshold)) {
                 continue;
             }
             let auto = AutoHandoff {
@@ -185,7 +254,9 @@ impl Hub {
                 limit,
                 threshold: threshold.as_str().to_owned(),
             };
-            self.warn_context(&record, &auto);
+            if !led {
+                self.warn_context(&record, &auto);
+            }
             if self.auto_handoffs().tried.contains(&record.id) {
                 continue;
             }
@@ -206,16 +277,6 @@ impl Hub {
     fn spec_bound(&self, id: &str) -> bool {
         !matches!(self.specs.task_of_builder(id), Ok(None))
             || !matches!(self.specs.task_of_reviewer(id), Ok(None))
-    }
-
-    fn lead_owns(&self, record: &SessionRecord, detail: &Detail, threshold: Threshold) -> bool {
-        let finished = detail.snapshot.status == "done"
-            || (detail.snapshot.status != "failed"
-                && match own_plan(detail) {
-                    Some(plan) => !plan.items.iter().any(|i| i.status.is_open()),
-                    None => threshold == Threshold::Soft,
-                });
-        finished && self.lead_alive(record)
     }
 
     fn lead_alive(&self, record: &SessionRecord) -> bool {
@@ -381,7 +442,10 @@ impl Hub {
 }
 
 pub(crate) fn new_state() -> Mutex<AutoHandoffs> {
-    Mutex::new(AutoHandoffs::default())
+    Mutex::new(AutoHandoffs {
+        since: Some(now_ms()),
+        ..AutoHandoffs::default()
+    })
 }
 
 #[cfg(test)]
@@ -397,6 +461,33 @@ mod tests {
         assert_eq!(successor_name("lead", &[]), "lead-2");
         assert_eq!(successor_name("lead", &["lead-2"]), "lead-3");
         assert_eq!(successor_name("-7", &[]), "-7-2");
+    }
+
+    #[test]
+    fn marks_of_sessions_no_longer_running_are_dropped() {
+        let mut state = AutoHandoffs::default();
+        for id in ["gone", "live"] {
+            state.warned.insert(id.into());
+            state.tried.insert(id.into());
+            state.marks.insert(id.into(), Mark::Over(1));
+        }
+        state.retain(&HashSet::from(["live".to_owned()]));
+        assert_eq!(state.warned, HashSet::from(["live".to_owned()]));
+        assert_eq!(state.tried, HashSet::from(["live".to_owned()]));
+        assert_eq!(
+            state.marks,
+            HashMap::from([("live".to_owned(), Mark::Over(1))])
+        );
+    }
+
+    #[test]
+    fn dropping_under_soft_clears_the_warning() {
+        let mut state = AutoHandoffs::default();
+        state.warned.insert("s".into());
+        state.marks.insert("s".into(), Mark::Over(1));
+        state.under("s");
+        assert!(state.warned.is_empty());
+        assert_eq!(state.marks.get("s"), Some(&Mark::Under));
     }
 
     #[test]

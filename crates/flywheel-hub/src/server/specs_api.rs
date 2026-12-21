@@ -65,8 +65,6 @@ pub(super) struct ActBody {
     own: Option<String>,
     #[serde(default)]
     text: String,
-    #[serde(default)]
-    confirm: Option<usize>,
 }
 
 pub(super) async fn act(
@@ -90,26 +88,23 @@ pub(super) async fn act(
         "discuss" => hub.spec_discuss(&id, &body.qid, &body.text),
         "submit" => hub.spec_submit(&id),
         "resume" => hub.spec_resume(&id),
-        "retry" => hub.spec_retry(&id),
         "withdraw" => hub.spec_withdraw(&id),
         "reopen" => hub.spec_reopen(&id),
+        "build" => hub.spec_build(&id),
         "approve" => {
-            hub.spec_approve_check(&id, body.confirm)?;
+            hub.spec_approvable(&id)?;
             let Some(flywheel) = flywheel else {
                 return Err(HubError::from(StateError::Invalid(
-                    "approving exports the spec and writes its tasks to its project, and this \
-                     hub runs without flywheel"
+                    "approving exports the spec to its project, and this hub runs without \
+                     flywheel"
                         .into(),
                 )));
             };
-            hub.spec_approve(
-                &id,
-                body.confirm,
-                &crate::hub::ViaProvider(flywheel.provider().as_ref()),
-            )
+            hub.spec_approve(&id, &crate::hub::ViaProvider(flywheel.provider().as_ref()))
         }
         other => Err(HubError::from(StateError::NotFound(format!(
-            "spec action {other:?} (answer, discuss, submit, approve, resume, retry, withdraw, reopen)"
+            "spec action {other:?} (answer, discuss, submit, approve, build, resume, withdraw, \
+             reopen)"
         )))),
     })
     .await?;

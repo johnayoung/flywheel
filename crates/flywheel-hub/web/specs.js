@@ -84,8 +84,6 @@ window.FwHubSpecs = function (ctx) {
   }
 
   function keep(id, out) {
-    const prev = ui.records.get(id);
-    if (out.history === undefined && prev && prev.history !== undefined) out.history = prev.history;
     const queued = ui.saving.get(id);
     if (queued) {
       for (const q of out.questions || []) {
@@ -176,7 +174,7 @@ window.FwHubSpecs = function (ctx) {
       name: s.name,
       active: ui.active === s.id,
       dot: needsYou(s) ? "blocked" : s.state === "withdrawn" ? "idle" : s.state === "ready" || s.state === "approved" ? "agent-done" : "working",
-      meta: needsYou(s) ? `${s.open} open` : s.state === "asking" ? "answered" : s.state === "ready" ? "to approve" : s.built ? "built" : s.state,
+      meta: needsYou(s) ? `${s.open} open` : s.state === "asking" ? "answered" : s.state === "ready" ? "to approve" : s.state,
     });
     const asking = ui.list.filter(needsYou);
     const drafting = ui.list.filter((s) => !needsYou(s) && (s.state === "asking" || s.state === "writing"));
@@ -217,12 +215,12 @@ window.FwHubSpecs = function (ctx) {
     const open = current(r).filter((q) => !q.answer).length;
     const [pill, label] = {
       asking: ["asking", ui.edit[id] ? "editing answers" : open ? "needs you" : "answered"],
-      writing: ["working", revising(r) ? "revising" : "writing"],
+      writing: ["working", "writing"],
       ready: ["done", "to approve"],
-      approved: ["done", r.built ? "built" : "approved"],
+      approved: ["done", "approved"],
       withdrawn: ["idle", "withdrawn"],
     }[ph];
-    const showDoc = ph === "ready" || ph === "approved" || ph === "withdrawn" || revising(r) || (ui.pane[id] === "spec" && !!r.draft);
+    const showDoc = ph === "ready" || ph === "approved" || ph === "withdrawn" || (ui.pane[id] === "spec" && !!r.draft);
     const link =
       r.draft && (ph === "asking" || ph === "writing")
         ? showDoc
@@ -292,7 +290,7 @@ window.FwHubSpecs = function (ctx) {
     return `<div class="sp-new">
       <span class="sheet-kicker">new spec</span>
       <h1 class="sp-h1">What should be true when this is done?</h1>
-      <p class="sheet-body">Say it in a line. A session reads the code first, settles what it can, and asks you only what changes how the result gets checked.</p>
+      <p class="sheet-body">Say it in a line. A session reads the code first, settles what it can, and asks you only what the code cannot settle.</p>
       <label class="field"><span class="field-label">Request <span class="field-hint">Enter to start, Shift+Enter for a new line</span></span>
         <textarea id="sp-req" class="pm-custom sp-req" rows="3" placeholder="e.g. let me pin a session to the top of the sidebar">${esc(ui.request)}</textarea></label>
       ${
@@ -380,10 +378,9 @@ window.FwHubSpecs = function (ctx) {
   function context(r) {
     const shown = new Set(current(r).map((q) => q.qid));
     const done = questions(r).filter((q) => q.answer && !shown.has(q.qid));
-    const settled = ((r.draft && r.draft.body && r.draft.body.decisions) || []).filter((d) => !/^(operator|you)\b/i.test(d.source || ""));
-    if (!done.length && !settled.length) return "";
+    if (!done.length) return "";
     const canEdit = !["approved", "withdrawn"].includes(phase(r)) && !ui.edit[r.spec.id];
-    return `<details class="sp-more"${ui.openFold ? " open" : ""}><summary>Your answers and what the session settled from the code</summary>
+    return `<details class="sp-more"${ui.openFold ? " open" : ""}><summary>Your answers</summary>
       ${
         done.length
           ? `<ul class="sp-sum">${done
@@ -391,201 +388,52 @@ window.FwHubSpecs = function (ctx) {
               .join("")}</ul>`
           : ""
       }
-      ${settled.length ? `<ul class="sp-settled">${settled.map((d) => `<li><b>${esc(d.source)}</b><span>${esc(d.text)}</span><span></span></li>`).join("")}</ul>` : ""}
     </details>`;
   }
 
-  function milestoneHtml(m) {
-    const parts = (m.parts || [])
-      .map((p) => {
-        const io = p.interfaces || {};
-        const bits = [
-          (p.criteria || []).length ? esc(p.criteria.join(", ")) : "",
-          (io.provides || []).length ? `provides ${esc(io.provides.join("; "))}` : "",
-          (io.uses || []).length ? `uses ${esc(io.uses.join("; "))}` : "",
-        ].filter(Boolean);
-        return `<div class="sp-part"><b>${esc(p.name)}</b> ${esc(p.what)}${bits.length ? `<span class="sp-part-io">${bits.join(" · ")}</span>` : ""}</div>`;
-      })
-      .join("");
-    return `<div class="sp-ms"><b>${esc(m.name)}</b> ${esc(m.what)}${m.risk ? ` <span class="sp-risk">risk: ${esc(m.risk)}</span>` : ""}${parts}</div>`;
-  }
-
-  const TASK_STATE = {
-    pending: ["idle", "waiting"],
-    starting: ["asking", "needs you"],
-    building: ["working", "building"],
-    in_review: ["working", "in review"],
-    landing: ["working", "landing"],
-    landed: ["done", "landed"],
-    stopped: ["failed", "stopped"],
-    withdrawn: ["idle", "withdrawn"],
-  };
   const sessionLink = (s) => (s ? `<button type="button" class="text-btn" data-sp-session="${esc(s.id)}">${esc(s.name)}</button> <span class="pm-kind">${esc(s.model || "default model")}</span>` : "");
-  const reviewText = (v) => {
-    const f = v.findings || {};
-    const found = ["critical", "high", "medium", "low", "info"].filter((k) => f[k]).map((k) => `${f[k]} ${k}`).join(", ");
-    return `review ${v.verdict}${found ? `: ${found}` : ""}`;
-  };
-  const FINDING_KIND = { already_passes: "already passes", manual_could_be_command: "manual, could be a command", not_runnable: "not runnable", wrong_fact: "wrong fact" };
-  const reviewOf = (r) => (r.draft_reviews || []).filter((x) => !x.superseded).pop();
-  const revising = (r) => {
-    const v = reviewOf(r);
-    return !!v && r.spec.state === "writing" && v.state === "done" && v.reason === "revising";
-  };
-  const reviewRunning = (r) => {
-    const v = reviewOf(r);
-    return !!v && (v.state === "starting" || v.state === "reviewing");
-  };
-  function findingsText(v) {
-    return (v.findings || [])
-      .map((f) => `${FINDING_KIND[f.kind] || f.kind}${f.criterion ? ` (${f.criterion})` : ""}: ${f.text}${f.evidence ? `\n  ${f.evidence}` : ""}`)
-      .join("\n\n");
-  }
-  function draftReviewRow(r) {
-    const v = reviewOf(r);
-    let text = "no review";
-    if (v && v.state === "starting") text = v.reason || "starting the reviewer";
-    else if (v && v.state === "reviewing") text = "reading the draft against the code";
-    else if (v && v.state === "done") text = v.verdict === "no_findings" ? "no findings" : plural((v.findings || []).length, "finding") + (revising(r) ? ", sent back for a revised draft" : "");
-    else if (v && v.state === "none") text = `no review: ${v.reason || "it did not start"}`;
-    const open = v && v.state === "done" && (v.findings || []).length;
-    const line = open
-      ? `<button type="button" class="sp-task-note sp-task-open" data-sp-review title="Read the findings">${esc(text)}</button>`
-      : `<span class="sp-task-note">${esc(text)}</span>`;
-    const sess = v && v.session && v.state !== "none" ? sessionLink(v.session) : "";
-    return `<div class="sp-review"><span class="field-label">Draft review</span>${line}<span class="sp-task-sess">${sess}</span></div>`;
-  }
-  function keptList(rows) {
-    if (!rows || !rows.length) return "";
-    const who = (x) => (x.role === "spec" ? "spec" : x.role === "draft_reviewer" ? `draft ${x.task}` : x.task || "");
-    return `<section><h3 class="field-label">Kept</h3><ul class="sp-sum">${rows.map((x) => `<li><span class="pm-kind">${esc(x.kind)}</span><span><b>${esc(who(x))}</b> ${esc(x.reason)}</span><span></span></li>`).join("")}</ul></section>`;
-  }
-
-  function taskRows(r) {
-    const tasks = r.tasks || [];
-    if (!tasks.length) return "";
-    const rows = tasks
-      .map((t) => {
-        const [pill, label] = TASK_STATE[t.state] || ["unknown", t.state];
-        const sess = [sessionLink(t.session), sessionLink(t.reviewer)].filter(Boolean).join(" · ");
-        const waits = (t.prerequisites || []).length ? ` · waits on ${t.prerequisites.length} task${t.prerequisites.length === 1 ? "" : "s"}` : "";
-        const delivers = `delivers ${esc((t.checks || []).map((c) => c.id).join(", ") || "nothing named")}${waits}`;
-        const note = t.reason ? `<span class="sp-risk">${esc(t.reason)}</span>` : t.review ? esc(reviewText(t.review)) : delivers;
-        return `<li class="sp-task"><span class="sp-task-id">${esc(t.task_id)}</span><span class="agent-pill ${pill}">${esc(label)}</span><span class="sp-task-sess">${sess}</span>${t.reason ? `<button type="button" class="sp-task-note sp-task-open" data-sp-reason="${esc(t.task_id)}" title="Show the whole reason">${note}</button>` : `<span class="sp-task-note">${note}</span>`}</li>`;
-      })
-      .join("");
-    const stopped = tasks.some((t) => t.state === "stopped");
-    const approved = r.spec.state === "approved";
-    const open = approved && !r.built && tasks.some((t) => t.state !== "landed" && t.state !== "withdrawn") && !tasks.some((t) => t.state === "landing");
-    const fresh = !!r.reopenable;
-    const off = (ok) => (ok && !ui.busy ? "" : " disabled");
-    const actions = `<div class="sp-build-actions"><span class="sp-spacer"></span><button type="button" class="slab ghost" data-sp-reopen${off(fresh)}>Reopen</button><button type="button" class="slab ghost" data-sp-withdraw${off(open)}>Withdraw</button><button type="button" class="slab" data-sp-retry${off(approved && stopped)}>Retry</button></div>`;
-    return `<section><h3 class="field-label">Build</h3><ol class="sp-tasks">${rows}</ol>${actions}${builtHtml(r)}</section>`;
-  }
-
-  function builtHtml(r) {
-    const b = r.built;
-    const est = r.draft && r.draft.body && r.draft.body.estimate;
-    const took = b ? `${sessions(b.sessions)}, ${num(b.minutes)} min, ${usd(b.cost_usd)}` : "--";
-    const line = `<div class="sp-actuals"><span class="field-label">Took</span> <span>${took}</span>${est ? ` <span class="pm-kind">estimate: ${typeof est === "string" ? esc(est) : `${sessions(est.sessions)}, ${num(est.hours)} h, ${usd(est.cost_usd)}`}</span>` : ""}</div>`;
-    const manual = b && (b.manual || []).length
-      ? `<h3 class="field-label">To try by hand</h3><ul class="sp-sum">${b.manual.map((m) => `<li><span class="pm-kind">${esc(m.id)}</span><span><b>${esc(m.text)}</b>${m.how ? ` ${esc(m.how)}` : ""}</span><span></span></li>`).join("")}</ul>`
-      : "";
-    return line + manual;
-  }
-
-  const num = (n) => String(Math.round(Number(n) * 10) / 10);
-  const sessions = (n) => `${num(n)} session${Number(n) === 1 ? "" : "s"}`;
-  const usd = (n) => `$${Number(n) >= 10 ? Math.round(Number(n)) : Number(n).toFixed(2)}`;
-  function estimateHtml(est, history) {
-    const text = typeof est === "string" ? esc(est) : `about ${sessions(est.sessions)}, ${num(est.hours)} h, ${usd(est.cost_usd)}`;
-    const median = history && history.median;
-    if (!median) return `${text} <span class="pm-kind">guess</span>`;
-    return `${text}<div>similar specs (${history.landed} landed): median ${sessions(median.sessions)}, ${num(median.minutes)} min, ${usd(median.cost_usd)}</div>`;
-  }
+  const buildLive = (r) => !!r.build && sessionLive(r.build.id, r.build.live);
 
   function whatNow(r, ph) {
     if (ph === "withdrawn") return "Withdrawn";
     if (ph === "approved") {
-      const tasks = (r.tasks || []).filter((t) => t.state !== "withdrawn");
-      const n = tasks.length;
-      const landed = tasks.filter((t) => t.state === "landed").length;
-      if (r.built || (n && landed === n)) return `Built: ${plural(n, "task")} landed`;
-      const nth = (t) => `task ${tasks.indexOf(t) + 1} of ${n}`;
-      const stopped = tasks.find((t) => t.state === "stopped");
-      if (stopped) return `Needs you: ${nth(stopped)} stopped (Retry or Withdraw)`;
-      const starting = tasks.find((t) => t.state === "starting");
-      if (starting) return `Needs you: ${nth(starting)} waits for you to allow its session to start`;
-      const live = tasks.filter((t) => ["building", "in_review", "landing"].includes(t.state));
-      if (live.length > 1) return `Building: ${live.length} tasks at once, ${landed} of ${n} landed; nothing needed from you`;
-      const at = live[0] || tasks.find((t) => t.state !== "landed");
-      if (!at) return "Approved and locked";
-      const why = at.state === "building" ? at.reason || "" : "";
-      const fixing = why.startsWith("sent back") ? "being fixed after its review" : why.startsWith("checks failed") ? "being fixed after its checks failed" : why === "running its checks" ? "having its checks run" : "";
-      const doing = fixing || { pending: "about to start", building: "building", in_review: "in review", landing: "landing" }[at.state] || at.state;
-      return `Building: ${nth(at)} ${doing}; nothing needed from you`;
+      if (buildLive(r)) return "Approved: its build session is working; nothing needed from you";
+      if (r.build) return "Approved: its build session ended";
+      return "Approved: no build session is running";
     }
-    if (ph === "ready") {
-      const v = reviewOf(r);
-      if (reviewRunning(r)) return "Ready: its review is running; wait for it or approve now";
-      const found = v && v.state === "done" ? (v.findings || []).length : 0;
-      return found ? `Ready: read the ${plural(found, "finding")} of its review, then approve` : "Ready for you to approve";
-    }
-    if (revising(r)) return `Draft v${r.draft.version}, being revised after its review; nothing needed from you`;
+    if (ph === "ready") return "Ready for you to approve";
     return `Draft v${r.draft.version}, revised after your next answers`;
   }
 
   function specDoc(r, ph) {
     const d = (r.draft && r.draft.body) || {};
-    const crit = d.criteria || [];
+    const crit = Array.isArray(d.criteria) ? d.criteria : [];
+    const scopeIn = Array.isArray(d.scope_in) ? d.scope_in : [];
+    const scopeOut = Array.isArray(d.scope_out) ? d.scope_out : [];
     const status = whatNow(r, ph);
-    const list = (xs) => `<ul>${(xs || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
-    const critRows = crit
-      .map((c) => {
-        const check = c.check || {};
-        const what = c.visibility === "held-out" ? "Held-out check" : check.kind === "manual" ? "Manual check" : "Check";
-        return `<li class="sp-dc"><span class="sp-doc-id">${esc(c.id)}</span><div><p class="sp-dc-text">${esc(c.text)}</p><p class="sp-dc-check">${what}: ${esc(check.how)}${c.milestone ? ` · ${esc(c.milestone)}` : ""}${c.limits ? " · limits" : ""}</p></div></li>`;
-      })
-      .join("");
-    const decisions = d.decisions || [];
-    const milestones = d.milestones || [];
-    const interactions = d.interactions || [];
-    const plan = [
-      milestones.length ? `<dt>milestones</dt><dd>${milestones.map(milestoneHtml).join("")}</dd>` : "",
-      d.mockup || interactions.length
-        ? `<dt>mockup</dt><dd>${esc(d.mockup || "")}${interactions.map((x) => `<div class="sp-part">${esc(x.what)} <span class="sp-to">&rarr;</span> <b>${esc(x.criterion)}</b></div>`).join("")}</dd>`
-        : "",
-      d.estimate ? `<dt>estimate</dt><dd>${estimateHtml(d.estimate, r.history)}</dd>` : "",
-    ].join("");
-    const more =
-      `<details class="sp-more"><summary>Background, decisions and milestones</summary>
-        <p class="sp-p">Asked for as "${esc(r.spec.request)}". ${esc(d.background || "")}</p>
-        ${decisions.length ? `<ul class="sp-sum">${decisions.map((x) => `<li><span class="pm-kind">${esc(x.source)}</span><span><b>${esc(x.text)}</b></span><span></span></li>`).join("")}</ul>` : ""}
-        ${plan ? `<dl class="sp-crit-dl sp-plan">${plan}</dl>` : ""}
-      </details>`;
+    const list = (xs) => `<ul>${xs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
+    const critRows = crit.map((c) => `<li class="sp-dc"><span class="sp-doc-id">${esc(c.id)}</span><div><p class="sp-dc-text">${esc(c.text)}</p></div></li>`).join("");
+    const off = (ok) => (ok && !ui.busy ? "" : " disabled");
     let foot;
     if (ph === "withdrawn") {
       foot = `<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" disabled>Withdrawn</button></div>`;
     } else if (ph === "approved") {
-      foot = `${r.spec.export_path ? `<p class="sp-note">Exported to <code>${esc(r.spec.export_path)}</code>.</p>` : ""}<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" disabled>Approved</button></div>`;
+      const build = r.build ? `<div class="sp-review"><span class="field-label">Build session</span><span class="sp-task-note">${buildLive(r) ? "working" : "ended"}</span><span class="sp-task-sess">${sessionLink(r.build)}</span></div>` : "";
+      foot = `${r.spec.export_path ? `<p class="sp-note">Exported to <code>${esc(r.spec.export_path)}</code>.</p>` : ""}${build}
+        <div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab ghost" data-sp-reopen${off(r.reopenable)}>Reopen</button><button type="button" class="slab ghost" data-sp-withdraw${off(true)}>Withdraw</button><button type="button" class="slab" data-sp-build${off(!buildLive(r))}>Start build</button></div>`;
     } else if (ph === "ready") {
-      const n = r.build ? r.build.tasks : 0;
-      foot = `${draftReviewRow(r)}<p class="sp-note">Approving starts a build: it locks the spec, writes it and ${n} task${n === 1 ? "" : "s"} to the project, and starts the first builder.</p>
-        <div class="sp-actions"><button type="button" class="slab ghost" data-sp-edit>Edit answers</button><span class="sp-spacer"></span><button type="button" class="slab" data-sp-approve${ui.busy ? " disabled" : ""}>${reviewRunning(r) ? "Approve without the review" : "Approve spec"}</button></div>`;
-    } else if (revising(r)) {
-      foot = `${draftReviewRow(r)}<p class="sp-note">The spec session is answering the review in a revised draft; Approve returns when it is written.</p>`;
+      foot = `<p class="sp-note">Approving locks the spec, writes it to the project's specs, and starts one build session that plans it, uses workers, and lands it.</p>
+        <div class="sp-actions"><button type="button" class="slab ghost" data-sp-edit>Edit answers</button><span class="sp-spacer"></span><button type="button" class="slab" data-sp-approve${off(true)}>Approve spec</button></div>`;
     } else {
       foot = `<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" data-sp-pane="interview">Back to the questions</button></div>`;
     }
     return `<article class="sp-doc">
       <h1 class="sp-h1">${esc(d.name || r.spec.name)}</h1>
-      <p class="sp-meta">${status} · ${crit.length} criteri${crit.length === 1 ? "on" : "a"}${d.size ? ` · size ${esc(d.size)}` : ""}${r.session && r.session.model ? ` · spec session on ${esc(r.session.model)}` : ""}</p>
+      <p class="sp-meta">${status} · ${crit.length} criteri${crit.length === 1 ? "on" : "a"}${r.session && r.session.model ? ` · spec session on ${esc(r.session.model)}` : ""}</p>
       ${d.outcome ? `<section><p class="sp-doc-lead">${esc(d.outcome)}</p></section>` : ""}
-      ${taskRows(r)}
       <section><h3 class="field-label">Done when</h3><ol class="sp-dcs">${critRows}</ol></section>
-      <section class="sp-scope"><div><h3 class="field-label">In scope</h3>${list(d.scope_in)}</div><div><h3 class="field-label">Out of scope</h3>${list(d.scope_out)}</div></section>
-      ${more}
-      ${keptList(r.kept)}
+      <section class="sp-scope"><div><h3 class="field-label">In scope</h3>${list(scopeIn)}</div><div><h3 class="field-label">Out of scope</h3>${list(scopeOut)}</div></section>
+      <details class="sp-more"><summary>The request</summary><p class="sp-p">${esc(r.spec.request)}</p></details>
       <footer class="sp-foot">${foot}</footer>
     </article>`;
   }
@@ -857,40 +705,37 @@ window.FwHubSpecs = function (ctx) {
       ui.tab[r.spec.id] = 0;
       render();
     } else if ("spApprove" in ds) {
-      const n = r.build ? r.build.tasks : 0;
       confirm({
         kicker: "approve",
         title: `Approve ${r.spec.name} and start its build?`,
-        body: `Approving locks the spec, writes it and ${n} task${n === 1 ? "" : "s"} to the project, and starts the first builder as a session in a new worktree.`,
+        body: "Approving locks the spec, writes it to the project's specs, and starts one build session in its folder that plans it, uses workers, and lands it.",
         ok: "Approve and build",
         tone: "plain",
       }).then((yes) => {
         if (!yes) return;
         ui.busy = true;
         render();
-        return act(r, "approve", { confirm: n }, () => {
-          toast(`${r.spec.name} approved: ${n} task${n === 1 ? "" : "s"} written.`);
+        return act(r, "approve", undefined, (out) => {
+          toast(out && out.build ? `${r.spec.name} approved: ${out.build.name} is building it.` : `${r.spec.name} approved.`);
           loadList();
+          if (ctx.refresh) ctx.refresh();
         }).finally(() => {
           ui.busy = false;
           render();
         });
       });
-    } else if ("spReview" in ds) {
-      const v = reviewOf(r);
-      if (v) confirm({ kicker: "draft review", title: `Draft v${v.version}: ${plural((v.findings || []).length, "finding")}`, body: `${v.summary ? `${v.summary}\n\n` : ""}${findingsText(v)}`, ok: "Close", tone: "plain" });
-    } else if (ds.spReason) {
-      const t = (r.tasks || []).find((x) => x.task_id === ds.spReason);
-      if (t) confirm({ kicker: t.state === "stopped" ? "stopped" : "stopped before", title: t.state === "stopped" ? `${t.task_id} stopped` : `${t.task_id}: why it stopped before`, body: t.reason || "", ok: "Close", tone: "plain" });
-    } else if ("spRetry" in ds) {
-      act(r, "retry", undefined, () => toast(`${r.spec.name}: a builder picks the stopped work up.`));
+    } else if ("spBuild" in ds) {
+      act(r, "build", undefined, (out) => {
+        toast(out && out.build ? `${r.spec.name}: ${out.build.name} is building it.` : `${r.spec.name}: build started.`);
+        if (ctx.refresh) ctx.refresh();
+      });
     } else if ("spWithdraw" in ds) {
       confirm({
         kicker: "withdraw",
         title: `Withdraw ${r.spec.name}?`,
         body: r.spec.state === "approved"
-          ? "No further task starts, a running builder is stopped (its worktree is kept), and the files of its unlanded tasks are removed. What landed stays."
-          : "The spec is closed without a build: its session can end and a running draft review stops. Withdrawn is final; start a new spec to try again.",
+          ? "The spec is closed. A running build session is not stopped: end it from its session if you want it to stop."
+          : "The spec is closed without a build and its session can end. Withdrawn is final; start a new spec to try again.",
         ok: "Withdraw",
         tone: "plain",
       }).then((yes) => yes && act(r, "withdraw", undefined, () => toast(`${r.spec.name}: withdrawn.`)));
@@ -898,7 +743,7 @@ window.FwHubSpecs = function (ctx) {
       confirm({
         kicker: "reopen",
         title: `Reopen ${r.spec.name}?`,
-        body: "It goes back to its spec session for a new draft, and its exported spec and task files are removed. Approving again writes them again. Possible only until a builder starts.",
+        body: "It goes back to its spec session for a new draft, and its exported spec is removed. Approving again writes it again. Possible only while no build session is running.",
         ok: "Reopen",
         tone: "plain",
       }).then((yes) => yes && act(r, "reopen", undefined, () => toast(`${r.spec.name}: reopened, its session writes a new draft.`)));

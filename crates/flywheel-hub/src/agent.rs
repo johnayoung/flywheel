@@ -165,6 +165,9 @@ pub const BATCH_ENV: &str = "FLYWHEEL_BATCH";
 pub const BUDGET_ENV: &str = "FLYWHEEL_BATCH_BUDGET";
 const CAPTURE_TIMEOUT_SECS: u64 = 3;
 
+pub const CLAUDE_NO_SKILLS_FLAG: &str = "--disable-slash-commands";
+pub const CLAUDE_NO_AUTO_MEMORY_ENV: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ClaudeWiring<'a> {
     pub report: Option<&'a [String]>,

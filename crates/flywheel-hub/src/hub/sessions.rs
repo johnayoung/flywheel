@@ -198,6 +198,14 @@ impl Hub {
             .map(|(k, v)| (k.clone(), Some(v.clone())))
             .collect();
         crate::labels::apply(&mut first_labels, &given, None, false)?;
+        if request.spec {
+            let author: crate::labels::Change = [(
+                crate::labels::SPEC.to_owned(),
+                Some(crate::labels::SPEC_AUTHOR.to_owned()),
+            )]
+            .into();
+            crate::labels::apply(&mut first_labels, &author, None, true)?;
+        }
         if let Some(parent) = &request.parent {
             if request.opened_by.is_some() {
                 return Err(StateError::Invalid(
@@ -768,9 +776,14 @@ impl Hub {
                 };
             let report = self.options.report_command.as_deref();
             let hub_url = self.agent_url();
-            let lead = top_level
+            let spec_author = record.labels.get(crate::labels::SPEC).map(String::as_str)
+                == Some(crate::labels::SPEC_AUTHOR);
+            let lead = (top_level && !spec_author)
                 .then(|| self.tunables().lead_instructions)
                 .flatten();
+            if spec_author && kind == SessionKind::Claude {
+                env.push((agent::CLAUDE_NO_AUTO_MEMORY_ENV.to_owned(), "1".to_owned()));
+            }
             let options = record.launch.clone().unwrap_or_default();
             let mut resuming = resume;
             match kind {
@@ -800,6 +813,9 @@ impl Hub {
                             lead_instructions: lead.as_deref(),
                         };
                         argv.extend(agent::claude_args(conversation, exists, &wiring));
+                    }
+                    if spec_author {
+                        argv.push(agent::CLAUDE_NO_SKILLS_FLAG.to_owned());
                     }
                     argv.extend(options.args(kind));
                 }

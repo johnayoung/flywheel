@@ -54,20 +54,15 @@ const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", "0", "--n
   stdio: ["ignore", "ignore", "inherit"],
 });
 
-const FOUND = "there is no such module";
-const part = (name, criteria) => ({ name, what: `build ${name}`, criteria, interfaces: { provides: [`${name} api`], uses: [] } });
 const draft = {
   name: "Staged",
-  size: "M",
   outcome: "it is staged",
   scope_in: ["a"],
   scope_out: ["b"],
   criteria: [
-    { id: "C1", text: "one", visibility: "visible", check: { kind: "command", how: "cargo test one" } },
-    { id: "C2", text: "two", visibility: "held-out", check: { kind: "command", how: "cargo test two" } },
+    { id: "C1", text: "one" },
+    { id: "C2", text: "two" },
   ],
-  decisions: [{ text: "d", source: "operator, q1" }],
-  milestones: [{ name: "M1 First", what: "first", parts: [part("Alpha", ["C1"]), part("Beta", ["C2"])] }],
 };
 const question = {
   id: "q1",
@@ -126,12 +121,6 @@ try {
     if (answer.result?.isError) throw new Error(`${name}: ${text}`);
     return text;
   };
-  const waitReview = (id, version, wanted) =>
-    until(`review v${version} of ${id} is ${wanted}`, async () => {
-      const view = await api("GET", `/api/specs/${id}`);
-      return (view.draft_reviews || []).some((r) => r.version === version && r.state === wanted);
-    }, 60000);
-
   const ws = await api("POST", "/api/workspaces", { name: "e2e", folders: [repo] });
   const writtenSpec = async (name) => {
     const started = await api("POST", "/api/specs", { request: `build ${name}`, folder: repo });
@@ -142,27 +131,14 @@ try {
     await api("POST", `/api/specs/${id}/answer`, { qid: "q1", choice: 0 });
     await api("POST", `/api/specs/${id}/submit`, {});
     await tool(author, "spec_draft", { draft });
-    const reviewer = await launch();
-    await waitReview(id, 1, "reviewing");
-    return { id, session: started.session, author, reviewer };
+    return { id, session: started.session, author };
   };
 
   const first = await writtenSpec("revisable");
-  let reviewer = first.reviewer;
-  for (const version of [1, 2]) {
-    await tool(reviewer, "spec_review", { verdict: "findings", findings: [{ kind: "wrong_fact", criterion: "C1", text: FOUND, evidence: "ran it" }] });
-    await waitReview(first.id, version, "done");
-    await tool(first.author, "spec_draft", { draft });
-    reviewer = await launch();
-    await waitReview(first.id, version + 1, "reviewing");
-  }
+  check(first.author.args.includes("--disable-slash-commands"), "a spec session starts with skills and slash commands off");
   await api("DELETE", `/api/sessions/${first.session}?force=true`);
-  await tool(reviewer, "spec_review", { verdict: "findings", findings: [{ kind: "wrong_fact", criterion: "C1", text: FOUND, evidence: "ran it" }] });
-  await waitReview(first.id, 3, "done");
 
   const second = await writtenSpec("withdrawable");
-  await tool(second.reviewer, "spec_review", { verdict: "no_findings" });
-  await waitReview(second.id, 1, "done");
   await api("DELETE", `/api/sessions/${second.session}?force=true`);
 
   const firstView = await api("GET", `/api/specs/${first.id}`);
@@ -184,7 +160,7 @@ try {
 
   await trouble.locator("[data-sp-resume]").click();
   const reviser = await launch().catch(() => null);
-  check(!!reviser && reviser.args.includes(FOUND) && reviser.args.includes("build revisable"), "Revise starts a session whose first prompt carries the review's findings");
+  check(!!reviser && reviser.args.includes("build revisable") && reviser.args.includes("--disable-slash-commands"), "Revise starts a spec session whose first prompt carries the request");
   const revised = await api("GET", `/api/specs/${first.id}`);
   check(revised.spec.session_id && revised.spec.session_id !== first.session, "the new session is bound to the spec");
 

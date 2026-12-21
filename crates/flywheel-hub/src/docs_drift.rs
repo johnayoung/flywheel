@@ -432,23 +432,3 @@ fn link_scanner_reads_labels() {
         vec![("hub-api", "hub/api.md"), ("y]", "z.md#q")]
     );
 }
-
-#[test]
-fn spec_cleanup_is_documented() {
-    use crate::specs::cleanup::{BRANCH, SESSION, WORKTREE};
-    let text = read_doc("hub/workflows.md");
-    let line = text
-        .lines()
-        .find(|l| l.contains("Spec cleanup"))
-        .expect("workflows.md describes the spec cleanup");
-    for kind in [SESSION, WORKTREE, BRANCH] {
-        assert!(
-            line.contains(&format!("`{kind}`")),
-            "the cleanup line misses the `{kind}` kind"
-        );
-    }
-    assert!(
-        line.contains("Kept"),
-        "the cleanup line misses the Kept list"
-    );
-}

@@ -240,9 +240,6 @@ impl Hub {
                 self.auto_handoffs().under(&record.id);
                 continue;
             }
-            if self.spec_bound(&record.id) {
-                continue;
-            }
             let Some(detail) = self.telemetry().detail(None, &record.id) else {
                 continue;
             };
@@ -283,11 +280,6 @@ impl Hub {
                 }
             }
         }
-    }
-
-    fn spec_bound(&self, id: &str) -> bool {
-        !matches!(self.specs.task_of_builder(id), Ok(None))
-            || !matches!(self.specs.task_of_reviewer(id), Ok(None))
     }
 
     fn lead_alive(&self, record: &SessionRecord) -> bool {

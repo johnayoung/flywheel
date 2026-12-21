@@ -654,8 +654,7 @@ const listGroup = (name, count) =>
   el("div", { className: "list-group" }, el("span", { className: "list-group-name", textContent: name }), el("span", { className: "list-group-n", textContent: String(count) }));
 
 function parentOf(session, listed) {
-  const spec = session.labels && session.labels["fw.spec_session"];
-  for (const id of [session.parent, session.companion_of, session.review_of, spec]) {
+  for (const id of [session.parent, session.companion_of, session.review_of]) {
     if (id && id !== session.id && listed.has(id)) return id;
   }
   return null;

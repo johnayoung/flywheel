@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-const LIFECYCLE_TABLES: [&str; 3] = ["specs", "spec_tasks", "spec_reviews"];
-const GUARDS: [&str; 5] = ["state", "session_id", "head", "start_id", "reviewer_id"];
+const LIFECYCLE_TABLES: [&str; 1] = ["specs"];
+const GUARDS: [&str; 3] = ["state", "session_id", "build_session_id"];
 
 struct Update {
     at: String,
@@ -79,7 +79,7 @@ fn every_spec_lifecycle_write_is_guarded_by_what_its_caller_saw() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let found = updates(&root);
     assert!(
-        found.len() >= 25,
+        found.len() >= 5,
         "found only {} UPDATE statements on {LIFECYCLE_TABLES:?} under {}: the scan no longer \
          sees them, fix the scan before trusting it",
         found.len(),
@@ -96,7 +96,7 @@ fn every_spec_lifecycle_write_is_guarded_by_what_its_caller_saw() {
          moved on since its caller read it (stale read-then-write was the most common class of \
          review finding in the spec flow). Put what the caller saw into the WHERE, as one of \
          {GUARDS:?} (for example `AND state = ?n AND session_id = ?m`), return whether a row \
-         changed, and make the caller act on false the way move_task and move_checked callers \
+         changed, and make the caller act on false the way rebind and reopen callers \
          do.",
         unguarded.join("\n  ")
     );

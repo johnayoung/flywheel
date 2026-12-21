@@ -559,6 +559,7 @@ impl Hub {
             build_budget: pending.build_budget,
             top_level: pending.top_level,
             reviewing: pending.reviewing.clone(),
+            spec: pending.spec,
             ..CreateSession::default()
         })
     }
@@ -585,8 +586,6 @@ impl Hub {
         if let Some(name) = trimmed(name) {
             pending.name = Some(validate_name(&name)?);
         }
-        let _build = self.spec_build_guard(&pending.id);
-        let _flying = self.start_flying(&pending.id);
         let taken = self.store().remove_start_request(id, start)?;
         let started = self
             .start_request(&from, &pending)
@@ -600,8 +599,6 @@ impl Hub {
             }
         };
         self.spec_posted(&from, &pending, &view);
-        drop(_flying);
-        drop(_build);
         self.emit(HubEvent::Sessions);
         let edited = prompt.is_some_and(|p| !p.trim().is_empty()) || trimmed(name).is_some();
         self.record_decision(super::holds::approval_decision(
@@ -625,19 +622,14 @@ impl Hub {
     }
 
     pub fn decline_start(&self, id: &str, start: &str) -> Result<(), HubError> {
-        let _build = self.spec_build_guard(start);
-        let request = self
-            .store()
+        self.store()
             .session(id)?
             .start_requests
             .iter()
             .find(|r| r.id == start)
-            .cloned()
             .ok_or_else(|| StateError::NotFound(format!("start request {start}")))?;
-        self.spec_start_declined(&request);
         let removed = self.store().remove_start_request(id, start)?;
         self.emit(HubEvent::Sessions);
-        drop(_build);
         let from = self.store().session(id).cloned();
         if let Ok(from) = from {
             self.record_decision(super::holds::approval_decision(

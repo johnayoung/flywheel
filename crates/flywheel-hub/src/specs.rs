@@ -5,19 +5,16 @@ use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-pub mod build;
-pub mod cleanup;
-pub mod review;
-
 pub const SPECS_FILE: &str = "specs.db";
-const SCHEMA: i64 = 11;
+const SCHEMA: i64 = 12;
 pub const MAX_BATCH: usize = 5;
 pub const MAX_QUESTIONS: usize = 10;
+pub const MAX_CRITERIA: usize = 5;
 pub const MIN_OPTIONS: usize = 2;
 pub const MAX_OPTIONS: usize = 4;
 pub const MAX_FIELD_CHARS: usize = 4000;
 pub const MAX_REQUEST_CHARS: usize = 8000;
-pub const MAX_DRAFT_BYTES: usize = 64 * 1024;
+pub const MAX_DRAFT_BYTES: usize = 16 * 1024;
 pub const MAX_NAME_CHARS: usize = 64;
 
 pub const ASK_RECORDED: &str =
@@ -190,10 +187,22 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
              CREATE INDEX IF NOT EXISTS spec_reviews_start ON spec_reviews (start_id);",
         )?;
     }
-    if from < 9 {
-        conn.execute_batch(cleanup::DDL)?;
-    }
-    if from < 11 {
+    if from < 12 {
+        let have: i64 = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('specs') WHERE name = 'build_session_id'",
+            [],
+            |r| r.get(0),
+        )?;
+        if have == 0 {
+            conn.execute_batch("ALTER TABLE specs ADD COLUMN build_session_id TEXT;")?;
+        }
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS spec_task_state_moves;
+             DROP TABLE IF EXISTS spec_reviews;
+             DROP TABLE IF EXISTS spec_tasks;
+             DROP TABLE IF EXISTS spec_sessions;
+             DROP TABLE IF EXISTS spec_leftovers;",
+        )?;
         conn.execute_batch(&moves_ddl())?;
     }
     Ok(())
@@ -217,17 +226,7 @@ pub(crate) fn moves_ddl() -> String {
         .filter(|(f, t)| f.can_move(*t))
         .map(|(f, t)| (f.as_str(), t.as_str()))
         .collect();
-    let task_moves: Vec<(&str, &str)> = build::TaskState::ALL
-        .iter()
-        .flat_map(|f| build::TaskState::ALL.iter().map(move |t| (*f, *t)))
-        .filter(|(f, t)| f.can_move(*t))
-        .map(|(f, t)| (f.as_str(), t.as_str()))
-        .collect();
-    format!(
-        "{}\n{}",
-        move_trigger("spec_state_moves", "specs", &spec_moves),
-        move_trigger("spec_task_state_moves", "spec_tasks", &task_moves)
-    )
+    move_trigger("spec_state_moves", "specs", &spec_moves)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,7 +304,6 @@ pub struct Spec {
     pub folder: PathBuf,
     pub session_id: Option<String>,
     pub state: SpecState,
-    pub size: Option<String>,
     pub created_at: i64,
     pub approved_at: Option<i64>,
     pub export_path: Option<String>,
@@ -313,10 +311,7 @@ pub struct Spec {
     pub posted_by: Option<String>,
     pub posted_by_session: Option<String>,
     pub posted_by_name: Option<String>,
-    pub landed_at: Option<i64>,
-    pub actual_sessions: Option<i64>,
-    pub actual_minutes: Option<i64>,
-    pub actual_cost_usd: Option<f64>,
+    pub build_session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -611,139 +606,56 @@ pub fn parse_ask(args: &Value) -> Result<Ask, String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Check {
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub how: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Criterion {
     #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub text: String,
-    #[serde(default)]
-    pub check: Option<Check>,
-    #[serde(default)]
-    pub visibility: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub milestone: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub limits: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Decision {
-    pub text: String,
-    pub source: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Milestone {
-    pub name: String,
-    pub what: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "risk_of"
-    )]
-    pub risk: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub parts: Vec<Part>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Interfaces {
-    #[serde(default)]
-    pub provides: Vec<String>,
-    #[serde(default)]
-    pub uses: Vec<String>,
-}
-
-impl Interfaces {
-    fn is_empty(&self) -> bool {
-        self.provides.iter().all(|x| x.trim().is_empty())
-            && self.uses.iter().all(|x| x.trim().is_empty())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Part {
-    pub name: String,
-    pub what: String,
-    #[serde(default)]
-    pub criteria: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub interfaces: Option<Interfaces>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Interaction {
-    pub what: String,
-    pub criterion: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum Estimate {
-    Plan(EstimatePlan),
-    Text(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EstimatePlan {
-    pub sessions: u32,
-    pub hours: f64,
-    pub cost_usd: f64,
-}
-
-impl std::fmt::Display for Estimate {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Plan(p) => write!(
-                f,
-                "about {} sessions, {} h, ${}",
-                p.sessions, p.hours, p.cost_usd
-            ),
-            Self::Text(t) => f.write_str(t.trim()),
-        }
-    }
-}
-
-fn risk_of<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(match Value::deserialize(d)? {
-        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
-        Value::Bool(true) => Some("risky".to_owned()),
-        _ => None,
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
+    #[serde(default)]
     pub name: String,
-    pub size: String,
+    #[serde(default)]
     pub outcome: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub background: Option<String>,
     #[serde(default)]
     pub scope_in: Vec<String>,
     #[serde(default)]
     pub scope_out: Vec<String>,
     #[serde(default)]
     pub criteria: Vec<Criterion>,
-    #[serde(default)]
-    pub decisions: Vec<Decision>,
-    #[serde(default)]
-    pub milestones: Vec<Milestone>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mockup: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub interactions: Vec<Interaction>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub estimate: Option<Estimate>,
+}
+
+const DRAFT_FIELDS: [&str; 5] = ["name", "outcome", "scope_in", "scope_out", "criteria"];
+const CRITERION_FIELDS: [&str; 2] = ["id", "text"];
+
+fn only_fields(value: &Value, allowed: &[&str], who: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!("{who} must be an object"));
+    };
+    let extra: Vec<&str> = object
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if extra.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{who} has {}, which a spec does not take: a spec says what the operator wants ({}), \
+         never how it is built or checked",
+        extra.join(", "),
+        allowed.join(", ")
+    ))
+}
+
+fn clean_list(items: &mut Vec<String>) {
+    *items = items
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
 }
 
 pub fn parse_draft(raw: &Value) -> Result<Draft, String> {
@@ -753,156 +665,55 @@ pub fn parse_draft(raw: &Value) -> Result<Draft, String> {
     if serde_json::to_vec(raw).map_or(0, |v| v.len()) > MAX_DRAFT_BYTES {
         return Err(format!("draft is larger than {MAX_DRAFT_BYTES} bytes"));
     }
-    match raw.get("estimate") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(_)) => {
-            return Err(
-                "draft.estimate must be an object {sessions, hours, cost_usd}, \
-                        not a string"
-                    .into(),
-            );
-        }
-        Some(e) => {
-            let plan: EstimatePlan = serde_json::from_value(e.clone())
-                .map_err(|e| format!("draft.estimate: {e} (give {{sessions, hours, cost_usd}})"))?;
-            let ok = |x: f64| x.is_finite() && x >= 0.0;
-            if !ok(plan.hours) || !ok(plan.cost_usd) {
-                return Err("draft.estimate: hours and cost_usd must be 0 or more".into());
-            }
+    only_fields(raw, &DRAFT_FIELDS, "draft")?;
+    if let Some(list) = raw.get("criteria").and_then(Value::as_array) {
+        for (i, c) in list.iter().enumerate() {
+            only_fields(c, &CRITERION_FIELDS, &format!("criterion {}", i + 1))?;
         }
     }
     let mut draft: Draft =
         serde_json::from_value(raw.clone()).map_err(|e| format!("draft: {e}"))?;
-    draft.size = draft.size.trim().to_ascii_uppercase();
-    if !matches!(draft.size.as_str(), "S" | "M" | "L") {
-        return Err(format!("draft.size {:?} must be S, M, or L", draft.size));
+    draft.name = draft.name.trim().to_owned();
+    draft.outcome = draft.outcome.trim().to_owned();
+    if draft.name.is_empty() {
+        return Err("draft.name is empty".into());
     }
-    if draft.outcome.trim().is_empty() {
+    if draft.outcome.is_empty() {
         return Err("draft.outcome is empty".into());
     }
+    clean_list(&mut draft.scope_in);
+    clean_list(&mut draft.scope_out);
     if draft.criteria.is_empty() {
-        return Err("draft.criteria is empty: give at least one criterion".into());
+        return Err("draft.criteria is empty: give 1 to 5 criteria".into());
+    }
+    if draft.criteria.len() > MAX_CRITERIA {
+        return Err(format!(
+            "draft has {} criteria; a spec has at most {MAX_CRITERIA}: keep the ones the \
+             operator would check, and merge or drop the rest",
+            draft.criteria.len()
+        ));
     }
     let mut seen = std::collections::HashSet::new();
     for (i, c) in draft.criteria.iter_mut().enumerate() {
-        let who = if c.id.trim().is_empty() {
+        c.id = c.id.trim().to_owned();
+        c.text = c.text.trim().to_owned();
+        let who = if c.id.is_empty() {
             format!("criterion {}", i + 1)
         } else {
-            format!("criterion {}", c.id.trim())
+            format!("criterion {}", c.id)
         };
-        c.id = c.id.trim().to_owned();
         if c.id.is_empty() {
             return Err(format!("{who} has no id"));
         }
         if !seen.insert(c.id.clone()) {
             return Err(format!("{who} is given twice"));
         }
-        if c.text.trim().is_empty() {
+        if c.text.is_empty() {
             return Err(format!("{who} has no text"));
         }
-        let Some(check) = c.check.as_mut() else {
-            return Err(format!("{who} has no check"));
-        };
-        check.kind = check.kind.trim().to_ascii_lowercase();
-        if check.how.trim().is_empty() {
-            return Err(format!("{who}: check.how is empty"));
-        }
-        if check.kind != "command" && check.kind != "manual" {
-            return Err(format!("{who}: check.kind must be command or manual"));
-        }
-        c.visibility = c.visibility.trim().to_ascii_lowercase();
-        if c.visibility != "visible" && c.visibility != "held-out" {
-            return Err(format!("{who}: visibility must be visible or held-out"));
-        }
-        if c.visibility == "held-out" && check.kind != "command" {
-            return Err(format!(
-                "{who} is held-out, so its check must be a command (kind command)"
-            ));
-        }
-    }
-    check_parts(&mut draft, &seen)?;
-    check_mockup(&mut draft, &seen)?;
-    if draft.size == "L"
-        && !draft.criteria.iter().any(|c| c.limits)
-        && !draft
-            .decisions
-            .iter()
-            .any(|d| d.text.trim_start().starts_with(NO_LIMITS))
-    {
-        return Err(format!(
-            "an L draft needs a limits criterion (limits: true; two clients, two writers, max \
-             sizes) or a decision starting {NO_LIMITS:?} that says why none apply"
-        ));
+        too_long(&who, &c.text, MAX_FIELD_CHARS)?;
     }
     Ok(draft)
-}
-
-pub const NO_LIMITS: &str = "No limits:";
-
-fn check_parts(draft: &mut Draft, ids: &std::collections::HashSet<String>) -> Result<(), String> {
-    for m in &mut draft.milestones {
-        let several = m.parts.len() >= 2;
-        for (i, p) in m.parts.iter_mut().enumerate() {
-            p.name = p.name.trim().to_owned();
-            let who = if p.name.is_empty() {
-                format!("milestone {} part {}", m.name.trim(), i + 1)
-            } else {
-                format!("milestone {} part {}", m.name.trim(), p.name)
-            };
-            if p.name.is_empty() {
-                return Err(format!("{who} has no name"));
-            }
-            if p.what.trim().is_empty() {
-                return Err(format!("{who} has no what"));
-            }
-            for c in &mut p.criteria {
-                *c = c.trim().to_owned();
-                if !ids.contains(c.as_str()) {
-                    return Err(format!(
-                        "{who} names criterion {c:?}, which is not in draft.criteria"
-                    ));
-                }
-            }
-            if several && p.interfaces.as_ref().is_none_or(Interfaces::is_empty) {
-                return Err(format!(
-                    "{who} has no interfaces: when a milestone has 2+ parts, each states what it \
-                     provides to and uses from the others (interfaces.provides / .uses)"
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_mockup(draft: &mut Draft, ids: &std::collections::HashSet<String>) -> Result<(), String> {
-    draft.mockup = draft
-        .mockup
-        .take()
-        .map(|m| m.trim().to_owned())
-        .filter(|m| !m.is_empty());
-    if draft.mockup.is_some() && draft.interactions.is_empty() {
-        return Err(
-            "draft.mockup is set but draft.interactions is empty: list every interaction the \
-             mockup shows, each mapped to a criterion id or \"out\""
-                .into(),
-        );
-    }
-    for (i, x) in draft.interactions.iter_mut().enumerate() {
-        x.criterion = x.criterion.trim().to_owned();
-        if x.what.trim().is_empty() {
-            return Err(format!("interaction {} has no what", i + 1));
-        }
-        if x.criterion != "out" && !ids.contains(x.criterion.as_str()) {
-            return Err(format!(
-                "interaction {} ({}) names criterion {:?}, which is not in draft.criteria \
-                 (give a criterion id or \"out\")",
-                i + 1,
-                x.what.trim(),
-                x.criterion
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -949,10 +760,9 @@ pub fn new_spec_id() -> String {
     format!("spec-{}", &crate::state::new_id()[..8])
 }
 
-const SPEC_COLUMNS: &str = "id, name, request, folder, session_id, state, size, created_at, \
+const SPEC_COLUMNS: &str = "id, name, request, folder, session_id, state, created_at, \
                             approved_at, export_path, export_sha, posted_by, posted_by_session, \
-                            posted_by_name, landed_at, actual_sessions, actual_minutes, \
-                            actual_cost_usd";
+                            posted_by_name, build_session_id";
 
 fn spec_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Spec> {
     Ok(Spec {
@@ -962,18 +772,14 @@ fn spec_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Spec> {
         folder: PathBuf::from(row.get::<_, String>(3)?),
         session_id: row.get(4)?,
         state: SpecState::parse(&row.get::<_, String>(5)?),
-        size: row.get(6)?,
-        created_at: row.get(7)?,
-        approved_at: row.get(8)?,
-        export_path: row.get(9)?,
-        export_sha: row.get(10)?,
-        posted_by: row.get(11)?,
-        posted_by_session: row.get(12)?,
-        posted_by_name: row.get(13)?,
-        landed_at: row.get(14)?,
-        actual_sessions: row.get(15)?,
-        actual_minutes: row.get(16)?,
-        actual_cost_usd: row.get(17)?,
+        created_at: row.get(6)?,
+        approved_at: row.get(7)?,
+        export_path: row.get(8)?,
+        export_sha: row.get(9)?,
+        posted_by: row.get(10)?,
+        posted_by_session: row.get(11)?,
+        posted_by_name: row.get(12)?,
+        build_session_id: row.get(13)?,
     })
 }
 
@@ -1505,13 +1311,8 @@ impl SpecStore {
                 )
                 .optional()?
                 .unwrap_or(false);
-            tx.execute(
-                "UPDATE specs SET size = ?2 WHERE id = ?1 AND state NOT IN ('approved', 'withdrawn')",
-                params![spec.id, draft.size],
-            )?;
             if !open {
                 set_state(tx, &spec.id, SpecState::Ready)?;
-                review::begin_in(tx, &spec.id, version, now)?;
             }
             Ok((read_spec(tx, &spec.id)?.expect("exists"), version))
         })
@@ -1704,12 +1505,6 @@ impl SpecStore {
         let draft = record.draft.clone().ok_or_else(|| {
             SpecError::Invalid(format!("spec {} has no draft yet", record.spec.name))
         })?;
-        if self.transaction(|tx| review::revising_in(tx, id, draft.version))? {
-            return Err(SpecError::Invalid(review::revising_refusal(
-                &record.spec.name,
-                draft.version,
-            )));
-        }
         Ok((record, draft))
     }
 
@@ -1725,12 +1520,10 @@ impl SpecStore {
                     "spec {id} got a new draft while it was being approved: read it and approve again"
                 )));
             }
-            if review::revising_in(tx, id, version)? {
-                return Err(invalid(review::revising_refusal(id, version)));
-            }
             let changed = tx.execute(
                 "UPDATE specs SET state = 'approved', approved_at = ?2, export_path = ?3, \
-                 export_sha = ?4 WHERE id = ?1 AND state NOT IN ('approved', 'withdrawn')",
+                 export_sha = ?4, build_session_id = NULL \
+                 WHERE id = ?1 AND state NOT IN ('approved', 'withdrawn')",
                 params![id, now, path.to_string_lossy(), sha],
             )?;
             if changed == 0 {
@@ -1755,87 +1548,68 @@ impl SpecStore {
         })
     }
 
-    pub fn landed(&self, id: &str, at: i64, sessions: i64, minutes: i64, cost_usd: f64) -> Res<()> {
-        if sessions < 0 || minutes < 0 || !(cost_usd.is_finite() && cost_usd >= 0.0) {
-            return Err(SpecError::Invalid(format!(
-                "spec {id}: landing actuals must be 0 or more"
-            )));
-        }
+    pub fn set_build(&self, id: &str, session: &str) -> Res<Spec> {
+        self.transaction(|tx| {
+            let changed = tx.execute(
+                "UPDATE specs SET build_session_id = ?2 WHERE id = ?1 AND state = 'approved'",
+                params![id, session],
+            )?;
+            if changed == 0 {
+                return Err(invalid(format!(
+                    "spec {id} is no longer approved: its build session is not recorded"
+                )));
+            }
+            read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))
+        })
+    }
+
+    pub fn reopen(&self, id: &str, build: Option<&str>) -> Res<Spec> {
         self.transaction(|tx| {
             let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
             if spec.state != SpecState::Approved {
                 return Err(invalid(format!(
-                    "spec {} is not approved: only an approved spec lands",
+                    "spec {} is {}: only an approved spec is reopened",
+                    spec.name,
+                    spec.state.as_str()
+                )));
+            }
+            let changed = tx.execute(
+                "UPDATE specs SET state = 'writing', approved_at = NULL, export_path = NULL, \
+                 export_sha = NULL, build_session_id = NULL \
+                 WHERE id = ?1 AND state = 'approved' AND build_session_id IS ?2",
+                params![id, build],
+            )?;
+            if changed == 0 {
+                return Err(invalid(format!(
+                    "spec {} got a build session while it was being reopened",
                     spec.name
                 )));
             }
-            tx.execute(
-                "UPDATE specs SET landed_at = ?2, actual_sessions = ?3, actual_minutes = ?4, \
-                 actual_cost_usd = ?5 WHERE id = ?1 AND state = 'approved'",
-                params![id, at, sessions, minutes, cost_usd],
-            )?;
-            Ok(())
+            read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))
         })
     }
 
-    pub fn history(&self, size: &str) -> Res<History> {
-        let rows: Vec<(i64, i64, f64)> = self.with(|c| {
-            c.prepare_cached(
-                "SELECT actual_sessions, actual_minutes, actual_cost_usd FROM specs \
-                 WHERE size = ?1 AND landed_at IS NOT NULL AND actual_sessions IS NOT NULL \
-                 AND actual_minutes IS NOT NULL AND actual_cost_usd IS NOT NULL",
-            )?
-            .query_map(params![size], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect()
-        })?;
-        let median = (rows.len() >= HISTORY_MIN).then(|| {
-            #[allow(clippy::cast_precision_loss)]
-            let col = |f: fn(&(i64, i64, f64)) -> f64| median(rows.iter().map(f).collect());
-            Median {
-                sessions: col(|r| r.0 as f64),
-                minutes: col(|r| r.1 as f64),
-                cost_usd: col(|r| r.2),
+    pub fn withdraw(&self, id: &str) -> Res<Spec> {
+        self.transaction(|tx| {
+            let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
+            if spec.state == SpecState::Withdrawn {
+                return Err(invalid(format!("spec {} is withdrawn already", spec.name)));
             }
-        });
-        Ok(History {
-            size: size.to_owned(),
-            landed: rows.len(),
-            median,
+            set_state(tx, id, SpecState::Withdrawn)?;
+            read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))
         })
     }
-}
 
-pub const HISTORY_MIN: usize = 3;
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct History {
-    pub size: String,
-    pub landed: usize,
-    pub median: Option<Median>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Median {
-    pub sessions: f64,
-    pub minutes: f64,
-    pub cost_usd: f64,
-}
-
-fn median(mut values: Vec<f64>) -> f64 {
-    values.sort_by(f64::total_cmp);
-    let n = values.len();
-    if n % 2 == 1 {
-        values[n / 2]
-    } else {
-        f64::midpoint(values[n / 2 - 1], values[n / 2])
+    pub fn open_spec_sessions(&self) -> Res<Vec<String>> {
+        self.with(|c| {
+            c.prepare_cached(
+                "SELECT DISTINCT session_id FROM specs WHERE session_id IS NOT NULL \
+                 AND state IN ('asking', 'writing', 'ready')",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect()
+        })
     }
-}
-
-fn cell(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .replace('|', "\\|")
 }
 
 pub fn answers_prompt(name: &str, batch: Option<i64>, questions: &[Question]) -> String {
@@ -1849,17 +1623,16 @@ pub fn answers_prompt(name: &str, batch: Option<i64>, questions: &[Question]) ->
         }
     }
     out.push_str(
-        "Next: ask follow-ups with spec_ask if the answers raise new ambiguity, else write the \
-         spec with spec_draft.",
+        "Next: if an answer leaves something only the operator can settle, ask it with spec_ask; \
+         else write the spec with spec_draft.",
     );
     out
 }
 
 pub fn discussion_prompt(question: &Question, text: &str) -> String {
     format!(
-        "Discussion on spec question {} ({}): {}\nReply by calling spec_ask with that question id \
-         and a reply (change its options if the discussion warrants it). The other answers are \
-         kept.",
+        "Discussion on spec question {} ({}): {}\nReply with spec_ask on that question id and a \
+         reply; change its options if the discussion warrants it.",
         question.qid,
         question.theme,
         text.trim()
@@ -1869,152 +1642,66 @@ pub fn discussion_prompt(question: &Question, text: &str) -> String {
 pub fn start_prompt(request: &str) -> String {
     format!(
         "You are the spec session for this request from the operator:\n\n{request}\n\n\
-         Turn it into an approved spec through the hub's spec tools \
-         (mcp__flywheel__spec_ask, mcp__flywheel__spec_draft). Read the code the request touches \
-         first and settle everything the code can settle. Then ask the operator 1-5 questions the \
-         code cannot settle with spec_ask (the first call also gives name, a kebab slug, and \
-         request, the operator's words above): each with theme, text, why it matters, stakes \
-         (high or low), 2-4 options (label, detail, and effect: what the operator will see under \
-         that option), and the index of your recommended option. Give request exactly as \
-         written above: add no requirement of your own to it. Ask whether before how: do not \
-         ask how to do something the operator did not ask for. Always offer the simplest option \
-         that meets the request, recommend it unless the request rules it out, and say in each \
-         option's detail what it adds to build and maintain. End your turn after spec_ask; \
-         the answers arrive as your next prompt. On answers, ask follow-ups with spec_ask if they \
-         raise new ambiguity (at most 10 questions in all), else write the spec with spec_draft: \
-         outcome, scope in and out, criteria (each with id, text, a check of kind command or \
-         manual with how, visibility visible or held-out; held-out needs a command check), \
-         decisions with their source, milestones (risk on any that spends money or touches \
-         protected paths; parts a milestone splits into, each naming its criteria and, with 2+ \
-         parts, its interfaces), mockup interactions (each mapped to a criterion or out), a limits \
-         criterion on an L spec, size S, M, or L, and an estimate {{sessions, hours, cost_usd}}. \
-         spec_draft's description gives the rules. Criteria state outcomes the operator can \
-         see; a mechanism goes in a decision, never in a criterion. Give each criterion a command check wherever the \
-         behaviour can be tested without a person, and keep manual checks for look and feel \
-         only; a command check must fail before the work exists, so a test-name filter that \
-         matches nothing is not a check. {COMMAND_CHECK_PROMPT} Before drafting, ask what happens when the feature \
-         stalls, fails, or hits a limit, and cover each case that matters with a criterion or \
-         name it out of scope. For any new tool a session can call, say in a decision which \
-         existing policy and limits apply to it. The agents that build the \
-         spec work with the operator: no criterion or decision defends against them. A \
-         discussion on a question arrives as a prompt: \
-         answer it with spec_ask on that question id and a reply. Never ask the operator in plain \
-         text."
+         Read the code enough to ask good questions. Then ask only what the code cannot settle: \
+         1-5 questions with mcp__flywheel__spec_ask (the first call also names the spec, a kebab \
+         slug, and gives the request exactly as written above), each with your recommended \
+         option and always the simplest option offered. End your turn after spec_ask; the \
+         answers arrive as your next prompt, and so does any discussion on a question. Then \
+         write what we want with mcp__flywheel__spec_draft, in the operator's terms: no claims \
+         about code, no file paths, no test commands, no implementation. Never ask the operator \
+         in plain text."
     )
 }
 
-const RESUME_MESSAGES: usize = 4;
-const RESUME_MESSAGE_CHARS: usize = 600;
-
-const COMMAND_CHECK_PROMPT: &str = "A command check is one shell command line whose exit status is \
-     the result, with no words of explanation, no <placeholders>, and no text like \"exits 0 and \
-     ...\" or \"Fails today ...\" (explanation goes in the criterion text). Good: `cargo test -p \
-     app parse::`. Bad, and spec_draft refuses it (it does not parse as shell): `scripts/x.sh \
-     --base b03b390d; exit 0 and output has a row. Fails today: no script (exit 127).` Bad, and \
-     spec_draft does NOT catch it (it parses, but is prose; the draft reviewer reports it): \
-     `scripts/x.sh; exit 0 and output has a row`. A check that needs several steps is a script \
-     or test the work adds, called by one command.";
-
 pub fn approved_prompt(name: &str, version: i64) -> String {
     format!(
-        "From the flywheel hub: the operator approved spec {name} (draft v{version}). It is \
-         locked and its build has started. Your part is done: ask the operator nothing more, \
-         change nothing, and do not message its builders or reviewers. If you know of a problem \
-         in the approved draft, say it once in your closing message. End your turn."
+        "From the flywheel hub: the operator approved spec {name} (draft v{version}) and a build \
+         session has it now. Your part is done: change nothing and end your turn."
+    )
+}
+
+pub fn build_prompt(name: &str, export: &str) -> String {
+    format!(
+        "Build the approved spec {name} at {export}. Plan it, use workers, and land it through \
+         the repo's normal path. Report when done."
     )
 }
 
 pub fn reopen_prompt(name: &str, version: Option<i64>) -> String {
     let last = version.map_or_else(String::new, |v| format!(" Its last draft was v{v}."));
     format!(
-        "From the flywheel hub: the operator reopened spec {name} before any builder started.{last} \
-         Ask what they want changed with spec_ask if you need to, then record the revised spec \
-         with spec_draft; nothing is built until they approve it again."
+        "From the flywheel hub: the operator reopened spec {name}.{last} Ask what they want \
+         changed with spec_ask if you need to, then record the revised spec with spec_draft."
     )
 }
 
 pub fn resume_prompt(record: &SpecRecord) -> String {
     let spec = &record.spec;
     let mut out = format!(
-        "You are resuming the spec session for spec {} (the session before you ended). Use the \
-         hub's spec tools (mcp__flywheel__spec_ask, mcp__flywheel__spec_draft) as it did; never \
-         ask the operator in plain text.\n\nThe operator's request:\n\n{}\n",
+        "You are resuming the spec session for spec {} (the session before you ended). The \
+         operator's request:\n\n{}\n\nAnswers so far:\n",
         spec.name, spec.request
     );
-    for batch in &record.batches {
+    for q in &record.questions {
+        let answer = q
+            .answer_words()
+            .map_or_else(|| "not answered yet".to_owned(), |(text, _)| text);
+        let _ = writeln!(out, "- {} [{}]: {answer}", q.theme, q.qid);
+    }
+    if let Some(draft) = &record.draft {
         let _ = writeln!(
             out,
-            "\nRound {}{}:",
-            batch.batch,
-            if batch.submitted_at.is_some() {
-                ""
-            } else {
-                " (open: the operator has not sent it yet)"
-            }
+            "\nLatest draft (v{}): {}",
+            draft.version,
+            serde_json::to_string(&draft.body).unwrap_or_default()
         );
-        for q in record.questions.iter().filter(|q| q.batch == batch.batch) {
-            let _ = writeln!(out, "- {} [{}]: {}", q.theme, q.qid, q.text);
-            let options: Vec<String> = q
-                .options
-                .iter()
-                .enumerate()
-                .map(|(i, o)| {
-                    format!(
-                        "{i}. {}{}",
-                        o.label,
-                        if i == q.recommended {
-                            " (recommended)"
-                        } else {
-                            ""
-                        }
-                    )
-                })
-                .collect();
-            let _ = writeln!(out, "  options: {}", options.join("; "));
-            match q.answer_words() {
-                Some((text, by)) => {
-                    let _ = writeln!(out, "  answer: {text} ({by})");
-                }
-                None => out.push_str("  answer: none yet\n"),
-            }
-            let skip = q.messages.len().saturating_sub(RESUME_MESSAGES);
-            if skip > 0 {
-                let _ = writeln!(out, "  ({skip} earlier discussion messages omitted)");
-            }
-            for m in &q.messages[skip..] {
-                let text: String = m.text.chars().take(RESUME_MESSAGE_CHARS).collect();
-                let cut = if text.len() < m.text.len() {
-                    " [cut]"
-                } else {
-                    ""
-                };
-                let _ = writeln!(out, "  {}: {text}{cut}", m.who);
-            }
-        }
     }
-    match &record.draft {
-        Some(draft) => {
-            let _ = writeln!(
-                out,
-                "\nThe latest draft (version {}):\n{}",
-                draft.version,
-                serde_json::to_string(&draft.body).unwrap_or_default()
-            );
-        }
-        None => out.push_str("\nNo draft yet.\n"),
-    }
-    let _ = write!(out, "\n{COMMAND_CHECK_PROMPT}\n\n");
     out.push_str(if record.open_batch().is_some() {
-        "Where it stands: a batch of questions is open. Wait: end your turn now; the operator's \
-         answers arrive as your next prompt (a discussion on a question also arrives as a prompt: \
-         answer it with spec_ask on that question id and a reply)."
-    } else if record.questions.is_empty() {
-        "Where it stands: nothing asked yet. Read the code the request touches, then ask with \
-         spec_ask or write the spec with spec_draft."
+        "\nA batch of questions is open: end your turn; the answers arrive as your next prompt."
     } else {
-        "Where it stands: every batch is answered. Read the code the request touches, then ask \
-         follow-ups with spec_ask if the answers leave real ambiguity, else write (or revise) the \
-         spec with spec_draft."
+        "\nAsk what only the operator can settle with spec_ask, else write the spec with \
+         spec_draft: what we want in the operator's terms, no code claims, file paths, test \
+         commands, or implementation."
     });
     out
 }
@@ -2024,104 +1711,39 @@ pub fn render_markdown(spec: &Spec, draft: &StoredDraft, approved_at: i64) -> St
     let date = chrono::DateTime::from_timestamp_millis(approved_at)
         .map(|t| t.format("%Y-%m-%d").to_string())
         .unwrap_or_default();
-    let mut out = format!("# {}\n\n", d.name.trim());
+    let title = if d.name.trim().is_empty() {
+        spec.name.as_str()
+    } else {
+        d.name.trim()
+    };
+    let mut out = format!("# {title}\n\n");
     let _ = writeln!(
         out,
-        "Approved {date} by the operator in the hub (spec {}, draft v{}). Size {}.\n",
-        spec.id, draft.version, d.size
+        "Approved {date} by the operator in the hub (spec {}, draft v{}).\n",
+        spec.id, draft.version
     );
     let _ = writeln!(out, "## Request\n\n{}\n", spec.request.trim());
     let _ = writeln!(out, "## Outcome\n\n{}\n", d.outcome.trim());
-    if let Some(background) = d.background.as_deref().filter(|b| !b.trim().is_empty()) {
-        let _ = writeln!(out, "## Background\n\n{}\n", background.trim());
-    }
-    if !d.scope_in.is_empty() || !d.scope_out.is_empty() {
-        out.push_str("## Scope\n\n");
-        let join = |v: &[String]| {
-            v.iter()
-                .map(|s| s.trim().to_owned())
-                .collect::<Vec<_>>()
-                .join("; ")
-        };
-        let _ = writeln!(out, "In: {}.", join(&d.scope_in));
-        let _ = writeln!(out, "Out: {}.\n", join(&d.scope_out));
-    }
-    out.push_str("## Done when\n\n| id | M | criterion | check | vis |\n|----|---|-----------|-------|-----|\n");
+    let list = |out: &mut String, title: &str, items: &[String]| {
+        let items: Vec<&str> = items
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "## {title}\n");
+        for item in items {
+            let _ = writeln!(out, "- {item}");
+        }
+        out.push('\n');
+    };
+    list(&mut out, "In scope", &d.scope_in);
+    list(&mut out, "Out of scope", &d.scope_out);
+    out.push_str("## Done when\n\n");
     for c in &d.criteria {
-        let check = c
-            .check
-            .as_ref()
-            .map(|k| format!("{}: {}", k.kind, k.how))
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "| {} | {} | {} | {} | {} |",
-            cell(&c.id),
-            cell(c.milestone.as_deref().unwrap_or("")),
-            cell(&if c.limits {
-                format!("{} (limits)", c.text.trim())
-            } else {
-                c.text.clone()
-            }),
-            cell(&check),
-            cell(&c.visibility)
-        );
-    }
-    if !d.decisions.is_empty() {
-        out.push_str("\n## Decisions\n\n| decision | source |\n|----------|--------|\n");
-        for x in &d.decisions {
-            let _ = writeln!(out, "| {} | {} |", cell(&x.text), cell(&x.source));
-        }
-    }
-    if !d.milestones.is_empty() {
-        out.push_str(
-            "\n## Milestones\n\n| milestone | delivers | risk |\n|-----------|----------|------|\n",
-        );
-        for m in &d.milestones {
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} |",
-                cell(&m.name),
-                cell(&m.what),
-                cell(m.risk.as_deref().unwrap_or("none"))
-            );
-        }
-        for m in d.milestones.iter().filter(|m| !m.parts.is_empty()) {
-            let _ = write!(
-                out,
-                "\n### Parts of {}\n\n| part | builds | criteria | provides | uses |\n\
-                 |------|--------|----------|----------|------|\n",
-                m.name.trim()
-            );
-            for p in &m.parts {
-                let i = p.interfaces.clone().unwrap_or_default();
-                let _ = writeln!(
-                    out,
-                    "| {} | {} | {} | {} | {} |",
-                    cell(&p.name),
-                    cell(&p.what),
-                    cell(&p.criteria.join(", ")),
-                    cell(&i.provides.join("; ")),
-                    cell(&i.uses.join("; "))
-                );
-            }
-        }
-    }
-    if d.mockup.is_some() || !d.interactions.is_empty() {
-        out.push_str("\n## Mockup\n\n");
-        if let Some(mockup) = d.mockup.as_deref() {
-            let _ = writeln!(out, "{}\n", mockup.trim());
-        }
-        out.push_str("| interaction | criterion |\n|-------------|-----------|\n");
-        for x in &d.interactions {
-            let _ = writeln!(out, "| {} | {} |", cell(&x.what), cell(&x.criterion));
-        }
-    }
-    if let Some(estimate) = d.estimate.as_ref() {
-        let estimate = estimate.to_string();
-        if !estimate.is_empty() {
-            let _ = writeln!(out, "\nEstimate: {estimate}");
-        }
+        let _ = writeln!(out, "- **{}**: {}", c.id.trim(), c.text.trim());
     }
     out
 }
@@ -2131,12 +1753,11 @@ pub fn summary(record: &SpecRecord) -> Value {
         "id": record.spec.id,
         "name": record.spec.name,
         "state": record.spec.state,
-        "size": record.spec.size,
         "folder": record.spec.folder,
         "session": record.spec.session_id,
         "open": record.open_unanswered(),
         "updated": record.updated(),
-        "built": record.spec.landed_at.is_some(),
+        "build": record.spec.build_session_id,
     })
 }
 

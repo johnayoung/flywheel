@@ -336,7 +336,6 @@ impl Hub {
         input: &ReviewInput,
     ) -> Result<String, HubError> {
         let review = self.record_review(Some(caller), input)?;
-        self.spec_review_recorded(caller, &review);
         let round = self.reviews.round(&review).unwrap_or(1);
         Ok(format!(
             "Recorded review {} of {}..{} ({} commit{}): {}{}{}. Leads find it by SHA \

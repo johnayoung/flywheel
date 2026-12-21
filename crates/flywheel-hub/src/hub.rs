@@ -15,7 +15,6 @@ pub(crate) use holds::permission_decision;
 pub use relaunches::stale_note;
 mod answers;
 mod artifacts;
-mod draft_review;
 mod labels;
 pub mod leases;
 mod links;
@@ -26,13 +25,11 @@ mod quota;
 mod relaunches;
 pub mod reviews;
 mod rulings;
-mod spec_build;
-mod spec_cleanup;
 mod specs;
 mod starts;
 mod workstate;
 mod workstreams;
-pub use specs::{OwnedProvider, SPEC_TASK_LABEL, SpecWork, ViaProvider};
+pub use specs::{SpecWork, ViaProvider};
 pub use starts::{AgentStart, Opened};
 mod restore;
 mod sessions;
@@ -245,6 +242,8 @@ pub struct CreateSession {
     pub top_level: bool,
     #[serde(skip)]
     pub reviewing: Option<String>,
+    #[serde(skip)]
+    pub spec: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -523,7 +522,6 @@ pub struct Hub {
     leases: leases::LeaseRuntime,
     reviews: crate::reviews::ReviewStore,
     specs: crate::specs::SpecStore,
-    builds: spec_build::BuildRuntime,
     capture: telemetry::Capture,
     audit: std::sync::OnceLock<crate::audit::AuditRecorder>,
     auto_handoffs: Mutex<auto_handoff::AutoHandoffs>,
@@ -638,7 +636,6 @@ impl Hub {
             leases: leases::LeaseRuntime::open(&options.state_dir),
             reviews: crate::reviews::ReviewStore::new(&options.state_dir),
             specs: crate::specs::SpecStore::new(&options.state_dir),
-            builds: spec_build::BuildRuntime::opened_at(crate::telemetry::now_ms()),
             capture: telemetry::Capture::load(&options.state_dir),
             auto_handoffs: auto_handoff::new_state(),
             commands: CommandBook::new(

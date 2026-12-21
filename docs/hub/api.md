@@ -380,8 +380,8 @@ Every event:
 | GET | `/api/decisions[?kind=&session=&since=MS&limit=]` | newest first |
 | POST | `/api/sessions/{id}/answer` | open ask: `{"answers":[{index\|indices\|yes\|text\|skipped}],"note"?,"since"?,"preview"?}` / `{"text"}` -> `text` + broadcast's |
 | GET/POST | `/api/specs` | list / start `{"request","folder","kind"?}` -> 201 `session`; poster: credential |
-| GET | `/api/specs/{id}` | `spec` (`posted_by`), `batches`, `questions`, `draft`, `draft_reviews`, `session`, `tasks`, `built` |
-| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` `{"confirm":N}`, `resume`, `retry`, `withdraw`, `reopen` (409 after a builder); not peers |
+| GET | `/api/specs/{id}` | `spec` (`posted_by`, `build_session_id`), `reopenable`, `batches`, `questions`, `draft`, `session`, `build` |
+| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` (exports, starts `build-<name>`), `build` (when none runs), `resume`, `withdraw`, `reopen` (409 while a build session runs); not peers |
 
 ## Prompt queues
 

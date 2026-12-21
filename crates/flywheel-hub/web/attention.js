@@ -103,7 +103,7 @@ window.FwHubAttention = function (ctx) {
       .api("GET", "/api/holds")
       .then((listed) => {
         const isLease = (h) => /^(lease|cred):/.test(h.id);
-        const isSpec = (h) => /^spec(-build)?:/.test(h.id);
+        const isSpec = (h) => /^spec:/.test(h.id);
         const leases = (listed.groups || []).flatMap((g) => (g.holds || []).filter(isLease));
         const specs = (listed.groups || []).flatMap((g) => (g.holds || []).filter(isSpec));
         const next = (listed.groups || [])
@@ -636,64 +636,6 @@ window.FwHubAttention = function (ctx) {
           el("span", { className: "attn-status asking", textContent: KIND_WORD.spec }),
           el("span", { className: "attn-age", textContent: age(new Date(h.since).toISOString()) }),
         ),
-      ),
-    );
-  }
-
-  function buildRow(h) {
-    const side = mode === "side";
-    const id = h.id.replace(/^spec-build:/, "");
-    const withdraw = el("button", {
-      type: "button",
-      className: "slab ghost attn-dismiss",
-      textContent: "Withdraw",
-      title: "No further task starts; the files of its unlanded tasks are removed",
-      onclick: async () => {
-        const sure = await ctx.confirm({
-          kicker: "withdraw",
-          title: `Withdraw the build of ${h.cause}?`,
-          body: "No further task starts and the files of its unlanded tasks are removed. What landed stays.",
-          ok: "Withdraw",
-          tone: "plain",
-        });
-        if (sure) answerCred(h, "withdraw", withdraw);
-      },
-    });
-    const retry = el("button", {
-      type: "button",
-      className: "slab attn-start",
-      textContent: "Retry",
-      title: "Start a fresh builder for the stopped task",
-      onclick: () => answerCred(h, "retry", retry),
-    });
-    return el(
-      "li",
-      { dataset: { hold: h.id } },
-      el(
-        "button",
-        {
-          type: "button",
-          className: "attn-row handoff",
-          title: side ? `${h.cause}: open Needs you to retry or withdraw` : "Open the spec",
-          onclick: () => (side ? openQueue() : ctx.openSpec(id)),
-        },
-        el("span", { className: "glyph count", textContent: "!" }),
-        el(
-          "span",
-          { className: "attn-text" },
-          el("span", { className: "attn-line" }, el("b", { className: "attn-name", textContent: h.cause, title: h.cause })),
-          el("span", { className: "attn-detail", textContent: h.question, title: h.question }),
-        ),
-        el(
-          "span",
-          { className: "attn-meta" },
-          el("span", { className: "attn-status group needs_input", textContent: "build stopped" }),
-          el("span", { className: "attn-age", textContent: age(new Date(h.since).toISOString()) }),
-        ),
-      ),
-      box("attn-ask attn-pending",
-        el("pre", { className: "attn-handoff-preview", textContent: h.question }),
-        el("div", { className: "attn-handoff-actions" }, withdraw, retry),
       ),
     );
   }
@@ -1460,8 +1402,7 @@ window.FwHubAttention = function (ctx) {
     const failed = list.filter((e) => e.level === 2 && e.agent.state === "failed").length;
     const alerts = loop.reduce((n, e) => n + (e.count || 1), 0);
     const said = [
-      specs.filter((h) => !/^spec-build:/.test(h.id)).length ? `${specs.filter((h) => !/^spec-build:/.test(h.id)).length} spec${specs.filter((h) => !/^spec-build:/.test(h.id)).length === 1 ? "" : "s"} asking` : "",
-      specs.filter((h) => /^spec-build:/.test(h.id)).length ? `${specs.filter((h) => /^spec-build:/.test(h.id)).length} build${specs.filter((h) => /^spec-build:/.test(h.id)).length === 1 ? "" : "s"} stopped` : "",
+      specs.length ? `${specs.length} spec${specs.length === 1 ? "" : "s"} asking` : "",
       leases.filter(isCred).length ? `${leases.filter(isCred).length} login${leases.filter(isCred).length === 1 ? "" : "s"} lapsed` : "",
       leases.filter((h) => !isCred(h)).length ? `${leases.filter((h) => !isCred(h)).length} lease${leases.filter((h) => !isCred(h)).length === 1 ? "" : "s"} stuck` : "",
       groups.length ? `${groups.reduce((n, g) => n + g.holds.length, 0)} in ${groups.length} group${groups.length === 1 ? "" : "s"}` : "",
@@ -1491,7 +1432,7 @@ window.FwHubAttention = function (ctx) {
         "ul",
         { className: "attn-list" },
         leases.map((h) => (isCred(h) ? credRow(h) : leaseRow(h))),
-        specs.map((h) => (/^spec-build:/.test(h.id) ? buildRow(h) : specRow(h))),
+        specs.map(specRow),
         groups.map((g) => groupRow(g)),
         list.filter((e) => e.level === 0).map((e) => row(e)),
         passed.map(handoffRow),

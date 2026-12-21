@@ -51,16 +51,6 @@ pub const OPERATOR_OWNER: &str = "operator";
 
 const HUB_ACTOR: &str = "hub (idle)";
 
-pub(super) const FLOW_CLEANUP: u64 = u64::MAX;
-
-fn hub_actor(idle_close: Option<u64>) -> &'static str {
-    if idle_close == Some(FLOW_CLEANUP) {
-        "hub (spec cleanup)"
-    } else {
-        HUB_ACTOR
-    }
-}
-
 fn alive(record: &SessionRecord) -> bool {
     record.state == SessionState::Running || record.state.is_restorable()
 }
@@ -676,18 +666,6 @@ impl Hub {
         }
     }
 
-    fn refuse_spec_author(&self, target: &SessionRecord) -> Result<(), HubError> {
-        match self.specs.author_hold(&target.id) {
-            Ok(Some((spec, why))) => Err(refused(format!(
-                "{name} is the author of spec {spec}, and {why}: its findings must reach it. Do \
-                 not end or replace it; wait with watch session={name} state=done (the hold \
-                 lifts when the review ends clean, fails, or the revise rounds run out)",
-                name = target.name
-            ))),
-            _ => Ok(()),
-        }
-    }
-
     fn final_text(by: &SessionRecord, end: &str, prompt: &str) -> Result<String, HubError> {
         let from = crate::agent_handoff::header(
             &crate::agent_handoff::Provenance {
@@ -725,7 +703,6 @@ impl Hub {
         if !own {
             self.refuse_asking(&target)?;
         }
-        self.refuse_spec_author(&target)?;
         let close = self.close_choices(&target, end.close)?;
         let final_prompt = trimmed(end.final_prompt.as_deref());
         let mode = match end.mode {
@@ -778,7 +755,6 @@ impl Hub {
         if !own {
             self.refuse_asking(&target)?;
         }
-        self.refuse_spec_author(&target)?;
         let final_prompt = trimmed(Some(&replace.final_prompt));
         let (mode, final_prompt) = match final_prompt {
             Some(_) if own => {
@@ -1013,9 +989,7 @@ impl Hub {
             "fw hub: session {}: ending ({}, request {id}, by {})",
             target.id,
             mode.as_str(),
-            if idle_close == Some(FLOW_CLEANUP) {
-                "the hub: spec flow cleanup"
-            } else if idle_close.is_some() {
+            if idle_close.is_some() {
                 "the hub: finished and idle"
             } else {
                 by.name.as_str()
@@ -1023,7 +997,7 @@ impl Hub {
         );
         self.queue_changed();
         let by_tag = if idle_close.is_some() {
-            hub_actor(idle_close).to_owned()
+            HUB_ACTOR.to_owned()
         } else {
             by.id.clone()
         };
@@ -1040,9 +1014,7 @@ impl Hub {
             requested(Some(target.id.clone())),
         );
         self.tell_owner(
-            owner
-                .as_deref()
-                .filter(|_| idle_close != Some(FLOW_CLEANUP)),
+            owner.as_deref(),
             by,
             &target.id,
             &match &replacing {
@@ -1660,25 +1632,6 @@ impl Hub {
         }
     }
 
-    pub(super) fn begin_flow_end(
-        &self,
-        target: &SessionRecord,
-        close: Option<crate::close::CloseChoices>,
-    ) -> Result<(), HubError> {
-        let close = self.close_choices(target, close)?;
-        self.begin_end(
-            target,
-            target,
-            EndMode::AtRest,
-            None,
-            DEFAULT_WAIT_MINUTES,
-            None,
-            close,
-            Some(FLOW_CLEANUP),
-        )
-        .map(|_| ())
-    }
-
     fn end_notice_to(&self, record: &SessionRecord, ending: &Ending) -> Option<String> {
         match ending.by.session() {
             Some(by) if by == record.id => self.session_owner(&record.id).ok().flatten(),
@@ -2037,7 +1990,7 @@ impl Hub {
             dirty,
             successor: ending.successor.clone(),
             by_name: if ending.idle_close.is_some() {
-                Some(hub_actor(ending.idle_close).to_owned())
+                Some(HUB_ACTOR.to_owned())
             } else {
                 ending.by.session().map(|id| self.session_name(id))
             },
@@ -2097,7 +2050,6 @@ impl Hub {
         let by = self.end_notice_to(record, ending);
         let words = by
             .as_ref()
-            .filter(|_| ending.idle_close != Some(FLOW_CLEANUP))
             .map(|_| self.end_words(record, ending, end, killed));
         let unexpected = end.successor.is_some()
             || ending.idle_close.is_some()
@@ -2139,7 +2091,7 @@ impl Hub {
         let ended = |target: Option<String>| {
             let mut event = ended_event(end, target);
             if idle && let What::Ended { by, .. } = &mut event {
-                hub_actor(ending.idle_close).clone_into(by);
+                HUB_ACTOR.clone_into(by);
             }
             event
         };

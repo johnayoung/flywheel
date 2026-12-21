@@ -1,11 +1,9 @@
 use flywheel::hub_flywheel::HubFlywheel;
-use flywheel_core::loaders::load_task_file;
 use flywheel_hub::hub::ViaProvider;
 use flywheel_hub::specs::{Answer, SpecStore, parse_ask, parse_draft};
 use flywheel_hub::state::StartPolicy;
 use flywheel_hub::{Hub, HubOptions};
-use flywheel_orchestrator::sources::{DirectoryWorkSource, WorkSource};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,7 +12,6 @@ struct Fixture {
     state: PathBuf,
     repo: PathBuf,
     tasks: PathBuf,
-    home: PathBuf,
     provider: HubFlywheel,
 }
 
@@ -43,12 +40,11 @@ fn fixture() -> Fixture {
         state,
         repo,
         tasks: project.paths.tasks(),
-        home: home.clone(),
         provider: HubFlywheel::new("/bin/fw").with_home(&home),
     }
 }
 
-fn ready_spec(f: &Fixture, check_two: &str) -> String {
+fn ready_spec(f: &Fixture) -> String {
     let store = SpecStore::new(&f.state);
     let ask = parse_ask(&json!({
         "name": "real", "request": "build it",
@@ -68,25 +64,10 @@ fn ready_spec(f: &Fixture, check_two: &str) -> String {
     };
     store.answer(&id, "q1", &you, 2).unwrap();
     store.submit(&id, 3).unwrap();
-    let part = |name: &str, criteria: Value| {
-        json!({"name": name, "what": format!("build {name}"), "criteria": criteria,
-               "interfaces": {"provides": [format!("{name} api")], "uses": []}})
-    };
     let draft = parse_draft(&json!({
-        "name": "Real", "size": "S", "outcome": "it is real",
+        "name": "Real", "outcome": "it is real",
         "scope_in": ["a"], "scope_out": ["b"],
-        "criteria": [
-            {"id": "C1", "text": "one", "visibility": "visible",
-             "check": {"kind": "command", "how": "cargo test one"}},
-            {"id": "C2", "text": "two", "visibility": "visible",
-             "check": {"kind": "command", "how": check_two}},
-            {"id": "C3", "text": "three", "visibility": "visible", "milestone": "M2",
-             "check": {"kind": "manual", "how": "look at it"}}],
-        "decisions": [{"text": "d", "source": "operator, q1"}],
-        "milestones": [
-            {"name": "M1 First", "what": "first",
-             "parts": [part("Alpha", json!(["C1"])), part("Beta", json!(["C2"]))]},
-            {"name": "M2 Second", "what": "second"}]
+        "criteria": [{"id": "C1", "text": "one"}, {"id": "C2", "text": "two"}]
     }))
     .unwrap();
     store.draft("session-1", &draft, 4).unwrap();
@@ -101,13 +82,17 @@ fn hub(f: &Fixture) -> Arc<Hub> {
     hub
 }
 
-fn task_files(f: &Fixture) -> Vec<PathBuf> {
+fn files_under(dir: &std::path::Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Ok(phases) = std::fs::read_dir(f.tasks.join("active")) {
-        for phase in phases.flatten() {
-            for file in std::fs::read_dir(phase.path()).unwrap().flatten() {
-                out.push(file.path());
-            }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(files_under(&path));
+        } else {
+            out.push(path);
         }
     }
     out.sort();
@@ -115,97 +100,28 @@ fn task_files(f: &Fixture) -> Vec<PathBuf> {
 }
 
 #[test]
-fn spec_approve_real_provider_writes_tasks_the_work_source_reads() {
+fn spec_approve_real_provider_exports_the_spec_and_writes_no_tasks() {
     let f = fixture();
-    let id = ready_spec(&f, "cargo test two");
+    let id = ready_spec(&f);
     let hub = hub(&f);
-    let view = hub
-        .spec_approve(&id, Some(3), &ViaProvider(&f.provider))
-        .unwrap();
+    let view = hub.spec_approve(&id, &ViaProvider(&f.provider)).unwrap();
     assert_eq!(view["spec"]["state"], "approved", "{view}");
-    let files = task_files(&f);
-    assert_eq!(files.len(), 3, "{files:?}");
-    let alpha = load_task_file(
-        files
-            .iter()
-            .find(|p| p.ends_with("real-m1-alpha.json"))
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(alpha.graders.len(), 1);
+    let export = PathBuf::from(view["spec"]["export_path"].as_str().unwrap());
+    let markdown = std::fs::read_to_string(&export).unwrap();
     assert!(
-        alpha.tags.iter().any(|t| t == "delivers:C1"),
+        markdown.contains("## Done when\n\n- **C1**: one\n- **C2**: two\n"),
+        "{markdown}"
+    );
+    assert!(
+        view["build_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("no workspace")),
+        "a hub with no workspace for the folder starts no build session: {view}"
+    );
+    assert_eq!(view["build"], serde_json::Value::Null, "{view}");
+    assert!(
+        files_under(&f.tasks).is_empty(),
         "{:?}",
-        alpha.tags
+        files_under(&f.tasks)
     );
-    let items = DirectoryWorkSource::new(&f.tasks).list_work().unwrap();
-    let mut ids: Vec<&str> = items.iter().map(|i| i.task.id.as_str()).collect();
-    ids.sort_unstable();
-    assert_eq!(ids, ["real-m1-alpha", "real-m1-beta", "real-m2"]);
-    let last = items.iter().find(|i| i.task.id == "real-m2").unwrap();
-    let mut waits = last.prerequisites.clone();
-    waits.sort();
-    assert_eq!(waits, ["real-m1-alpha", "real-m1-beta"], "{last:?}");
-    drop(view);
-    let _ = f.repo;
-}
-
-#[test]
-fn spec_approve_real_provider_refuses_a_check_the_loader_rejects_and_writes_nothing() {
-    let f = fixture();
-    let id = ready_spec(&f, "the 'hub shows it");
-    let hub = hub(&f);
-    let err = hub
-        .spec_approve(&id, Some(3), &ViaProvider(&f.provider))
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("criterion C2"), "{err}");
-    assert!(err.contains("nothing was approved"), "{err}");
-    assert!(task_files(&f).is_empty(), "{:?}", task_files(&f));
-    let store = SpecStore::new(&f.state);
-    assert_eq!(store.get(&id).unwrap().spec.state.as_str(), "ready");
-    assert!(store.tasks(&id).unwrap().is_empty());
-    assert!(!f.state.join("specs").exists() && store.get(&id).unwrap().spec.export_path.is_none());
-}
-
-fn drafted_json(how: &str) -> Value {
-    json!({
-        "name": "Real", "size": "S", "outcome": "it is real",
-        "scope_in": ["a"], "scope_out": ["b"],
-        "criteria": [
-            {"id": "C1", "text": "one", "visibility": "visible",
-             "check": {"kind": "command", "how": "cargo test one"}},
-            {"id": "C2", "text": "two", "visibility": "visible",
-             "check": {"kind": "command", "how": how}},
-            {"id": "C3", "text": "three", "visibility": "visible",
-             "check": {"kind": "manual", "how": "look at it"}}],
-        "decisions": [{"text": "d", "source": "operator, q1"}],
-        "milestones": [{"name": "M1 First", "what": "first"}]
-    })
-}
-
-#[test]
-fn spec_draft_real_provider_refuses_a_prose_check_and_accepts_a_command() {
-    let f = fixture();
-    let id = ready_spec(&f, "cargo test two");
-    let hub = hub(&f);
-    hub.set_spec_work(Arc::new(flywheel_hub::hub::OwnedProvider(Arc::new(
-        HubFlywheel::new("/bin/fw").with_home(&f.home),
-    ))));
-    let prose = "scripts/comments.sh --base b03b390d; exit 0 and output contains a row for each \
-                 of rust, js, ... Fails today: the script does not exist (exit 127).";
-    let call =
-        |how: &str| hub.agent_spec_draft("session-1", &json!({ "draft": drafted_json(how) }));
-    let err = call(prose).unwrap_err().to_string();
-    assert!(
-        err.contains("criterion C2")
-            && !err.contains("criterion C1")
-            && err.contains("one shell command line whose exit status is the result"),
-        "{err}"
-    );
-    let store = SpecStore::new(&f.state);
-    assert_eq!(store.get(&id).unwrap().draft.unwrap().version, 1);
-    call("cargo test -p app two::").unwrap();
-    assert_eq!(store.get(&id).unwrap().draft.unwrap().version, 2);
-    assert!(task_files(&f).is_empty());
 }

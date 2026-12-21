@@ -2,15 +2,10 @@ use super::starts::{Opened, running_agent};
 use super::{CreateSession, Hub, HubError, HubEvent, SessionView};
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::config::SpecRole;
-use crate::fanout::GraderSpec;
-use crate::fanout::promote::{TaskDraft, TaskFilePlan, TaskWritten};
-use crate::flywheel::{FlywheelProvider, LandingRules};
+use crate::flywheel::FlywheelProvider;
 use crate::holds::{Hold, HoldKind};
-use crate::specs::build::{self, PlannedTask, SpecTask, TaskState};
-use crate::specs::{self, Answer, Poster, Spec, SpecError, SpecRecord};
-use crate::state::{
-    PendingStart, SessionRecord, StartPolicy, StateError, WorktreeRequest, new_id, validate_name,
-};
+use crate::specs::{self, Answer, Poster, SpecError, SpecRecord, SpecState};
+use crate::state::{PendingStart, SessionRecord, StartPolicy, StateError, new_id, validate_name};
 use crate::telemetry::now_ms;
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -20,23 +15,6 @@ use std::sync::Arc;
 
 pub trait SpecWork: Send + Sync {
     fn export_spec(&self, folder: &Path, slug: &str, markdown: &str) -> Result<PathBuf, String>;
-    fn plan_task(&self, folder: &Path, draft: &TaskDraft) -> Result<TaskFilePlan, String>;
-    fn write_task(
-        &self,
-        folder: &Path,
-        draft: &TaskDraft,
-        contents: &str,
-    ) -> Result<TaskWritten, String>;
-    fn land_command(&self, folder: &Path, branch: &str, task: &str) -> Vec<String>;
-    fn check_command(&self, how: &str) -> String {
-        how.to_owned()
-    }
-    fn landing_rules(&self, _folder: &Path) -> LandingRules {
-        LandingRules::default()
-    }
-    fn protected_among(&self, _folder: &Path, _paths: &[String]) -> Vec<String> {
-        Vec::new()
-    }
 }
 
 pub struct ViaProvider<'a>(pub &'a dyn FlywheelProvider);
@@ -45,113 +23,14 @@ impl SpecWork for ViaProvider<'_> {
     fn export_spec(&self, folder: &Path, slug: &str, markdown: &str) -> Result<PathBuf, String> {
         self.0.export_spec(folder, slug, markdown)
     }
-    fn plan_task(&self, folder: &Path, draft: &TaskDraft) -> Result<TaskFilePlan, String> {
-        self.0.plan_task(folder, draft)
-    }
-    fn write_task(
-        &self,
-        folder: &Path,
-        draft: &TaskDraft,
-        contents: &str,
-    ) -> Result<TaskWritten, String> {
-        self.0.write_task(folder, draft, contents)
-    }
-    fn land_command(&self, folder: &Path, branch: &str, task: &str) -> Vec<String> {
-        self.0.land_command(folder, branch, task)
-    }
-    fn landing_rules(&self, folder: &Path) -> LandingRules {
-        self.0.landing_rules(folder)
-    }
-    fn protected_among(&self, folder: &Path, paths: &[String]) -> Vec<String> {
-        self.0.protected_among(folder, paths)
-    }
 }
 
-pub struct OwnedProvider(pub Arc<dyn FlywheelProvider>);
+static SPEC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-impl SpecWork for OwnedProvider {
-    fn export_spec(&self, folder: &Path, slug: &str, markdown: &str) -> Result<PathBuf, String> {
-        ViaProvider(self.0.as_ref()).export_spec(folder, slug, markdown)
-    }
-    fn plan_task(&self, folder: &Path, draft: &TaskDraft) -> Result<TaskFilePlan, String> {
-        self.0.plan_task(folder, draft)
-    }
-    fn write_task(
-        &self,
-        folder: &Path,
-        draft: &TaskDraft,
-        contents: &str,
-    ) -> Result<TaskWritten, String> {
-        self.0.write_task(folder, draft, contents)
-    }
-    fn land_command(&self, folder: &Path, branch: &str, task: &str) -> Vec<String> {
-        self.0.land_command(folder, branch, task)
-    }
-    fn landing_rules(&self, folder: &Path) -> LandingRules {
-        self.0.landing_rules(folder)
-    }
-    fn protected_among(&self, folder: &Path, paths: &[String]) -> Vec<String> {
-        self.0.protected_among(folder, paths)
-    }
-}
-
-const COMMAND_CHECK_RULE: &str = "a command check is one shell command line whose exit status is \
-     the result; put any explanation in the criterion text, not in the check; a check that \
-     needs several steps is a script or test the work adds, called by one command; a check \
-     keeps its output (what it prints on failure is all its builder is told) and is not the \
-     project's whole test suite, which the landing runs anyway";
-
-enum CheckFailure {
-    Checks(Vec<String>),
-    Task { id: String, why: String },
-}
-
-pub const SPEC_TASK_LABEL: &str = "fw.spec_task";
-pub const SPEC_SESSION_LABEL: &str = "fw.spec_session";
-
-pub(super) static BUILD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn task_draft(spec: &Spec, task: &PlannedTask, export: &Path) -> TaskDraft {
-    let mut tags = vec![
-        format!("spec-{}", spec.name),
-        format!(
-            "milestone:{}",
-            crate::fanout::promote::slug(&task.milestone, 40)
-        ),
-    ];
-    tags.extend(task.criteria().into_iter().map(|c| format!("delivers:{c}")));
-    TaskDraft {
-        task_id: task.id.clone(),
-        phase: Some(spec.name.clone()),
-        goal: task.goal.clone(),
-        notes: task.notes.clone(),
-        relevant: Vec::new(),
-        constraints: vec![
-            "Build only this task: the spec's other tasks are built separately.".into(),
-            "Follow the Decisions table of the approved spec; its decisions are binding.".into(),
-            "If a criterion cannot be met as written, stop and say so; do not work around it."
-                .into(),
-        ],
-        references: vec![format!(
-            "{} -- the approved spec (its criteria, decisions, and milestones)",
-            export.display()
-        )],
-        non_goals: Vec::new(),
-        edge_cases: Vec::new(),
-        tags,
-        graders: task
-            .checks
-            .iter()
-            .filter(|c| c.kind == "command")
-            .map(|c| GraderSpec {
-                run: c.how.clone(),
-                name: Some(c.id.clone()),
-                held_out: false,
-            })
-            .collect(),
-        protect: Vec::new(),
-        prerequisites: task.prerequisites.clone(),
-    }
+fn spec_lock() -> std::sync::MutexGuard<'static, ()> {
+    SPEC_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(super) fn spec_err(e: SpecError) -> HubError {
@@ -313,7 +192,6 @@ impl Hub {
         pending: &PendingStart,
         view: &SessionView,
     ) {
-        self.spec_linked(pending, view);
         if !pending.spec {
             return;
         }
@@ -332,16 +210,9 @@ impl Hub {
         );
     }
 
-    pub fn agent_spec_draft(
-        self: &Arc<Self>,
-        session: &str,
-        args: &Value,
-    ) -> Result<String, HubError> {
+    pub fn agent_spec_draft(&self, session: &str, args: &Value) -> Result<String, HubError> {
         let draft = specs::parse_draft(args.get("draft").unwrap_or(&Value::Null))
             .map_err(StateError::Invalid)?;
-        if let Some(work) = self.spec_work() {
-            self.draft_checks_load(session, &draft, work.as_ref())?;
-        }
         let (spec, version) = self
             .specs
             .draft(session, &draft, now_ms())
@@ -352,41 +223,10 @@ impl Hub {
             Some(session),
             json!({ "spec": spec.id, "version": version }),
         );
-        if spec.state == specs::SpecState::Ready {
-            self.draft_reviews_begin(&spec.id);
-        }
         Ok(format!(
-            "{}\nDraft v{version} recorded; the operator reads it in the Specs view.",
+            "{}\nDraft v{version} recorded; the operator reads it in the Specs view. End your turn.",
             json!({ "spec": spec.id, "version": version })
         ))
-    }
-
-    fn draft_checks_load(
-        &self,
-        session: &str,
-        draft: &specs::Draft,
-        work: &dyn SpecWork,
-    ) -> Result<(), HubError> {
-        let Some(spec) = self
-            .specs
-            .bound(session)
-            .map_err(spec_err)?
-            .filter(|spec| !spec.state.is_locked())
-        else {
-            return Ok(());
-        };
-        let planned = build::plan(&spec.name, draft);
-        match Self::check_failures(work, &spec, &planned) {
-            Err(CheckFailure::Checks(lines)) => Err(StateError::Invalid(format!(
-                "draft refused, nothing was recorded (the last draft stands): {}; \
-                 {COMMAND_CHECK_RULE}. The hub refuses a check that does not parse as shell or \
-                 that runs the project's landing gate; prose that happens to parse is not caught \
-                 here, and the draft reviewer reports it. Fix these and call spec_draft again.",
-                lines.join("; ")
-            ))
-            .into()),
-            _ => Ok(()),
-        }
     }
 
     pub fn specs_list(&self) -> Result<Vec<Value>, HubError> {
@@ -416,84 +256,34 @@ impl Hub {
                 "model": reported.clone().or(launched), "model_reported": reported.is_some() })
     }
 
+    fn build_running(&self, record: &SpecRecord) -> bool {
+        record
+            .spec
+            .build_session_id
+            .as_deref()
+            .is_some_and(|sid| self.store().session(sid).is_ok_and(running_agent))
+    }
+
     fn view_of(&self, record: &SpecRecord) -> Value {
         let session = record
             .spec
             .session_id
             .as_deref()
             .map(|sid| self.session_ref(sid));
-        let tasks: Vec<Value> = self
-            .specs
-            .tasks(&record.spec.id)
-            .unwrap_or_default()
-            .iter()
-            .filter(|_| record.spec.state.is_locked())
-            .map(|t| {
-                let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
-                v["session"] = t
-                    .session_id
-                    .as_deref()
-                    .map_or(Value::Null, |sid| self.session_ref(sid));
-                v["reviewer"] = t
-                    .reviewer_id
-                    .as_deref()
-                    .map_or(Value::Null, |sid| self.session_ref(sid));
-                v["review"] = t
-                    .review_id
-                    .as_deref()
-                    .and_then(|r| self.reviews.get(r).ok().flatten())
-                    .map_or(Value::Null, |r| {
-                        let mut v = serde_json::to_value(&r).unwrap_or(Value::Null);
-                        v["passes"] = r.passes().into();
-                        v
-                    });
-                v
-            })
-            .collect();
-        let built = record
-            .spec
-            .landed_at
-            .is_some()
-            .then(|| self.built_view(record));
         let build = record
-            .draft
-            .as_ref()
-            .filter(|_| !record.spec.state.is_locked())
-            .map(|d| json!({ "tasks": build::plan(&record.spec.name, &d.body).len() }));
-        let history = record
             .spec
-            .size
+            .build_session_id
             .as_deref()
-            .and_then(|size| self.specs.history(size).ok());
-        let reopenable = record.spec.state == specs::SpecState::Approved
-            && self
-                .specs
-                .tasks(&record.spec.id)
-                .unwrap_or_default()
-                .iter()
-                .all(|t| build::REOPENABLE.contains(&t.state))
-            && !self
-                .specs
-                .build_sessions(&record.spec.id)
-                .unwrap_or_default()
-                .iter()
-                .any(|(_, _, role)| role == build::BUILDER);
-        let leftovers = self.specs.leftovers(&record.spec.id).unwrap_or_default();
+            .map(|sid| self.session_ref(sid));
+        let reopenable = record.spec.state == SpecState::Approved && !self.build_running(record);
         json!({
             "spec": record.spec,
             "reopenable": reopenable,
-            "history": history,
             "batches": record.batches,
             "questions": record.questions,
             "draft": record.draft,
             "session": session,
-            "tasks": tasks,
-            "draft_reviews": self
-                .draft_reviews_view(&record.spec.id, record.draft.as_ref().map(|d| d.version)),
             "build": build,
-            "built": built,
-            "leftovers": leftovers,
-            "kept": crate::specs::cleanup::kept(&leftovers),
         })
     }
 
@@ -557,80 +347,36 @@ impl Hub {
         }
     }
 
-    pub fn spec_approve_check(&self, id: &str, confirm: Option<usize>) -> Result<usize, HubError> {
-        let (record, draft) = self.specs.approvable(id).map_err(spec_err)?;
-        let count = build::plan(&record.spec.name, &draft.body).len();
-        if confirm != Some(count) {
-            return Err(StateError::Invalid(format!(
-                "approving spec {} starts a build and writes {count} task{}: confirm it with {{\"confirm\": {count}}}; nothing was approved",
-                record.spec.name,
-                if count == 1 { "" } else { "s" }
-            ))
-            .into());
-        }
-        Ok(count)
+    pub fn spec_approvable(&self, id: &str) -> Result<(), HubError> {
+        self.specs.approvable(id).map(drop).map_err(spec_err)
     }
 
     pub fn spec_approve(
         self: &Arc<Self>,
         id: &str,
-        confirm: Option<usize>,
         work: &dyn SpecWork,
     ) -> Result<Value, HubError> {
-        static APPROVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = APPROVING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.spec_approve_check(id, confirm)?;
+        let _one = spec_lock();
         let (record, draft) = self.specs.approvable(id).map_err(spec_err)?;
-        let planned = build::plan(&record.spec.name, &draft.body);
-        Self::checks_load(work, &record.spec, &planned)?;
         let now = now_ms();
         let markdown = specs::render_markdown(&record.spec, &draft, now);
         let path = work
             .export_spec(&record.spec.folder, &record.spec.name, &markdown)
             .map_err(|e| StateError::Invalid(format!("exporting the spec: {e}")))?;
-        let mut written: Vec<(PlannedTask, String)> = Vec::new();
-        let undo = |written: &[(PlannedTask, String)]| {
-            for (_, file) in written {
-                let _ = std::fs::remove_file(file);
-            }
-            let _ = std::fs::remove_file(&path);
-        };
-        for task in &planned {
-            let task_draft = task_draft(&record.spec, task, &path);
-            let wrote = work
-                .plan_task(&record.spec.folder, &task_draft)
-                .and_then(|plan| work.write_task(&record.spec.folder, &task_draft, &plan.contents));
-            match wrote {
-                Ok(w) => written.push((task.clone(), w.path.to_string_lossy().into_owned())),
-                Err(e) => {
-                    undo(&written);
-                    return Err(
-                        StateError::Invalid(format!("writing task {}: {e}", task.id)).into(),
-                    );
-                }
-            }
-        }
         let sha = match std::fs::read(&path) {
             Ok(bytes) => Sha256::digest(&bytes)
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
             Err(e) => {
-                undo(&written);
+                let _ = std::fs::remove_file(&path);
                 return Err(HubError::Internal(format!("{}: {e}", path.display())));
             }
         };
-        let kept = self
-            .specs
-            .set_tasks(id, &written, now)
-            .and_then(|()| self.specs.approved(id, draft.version, &path, &sha, now));
-        let spec = match kept {
+        let spec = match self.specs.approved(id, draft.version, &path, &sha, now) {
             Ok(spec) => spec,
             Err(e) => {
-                let _ = self.specs.clear_tasks(id);
-                undo(&written);
+                let _ = std::fs::remove_file(&path);
                 return Err(spec_err(e));
             }
         };
@@ -638,248 +384,132 @@ impl Hub {
             id,
             "spec.approved",
             spec.session_id.as_deref(),
-            json!({ "spec": id, "path": path, "sha256": sha, "version": draft.version,
-                    "tasks": written.len() }),
+            json!({ "spec": id, "path": path, "sha256": sha, "version": draft.version }),
         );
-        if let Err(e) = self.spec_build_next(id) {
-            eprintln!("fw hub: spec {}: starting its builder: {e}", spec.name);
-        }
         let _ = self.to_spec_session(
             spec.session_id.as_deref(),
             &specs::approved_prompt(&spec.name, draft.version),
         );
-        self.spec_view(id)
+        let mut out = match self.start_build(id) {
+            Ok(view) => view,
+            Err(e) => {
+                let mut view = self.spec_view(id)?;
+                view["build_error"] = e.to_string().into();
+                view
+            }
+        };
+        out["export"] = path.to_string_lossy().into_owned().into();
+        Ok(out)
     }
 
-    fn checks_load(
-        work: &dyn SpecWork,
-        spec: &Spec,
-        planned: &[PlannedTask],
-    ) -> Result<(), HubError> {
-        match Self::check_failures(work, spec, planned) {
-            Ok(()) => Ok(()),
-            Err(CheckFailure::Checks(lines)) => Err(StateError::Invalid(format!(
-                "{}; nothing was approved ({COMMAND_CHECK_RULE}). Ask the spec's session for a \
-                 new draft that changes those checks, then Approve that draft",
-                lines.join("; ")
-            ))
-            .into()),
-            Err(CheckFailure::Task { id, why }) => Err(StateError::Invalid(format!(
-                "task {id} cannot be written: {why}; nothing was approved"
-            ))
-            .into()),
-        }
+    pub fn spec_build(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
+        let _one = spec_lock();
+        self.start_build(id)
     }
 
-    fn check_failures(
-        work: &dyn SpecWork,
-        spec: &Spec,
-        planned: &[PlannedTask],
-    ) -> Result<(), CheckFailure> {
-        let export = Path::new("the approved spec");
-        let mut lines = Vec::new();
-        let mut task_failure = None;
-        let gate = work
-            .landing_rules(&spec.folder)
-            .gate
-            .map(|g| g.trim().to_owned())
-            .filter(|g| !g.is_empty());
-        if let Some(gate) = gate.as_deref() {
-            for check in planned.iter().flat_map(|t| t.checks.iter()) {
-                if check.kind == "command" && build::runs_gate(&check.how, gate) {
-                    lines.push(format!(
-                        "criterion {}: its command check {:?} runs the project's landing gate \
-                         ({gate}) as a whole: every landing runs that gate already, and as a \
-                         check it fails on any failure the gate has, related or not; replace it \
-                         with a narrower command that proves only this criterion (one test, one \
-                         script, a grep of a file)",
-                        check.id, check.how
-                    ));
-                }
-            }
-        }
-        for task in planned {
-            let mut bare = task.clone();
-            bare.prerequisites = Vec::new();
-            let Err(whole) = work.plan_task(&spec.folder, &task_draft(spec, &bare, export)) else {
-                continue;
-            };
-            let before = lines.len();
-            for check in task.checks.iter().filter(|c| c.kind == "command") {
-                let probe = |how: &str| {
-                    let mut alone = task.clone();
-                    let mut only = check.clone();
-                    only.how = how.to_owned();
-                    alone.checks = vec![only];
-                    alone.prerequisites = Vec::new();
-                    work.plan_task(&spec.folder, &task_draft(spec, &alone, export))
-                };
-                if let Err(e) = probe(&check.how)
-                    && probe("true").is_ok()
-                {
-                    lines.push(format!(
-                        "criterion {}: its command check {:?} would not load as a task grader: {e}",
-                        check.id, check.how
-                    ));
-                }
-            }
-            if lines.len() == before && task_failure.is_none() {
-                task_failure = Some(CheckFailure::Task {
-                    id: task.id.clone(),
-                    why: whole,
-                });
-            }
-        }
-        if !lines.is_empty() {
-            return Err(CheckFailure::Checks(lines));
-        }
-        task_failure.map_or(Ok(()), Err)
-    }
-
-    pub fn spec_build_next(self: &Arc<Self>, id: &str) -> Result<(), HubError> {
-        let _one = BUILD_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.stopping() {
-            return Ok(());
-        }
+    fn start_build(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
         let record = self.specs.get(id).map_err(spec_err)?;
-        if record.spec.state != specs::SpecState::Approved {
-            return Ok(());
-        }
-        let tasks = self.specs.tasks(id).map_err(spec_err)?;
-        if tasks.iter().any(|t| t.state == TaskState::Stopped) {
-            return Ok(());
-        }
-        let mut active = tasks.iter().filter(|t| t.state.is_active()).count();
-        let ready: Vec<&SpecTask> = tasks
-            .iter()
-            .filter(|t| {
-                t.state == TaskState::Pending
-                    && t.prerequisites.iter().all(|p| {
-                        tasks
-                            .iter()
-                            .any(|o| o.task_id == *p && o.state == TaskState::Landed)
-                    })
-            })
-            .collect();
-        let mut stopped = false;
-        for task in ready {
-            if stopped || active >= super::spec_build::MAX_ACTIVE_TASKS || self.stopping() {
-                break;
-            }
-            active += 1;
-            match self.start_builder(&record.spec, task) {
-                Ok(Opened::Started(view)) => {
-                    self.link_builder(id, &task.task_id, &view.record.id);
-                }
-                Ok(Opened::Waiting { request, .. }) => {
-                    self.specs
-                        .move_task(
-                            id,
-                            &task.task_id,
-                            &[TaskState::Pending],
-                            TaskState::Starting,
-                            Some(&format!(
-                                "waiting for you to allow the builder's start (request {})",
-                                request.id
-                            )),
-                            now_ms(),
-                        )
-                        .map_err(spec_err)?;
-                }
-                Err(why) => {
-                    let _ = self
-                        .specs
-                        .set_start(id, &task.task_id, TaskState::Pending, None);
-                    let why = match task.reason.as_deref() {
-                        Some(before) => format!("{why}. It stopped before that: {before}"),
-                        None => why.to_string(),
-                    };
-                    self.specs
-                        .stop_task(
-                            id,
-                            &task.task_id,
-                            &[TaskState::Pending],
-                            (None, None),
-                            &why,
-                            now_ms(),
-                        )
-                        .map_err(spec_err)?;
-                    stopped = true;
-                }
-            }
-            self.spec_changed(
-                id,
-                "spec.build",
-                None,
-                json!({ "spec": id, "task": task.task_id }),
-            );
-        }
-        self.emit(HubEvent::Sessions);
-        Ok(())
-    }
-
-    fn start_builder(self: &Arc<Self>, spec: &Spec, task: &SpecTask) -> Result<Opened, HubError> {
-        let export = spec.export_path.as_deref().unwrap_or_default();
-        let (workspace_id, folder) = self.spec_workspace(&spec.folder)?;
-        let attempt = 1 + self
-            .specs
-            .build_sessions(&spec.id)
-            .map_err(spec_err)?
-            .iter()
-            .filter(|(_, t, role)| *t == task.task_id && role == build::BUILDER)
-            .count();
-        let worktree = if attempt == 1 {
-            task.task_id.clone()
-        } else {
-            format!("{}-r{attempt}", task.task_id)
-        };
-        let from = task
-            .branch
-            .clone()
-            .filter(|b| crate::git::commit_id(&folder, &format!("refs/heads/{b}")).is_ok());
-        let name = validate_name(&format!("build-{}", task.task_id))?;
-        let pending = PendingStart {
-            id: new_id(),
-            workspace_id,
-            name: Some(self.unique_session_name(&name)),
-            kind: SessionKind::Claude,
-            prompt: Some(build::brief(spec, task, export, from.as_deref())),
-            folder: Some(folder),
-            worktree: Some(WorktreeRequest {
-                task: worktree,
-                base: None,
-                at: from.as_ref().map(|b| format!("refs/heads/{b}")),
-            }),
-            in_worktree: None,
-            launch: None,
-            account: None,
-            created_at: Utc::now(),
-            labels: Default::default(),
-            build_budget: None,
-            top_level: true,
-            reviewing: None,
-            spec: false,
-        };
-        let _flying = self.start_flying(&pending.id);
-        let held = self
-            .specs
-            .set_start(
-                &spec.id,
-                &task.task_id,
-                TaskState::Pending,
-                Some(&format!("{}:{}", build::BUILDER, pending.id)),
-            )
-            .map_err(spec_err)?;
-        if !held {
-            return Err(StateError::Conflict(format!(
-                "task {} moved on before its builder started",
-                task.task_id
+        if record.spec.state != SpecState::Approved {
+            return Err(StateError::Invalid(format!(
+                "spec {} is {}: only an approved spec is built",
+                record.spec.name,
+                record.spec.state.as_str()
             ))
             .into());
         }
-        self.start_under_spec(spec, SpecRole::Build, pending)
+        if self.build_running(&record) {
+            return Err(StateError::Conflict(format!(
+                "spec {} has its build session running already",
+                record.spec.name
+            ))
+            .into());
+        }
+        let export = record.spec.export_path.clone().ok_or_else(|| {
+            StateError::Invalid(format!("spec {} has no exported file", record.spec.name))
+        })?;
+        let kind = record
+            .spec
+            .session_id
+            .as_deref()
+            .and_then(|s| self.store().session(s).ok().map(|r| r.kind))
+            .filter(|k| k.is_agent())
+            .unwrap_or(SessionKind::Claude);
+        let (workspace_id, folder) = self.spec_workspace(&record.spec.folder)?;
+        let name = validate_name(&format!("build-{}", record.spec.name))?;
+        let view = self.create_session(CreateSession {
+            workspace_id,
+            repo: Some(folder),
+            name: Some(self.unique_session_name(&name)),
+            kind,
+            prompt: Some(specs::build_prompt(&record.spec.name, &export)),
+            launch: self.role_launch(kind, SpecRole::Build).unwrap_or_default(),
+            top_level: true,
+            ..CreateSession::default()
+        })?;
+        let session = view.record.id.clone();
+        if let Err(e) = self.specs.set_build(id, &session) {
+            self.stop_session(&session);
+            return Err(spec_err(e));
+        }
+        self.spec_changed(
+            id,
+            "spec.build",
+            Some(&session),
+            json!({ "spec": id, "session": session }),
+        );
+        self.emit(HubEvent::Sessions);
+        self.spec_view(id)
+    }
+
+    pub fn spec_withdraw(&self, id: &str) -> Result<Value, HubError> {
+        let _one = spec_lock();
+        let spec = self.specs.withdraw(id).map_err(|e| match e {
+            SpecError::Invalid(m) => StateError::Conflict(m).into(),
+            other => spec_err(other),
+        })?;
+        self.spec_changed(
+            id,
+            "spec.withdrawn",
+            spec.session_id.as_deref(),
+            json!({ "spec": id }),
+        );
+        self.spec_view(id)
+    }
+
+    pub fn spec_reopen(&self, id: &str) -> Result<Value, HubError> {
+        let _one = spec_lock();
+        let record = self.specs.get(id).map_err(spec_err)?;
+        if record.spec.state == SpecState::Approved && self.build_running(&record) {
+            return Err(StateError::Conflict(format!(
+                "spec {}'s build session is running: end it first, then reopen the spec",
+                record.spec.name
+            ))
+            .into());
+        }
+        let spec = self
+            .specs
+            .reopen(id, record.spec.build_session_id.as_deref())
+            .map_err(spec_err)?;
+        if let Some(export) = record.spec.export_path.as_deref() {
+            let _ = std::fs::remove_file(export);
+        }
+        let sent = self.to_spec_session(
+            spec.session_id.as_deref(),
+            &specs::reopen_prompt(&spec.name, record.draft.as_ref().map(|d| d.version)),
+        );
+        self.spec_changed(
+            id,
+            "spec.reopened",
+            spec.session_id.as_deref(),
+            json!({ "spec": id }),
+        );
+        let mut out = self.spec_view(id)?;
+        out["delivery"] = sent;
+        Ok(out)
+    }
+
+    fn stop_session(&self, session: &str) {
+        let _ = self.kill_session(session);
     }
 
     pub(crate) fn role_launch(&self, kind: SessionKind, role: SpecRole) -> Option<AgentLaunch> {
@@ -929,6 +559,7 @@ impl Hub {
             kind,
             prompt: Some(prompt),
             launch: self.role_launch(kind, SpecRole::Spec).unwrap_or_default(),
+            spec: true,
             ..CreateSession::default()
         })?;
         Ok(view.record.id)
@@ -969,58 +600,6 @@ impl Hub {
         Ok(json!({ "session": session }))
     }
 
-    pub(crate) fn agent_spec_resume(
-        self: &Arc<Self>,
-        session: &str,
-        args: &Value,
-    ) -> Result<String, HubError> {
-        let wanted = args
-            .get("spec")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| StateError::Invalid("spec is missing".into()))?;
-        let from = self.store().session(session)?.clone();
-        if !from.runs_agent() {
-            return Err(StateError::Invalid(format!(
-                "{} is not an agent session: only an agent starts sessions",
-                from.name
-            ))
-            .into());
-        }
-        if self.start_policy(&from) == StartPolicy::Off {
-            return Err(StateError::Invalid(format!(
-                "starting sessions is off for {}: ask the operator to resume the spec",
-                from.name
-            ))
-            .into());
-        }
-        self.quota_gate(from.kind, from.account.as_deref())?;
-        self.check_start_limits(session)?;
-        let record = self
-            .specs
-            .list()
-            .map_err(spec_err)?
-            .into_iter()
-            .find(|r| r.spec.id == wanted || r.spec.name == wanted)
-            .ok_or_else(|| StateError::NotFound(format!("spec {wanted}")))?;
-        if record.spec.session_id.as_deref() == Some(session) {
-            return Err(StateError::Conflict(format!(
-                "you are the author of spec {}: keep drafting it",
-                record.spec.name
-            ))
-            .into());
-        }
-        let view = self.spec_resume(&record.spec.id)?;
-        let name = view["session"]["name"].as_str().unwrap_or_default();
-        Ok(format!(
-            "{}\nSpec {} resumed in session {name}; it revises the draft with the review's \
-             findings. Watch session={name} state=done.",
-            json!({ "session": view["session"]["id"], "name": name }),
-            record.spec.name
-        ))
-    }
-
     pub fn spec_resume(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
         let record = self.specs.get(id).map_err(spec_err)?;
         if record.spec.state.is_locked() {
@@ -1052,7 +631,7 @@ impl Hub {
             &record.spec.folder,
             kind,
             self.unique_session_name(&spec_session_name(&record.spec.name)),
-            self.resume_prompt_with_review(&record),
+            specs::resume_prompt(&record),
         )?;
         if let Err(e) = self
             .specs

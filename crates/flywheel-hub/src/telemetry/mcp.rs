@@ -28,9 +28,6 @@ pub const ADOPT_TOOL: &str = "adopt_worktree";
 pub const SPEC_START_TOOL: &str = "spec_start";
 pub const SPEC_ASK_TOOL: &str = "spec_ask";
 pub const SPEC_DRAFT_TOOL: &str = "spec_draft";
-pub const BUILD_REPORT_TOOL: &str = "build_report";
-pub const SPEC_REVIEW_TOOL: &str = "spec_review";
-pub const SPEC_RESUME_TOOL: &str = "spec_resume";
 
 pub const TOOLS: &[&str] = &[
     TOOL,
@@ -58,9 +55,6 @@ pub const TOOLS: &[&str] = &[
     SPEC_START_TOOL,
     SPEC_ASK_TOOL,
     SPEC_DRAFT_TOOL,
-    BUILD_REPORT_TOOL,
-    SPEC_REVIEW_TOOL,
-    SPEC_RESUME_TOOL,
 ];
 
 pub fn qualified_tools() -> Vec<String> {
@@ -166,15 +160,6 @@ pub trait Host {
         Err("this host has no specs".into())
     }
     fn spec_draft(&self, _args: &Value) -> Result<String, String> {
-        Err("this hub keeps no specs".into())
-    }
-    fn build_report(&self, _args: &Value) -> Result<String, String> {
-        Err("this hub keeps no specs".into())
-    }
-    fn spec_review(&self, _args: &Value) -> Result<String, String> {
-        Err("this hub keeps no specs".into())
-    }
-    fn spec_resume(&self, _args: &Value) -> Result<String, String> {
         Err("this hub keeps no specs".into())
     }
     fn handoff(
@@ -1134,150 +1119,16 @@ fn spec_ask_tool() -> Value {
     })
 }
 
-fn build_report_tool() -> Value {
-    json!({
-        "name": BUILD_REPORT_TOOL,
-        "title": "Report the build",
-        "description": "Only for a session the hub started to build one task of an approved spec: \
-                        report once you are done (your work is committed on your branch; the hub \
-                        has a reviewer read it and lands it) or blocked (the spec or a criterion \
-                        cannot be met as written; the build stops and tells the operator). Then \
-                        end your turn. Refused from any other session.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "status": { "type": "string", "enum": ["done", "blocked"] },
-                "summary": { "type": "string", "description": "done: the outcome, the branch and commit, each check and its result. blocked: why it cannot be met." }
-            },
-            "required": ["status", "summary"]
-        }
-    })
-}
-
-fn spec_resume_tool() -> Value {
-    json!({
-        "name": SPEC_RESUME_TOOL,
-        "title": "Resume an orphaned spec",
-        "description": "Take over an unapproved spec whose author session is gone: starts a new \
-                        author session bound to the spec, carrying the interview so far and the \
-                        latest draft review's findings, and returns its name. Refused while the \
-                        author runs, or when the spec is approved or withdrawn.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "spec": { "type": "string", "description": "The spec's name or id." }
-            },
-            "required": ["spec"]
-        }
-    })
-}
-
-fn spec_review_tool() -> Value {
-    json!({
-        "name": SPEC_REVIEW_TOOL,
-        "title": "Report a draft review",
-        "description": "Only for a session the hub started to review a ready spec draft, read \
-                        only: report once what you found reading the draft against the code. \
-                        findings: a command check that already passes on today's code \
-                        (already_passes), a manual check a command could do \
-                        (manual_could_be_command), a command check that is not runnable as written \
-                        (not_runnable), a statement about the code that is wrong \
-                        (wrong_fact). Nothing found: verdict no_findings. The operator reads it \
-                        beside Approve; it never blocks them. Then end your turn. Refused from \
-                        any other session.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "verdict": { "type": "string", "enum": ["findings", "no_findings"] },
-                "findings": {
-                    "type": "array",
-                    "maxItems": 30,
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "kind": { "type": "string", "enum": ["already_passes", "manual_could_be_command", "not_runnable", "wrong_fact"] },
-                            "criterion": { "type": "string", "description": "The draft's criterion id, when it is about one." },
-                            "text": { "type": "string", "description": "What is wrong, or what to change." },
-                            "evidence": { "type": "string", "description": "The command and its result, or file:line." }
-                        },
-                        "required": ["kind", "text"]
-                    }
-                },
-                "summary": { "type": "string", "description": "One line: what you read and ran." }
-            },
-            "required": ["verdict"]
-        }
-    })
-}
-
 fn spec_draft_tool() -> Value {
-    let milestones = json!({
-        "type": "array",
-        "items": {
-            "type": "object",
-            "properties": {
-                "name": { "type": "string" },
-                "what": { "type": "string" },
-                "risk": { "type": "string", "description": "Optional: why its start waits on the operator (spends money, touches protected paths)." },
-                "parts": {
-                    "type": "array",
-                    "description": "Optional: parts built in parallel, one builder each.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "name": { "type": "string" },
-                            "what": { "type": "string" },
-                            "criteria": { "type": "array", "items": { "type": "string" }, "description": "Criterion ids it delivers." },
-                            "interfaces": {
-                                "type": "object",
-                                "description": "Required when the milestone has 2+ parts.",
-                                "properties": {
-                                    "provides": { "type": "array", "items": { "type": "string" } },
-                                    "uses": { "type": "array", "items": { "type": "string" } }
-                                }
-                            }
-                        },
-                        "required": ["name", "what", "criteria"]
-                    }
-                }
-            },
-            "required": ["name", "what"]
-        }
-    });
-    let interactions = json!({
-        "type": "array",
-        "items": {
-            "type": "object",
-            "properties": {
-                "what": { "type": "string" },
-                "criterion": { "type": "string", "description": "A criterion id, or out." }
-            },
-            "required": ["what", "criterion"]
-        }
-    });
-    let estimate = json!({
-        "type": "object",
-        "properties": {
-            "sessions": { "type": "integer" },
-            "hours": { "type": "number" },
-            "cost_usd": { "type": "number" }
-        },
-        "required": ["sessions", "hours", "cost_usd"]
-    });
     json!({
         "name": SPEC_DRAFT_TOOL,
-        "title": "Write the spec",
-        "description": "Record a new version of the spec you are writing, as structured data the \
-                        operator reads and approves in the hub. Every criterion needs a check; a \
-                        held-out criterion needs a command check. A milestone may split into \
-                        parts built in parallel; each part names the criterion ids it delivers, \
-                        and when a milestone has 2+ parts every part gives interfaces (what it \
-                        provides to and uses from the others). With a mockup, list every \
-                        interaction it shows, each mapped to a criterion id or \"out\". An L draft \
-                        needs a criterion with limits: true (two clients, two writers, max sizes) \
-                        or a decision whose text starts with \"No limits:\" saying why none apply. \
-                        The estimate is an object {sessions, hours, cost_usd}, not text. Refused \
-                        once the spec is approved.",
+        "title": "Draft the spec",
+        "description": "Record the spec you are writing as a new draft version; the operator \
+                        reads it in the Specs view and approves it or asks for changes. A spec \
+                        says what the operator wants, in their terms: no claims about code, no \
+                        file paths, no test commands, no implementation. 1-5 criteria, each a \
+                        result the operator can see; a draft with more than 5 is refused. Then \
+                        end your turn.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1285,50 +1136,26 @@ fn spec_draft_tool() -> Value {
                     "type": "object",
                     "properties": {
                         "name": { "type": "string", "description": "The spec's title." },
-                        "size": { "type": "string", "enum": ["S", "M", "L"] },
                         "outcome": { "type": "string", "description": "What the operator sees when it is done." },
-                        "background": { "type": "string" },
-                        "scope_in": { "type": "array", "items": { "type": "string" } },
-                        "scope_out": { "type": "array", "items": { "type": "string" } },
+                        "scope_in": { "type": "array", "items": { "type": "string" }, "description": "What it covers." },
+                        "scope_out": { "type": "array", "items": { "type": "string" }, "description": "What it leaves out." },
                         "criteria": {
                             "type": "array",
+                            "minItems": 1,
+                            "maxItems": 5,
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "id": { "type": "string", "description": "C1, C2, ..." },
-                                    "text": { "type": "string" },
-                                    "check": {
-                                        "type": "object",
-                                        "properties": {
-                                            "kind": { "type": "string", "enum": ["command", "manual"] },
-                                            "how": { "type": "string" }
-                                        },
-                                        "required": ["kind", "how"]
-                                    },
-                                    "visibility": { "type": "string", "enum": ["visible", "held-out"] },
-                                    "milestone": { "type": "string" },
-                                    "limits": { "type": "boolean", "description": "It states the limits: two clients, two writers, max sizes." }
+                                    "id": { "type": "string", "description": "A short id (C1, C2, ...)." },
+                                    "text": { "type": "string", "description": "A result the operator can see, in their terms." }
                                 },
-                                "required": ["id", "text", "check", "visibility"]
+                                "required": ["id", "text"],
+                                "additionalProperties": false
                             }
-                        },
-                        "decisions": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "text": { "type": "string" },
-                                    "source": { "type": "string", "description": "operator (which answer), code, or you." }
-                                },
-                                "required": ["text", "source"]
-                            }
-                        },
-                        "milestones": milestones,
-                        "mockup": { "type": "string", "description": "Optional: where the mockup is (path or URL); then interactions is required." },
-                        "interactions": interactions,
-                        "estimate": estimate
+                        }
                     },
-                    "required": ["name", "size", "outcome", "criteria"]
+                    "required": ["name", "outcome", "criteria"],
+                    "additionalProperties": false
                 }
             },
             "required": ["draft"]
@@ -1421,9 +1248,6 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 spec_start_tool(),
                 spec_ask_tool(),
                 spec_draft_tool(),
-                build_report_tool(),
-                spec_review_tool(),
-                spec_resume_tool(),
             ] })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str);
@@ -1722,21 +1546,6 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 })
             } else if name == Some(SPEC_DRAFT_TOOL) {
                 Ok(match host.spec_draft(args) {
-                    Ok(said) => text_result(said, false),
-                    Err(why) => text_result(format!("Not recorded: {why}"), true),
-                })
-            } else if name == Some(BUILD_REPORT_TOOL) {
-                Ok(match host.build_report(args) {
-                    Ok(said) => text_result(said, false),
-                    Err(why) => text_result(format!("Not recorded: {why}"), true),
-                })
-            } else if name == Some(SPEC_RESUME_TOOL) {
-                Ok(match host.spec_resume(args) {
-                    Ok(said) => text_result(said, false),
-                    Err(why) => text_result(format!("Not resumed: {why}"), true),
-                })
-            } else if name == Some(SPEC_REVIEW_TOOL) {
-                Ok(match host.spec_review(args) {
                     Ok(said) => text_result(said, false),
                     Err(why) => text_result(format!("Not recorded: {why}"), true),
                 })

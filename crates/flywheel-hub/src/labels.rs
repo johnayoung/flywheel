@@ -24,6 +24,8 @@ pub const CHANGE: &str = "fw.change";
 pub const PR: &str = "fw.pr";
 pub const VERIFIED: &str = "fw.verified";
 pub const STATE: &str = "fw.state";
+pub const SPEC: &str = "fw.spec";
+pub const SPEC_AUTHOR: &str = "author";
 pub const FILTER_WORDS: &[&str] = &["session", "ws", "state", "kind", "children", "after"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]

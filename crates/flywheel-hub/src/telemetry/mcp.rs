@@ -600,7 +600,7 @@ fn end_tool() -> Value {
                         "worktree": { "type": "string", "enum": ["keep", "remove"] },
                         "build": { "type": "string", "enum": ["keep", "clean"] },
                         "report": { "type": "string", "description": "Its final status file (relative to its directory, or absolute)." },
-                        "session": { "type": "string", "enum": ["keep", "remove"], "description": "The session itself once ended: remove takes it off the hub (its conversation stays resumable from its folder). Default: remove for a session you started, else keep." }
+                        "session": { "type": "string", "enum": ["keep", "remove"], "description": "The session itself once ended: remove takes it off the hub (its conversation stays resumable from its folder). Default: remove unless it leaves work at risk, a refused close step, an open ask, or a failed exit." }
                     }
                 }
             },
@@ -659,7 +659,7 @@ fn replace_tool() -> Value {
                 "session": {
                     "type": "string",
                     "enum": ["keep", "remove"],
-                    "description": "Optional: the old session once ended: remove takes it off the hub (its conversation stays resumable). Default: remove one you started, else keep."
+                    "description": "Optional: the old session once ended: remove takes it off the hub (its conversation stays resumable). Default: remove unless it leaves work at risk or an open ask."
                 }
             },
             "required": ["to", "name", "prompt"]

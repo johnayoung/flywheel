@@ -68,7 +68,9 @@ impl Hub {
         target: &SessionRecord,
         choices: Option<CloseChoices>,
     ) -> Result<Option<CloseChoices>, HubError> {
-        let Some(mut choices) = choices.filter(|c| !c.is_empty() || c.worktree.is_some()) else {
+        let Some(mut choices) =
+            choices.filter(|c| !c.is_empty() || c.worktree.is_some() || c.session.is_some())
+        else {
             return Ok(None);
         };
         if let Some(report) = choices.report.take() {
@@ -120,6 +122,7 @@ impl Hub {
         end_id: &str,
         by: Option<&str>,
         ended: Option<(String, bool)>,
+        auto_drop: bool,
     ) {
         let hub = Arc::clone(self);
         let id = record.id.clone();
@@ -137,7 +140,13 @@ impl Hub {
                     failed |= close_failed(&done);
                     said.push(close_words(&done));
                 }
-                if choices.session == Some(crate::close::SessionChoice::Remove) {
+                if choices.session == Some(crate::close::SessionChoice::Remove)
+                    && failed
+                    && auto_drop
+                {
+                    hub.keep_ended(&record.id);
+                    said.push("kept it on the hub (a close step was refused)".to_owned());
+                } else if choices.session == Some(crate::close::SessionChoice::Remove) {
                     said.push(match hub.remove_session(&record.id) {
                         Ok(()) => format!(
                             "removed it from the hub (its conversation stays resumable from {}; \
@@ -280,6 +289,7 @@ impl Hub {
             by_name: None,
             successor_name: None,
             close: None,
+            kept: false,
         };
         self.store().update_session(id, |r| {
             if r.ended.is_none() {
@@ -299,7 +309,7 @@ impl Hub {
     }
 }
 
-fn close_failed(done: &CloseRecord) -> bool {
+pub(super) fn close_failed(done: &CloseRecord) -> bool {
     use crate::close::Outcome;
     matches!(done.worktree, Outcome::Refused { .. })
         || matches!(done.build, Outcome::Refused { .. })

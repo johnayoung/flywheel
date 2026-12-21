@@ -83,6 +83,7 @@ impl Hub {
     }
 
     pub fn restore_sessions(self: &Arc<Self>) -> Vec<RestoreOutcome> {
+        self.drop_ended_sessions();
         let candidates: Vec<SessionRecord> = self
             .store()
             .sessions()
@@ -112,6 +113,7 @@ impl Hub {
     }
 
     pub fn forgo_restore(&self) -> Result<usize, HubError> {
+        self.drop_ended_sessions();
         Ok(self.store().forgo_restore()?)
     }
 

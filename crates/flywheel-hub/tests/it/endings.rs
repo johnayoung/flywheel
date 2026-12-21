@@ -3224,7 +3224,10 @@ async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
     }
 
     let said = lead
-        .ok("end_session", json!({"to": "stranger", "mode": "at_rest"}))
+        .ok(
+            "end_session",
+            json!({"to": "stranger", "mode": "at_rest", "close": {"session": "keep"}}),
+        )
         .await;
     assert!(said.starts_with("Ending stranger (id "), "{said}");
     let view = hub.ended(&stranger.id).await;
@@ -3344,7 +3347,10 @@ async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
     assert!(error && said.contains("that would be a loop"), "{said}");
     lead2.turn().await;
     let said = lead2
-        .ok("end_session", json!({"to": "worker", "mode": "at_rest"}))
+        .ok(
+            "end_session",
+            json!({"to": "worker", "mode": "at_rest", "close": {"session": "keep"}}),
+        )
         .await;
     assert!(said.starts_with("Ending worker (id "), "{said}");
     hub.told(
@@ -3509,8 +3515,9 @@ async fn a_stored_not_owner_end_request_still_approves() {
         .await;
     assert_eq!(status, StatusCode::OK, "{view}");
     assert_eq!(view["ending"]["mode"], "at_rest");
-    let view = hub.ended(&target.id).await;
-    assert_eq!(view["ended"]["by"]["id"], asker.id.as_str());
+    hub.gone(&target.id).await;
+    let kinds = hub.kinds(&target.id).await;
+    assert!(kinds.iter().any(|k| k == "session.ended"), "{kinds:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7347,4 +7354,163 @@ async fn the_operator_approving_a_pending_end_ends_a_session_that_asks() {
     assert_eq!(status, StatusCode::OK, "{view}");
     let view = hub.ended(&target.id).await;
     assert_eq!(view["ended"]["by"]["id"], asker.id.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replaced_and_ended_sessions_drop_off_the_hub_on_their_own() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    let stranger = hub.claude("stranger", None, json!({})).await;
+    let solo = hub.claude("solo", None, json!({})).await;
+    let old = hub.claude("old", None, json!({})).await;
+    hub.policy(&old, "allowed").await;
+    for agent in [&lead, &stranger, &solo, &old] {
+        agent.turn().await;
+    }
+
+    lead.ok("end_session", json!({"to": "stranger", "mode": "at_rest"}))
+        .await;
+    hub.gone(&stranger.id).await;
+
+    solo.hook("UserPromptSubmit", json!({"prompt": "finish"}))
+        .await;
+    solo.ok("end_session", json!({"to": "solo"})).await;
+    solo.hook("Stop", json!({})).await;
+    hub.gone(&solo.id).await;
+
+    old.hook("UserPromptSubmit", json!({"prompt": "go on fresh"}))
+        .await;
+    old.ok(
+        "replace_session",
+        json!({"to": "old", "name": "new", "prompt": "Goal: carry on."}),
+    )
+    .await;
+    old.hook("Stop", json!({})).await;
+    hub.gone(&old.id).await;
+    let new = hub.named("new").await.expect("the successor runs");
+    assert_eq!(new["continues"], old.id.as_str());
+
+    for id in [&stranger.id, &solo.id, &old.id] {
+        let kinds = hub.kinds(id).await;
+        assert!(kinds.iter().any(|k| k == "session.ended"), "{kinds:?}");
+    }
+    assert!(
+        hub.kinds(&old.id)
+            .await
+            .iter()
+            .any(|k| k == "session.replaced")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ends_that_went_otherwise_stay_on_the_hub() {
+    let mut hub = TestHub::start().await;
+    repo_with_commit(&hub, "init").unwrap();
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let killed = hub.claude("killed", None, json!({})).await;
+    let crashed = hub.claude("crashed", Some(&lead), json!({})).await;
+    let messy = hub
+        .claude(
+            "messy",
+            Some(&lead),
+            json!({"worktree": {"task": "feat-m"}}),
+        )
+        .await;
+    for agent in [&lead, &killed, &crashed, &messy] {
+        agent.turn().await;
+    }
+
+    hub.hub.operator_kill(&killed.id).unwrap();
+    let view = hub.ended(&killed.id).await;
+    assert_eq!(view["ended"]["by"], json!({"kind": "operator"}));
+
+    crashed
+        .hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    lead.ok(
+        "end_session",
+        json!({"to": "crashed", "final_prompt": "Wrap up."}),
+    )
+    .await;
+    hub.hub.kill_session(&crashed.id).unwrap();
+    let view = hub.ended(&crashed.id).await;
+    assert_eq!(view["ended"]["kept"], true, "{view}");
+    hub.told(
+        &lead,
+        &format!("crashed (id {}) exited on its own", crashed.id),
+    )
+    .await;
+
+    let wt = commit_in_worktree(&hub, &messy, "m.txt").await.unwrap();
+    std::fs::write(wt.join("notes.md"), "unsaved").unwrap();
+    lead.ok("end_session", json!({"to": "messy", "mode": "at_rest"}))
+        .await;
+    let view = hub.ended(&messy.id).await;
+    assert_eq!(view["ended"]["dirty"]["untracked"], 1, "{view}");
+    hub.told(
+        &lead,
+        &format!("messy (id {}) ended (end request ", messy.id),
+    )
+    .await;
+    for id in [&killed.id, &crashed.id, &messy.id] {
+        let (status, view) = hub
+            .call(reqwest::Method::GET, &format!("/api/sessions/{id}"), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{id} left the hub: {view}");
+        assert_eq!(view["state"], "exited", "{view}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ended_sessions_left_from_before_drop_when_the_hub_starts() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    let early = hub.claude("early", None, json!({})).await;
+    let kept = hub.claude("kept", None, json!({})).await;
+    let killed = hub.claude("killed", None, json!({})).await;
+    for agent in [&lead, &early, &kept, &killed] {
+        agent.turn().await;
+    }
+    for name in ["early", "kept"] {
+        lead.ok(
+            "end_session",
+            json!({"to": name, "mode": "at_rest", "close": {"session": "keep"}}),
+        )
+        .await;
+    }
+    for id in [&early.id, &kept.id] {
+        assert_eq!(hub.ended(id).await["ended"]["kept"], true);
+    }
+    hub.hub.operator_kill(&killed.id).unwrap();
+    hub.ended(&killed.id).await;
+
+    let early_id = early.id.clone();
+    let hub = hub
+        .restart(|doc| {
+            let sessions = doc["sessions"].as_array_mut().unwrap();
+            let record = sessions.iter_mut().find(|s| s["id"] == early_id.as_str());
+            record.unwrap()["ended"]
+                .as_object_mut()
+                .unwrap()
+                .remove("kept");
+        })
+        .await;
+    let (status, _) = hub
+        .call(
+            reqwest::Method::GET,
+            &format!("/api/sessions/{early_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "dropped at start");
+    for id in [&kept.id, &killed.id] {
+        assert_eq!(hub.session(id).await["state"], "exited");
+    }
+    assert!(
+        hub.kinds(&early_id)
+            .await
+            .iter()
+            .any(|k| k == "session.ended")
+    );
 }

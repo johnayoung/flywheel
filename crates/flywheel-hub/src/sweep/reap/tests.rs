@@ -1,5 +1,6 @@
 use super::*;
 use crate::util::Canonical;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 const DAY: u64 = 86_400;
@@ -614,4 +615,175 @@ fn a_commit_on_a_detached_head_since_the_survey_keeps_the_worktree_and_the_commi
     );
     assert_eq!(reap.removed.len(), 1, "{reap:#?}");
     assert!(!left.exists());
+}
+
+fn lock_files(path: &Path) -> (Option<String>, Option<String>) {
+    let admin = git_dir(path).unwrap();
+    (
+        std::fs::read_to_string(admin.join("locked"))
+            .ok()
+            .map(|text| text.trim().to_owned()),
+        std::fs::read_to_string(admin.join("HEAD.lock")).ok(),
+    )
+}
+
+fn lock(repo: &Path, path: &Path, reason: &str) {
+    git(
+        repo,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            reason,
+            path.to_str().unwrap(),
+        ],
+    );
+}
+
+fn dead_pid() -> u32 {
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    assert!(!crate::daemon::process_alive(pid));
+    pid
+}
+
+#[test]
+fn a_reaper_lock_left_by_a_crash_is_cleared_and_the_worktree_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    let crashed = merged_idle(&repo, "crashed");
+    let dead = merged_idle(&repo, "dead");
+    let mid_removal = merged_idle(&repo, "mid-removal");
+    let ours = hold::mark();
+    lock(&repo, &crashed, &ours);
+    std::fs::write(git_dir(&crashed).unwrap().join("HEAD.lock"), &ours).unwrap();
+    let gone = format!("{} pid {}", hold::LOCK_REASON, dead_pid());
+    lock(&repo, &dead, &gone);
+    std::fs::write(git_dir(&mid_removal).unwrap().join("HEAD.lock"), &gone).unwrap();
+    for wt in [&crashed, &dead, &mid_removal] {
+        idle(wt, 3 * DAY);
+    }
+    let none = |_: &Path| None;
+    let mut reap = around(&repo, &none);
+    assert_eq!(reap.candidates.len(), 3, "{reap:#?}");
+    for wt in [&crashed, &dead, &mid_removal] {
+        assert_eq!(lock_files(wt), (None, None), "{}", wt.display());
+    }
+    execute(&mut reap, &dir.path().join("state"), &none, &mut |_| {});
+    assert_eq!(reap.removed.len(), 3, "{reap:#?}");
+    assert!(!crashed.exists() && !dead.exists() && !mid_removal.exists());
+}
+
+#[test]
+fn a_foreign_lock_or_a_live_reaper_s_lock_is_respected() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    let live = merged_idle(&repo, "live");
+    let unowned = merged_idle(&repo, "unowned");
+    let late = merged_idle(&repo, "late");
+    let git_busy = merged_idle(&repo, "git-busy");
+    let other = format!("{} pid 1", hold::LOCK_REASON);
+    lock(&repo, &live, &other);
+    lock(&repo, &unowned, hold::LOCK_REASON);
+    for wt in [&live, &unowned, &late, &git_busy] {
+        idle(wt, 3 * DAY);
+    }
+    let none = |_: &Path| None;
+    let mut reap = around(&repo, &none);
+    for (wt, why) in [(&live, &other), (&unowned, &hold::LOCK_REASON.to_owned())] {
+        let (reason, detail) = kept_as(&reap, wt);
+        assert_eq!(reason, Reason::Locked);
+        assert!(detail.ends_with(why.as_str()), "{detail}");
+    }
+    assert_eq!(reap.candidates.len(), 2, "{reap:#?}");
+
+    lock(&repo, &late, "on a usb disk");
+    let busy = git_dir(&git_busy).unwrap().join("HEAD.lock");
+    std::fs::write(&busy, tip(&git_busy)).unwrap();
+    execute(&mut reap, &dir.path().join("state"), &none, &mut |_| {});
+    assert!(reap.removed.is_empty(), "{reap:#?}");
+    assert_eq!(reap.skipped.len(), 2, "{reap:#?}");
+    assert!(
+        reap.skipped.iter().all(|k| k.reason == Reason::Locked),
+        "{reap:#?}"
+    );
+    assert_eq!(lock_files(&live).0.as_deref(), Some(other.as_str()));
+    assert_eq!(lock_files(&unowned).0.as_deref(), Some(hold::LOCK_REASON));
+    assert_eq!(lock_files(&late).0.as_deref(), Some("on a usb disk"));
+    assert_eq!(lock_files(&late).1, None);
+    assert_eq!(lock_files(&git_busy), (None, Some(tip(&git_busy))));
+}
+
+#[test]
+fn a_last_look_that_keeps_the_worktree_leaves_it_unlocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    let taken = merged_idle(&repo, "taken");
+    let moved = merged_idle(&repo, "moved");
+    for wt in [&taken, &moved] {
+        idle(wt, 3 * DAY);
+    }
+    let none = |_: &Path| None;
+    let mut reap = around(&repo, &none);
+    assert_eq!(reap.candidates.len(), 2, "{reap:#?}");
+    git(&moved, &["checkout", "-q", "--detach"]);
+    let seen = RefCell::new(Vec::new());
+    let session = |dir: &Path| {
+        seen.borrow_mut().push(lock_files(dir));
+        (dir == taken).then(|| "session s (1)".to_owned())
+    };
+    execute(&mut reap, &dir.path().join("state"), &session, &mut |_| {});
+    assert!(reap.removed.is_empty(), "{reap:#?}");
+    assert_eq!(reap.skipped.len(), 2, "{reap:#?}");
+    let ours = hold::mark();
+    assert_eq!(
+        seen.into_inner(),
+        vec![(Some(ours.clone()), Some(ours))],
+        "the last look runs under the reaper's locks"
+    );
+    for wt in [&taken, &moved] {
+        assert_eq!(lock_files(wt), (None, None), "{}", wt.display());
+    }
+}
+
+#[test]
+fn a_commit_racing_the_removal_cannot_land_on_a_detached_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    let raced = merged_idle(&repo, "raced");
+    idle(&raced, 3 * DAY);
+    let none = |_: &Path| None;
+    let mut reap = around(&repo, &none);
+    assert_eq!(reap.candidates.len(), 1, "{reap:#?}");
+    let landed = RefCell::new(None);
+    let racer = |dir: &Path| {
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        let committed = run(&["checkout", "-q", "--detach"])
+            && run(&["commit", "-q", "--allow-empty", "-m", "racing the reaper"]);
+        *landed.borrow_mut() = committed.then(|| tip(dir));
+        None
+    };
+    execute(&mut reap, &dir.path().join("state"), &racer, &mut |_| {});
+    if let Some(commit) = landed.into_inner() {
+        assert!(
+            raced.exists(),
+            "removed a worktree holding {commit}: {reap:#?}"
+        );
+    } else {
+        assert_eq!(reap.removed.len(), 1, "{reap:#?}");
+        assert!(!raced.exists());
+    }
 }

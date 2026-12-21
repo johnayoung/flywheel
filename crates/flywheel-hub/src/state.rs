@@ -444,6 +444,8 @@ pub struct EndRecord {
     pub successor_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close: Option<crate::close::CloseRecord>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -419,11 +419,15 @@ pub struct DirtyNote {
     pub unmerged: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub elsewhere: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
 }
 
 impl DirtyNote {
     pub fn at_risk(&self) -> bool {
-        self.dirty + self.untracked > 0 || self.unmerged > self.elsewhere
+        self.unreadable.is_some()
+            || self.dirty + self.untracked > 0
+            || self.unmerged > self.elsewhere
     }
 }
 
@@ -444,8 +448,10 @@ pub struct EndRecord {
     pub successor_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close: Option<crate::close::CloseRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub kept: bool,
+    pub handed_on: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

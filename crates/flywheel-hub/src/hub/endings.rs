@@ -302,11 +302,27 @@ fn work_of(killed: &[ProcessNote]) -> Vec<&ProcessNote> {
 }
 
 pub(super) fn drops_off(end: &EndRecord) -> bool {
-    !end.kept
-        && (end.successor.is_some() || end.by.session().is_some())
+    end.kept == Some(false) && unkept_drops_off(end)
+}
+
+fn unkept_drops_off(end: &EndRecord) -> bool {
+    let owned_on = |d: &DirtyNote| end.handed_on && d.unreadable.is_none();
+    (end.successor.is_some() || end.by.session().is_some())
         && work_of(&end.killed).is_empty()
-        && !end.dirty.as_ref().is_some_and(DirtyNote::at_risk)
+        && !end
+            .dirty
+            .as_ref()
+            .is_some_and(|d| d.at_risk() && !owned_on(d))
         && !end.close.as_ref().is_some_and(super::close::close_failed)
+}
+
+fn legacy_drops_off(record: &SessionRecord, end: &EndRecord) -> bool {
+    end.kept.is_none()
+        && matches!(
+            &record.state,
+            SessionState::Exited { exit, .. } if exit.signal.is_none() && exit.code == Some(0)
+        )
+        && unkept_drops_off(end)
 }
 
 fn helpers_text(killed: &[ProcessNote]) -> Option<String> {
@@ -352,6 +368,9 @@ fn dirty_text(note: &DirtyNote) -> String {
             format!(", {} of them on another branch", note.elsewhere)
         };
         what.push(plural(note.unmerged as usize, "commit") + " not merged" + &held);
+    }
+    if let Some(why) = &note.unreadable {
+        what.push(format!("work that could not be read ({why})"));
     }
     format!(
         "{}{} has {}",
@@ -477,24 +496,36 @@ impl Hub {
     fn end_losses(&self, record: &SessionRecord) -> (Vec<ProcessNote>, Option<DirtyNote>) {
         let killed = self.end_processes(record);
         let dirty = match &record.worktree {
-            Some(worktree) => git::removal_check(worktree).ok().map(|c| {
-                let repo = if worktree.repo.is_dir() {
-                    &worktree.repo
-                } else {
-                    &worktree.path
-                };
-                let alone = if c.unmerged > 0 {
-                    git::uncontained(repo, &c.branch, &c.base).unwrap_or(c.unmerged)
-                } else {
-                    0
-                };
-                DirtyNote {
-                    path: c.path,
-                    branch: Some(c.branch),
-                    dirty: c.dirty,
-                    untracked: c.untracked,
-                    unmerged: c.unmerged,
-                    elsewhere: c.unmerged.saturating_sub(alone),
+            Some(worktree) => Some(match git::removal_check(worktree) {
+                Err(why) => DirtyNote {
+                    path: worktree.path.clone(),
+                    branch: Some(worktree.branch.clone()),
+                    dirty: 0,
+                    untracked: 0,
+                    unmerged: 0,
+                    elsewhere: 0,
+                    unreadable: Some(why),
+                },
+                Ok(c) => {
+                    let repo = if worktree.repo.is_dir() {
+                        &worktree.repo
+                    } else {
+                        &worktree.path
+                    };
+                    let alone = if c.unmerged > 0 {
+                        git::uncontained(repo, &c.branch, &c.base).unwrap_or(c.unmerged)
+                    } else {
+                        0
+                    };
+                    DirtyNote {
+                        path: c.path,
+                        branch: Some(c.branch),
+                        dirty: c.dirty,
+                        untracked: c.untracked,
+                        unmerged: c.unmerged,
+                        elsewhere: c.unmerged.saturating_sub(alone),
+                        unreadable: None,
+                    }
                 }
             }),
             None if record.cwd.is_dir() => git::status(&record.cwd, None).ok().map(|s| DirtyNote {
@@ -504,10 +535,11 @@ impl Hub {
                 untracked: s.untracked,
                 unmerged: 0,
                 elsewhere: 0,
+                unreadable: None,
             }),
             None => None,
         }
-        .filter(|n| n.dirty + n.untracked + n.unmerged > 0);
+        .filter(|n| n.unreadable.is_some() || n.dirty + n.untracked + n.unmerged > 0);
         (killed, dirty)
     }
 
@@ -1450,7 +1482,8 @@ impl Hub {
             by_name: None,
             successor_name: None,
             close: None,
-            kept: false,
+            kept: Some(false),
+            handed_on: false,
         };
         let ending = record.ending.clone();
         let saved = end.clone();
@@ -1956,6 +1989,7 @@ impl Hub {
         killed: Vec<ProcessNote>,
         dirty: Option<DirtyNote>,
     ) -> EndRecord {
+        let dirty_path = dirty.as_ref().map(|d| d.path.clone());
         let kept_by_choice = ending.close.as_ref().and_then(|c| c.session)
             == Some(crate::close::SessionChoice::Keep);
         let failed = matches!(
@@ -1977,7 +2011,12 @@ impl Hub {
             },
             successor_name: ending.successor.as_deref().map(|id| self.session_name(id)),
             close: None,
-            kept: kept_by_choice || failed || self.open_ask(record).is_some(),
+            kept: Some(kept_by_choice || failed || self.open_ask(record).is_some()),
+            handed_on: ending
+                .successor
+                .as_deref()
+                .zip(dirty_path)
+                .is_some_and(|(id, path)| self.holds_path(id, &path)),
         };
         let saved = end.clone();
         let final_item = ending.final_item.clone();
@@ -2219,10 +2258,19 @@ impl Hub {
         self.tell(by, &said);
     }
 
+    fn holds_path(&self, id: &str, path: &std::path::Path) -> bool {
+        self.store().session(id).is_ok_and(|s| {
+            s.worktree
+                .as_ref()
+                .map_or(s.cwd.as_path(), |w| w.path.as_path())
+                == path
+        })
+    }
+
     pub(super) fn keep_ended(&self, id: &str) {
         if let Err(e) = self.store().update_session(id, |r| {
             if let Some(ended) = r.ended.as_mut() {
-                ended.kept = true;
+                ended.kept = Some(true);
             }
         }) {
             eprintln!("fw hub: session {id}: kept on the hub, but not recorded: {e}");
@@ -2237,7 +2285,9 @@ impl Hub {
             .filter(|s| {
                 matches!(s.state, SessionState::Exited { .. })
                     && s.ending.is_none()
-                    && s.ended.as_ref().is_some_and(drops_off)
+                    && s.ended.as_ref().is_some_and(|e| {
+                        drops_off(e) || (legacy_drops_off(s, e) && self.open_ask(s).is_none())
+                    })
             })
             .map(|s| s.id.clone())
             .collect();
@@ -2654,7 +2704,8 @@ mod tests {
             by_name: Some("s-x".into()),
             successor_name: Some("s-lead3".into()),
             close: None,
-            kept: false,
+            kept: Some(false),
+            handed_on: false,
         });
         let mut lead3 = record("lead3", Some("x"), false);
         lead3.continues = Some("lead1".into());
@@ -2769,6 +2820,7 @@ mod tests {
                 untracked: 1,
                 unmerged: 3,
                 elsewhere: 0,
+                unreadable: None,
             }),
         );
         assert!(said.contains("7 npm run dev"), "{said}");

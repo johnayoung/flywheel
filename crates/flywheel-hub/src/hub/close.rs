@@ -289,7 +289,8 @@ impl Hub {
             by_name: None,
             successor_name: None,
             close: None,
-            kept: false,
+            kept: Some(false),
+            handed_on: false,
         };
         self.store().update_session(id, |r| {
             if r.ended.is_none() {

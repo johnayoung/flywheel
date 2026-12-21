@@ -7359,12 +7359,25 @@ async fn the_operator_approving_a_pending_end_ends_a_session_that_asks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replaced_and_ended_sessions_drop_off_the_hub_on_their_own() {
     let mut hub = TestHub::start().await;
+    repo_with_commit(&hub, "init").unwrap();
     let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
     let stranger = hub.claude("stranger", None, json!({})).await;
     let solo = hub.claude("solo", None, json!({})).await;
     let old = hub.claude("old", None, json!({})).await;
     hub.policy(&old, "allowed").await;
-    for agent in [&lead, &stranger, &solo, &old] {
+    let wt_old = hub
+        .claude(
+            "wt-old",
+            Some(&lead),
+            json!({"worktree": {"task": "feat-r"}}),
+        )
+        .await;
+    hub.policy(&wt_old, "allowed").await;
+    let lone = hub
+        .claude("lone", Some(&lead), json!({"worktree": {"task": "feat-l"}}))
+        .await;
+    for agent in [&lead, &stranger, &solo, &old, &wt_old, &lone] {
         agent.turn().await;
     }
 
@@ -7390,7 +7403,33 @@ async fn replaced_and_ended_sessions_drop_off_the_hub_on_their_own() {
     let new = hub.named("new").await.expect("the successor runs");
     assert_eq!(new["continues"], old.id.as_str());
 
-    for id in [&stranger.id, &solo.id, &old.id] {
+    let wt = commit_in_worktree(&hub, &wt_old, "r.txt").await.unwrap();
+    std::fs::write(wt.join("r.txt"), "more work\n").unwrap();
+    wt_old
+        .hook("UserPromptSubmit", json!({"prompt": "go on fresh"}))
+        .await;
+    wt_old
+        .ok(
+            "replace_session",
+            json!({"to": "wt-old", "name": "wt-new", "prompt": "Goal: carry on."}),
+        )
+        .await;
+    wt_old.hook("Stop", json!({})).await;
+    hub.gone(&wt_old.id).await;
+    let wt_new = hub.named("wt-new").await.expect("the successor runs");
+    assert_eq!(wt_new["continues"], wt_old.id.as_str());
+    assert_eq!(wt_new["worktree"]["path"], wt.to_str().unwrap(), "{wt_new}");
+
+    commit_in_worktree(&hub, &lone, "l.txt").await.unwrap();
+    lead.ok("end_session", json!({"to": "lone", "mode": "at_rest"}))
+        .await;
+    let view = hub.ended(&lone.id).await;
+    assert_eq!(view["ended"]["dirty"]["unmerged"], 1, "{view}");
+    hub.told(&lead, &format!("lone (id {}) ended (end request ", lone.id))
+        .await;
+    assert_eq!(hub.session(&lone.id).await["state"], "exited");
+
+    for id in [&stranger.id, &solo.id, &old.id, &wt_old.id] {
         let kinds = hub.kinds(id).await;
         assert!(kinds.iter().any(|k| k == "session.ended"), "{kinds:?}");
     }
@@ -7417,7 +7456,14 @@ async fn ends_that_went_otherwise_stay_on_the_hub() {
             json!({"worktree": {"task": "feat-m"}}),
         )
         .await;
-    for agent in [&lead, &killed, &crashed, &messy] {
+    let unread = hub
+        .claude(
+            "unread",
+            Some(&lead),
+            json!({"worktree": {"task": "feat-u"}}),
+        )
+        .await;
+    for agent in [&lead, &killed, &crashed, &messy, &unread] {
         agent.turn().await;
     }
 
@@ -7453,7 +7499,26 @@ async fn ends_that_went_otherwise_stay_on_the_hub() {
         &format!("messy (id {}) ended (end request ", messy.id),
     )
     .await;
-    for id in [&killed.id, &crashed.id, &messy.id] {
+    let view = hub.session(&unread.id).await;
+    let unread_wt = PathBuf::from(view["worktree"]["path"].as_str().unwrap());
+    std::fs::write(
+        unread_wt.join(".git"),
+        "gitdir: /nonexistent/flywheel-gitdir\n",
+    )
+    .unwrap();
+    lead.ok("end_session", json!({"to": "unread", "mode": "at_rest"}))
+        .await;
+    let view = hub.ended(&unread.id).await;
+    assert!(
+        view["ended"]["dirty"]["unreadable"].is_string(),
+        "an unreadable worktree counts as work at risk: {view}"
+    );
+    hub.told(
+        &lead,
+        &format!("unread (id {}) ended (end request ", unread.id),
+    )
+    .await;
+    for id in [&killed.id, &crashed.id, &messy.id, &unread.id] {
         let (status, view) = hub
             .call(reqwest::Method::GET, &format!("/api/sessions/{id}"), None)
             .await;
@@ -7469,31 +7534,46 @@ async fn ended_sessions_left_from_before_drop_when_the_hub_starts() {
     let early = hub.claude("early", None, json!({})).await;
     let kept = hub.claude("kept", None, json!({})).await;
     let killed = hub.claude("killed", None, json!({})).await;
-    for agent in [&lead, &early, &kept, &killed] {
+    let failed = hub.claude("failed", None, json!({})).await;
+    let signaled = hub.claude("signaled", None, json!({})).await;
+    for agent in [&lead, &early, &kept, &killed, &failed, &signaled] {
         agent.turn().await;
     }
-    for name in ["early", "kept"] {
+    for name in ["early", "kept", "failed", "signaled"] {
         lead.ok(
             "end_session",
             json!({"to": name, "mode": "at_rest", "close": {"session": "keep"}}),
         )
         .await;
     }
-    for id in [&early.id, &kept.id] {
+    for id in [&early.id, &kept.id, &failed.id, &signaled.id] {
         assert_eq!(hub.ended(id).await["ended"]["kept"], true);
     }
     hub.hub.operator_kill(&killed.id).unwrap();
     hub.ended(&killed.id).await;
 
     let early_id = early.id.clone();
+    let legacy: Vec<(String, Value)> = vec![
+        (early.id.clone(), json!({"code": 0, "signal": null})),
+        (failed.id.clone(), json!({"code": 1, "signal": null})),
+        (
+            signaled.id.clone(),
+            json!({"code": null, "signal": "Terminated"}),
+        ),
+        (killed.id.clone(), json!({"code": 0, "signal": null})),
+    ];
     let hub = hub
         .restart(|doc| {
             let sessions = doc["sessions"].as_array_mut().unwrap();
-            let record = sessions.iter_mut().find(|s| s["id"] == early_id.as_str());
-            record.unwrap()["ended"]
-                .as_object_mut()
-                .unwrap()
-                .remove("kept");
+            for (id, exit) in &legacy {
+                let record = sessions
+                    .iter_mut()
+                    .find(|s| s["id"] == id.as_str())
+                    .unwrap();
+                record["ended"].as_object_mut().unwrap().remove("kept");
+                record["code"] = exit["code"].clone();
+                record["signal"] = exit["signal"].clone();
+            }
         })
         .await;
     let (status, _) = hub
@@ -7504,8 +7584,8 @@ async fn ended_sessions_left_from_before_drop_when_the_hub_starts() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "dropped at start");
-    for id in [&kept.id, &killed.id] {
-        assert_eq!(hub.session(id).await["state"], "exited");
+    for id in [&kept.id, &killed.id, &failed.id, &signaled.id] {
+        assert_eq!(hub.session(id).await["state"], "exited", "{id} stays");
     }
     assert!(
         hub.kinds(&early_id)

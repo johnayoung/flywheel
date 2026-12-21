@@ -301,6 +301,14 @@ fn work_of(killed: &[ProcessNote]) -> Vec<&ProcessNote> {
     killed.iter().filter(|p| !p.helper).collect()
 }
 
+pub(super) fn drops_off(end: &EndRecord) -> bool {
+    !end.kept
+        && (end.successor.is_some() || end.by.session().is_some())
+        && work_of(&end.killed).is_empty()
+        && !end.dirty.as_ref().is_some_and(DirtyNote::at_risk)
+        && !end.close.as_ref().is_some_and(super::close::close_failed)
+}
+
 fn helpers_text(killed: &[ProcessNote]) -> Option<String> {
     let helpers = killed.iter().filter(|p| p.helper).count();
     (helpers > 0).then(|| {
@@ -654,19 +662,7 @@ impl Hub {
             self.refuse_asking(&target)?;
         }
         self.refuse_spec_author(&target)?;
-        let mut close = end.close;
-        let owner = if own {
-            self.session_owner(&target.id)?
-        } else {
-            Some(caller.to_owned())
-        };
-        if owner.is_some() && target.opened_by == owner {
-            let choices = close.get_or_insert_with(Default::default);
-            choices
-                .session
-                .get_or_insert(crate::close::SessionChoice::Remove);
-        }
-        let close = self.close_choices(&target, close)?;
+        let close = self.close_choices(&target, end.close)?;
         let final_prompt = trimmed(end.final_prompt.as_deref());
         let mode = match end.mode {
             EndMode::Graceful if own && final_prompt.is_some() => {
@@ -760,23 +756,10 @@ impl Hub {
             None => None,
         };
         let wait = wait_of(replace.wait_minutes)?;
-        let owner = if own {
-            self.session_owner(&target.id)?
-        } else {
-            Some(caller.to_owned())
-        };
-        let removes = replace
-            .session
-            .unwrap_or(if owner.is_some() && target.opened_by == owner {
-                crate::close::SessionChoice::Remove
-            } else {
-                crate::close::SessionChoice::Keep
-            });
-        let close =
-            (removes == crate::close::SessionChoice::Remove).then(|| crate::close::CloseChoices {
-                session: Some(crate::close::SessionChoice::Remove),
-                ..Default::default()
-            });
+        let close = replace.session.map(|session| crate::close::CloseChoices {
+            session: Some(session),
+            ..Default::default()
+        });
         let policy = self.start_policy(&from);
         if policy == StartPolicy::Off {
             return Err(refused(format!(
@@ -1467,6 +1450,7 @@ impl Hub {
             by_name: None,
             successor_name: None,
             close: None,
+            kept: false,
         };
         let ending = record.ending.clone();
         let saved = end.clone();
@@ -1972,6 +1956,13 @@ impl Hub {
         killed: Vec<ProcessNote>,
         dirty: Option<DirtyNote>,
     ) -> EndRecord {
+        let kept_by_choice = ending.close.as_ref().and_then(|c| c.session)
+            == Some(crate::close::SessionChoice::Keep);
+        let failed = matches!(
+            &record.state,
+            SessionState::Exited { exit, .. }
+                if exit.signal.is_some() || exit.code.is_some_and(|c| c != 0)
+        );
         let end = EndRecord {
             by: ending.by.clone(),
             at: Utc::now(),
@@ -1986,6 +1977,7 @@ impl Hub {
             },
             successor_name: ending.successor.as_deref().map(|id| self.session_name(id)),
             close: None,
+            kept: kept_by_choice || failed || self.open_ask(record).is_some(),
         };
         let saved = end.clone();
         let final_item = ending.final_item.clone();
@@ -2041,7 +2033,13 @@ impl Hub {
             || !killed
             || !work_of(&end.killed).is_empty()
             || end.dirty.as_ref().is_some_and(DirtyNote::at_risk);
-        let close = Self::end_close(record, ending.close.clone(), end.successor.is_some());
+        let mut close = ending.close.clone();
+        let auto_drop = drops_off(end) && close.as_ref().is_none_or(|c| c.session.is_none());
+        if auto_drop {
+            close.get_or_insert_with(Default::default).session =
+                Some(crate::close::SessionChoice::Remove);
+        }
+        let close = Self::end_close(record, close, end.successor.is_some());
         let tell_now = match close {
             Some(close) => {
                 self.close_after_end(
@@ -2050,6 +2048,7 @@ impl Hub {
                     &ending.id,
                     by.as_deref(),
                     words.map(|said| (said, unexpected)),
+                    auto_drop,
                 );
                 None
             }
@@ -2218,6 +2217,40 @@ impl Hub {
             said.push_str(&format!("\n{snap}"));
         }
         self.tell(by, &said);
+    }
+
+    pub(super) fn keep_ended(&self, id: &str) {
+        if let Err(e) = self.store().update_session(id, |r| {
+            if let Some(ended) = r.ended.as_mut() {
+                ended.kept = true;
+            }
+        }) {
+            eprintln!("fw hub: session {id}: kept on the hub, but not recorded: {e}");
+        }
+    }
+
+    pub fn drop_ended_sessions(&self) -> Vec<String> {
+        let ended: Vec<String> = self
+            .store()
+            .sessions()
+            .iter()
+            .filter(|s| {
+                matches!(s.state, SessionState::Exited { .. })
+                    && s.ending.is_none()
+                    && s.ended.as_ref().is_some_and(drops_off)
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        ended
+            .into_iter()
+            .filter(|id| match self.remove_session(id) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("fw hub: session {id}: ended, but not dropped: {e}");
+                    false
+                }
+            })
+            .collect()
     }
 
     pub(super) fn ending_removed(&self, record: &SessionRecord) {
@@ -2621,6 +2654,7 @@ mod tests {
             by_name: Some("s-x".into()),
             successor_name: Some("s-lead3".into()),
             close: None,
+            kept: false,
         });
         let mut lead3 = record("lead3", Some("x"), false);
         lead3.continues = Some("lead1".into());

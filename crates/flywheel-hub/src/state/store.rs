@@ -349,6 +349,7 @@ impl HubStore {
         session.state = SessionState::Running;
         session.fallback_command = None;
         session.stale = None;
+        session.ended = None;
         self.save_or_rollback(|doc| doc.sessions[index] = previous)?;
         Ok(self.doc.sessions[index].clone())
     }

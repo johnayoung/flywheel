@@ -70,6 +70,20 @@ impl Hub {
         self.emit(HubEvent::Spec { id: id.to_owned() });
     }
 
+    fn name_spec_session(&self, session: &str, slug: &str) {
+        let named_by_start = self
+            .store()
+            .session(session)
+            .is_ok_and(|s| is_start_name(&s.name));
+        if !named_by_start {
+            return;
+        }
+        let name = self.unique_session_name(&spec_session_name(slug));
+        if let Err(e) = self.rename_session(session, &name) {
+            eprintln!("fw hub: spec {slug}: naming its session: {e}");
+        }
+    }
+
     pub(crate) fn agent_spec_ask(&self, session: &str, args: &Value) -> Result<String, HubError> {
         let ask = specs::parse_ask(args).map_err(StateError::Invalid)?;
         let folder = self.store().session(session)?.folder().to_path_buf();
@@ -77,15 +91,8 @@ impl Hub {
             .specs
             .ask(session, &folder, &ask, now_ms())
             .map_err(spec_err)?;
-        let named_by_start = self
-            .store()
-            .session(session)
-            .is_ok_and(|s| is_start_name(&s.name));
-        if asked.created && named_by_start {
-            let name = self.unique_session_name(&spec_session_name(&asked.spec.name));
-            if let Err(e) = self.rename_session(session, &name) {
-                eprintln!("fw hub: spec {}: naming its session: {e}", asked.spec.name);
-            }
+        if asked.created {
+            self.name_spec_session(session, &asked.spec.name);
         }
         self.spec_changed(
             &asked.spec.id,
@@ -213,10 +220,19 @@ impl Hub {
     pub fn agent_spec_draft(&self, session: &str, args: &Value) -> Result<String, HubError> {
         let draft = specs::parse_draft(args.get("draft").unwrap_or(&Value::Null))
             .map_err(StateError::Invalid)?;
-        let (spec, version) = self
+        let opening = specs::parse_opening(args).map_err(StateError::Invalid)?;
+        let folder = self.store().session(session)?.folder().to_path_buf();
+        let specs::Drafted {
+            spec,
+            version,
+            created,
+        } = self
             .specs
-            .draft(session, &draft, now_ms())
+            .draft(session, &folder, &opening, &draft, now_ms())
             .map_err(spec_err)?;
+        if created {
+            self.name_spec_session(session, &spec.name);
+        }
         self.spec_changed(
             &spec.id,
             "spec.drafted",

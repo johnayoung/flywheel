@@ -1084,20 +1084,21 @@ fn spec_ask_tool() -> Value {
     json!({
         "name": SPEC_ASK_TOOL,
         "title": "Ask spec questions",
-        "description": "Ask the operator 1-5 questions about the spec you are writing (only what the \
-                        code cannot settle). The first call names the spec and gives the \
-                        operator's request. Returns at once: end your turn; the answers arrive as \
-                        your next prompt. While a batch is open, call it with only that batch's \
-                        question ids to answer a discussion (reply) or change their options. At \
-                        most 10 questions over a spec's life.",
+        "description": "Ask the operator about every real ambiguity in the spec you are writing (only \
+                        what the code cannot settle), in as many rounds as it takes; when \
+                        nothing is ambiguous, skip this and call spec_draft. Your first spec \
+                        call names the spec and gives the operator's request. Returns at once: \
+                        end your turn; the answers arrive as your next prompt. While a batch is \
+                        open, call it with only that batch's question ids to answer a discussion \
+                        (reply) or change their options.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": { "type": "string", "description": "First call: the spec's name, a kebab slug." },
-                "request": { "type": "string", "description": "First call: the operator's request, verbatim." },
+                "name": { "type": "string", "description": "First spec call only: the spec's name, a kebab slug." },
+                "request": { "type": "string", "description": "First spec call only: the operator's request, verbatim." },
                 "questions": {
                     "type": "array",
-                    "description": "1-5 questions.",
+                    "description": "One per ambiguity.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -1124,14 +1125,17 @@ fn spec_draft_tool() -> Value {
         "name": SPEC_DRAFT_TOOL,
         "title": "Draft the spec",
         "description": "Record the spec you are writing as a new draft version; the operator \
-                        reads it in the Specs view and approves it or asks for changes. A spec \
-                        says what the operator wants, in their terms: no claims about code, no \
-                        file paths, no test commands, no implementation. 1-5 criteria, each a \
-                        result the operator can see; a draft with more than 5 is refused. Then \
-                        end your turn.",
+                        reads it in the Specs view and approves it or asks for changes. It can be \
+                        your first spec call, when nothing needs asking: then give name and \
+                        request too. A spec says what the operator wants, in their terms: no \
+                        claims about code, no file paths, no test commands, no implementation. \
+                        As many criteria as the outcome needs, each a result the operator can \
+                        see. Then end your turn.",
         "inputSchema": {
             "type": "object",
             "properties": {
+                "name": { "type": "string", "description": "First spec call only: the spec's name, a kebab slug." },
+                "request": { "type": "string", "description": "First spec call only: the operator's request, verbatim." },
                 "draft": {
                     "type": "object",
                     "properties": {
@@ -1142,7 +1146,6 @@ fn spec_draft_tool() -> Value {
                         "criteria": {
                             "type": "array",
                             "minItems": 1,
-                            "maxItems": 5,
                             "items": {
                                 "type": "object",
                                 "properties": {

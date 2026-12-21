@@ -503,6 +503,70 @@ async fn a_session_with_its_own_name_keeps_it_on_spec_ask() {
     assert_eq!(view["session"]["name"], "my-lead", "{view}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_with_nothing_to_ask_goes_from_spec_start_to_an_approved_draft() {
+    let hub = TestHub::start().await;
+    let (lead, lead_agent) = hub.spec_session("lead the work").await;
+    let (session, agent) =
+        start_as(&hub, &lead_agent, json!({ "request": "add a dark mode" })).await;
+    let (failed, said) = hub
+        .tool(&agent, "spec_draft", json!({ "draft": draft() }))
+        .await;
+    assert!(failed && said.contains("name is missing"), "{said}");
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_draft",
+            json!({"name": "dark-mode", "request": "add a dark mode", "draft": draft()}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let id = spec_id(&said);
+    let view = hub.view(&id).await;
+    assert_eq!(view["spec"]["state"], "ready", "{view}");
+    assert_eq!(view["spec"]["request"], "add a dark mode");
+    assert_eq!(view["spec"]["posted_by_session"], lead.as_str());
+    assert_eq!(view["session"]["id"], session.as_str());
+    assert_eq!(view["session"]["name"], "spec-dark-mode");
+    assert_eq!(view["questions"], json!([]));
+    assert_eq!(view["draft"]["version"], 1);
+    let (view, _) = hub.approved(&id).await;
+    assert_eq!(view["spec"]["state"], "approved", "{view}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_asks_as_many_questions_as_it_needs_over_its_rounds() {
+    let hub = TestHub::start().await;
+    let (_, agent) = hub.spec_session("build it").await;
+    let round = |from: usize, to: usize| -> Vec<Value> {
+        (from..to)
+            .map(|i| question(&format!("q{i}"), &format!("theme {i}")))
+            .collect()
+    };
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "many", "request": "build it", "questions": round(0, 30)}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let id = spec_id(&said);
+    for (from, to) in [(30, 37), (37, 38)] {
+        hub.post(&format!("/api/specs/{id}/submit"), json!({}))
+            .await;
+        let (failed, said) = hub
+            .tool(&agent, "spec_ask", json!({ "questions": round(from, to) }))
+            .await;
+        assert!(!failed, "{said}");
+    }
+    let view = hub.view(&id).await;
+    assert_eq!(view["questions"].as_array().unwrap().len(), 38);
+    assert_eq!(view["batches"].as_array().unwrap().len(), 3);
+    hub.shutdown().await;
+}
+
 async fn start_as(hub: &TestHub, agent: &Agent, arguments: Value) -> (String, Agent) {
     let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
     let (failed, said) = hub.tool(agent, "spec_start", arguments).await;
@@ -1188,16 +1252,16 @@ async fn withdraw_locks_the_spec_and_leaves_its_build_session_alone() {
 async fn the_draft_tool_takes_a_thin_what_spec_only() {
     let hub = TestHub::start().await;
     let (_, _, agent) = hub.answered_spec("thin").await;
-    let mut six = draft();
-    six["criteria"] = json!(
-        (1..=6)
+    let mut many = draft();
+    many["criteria"] = json!(
+        (1..=20)
             .map(|i| json!({"id": format!("C{i}"), "text": "visible"}))
             .collect::<Vec<_>>()
     );
     let (failed, said) = hub
-        .tool(&agent, "spec_draft", json!({ "draft": six }))
+        .tool(&agent, "spec_draft", json!({ "draft": many }))
         .await;
-    assert!(failed && said.contains("at most 5"), "{said}");
+    assert!(!failed, "{said}");
     let mut held = draft();
     held["criteria"][0]["visibility"] = json!("held-out");
     let (failed, said) = hub

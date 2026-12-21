@@ -41,6 +41,12 @@ fn store() -> (tempfile::TempDir, SpecStore) {
     (dir, store)
 }
 
+fn redraft(store: &SpecStore, session: &str, draft: &Draft, now: i64) -> Res<(Spec, i64)> {
+    store
+        .draft(session, Path::new("/"), &Opening::default(), draft, now)
+        .map(|d| (d.spec, d.version))
+}
+
 fn you(choice: usize) -> Answer {
     Answer {
         choice: Some(choice),
@@ -73,12 +79,11 @@ fn ask_arguments_are_checked_and_errors_name_the_field() {
             .unwrap_err()
             .contains("questions[0].options[1].detail")
     );
-    let six: Vec<Value> = (0..6).map(|i| question(&format!("q{i}"))).collect();
-    assert!(
-        parse_ask(&json!({"questions": six}))
-            .unwrap_err()
-            .contains("1-5")
-    );
+    let none = parse_ask(&json!({"questions": []})).unwrap_err();
+    assert!(none.contains("spec_draft"), "{none}");
+    let thirty: Vec<Value> = (0..30).map(|i| question(&format!("q{i}"))).collect();
+    let ask = parse_ask(&json!({"questions": thirty})).unwrap();
+    assert_eq!(ask.questions.len(), 30);
     assert!(
         parse_ask(&json!({"name": "Not A Slug", "questions": [question("q1")]}))
             .unwrap_err()
@@ -89,7 +94,7 @@ fn ask_arguments_are_checked_and_errors_name_the_field() {
 }
 
 #[test]
-fn the_first_ask_creates_the_spec_and_later_ones_open_batches_within_the_cap() {
+fn the_first_ask_creates_the_spec_and_later_ones_open_batches() {
     let (dir, store) = store();
     let folder = dir.path().join("repo");
     let refused = store.ask("s1", &folder, &more(&["q1"]), 1).unwrap_err();
@@ -126,19 +131,51 @@ fn the_first_ask_creates_the_spec_and_later_ones_open_batches_within_the_cap() {
         .unwrap();
     assert_eq!(asked.batch, 2);
     store.submit(&id, 42).unwrap();
-    let err = store
-        .ask("s1", &folder, &more(&["q8", "q9", "q10", "q11"]), 43)
-        .unwrap_err();
-    assert!(err.to_string().contains("at most 10"), "{err}");
+    let ids: Vec<String> = (8..=37).map(|i| format!("q{i}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let asked = store.ask("s1", &folder, &more(&ids), 43).unwrap();
+    assert_eq!(asked.batch, 3);
+    let (_, _, sent) = store.submit(&id, 44).unwrap();
+    assert_eq!(sent.len(), 30);
 
     drop(store);
     let again = SpecStore::new(dir.path());
     let record = again.get(&id).unwrap();
-    assert_eq!(record.batches.len(), 2);
-    assert_eq!(record.questions.len(), 7);
+    assert_eq!(record.batches.len(), 3);
+    assert_eq!(record.questions.len(), 37);
     assert_eq!(record.questions[0].qid, "q1");
     assert_eq!(record.questions[0].answer, Some(you(0)));
     assert_eq!(again.bound("s1").unwrap().unwrap().id, id);
+}
+
+#[test]
+fn a_first_draft_opens_the_spec_ready_without_a_question() {
+    let (dir, store) = store();
+    let draft = parse_draft(&draft_json()).unwrap();
+    let refused = redraft(&store, "s1", &draft, 1).unwrap_err();
+    assert!(refused.to_string().contains("name is missing"), "{refused}");
+    let opening = parse_opening(&json!({"name": "my-spec"})).unwrap();
+    let refused = store
+        .draft("s1", dir.path(), &opening, &draft, 1)
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("request is missing"),
+        "{refused}"
+    );
+    assert!(store.list().unwrap().is_empty());
+
+    let opening = parse_opening(&json!({"name": "my-spec", "request": "build it"})).unwrap();
+    let first = store.draft("s1", dir.path(), &opening, &draft, 2).unwrap();
+    assert_eq!((first.version, first.created), (1, true));
+    assert_eq!(first.spec.state, SpecState::Ready);
+    assert_eq!(first.spec.name, "my-spec");
+    assert_eq!(first.spec.request, "build it");
+    assert_eq!(first.spec.folder, dir.path());
+    let again = store.draft("s1", dir.path(), &opening, &draft, 3).unwrap();
+    assert_eq!((again.version, again.created), (2, false));
+    let (record, _) = store.approvable(&first.spec.id).unwrap();
+    assert!(record.batches.is_empty() && record.questions.is_empty());
+    assert!(!resume_prompt(&record).contains("Answers so far"));
 }
 
 #[test]
@@ -194,23 +231,19 @@ fn drafts_are_versioned_and_only_a_thin_what_draft_is_taken() {
     let draft = parse_draft(&draft_json()).unwrap();
     assert_eq!(draft.outcome, "it works");
     assert_eq!(draft.scope_in, ["a"]);
-    let (spec, v1) = store.draft("s1", &draft, 2).unwrap();
+    let (spec, v1) = redraft(&store, "s1", &draft, 2).unwrap();
     assert_eq!((spec.state, v1), (SpecState::Asking, 1));
     store.submit(&id, 3).unwrap();
-    let (spec, v2) = store.draft("s1", &draft, 4).unwrap();
+    let (spec, v2) = redraft(&store, "s1", &draft, 4).unwrap();
     assert_eq!((spec.state, v2), (SpecState::Ready, 2));
 
-    let mut six = draft_json();
-    six["criteria"] = json!(
-        (1..=6)
-            .map(|i| json!({"id": format!("C{i}"), "text": "t"}))
+    let mut many = draft_json();
+    many["criteria"] = json!(
+        (1..=20)
+            .map(|i| json!({"id": format!("C{i}"), "text": format!("does {i}")}))
             .collect::<Vec<_>>()
     );
-    let err = parse_draft(&six).unwrap_err();
-    assert!(err.contains("at most 5"), "{err}");
-    let mut five = six.clone();
-    five["criteria"].as_array_mut().unwrap().pop();
-    assert_eq!(parse_draft(&five).unwrap().criteria.len(), 5);
+    assert_eq!(parse_draft(&many).unwrap().criteria.len(), 20);
     let mut checked = draft_json();
     checked["criteria"][0]["check"] = json!({"kind": "command", "how": "cargo test"});
     let err = parse_draft(&checked).unwrap_err();
@@ -284,9 +317,7 @@ fn edited_answers_are_sent_again_alone_and_approval_locks_the_spec() {
 
     let err = store.approvable(&id).unwrap_err();
     assert!(err.to_string().contains("no draft"), "{err}");
-    store
-        .draft("s1", &parse_draft(&draft_json()).unwrap(), 10)
-        .unwrap();
+    redraft(&store, "s1", &parse_draft(&draft_json()).unwrap(), 10).unwrap();
     let (record, draft) = store.approvable(&id).unwrap();
     let markdown = render_markdown(&record.spec, &draft, 1_764_720_000_000);
     assert!(markdown.starts_with("# My spec\n"));
@@ -316,9 +347,7 @@ fn edited_answers_are_sent_again_alone_and_approval_locks_the_spec() {
         .unwrap();
     assert_eq!(spec.state, SpecState::Approved);
     assert_eq!(spec.export_sha.as_deref(), Some("abc"));
-    let err = store
-        .draft("s1", &parse_draft(&draft_json()).unwrap(), 12)
-        .unwrap_err();
+    let err = redraft(&store, "s1", &parse_draft(&draft_json()).unwrap(), 12).unwrap_err();
     assert!(err.to_string().contains("approved"), "{err}");
     assert!(store.ask("s1", dir.path(), &more(&["q9"]), 13).is_err());
     assert!(store.answer(&id, "q1", &you(0), 14).is_err());
@@ -346,9 +375,7 @@ fn the_resume_prompt_carries_the_request_answers_discussion_and_draft() {
         )
         .unwrap();
     store.discuss(&id, "q3", "hmm, maybe", 4).unwrap();
-    store
-        .draft("s1", &parse_draft(&draft_json()).unwrap(), 5)
-        .unwrap();
+    redraft(&store, "s1", &parse_draft(&draft_json()).unwrap(), 5).unwrap();
     let record = store.get(&id).unwrap();
     let prompt = resume_prompt(&record);
     assert!(prompt.contains("build the thing"));
@@ -484,11 +511,11 @@ fn a_schema_4_specs_db_upgrades_in_place_and_keeps_posters() {
     assert_eq!(asked.spec.posted_by_name.as_deref(), Some("caller"));
     store.post("other", &Poster::You).unwrap();
     let mut second = first_ask(&["q1"]);
-    second.name = Some("second".into());
+    second.opening.name = Some("second".into());
     let asked = store.ask("other", Path::new("/tmp"), &second, 6).unwrap();
     assert_eq!(asked.spec.posted_by.as_deref(), Some("you"));
     let mut third = first_ask(&["q1"]);
-    third.name = Some("third".into());
+    third.opening.name = Some("third".into());
     let asked = store.ask("bare", Path::new("/tmp"), &third, 7).unwrap();
     assert_eq!(asked.spec.posted_by, None);
 }
@@ -497,8 +524,11 @@ fn a_schema_4_specs_db_upgrades_in_place_and_keeps_posters() {
 fn start_prompt_asks_for_a_thin_what_spec() {
     let prompt = start_prompt("build the thing");
     assert!(prompt.contains("build the thing"));
-    assert!(prompt.contains("Read the code enough to ask good questions"));
-    assert!(prompt.contains("1-5 questions"));
+    assert!(prompt.contains("work out what is truly ambiguous"));
+    assert!(prompt.contains("until it is very clear what is being built"));
+    assert!(prompt.contains("at once if nothing is ambiguous"));
+    assert!(prompt.contains("as many criteria as the outcome needs"));
+    assert!(!prompt.contains(|c: char| c.is_ascii_digit()), "{prompt}");
     assert!(prompt.contains("simplest option"));
     assert!(prompt.contains("no claims about code, no file paths, no test commands"));
     for gone in [
@@ -651,9 +681,7 @@ fn approved_spec(store: &SpecStore, dir: &Path, now: i64) -> String {
         .spec
         .id;
     store.submit(&id, now).unwrap();
-    let (_, version) = store
-        .draft("lead", &parse_draft(&draft_json()).unwrap(), now)
-        .unwrap();
+    let (_, version) = redraft(store, "lead", &parse_draft(&draft_json()).unwrap(), now).unwrap();
     store
         .approved(&id, version, Path::new("/x/spec.md"), "sha", now)
         .unwrap();

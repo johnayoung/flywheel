@@ -1,6 +1,6 @@
 use flywheel::hub_flywheel::HubFlywheel;
 use flywheel_hub::hub::ViaProvider;
-use flywheel_hub::specs::{Answer, SpecStore, parse_ask, parse_draft};
+use flywheel_hub::specs::{Answer, Opening, SpecStore, parse_ask, parse_draft};
 use flywheel_hub::state::StartPolicy;
 use flywheel_hub::{Hub, HubOptions};
 use serde_json::json;
@@ -70,7 +70,9 @@ fn ready_spec(f: &Fixture) -> String {
         "criteria": [{"id": "C1", "text": "one"}, {"id": "C2", "text": "two"}]
     }))
     .unwrap();
-    store.draft("session-1", &draft, 4).unwrap();
+    store
+        .draft("session-1", &f.repo, &Opening::default(), &draft, 4)
+        .unwrap();
     id
 }
 

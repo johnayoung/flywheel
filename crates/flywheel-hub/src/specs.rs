@@ -7,9 +7,6 @@ use std::path::{Path, PathBuf};
 
 pub const SPECS_FILE: &str = "specs.db";
 const SCHEMA: i64 = 12;
-pub const MAX_BATCH: usize = 5;
-pub const MAX_QUESTIONS: usize = 10;
-pub const MAX_CRITERIA: usize = 5;
 pub const MIN_OPTIONS: usize = 2;
 pub const MAX_OPTIONS: usize = 4;
 pub const MAX_FIELD_CHARS: usize = 4000;
@@ -454,11 +451,23 @@ pub struct AskQuestion {
     pub reply: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ask {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Opening {
     pub name: Option<String>,
     pub request: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    pub opening: Opening,
     pub questions: Vec<AskQuestion>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Drafted {
+    pub spec: Spec,
+    pub version: i64,
+    pub created: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -520,7 +529,7 @@ fn valid_qid(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
-pub fn parse_ask(args: &Value) -> Result<Ask, String> {
+pub fn parse_opening(args: &Value) -> Result<Opening, String> {
     let name = optional_text(args, "name", "name")?;
     if let Some(name) = &name
         && !valid_slug(name)
@@ -539,12 +548,19 @@ pub fn parse_ask(args: &Value) -> Result<Ask, String> {
         }
         Some(_) => return Err("request must be a string".into()),
     };
+    Ok(Opening { name, request })
+}
+
+pub fn parse_ask(args: &Value) -> Result<Ask, String> {
+    let opening = parse_opening(args)?;
     let list = args
         .get("questions")
         .and_then(Value::as_array)
-        .ok_or("questions is missing: give 1-5 questions")?;
-    if list.is_empty() || list.len() > MAX_BATCH {
-        return Err(format!("questions has {}: give 1-{MAX_BATCH}", list.len()));
+        .ok_or("questions is missing")?;
+    if list.is_empty() {
+        return Err(
+            "questions is empty: if nothing needs asking, write the spec with spec_draft".into(),
+        );
     }
     let mut questions = Vec::with_capacity(list.len());
     for (i, q) in list.iter().enumerate() {
@@ -611,11 +627,7 @@ pub fn parse_ask(args: &Value) -> Result<Ask, String> {
             id,
         });
     }
-    Ok(Ask {
-        name,
-        request,
-        questions,
-    })
+    Ok(Ask { opening, questions })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -697,14 +709,9 @@ pub fn parse_draft(raw: &Value) -> Result<Draft, String> {
     clean_list(&mut draft.scope_in);
     clean_list(&mut draft.scope_out);
     if draft.criteria.is_empty() {
-        return Err("draft.criteria is empty: give 1 to 5 criteria".into());
-    }
-    if draft.criteria.len() > MAX_CRITERIA {
-        return Err(format!(
-            "draft has {} criteria; a spec has at most {MAX_CRITERIA}: keep the ones the \
-             operator would check, and merge or drop the rest",
-            draft.criteria.len()
-        ));
+        return Err(
+            "draft.criteria is empty: say what the operator will see when it is done".into(),
+        );
     }
     let mut seen = std::collections::HashSet::new();
     for (i, c) in draft.criteria.iter_mut().enumerate() {
@@ -804,6 +811,61 @@ fn read_spec(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<S
         spec_row,
     )
     .optional()
+}
+
+fn bound_spec(conn: &rusqlite::Connection, session: &str) -> rusqlite::Result<Option<Spec>> {
+    conn.query_row(
+        &format!(
+            "SELECT {SPEC_COLUMNS} FROM specs WHERE session_id = ?1 \
+             ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ),
+        params![session],
+        spec_row,
+    )
+    .optional()
+}
+
+fn open_spec(
+    tx: &Transaction<'_>,
+    session: &str,
+    folder: &Path,
+    opening: &Opening,
+    now: i64,
+) -> rusqlite::Result<Spec> {
+    let name = opening.name.clone().ok_or_else(|| {
+        invalid("name is missing: the session's first spec_ask or spec_draft names the spec")
+    })?;
+    let request = opening.request.clone().ok_or_else(|| {
+        invalid(
+            "request is missing: the session's first spec_ask or spec_draft gives the operator's \
+             request",
+        )
+    })?;
+    let taken: bool = tx
+        .query_row("SELECT 1 FROM specs WHERE name = ?1", params![name], |_| {
+            Ok(true)
+        })
+        .optional()?
+        .unwrap_or(false);
+    if taken {
+        return Err(invalid(format!(
+            "name {name:?} is taken by another spec: choose another"
+        )));
+    }
+    let id = new_spec_id();
+    tx.execute(
+        "INSERT INTO specs (id, name, request, folder, session_id, state, \
+         created_at, posted_by, posted_by_session, posted_by_name) \
+         SELECT ?1, ?2, ?3, ?4, ?5, 'asking', ?6, p.posted_by, \
+         p.posted_by_session, p.posted_by_name \
+         FROM (SELECT ?5 AS sid) LEFT JOIN spec_posters p ON p.session_id = sid",
+        params![id, name, request, folder.to_string_lossy(), session, now],
+    )?;
+    tx.execute(
+        "DELETE FROM spec_posters WHERE session_id = ?1",
+        params![session],
+    )?;
+    Ok(read_spec(tx, &id)?.expect("just inserted"))
 }
 
 fn read_record(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<SpecRecord>> {
@@ -1050,17 +1112,7 @@ impl SpecStore {
     }
 
     pub fn bound(&self, session: &str) -> Res<Option<Spec>> {
-        self.with(|c| {
-            c.query_row(
-                &format!(
-                    "SELECT {SPEC_COLUMNS} FROM specs WHERE session_id = ?1 \
-                     ORDER BY created_at DESC, rowid DESC LIMIT 1"
-                ),
-                params![session],
-                spec_row,
-            )
-            .optional()
-        })
+        self.with(|c| bound_spec(c, session))
     }
 
     pub fn get(&self, id: &str) -> Res<SpecRecord> {
@@ -1099,16 +1151,7 @@ impl SpecStore {
 
     pub fn ask(&self, session: &str, folder: &Path, ask: &Ask, now: i64) -> Res<Asked> {
         self.transaction(|tx| {
-            let bound: Option<Spec> = tx
-                .query_row(
-                    &format!(
-                        "SELECT {SPEC_COLUMNS} FROM specs WHERE session_id = ?1 \
-                         ORDER BY created_at DESC, rowid DESC LIMIT 1"
-                    ),
-                    params![session],
-                    spec_row,
-                )
-                .optional()?;
+            let bound = bound_spec(tx, session)?;
             let created = bound.is_none();
             let spec = match bound {
                 Some(spec) if spec.state.is_locked() => {
@@ -1119,41 +1162,7 @@ impl SpecStore {
                     )));
                 }
                 Some(spec) => spec,
-                None => {
-                    let name = ask.name.clone().ok_or_else(|| {
-                        invalid("name is missing: the first spec_ask names the spec")
-                    })?;
-                    let request = ask.request.clone().ok_or_else(|| {
-                        invalid(
-                            "request is missing: the first spec_ask gives the operator's request",
-                        )
-                    })?;
-                    let taken: bool = tx
-                        .query_row("SELECT 1 FROM specs WHERE name = ?1", params![name], |_| {
-                            Ok(true)
-                        })
-                        .optional()?
-                        .unwrap_or(false);
-                    if taken {
-                        return Err(invalid(format!(
-                            "name {name:?} is taken by another spec: choose another"
-                        )));
-                    }
-                    let id = new_spec_id();
-                    tx.execute(
-                        "INSERT INTO specs (id, name, request, folder, session_id, state, \
-                         created_at, posted_by, posted_by_session, posted_by_name) \
-                         SELECT ?1, ?2, ?3, ?4, ?5, 'asking', ?6, p.posted_by, \
-                         p.posted_by_session, p.posted_by_name \
-                         FROM (SELECT ?5 AS sid) LEFT JOIN spec_posters p ON p.session_id = sid",
-                        params![id, name, request, folder.to_string_lossy(), session, now],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM spec_posters WHERE session_id = ?1",
-                        params![session],
-                    )?;
-                    read_spec(tx, &id)?.expect("just inserted")
-                }
+                None => open_spec(tx, session, folder, &ask.opening, now)?,
             };
             let open: Option<i64> = tx
                 .query_row(
@@ -1234,14 +1243,6 @@ impl SpecStore {
                     q.id
                 )));
             }
-            if known.len() + ask.questions.len() > MAX_QUESTIONS {
-                return Err(invalid(format!(
-                    "spec {} has had {} questions; at most {MAX_QUESTIONS} over its life: \
-                     settle the rest yourself and write the spec with spec_draft",
-                    spec.name,
-                    known.len()
-                )));
-            }
             let batch: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(batch), 0) + 1 FROM spec_batches WHERE spec_id = ?1",
                 params![spec.id],
@@ -1282,25 +1283,22 @@ impl SpecStore {
         })
     }
 
-    pub fn draft(&self, session: &str, draft: &Draft, now: i64) -> Res<(Spec, i64)> {
+    pub fn draft(
+        &self,
+        session: &str,
+        folder: &Path,
+        opening: &Opening,
+        draft: &Draft,
+        now: i64,
+    ) -> Res<Drafted> {
         let body = serde_json::to_string(draft).map_err(|e| SpecError::Invalid(e.to_string()))?;
         self.transaction(|tx| {
-            let spec: Spec = tx
-                .query_row(
-                    &format!(
-                        "SELECT {SPEC_COLUMNS} FROM specs WHERE session_id = ?1 \
-                         ORDER BY created_at DESC, rowid DESC LIMIT 1"
-                    ),
-                    params![session],
-                    spec_row,
-                )
-                .optional()?
-                .ok_or_else(|| {
-                    invalid(
-                        "this session has no spec: call spec_ask first (it names the spec and \
-                         records the request)",
-                    )
-                })?;
+            let bound = bound_spec(tx, session)?;
+            let created = bound.is_none();
+            let spec = match bound {
+                Some(spec) => spec,
+                None => open_spec(tx, session, folder, opening, now)?,
+            };
             if spec.state.is_locked() {
                 return Err(invalid(format!(
                     "spec {} is {}: it takes no new draft (a new spec supersedes it)",
@@ -1328,7 +1326,11 @@ impl SpecStore {
             if !open {
                 set_state(tx, &spec.id, SpecState::Ready)?;
             }
-            Ok((read_spec(tx, &spec.id)?.expect("exists"), version))
+            Ok(Drafted {
+                spec: read_spec(tx, &spec.id)?.expect("exists"),
+                version,
+                created,
+            })
         })
     }
 
@@ -1670,14 +1672,17 @@ pub fn discussion_prompt(question: &Question, text: &str) -> String {
 pub fn start_prompt(request: &str) -> String {
     format!(
         "You are the spec session for this request from the operator:\n\n{request}\n\n\
-         Read the code enough to ask good questions. Then ask only what the code cannot settle: \
-         1-5 questions with mcp__flywheel__spec_ask (the first call also names the spec, a kebab \
-         slug, and gives the request exactly as written above), each with your recommended \
-         option and always the simplest option offered. End your turn after spec_ask; the \
-         answers arrive as your next prompt, and so does any discussion on a question. Then \
-         write what we want with mcp__flywheel__spec_draft, in the operator's terms: no claims \
-         about code, no file paths, no test commands, no implementation. Never ask the operator \
-         in plain text."
+         Read the code and work out what is truly ambiguous: what only the operator can settle. \
+         Ask exactly those questions with mcp__flywheel__spec_ask, and keep asking, round after \
+         round, until it is very clear what is being built; ask nothing the code can settle. Each \
+         has your recommended option and always the simplest option offered. End your turn after \
+         spec_ask; the answers arrive as your next prompt, and so does any discussion on a \
+         question. When it is very clear, at once if nothing is ambiguous, write what we want \
+         with mcp__flywheel__spec_draft, with as many criteria as the outcome needs, all in the \
+         operator's terms: no claims about code, no file paths, no test commands, no \
+         implementation. Your first call, spec_ask or spec_draft, \
+         also names the spec (name, a kebab slug) and gives the request exactly as written \
+         above. Never ask the operator in plain text."
     )
 }
 
@@ -1707,9 +1712,12 @@ pub fn resume_prompt(record: &SpecRecord) -> String {
     let spec = &record.spec;
     let mut out = format!(
         "You are resuming the spec session for spec {} (the session before you ended). The \
-         operator's request:\n\n{}\n\nAnswers so far:\n",
+         operator's request:\n\n{}\n",
         spec.name, spec.request
     );
+    if !record.questions.is_empty() {
+        out.push_str("\nAnswers so far:\n");
+    }
     for q in &record.questions {
         let answer = q
             .answer_words()

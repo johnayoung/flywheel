@@ -303,12 +303,13 @@ window.FwHubSpecs = function (ctx) {
   }
 
   function reading(p) {
-    return `<p class="sp-request">${esc(p.request)}</p><section class="sp-q"><h2 class="sp-qtext">Reading the code</h2><p class="sp-wait-line"><span class="agent-pill working">reading</span>The session reads what the request touches and settles what it can. Its questions show here.</p></section>`;
+    return `<p class="sp-request">${esc(p.request)}</p><section class="sp-q"><h2 class="sp-qtext">Reading the code</h2><p class="sp-wait-line"><span class="agent-pill working">reading</span>The session reads what the request touches and settles what it can. Any questions it has show here.</p></section>`;
   }
 
   function thinking(r) {
-    const msg = live(r) ? "Writing the spec from your answers." : "Waiting for the session. Nothing you answered is lost.";
-    return `<section class="sp-q"><h2 class="sp-qtext">Thanks. That's everything for now.</h2><p class="sp-wait-line"><span class="agent-pill working">working</span>${msg} It may come back with a follow-up.</p></section>`;
+    const answered = questions(r).some((q) => q.answer);
+    const msg = !live(r) ? "Waiting for the session. Nothing you answered is lost." : answered ? "Writing the spec from your answers." : "Writing the spec.";
+    return `<section class="sp-q"><h2 class="sp-qtext">${answered ? "Thanks. That's everything for now." : "Nothing to answer right now."}</h2><p class="sp-wait-line"><span class="agent-pill working">working</span>${msg} It may come back with a follow-up.</p></section>`;
   }
 
   function question(r) {
@@ -332,7 +333,8 @@ window.FwHubSpecs = function (ctx) {
       )
       .join("");
     const ownRow = `<label class="pm-choice sp-choice sp-own"><input type="radio" name="sp-${esc(q.qid)}" data-sp-own${own ? " checked" : ""}><input type="text" class="sp-owntext" data-sp-owntext="${esc(q.qid)}" placeholder="Something else" value="${esc(own ? a.own : "")}"></label>`;
-    const count = editing ? `Answer ${i + 1} of ${qs.length}` : `${q.batch > 1 ? "Follow-up" : "Question"} ${i + 1} of ${qs.length}`;
+    const at = String(i + 1).padStart(String(qs.length).length, "\u00a0");
+    const count = `${editing ? "Answer" : q.batch > 1 ? "Follow-up" : "Question"} ${at} of ${qs.length}`;
     let finish;
     if (!last) finish = `<button type="button" class="slab" data-sp-next>Next</button>`;
     else if (editing) finish = `<button type="button" class="slab" data-sp-submit${changed(r).length ? "" : " disabled"}>Send changes</button>`;
@@ -564,6 +566,7 @@ window.FwHubSpecs = function (ctx) {
   }
 
   function editAt(r, qid) {
+    if (!questions(r).some((q) => q.answer)) return toast(`${r.spec.name} asked no questions: there is no answer to edit.`);
     ui.edit[r.spec.id] = true;
     ui.pane[r.spec.id] = "interview";
     const at = current(r).findIndex((q) => q.qid === qid);

@@ -227,7 +227,11 @@ fn print_worktrees(out: &mut dyn Write, reap: &Value, dry: bool) -> std::io::Res
     let list = |key: &str| reap[key].as_array().map_or(&[][..], Vec::as_slice);
     let candidates = list("candidates");
     let kept = list("kept");
-    if candidates.is_empty() && kept.is_empty() && list("forgotten").is_empty() {
+    if candidates.is_empty()
+        && kept.is_empty()
+        && list("forgotten").is_empty()
+        && list("errors").is_empty()
+    {
         return Ok(());
     }
     writeln!(
@@ -300,4 +304,35 @@ fn print_worktrees(out: &mut dyn Write, reap: &Value, dry: bool) -> std::io::Res
         }
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::print_worktrees;
+    use serde_json::json;
+
+    fn printed(reap: &serde_json::Value) -> String {
+        let mut out = Vec::new();
+        print_worktrees(&mut out, reap, true).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn reap_errors_print_even_when_no_worktree_was_looked_at() {
+        let said = printed(&json!({
+            "idle": "1d",
+            "candidates": [],
+            "kept": [],
+            "removed": [],
+            "skipped": [],
+            "forgotten": [],
+            "errors": ["/w/repo: git worktree list failed"],
+        }));
+        assert!(
+            said.contains("not looked at: /w/repo: git worktree list failed"),
+            "{said}"
+        );
+        let quiet = printed(&json!({"idle": "1d", "errors": []}));
+        assert!(quiet.is_empty(), "{quiet}");
+    }
 }

@@ -1686,6 +1686,14 @@ pub fn start_prompt(request: &str) -> String {
     )
 }
 
+pub fn file_prompt(path: &Path) -> String {
+    format!(
+        "From the flywheel hub: your next prompt for this spec is too long to send here. Read \
+         {} to its end, in parts if you must, then do what it says.",
+        path.display()
+    )
+}
+
 pub fn approved_prompt(name: &str, version: i64) -> String {
     format!(
         "From the flywheel hub: the operator approved spec {name} (draft v{version}) and a build \

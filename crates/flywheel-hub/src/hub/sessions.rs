@@ -244,6 +244,10 @@ impl Hub {
             .fill(request.kind, &request.launch)
             .validated(request.kind)
             .map_err(StateError::Invalid)?;
+        let id = new_id();
+        if let Some(prompt) = request.prompt.as_mut().filter(|_| request.spec) {
+            *prompt = self.spec_prompt_within(&id, prompt, agent::MAX_PROMPT_BYTES)?;
+        }
         let prompt =
             agent::validate_prompt(request.prompt.as_deref()).map_err(StateError::Invalid)?;
         if prompt.is_some() && !request.kind.is_agent() {
@@ -284,7 +288,7 @@ impl Hub {
             (None, None) => self.default_session_name(&workspace.id, &command),
         };
         let record = SessionRecord {
-            id: new_id(),
+            id,
             workspace_id: workspace.id.clone(),
             name,
             kind: request.kind,

@@ -567,6 +567,81 @@ async fn a_spec_asks_as_many_questions_as_it_needs_over_its_rounds() {
     hub.shutdown().await;
 }
 
+fn prompt_file(hub: &TestHub, session: &str) -> (String, String) {
+    let dir = hub.dir.path().join("state/artifacts").join(session);
+    let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "md"))
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    (
+        files[0].to_string_lossy().into_owned(),
+        std::fs::read_to_string(&files[0]).unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_interview_reaches_its_session_and_its_resumed_session_by_file() {
+    let hub = TestHub::start().await;
+    let (session, agent) = hub.spec_session("build it").await;
+    let questions: Vec<Value> = (0..20)
+        .map(|i| question(&format!("q{i}"), &format!("theme {i}")))
+        .collect();
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "spec_ask",
+            json!({"name": "long", "request": "build it", "questions": questions}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    let id = spec_id(&said);
+    let words = |i: usize| format!("answer {i} {} end {i}", "x".repeat(3900));
+    for i in 0..20 {
+        hub.post(
+            &format!("/api/specs/{id}/answer"),
+            json!({"qid": format!("q{i}"), "own": words(i)}),
+        )
+        .await;
+    }
+    let sent = hub
+        .post(&format!("/api/specs/{id}/submit"), json!({}))
+        .await;
+    assert!(sent["delivery"]["delivered"].is_string(), "{sent}");
+    let (path, text) = prompt_file(&hub, &session);
+    assert!(text.len() > 64 * 1024, "{}", text.len());
+    assert!(text.starts_with("Spec answers for long, round 1:"));
+    assert!((0..20).all(|i| text.contains(&words(i))));
+    support::told(&hub, &session, &[&path]).await;
+
+    hub.post(&format!("/api/sessions/{session}/kill"), json!({}))
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while hub.view(&id).await["session"]["live"] != json!(false) {
+        assert!(Instant::now() < deadline, "the session never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
+    let resumed = hub
+        .post(&format!("/api/specs/{id}/resume"), json!({}))
+        .await;
+    let successor = resumed["session"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(successor, session);
+    hub.launched().await;
+    let argv = std::fs::read_to_string(hub.dir.path().join("claude.args")).unwrap();
+    let (path, text) = prompt_file(&hub, &successor);
+    assert!(argv.contains(&path), "{path} not in {argv}");
+    assert!(
+        !argv.contains("xxxx"),
+        "the interview is on the command line"
+    );
+    assert!(text.len() > 32 * 1024, "{}", text.len());
+    assert!(text.starts_with("You are resuming the spec session for spec long"));
+    assert!((0..20).all(|i| text.contains(&words(i))));
+    hub.shutdown().await;
+}
+
 async fn start_as(hub: &TestHub, agent: &Agent, arguments: Value) -> (String, Agent) {
     let _ = std::fs::remove_file(hub.dir.path().join("claude.args"));
     let (failed, said) = hub.tool(agent, "spec_start", arguments).await;

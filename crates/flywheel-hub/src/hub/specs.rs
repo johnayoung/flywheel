@@ -377,9 +377,30 @@ impl Hub {
         Ok(out)
     }
 
+    pub(super) fn spec_prompt_within(
+        &self,
+        session: &str,
+        prompt: &str,
+        max: usize,
+    ) -> Result<String, HubError> {
+        if prompt.len() <= max {
+            return Ok(prompt.to_owned());
+        }
+        let failed =
+            |e: std::io::Error| HubError::Internal(format!("writing a long spec prompt: {e}"));
+        let dir =
+            crate::reports::ensure_artifacts_dir(self.state_dir(), session).map_err(failed)?;
+        let path = dir.join(format!("spec-prompt-{}.md", new_id()));
+        crate::auth::write_private(&path, prompt.as_bytes()).map_err(failed)?;
+        Ok(specs::file_prompt(&path))
+    }
+
     pub(super) fn to_spec_session(&self, session: Option<&str>, prompt: &str) -> Value {
         match session {
-            Some(session) => delivered(self.send_or_queue(session, prompt)),
+            Some(session) => delivered(
+                self.spec_prompt_within(session, prompt, crate::queue::MAX_TEXT_BYTES)
+                    .and_then(|prompt| self.send_or_queue(session, &prompt)),
+            ),
             None => json!({ "delivered": false, "error": "the spec has no session" }),
         }
     }

@@ -1,8 +1,11 @@
+mod hold;
+
 use super::{Kept, Reason, Tree, ago, in_use, is_linked, procs, prune};
 use crate::close::Merged;
 use crate::git::WorktreeRef;
 use crate::util::Canonical;
 use chrono::{DateTime, Utc};
+use hold::Hold;
 use serde::Serialize;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -84,22 +87,38 @@ fn ignored(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
-fn locked(path: &Path) -> Option<(Reason, String)> {
+fn lock_text(path: &Path) -> Result<Option<String>, (Reason, String)> {
     let Some(admin) = git_dir(path) else {
-        return Some((Reason::Uncertain, "cannot read its .git file".into()));
+        return Err((Reason::Uncertain, "cannot read its .git file".into()));
     };
     let lock = admin.join("locked");
     if std::fs::symlink_metadata(&lock).is_err() {
-        return None;
+        return Ok(None);
     }
-    let why = std::fs::read_to_string(&lock).unwrap_or_default();
-    Some((
+    Ok(Some(
+        std::fs::read_to_string(&lock)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    ))
+}
+
+fn held_by(why: &str) -> (Reason, String) {
+    (
         Reason::Locked,
-        match why.trim() {
+        match why {
             "" => "git worktree lock holds it".to_owned(),
             why => format!("git worktree lock holds it: {why}"),
         },
-    ))
+    )
+}
+
+fn locked(path: &Path) -> Option<(Reason, String)> {
+    match lock_text(path) {
+        Err(held) => Some(held),
+        Ok(None) => None,
+        Ok(Some(why)) => Some(held_by(&why)),
+    }
 }
 
 fn unresolved(worktree: &WorktreeRef) -> Option<(Reason, String)> {
@@ -207,6 +226,12 @@ fn judge(
 ) -> Result<Reapable, (Reason, String)> {
     if !is_linked(&tree.path) {
         return Err((Reason::NotLinked, "not a linked worktree".into()));
+    }
+    if let Err(e) = hold::recover(&tree.repo, &tree.path) {
+        return Err((
+            Reason::Uncertain,
+            format!("cannot clear a stale reaper lock: {e}"),
+        ));
     }
     if let Some(held) = in_use(&tree.path, scan, look.sessions, now).or_else(|| locked(&tree.path))
     {
@@ -382,9 +407,19 @@ fn last_look(
     worktree: &WorktreeRef,
     head: &str,
     sessions: &dyn Fn(&Path) -> Option<String>,
+    hold: &Hold,
 ) -> Option<(Reason, String)> {
     let path = &worktree.path;
-    locked(path)
+    let foreign = match lock_text(path) {
+        Err(held) => Some(held),
+        Ok(Some(why)) if hold.is_ours(&why) => None,
+        Ok(Some(why)) => Some(held_by(&why)),
+        Ok(None) => Some((
+            Reason::Uncertain,
+            "the reaper's worktree lock was released by someone else".into(),
+        )),
+    };
+    foreign
         .or_else(|| moved(worktree, head))
         .or_else(|| unresolved(worktree))
         .or_else(|| {
@@ -418,16 +453,29 @@ pub fn execute(
 ) {
     let picked = reap.candidates.clone();
     for c in picked {
+        let hold = match Hold::take(&c.worktree) {
+            Ok(hold) => hold,
+            Err((reason, detail)) => {
+                reap.skipped.push(Kept {
+                    path: c.worktree.path.clone(),
+                    reason,
+                    detail: format!("cannot hold it for removal: {detail}"),
+                });
+                continue;
+            }
+        };
         let held = RefCell::new(None);
-        let look = || match last_look(&c.worktree, &c.head, sessions) {
-            Some(hold) => {
-                let why = hold.1.clone();
-                *held.borrow_mut() = Some(hold);
+        let look = || match last_look(&c.worktree, &c.head, sessions, &hold) {
+            Some(kept) => {
+                let why = kept.1.clone();
+                *held.borrow_mut() = Some(kept);
                 Err(why)
             }
-            None => Ok(()),
+            None => hold.release_lock(),
         };
-        match crate::git::remove_keeping_work(&c.worktree, state_dir, &look) {
+        let removal = crate::git::remove_keeping_work(&c.worktree, state_dir, &look);
+        drop(hold);
+        match removal {
             Ok(done) => {
                 let gone = Reaped {
                     branch_deleted: done.branch_deleted,

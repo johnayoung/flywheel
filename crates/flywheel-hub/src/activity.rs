@@ -25,6 +25,7 @@ pub const EXTRA_KINDS: &[&str] = &[
     "hub.stopped",
     crate::sweep::SWEPT_EVENT,
     crate::sweep::SHORT_EVENT,
+    crate::sweep::reap::REAPED_EVENT,
 ];
 pub const JOURNAL_FILE: &str = "activity.jsonl";
 pub const MARKS_FILE: &str = "activity-clients.json";

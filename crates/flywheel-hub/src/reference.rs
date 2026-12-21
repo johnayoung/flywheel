@@ -133,6 +133,7 @@ pub const KEY_DOCS: &[(&str, &str, &str)] = &[
     ("build_sweep.low_watermark", "", "`85` (at most high)"),
     ("build_sweep.merged_idle", "", "`1d`"),
     ("build_sweep.stale_idle", "", "`14d`"),
+    ("build_sweep.worktree_idle", "", "`1d`"),
     ("build_sweep.roots", "", "`[]` (absolute or `~/`)"),
     ("artifacts.warn_size", "", "`5GiB`"),
 ];

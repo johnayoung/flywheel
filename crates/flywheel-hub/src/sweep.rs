@@ -1,6 +1,7 @@
 pub mod disk;
 pub mod procs;
 pub mod prune;
+pub mod reap;
 pub mod rebuild;
 
 use crate::util::Canonical;
@@ -54,6 +55,7 @@ pub struct SweepConfig {
     pub low_watermark: u8,
     pub merged_idle: Duration,
     pub stale_idle: Duration,
+    pub worktree_idle: Duration,
 }
 
 impl Default for SweepConfig {
@@ -64,6 +66,7 @@ impl Default for SweepConfig {
             low_watermark: 85,
             merged_idle: Duration::from_secs(86_400),
             stale_idle: Duration::from_secs(14 * 86_400),
+            worktree_idle: Duration::from_secs(86_400),
         }
     }
 }
@@ -181,6 +184,10 @@ pub enum Reason {
     Running,
     Fresh,
     Uncertain,
+    Detached,
+    OnBase,
+    Dirty,
+    Unmerged,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -234,6 +241,7 @@ pub struct Report {
     pub errors: Vec<String>,
     pub opaque_processes: usize,
     pub short: bool,
+    pub worktrees: reap::Reap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -839,6 +847,7 @@ pub fn survey(look: &Look<'_>) -> Report {
         errors,
         opaque_processes: scan.opaque(),
         short: false,
+        worktrees: reap::Reap::default(),
     };
     pick(&mut report, look.config);
     report

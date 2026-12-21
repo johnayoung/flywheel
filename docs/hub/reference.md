@@ -39,6 +39,8 @@ The hub's own values win (jobserver pair together). Unheld: refilled.
 ended sessions' Cargo targets, `node_modules`, venvs, Go modules, `.scratch-wiped-*`; eval `target/*`, `validate/*/*` unless `validate.lock` held; in all/folders' `target/incremental/`: units' older sessions, idle ones whole.
 Kept: what a live session/process uses (cwd, files, maps, mounts; `incremental/`: cargo/rustc), a root `.fw-keep-build` (line 1: RFC 3339 expiry), idle under `merged_idle` (`stale_idle`: unmerged worktrees, units), anything unsure. Rechecked per delete, oldest first, every 10m.
 
+**Worktree reap:** every 10m, any disk use: a linked worktree no live session/process uses, without `.fw-keep-build`, clean, on a branch merged into its recorded base (else default branch; squash merged: branch kept), idle (outside ignored output; HEAD) past `worktree_idle`, goes via the lossless close. Gone changes are forgotten.
+
 ## notify.toml
 
 `<state-dir>/notify.toml`, `chmod 600`. Behaviour: [hub-internals](internals.md#push-notifications).

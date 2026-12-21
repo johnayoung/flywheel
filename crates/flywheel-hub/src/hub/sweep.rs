@@ -1,6 +1,7 @@
 use super::Hub;
 use crate::activity::Draft;
 use crate::state::SessionState;
+use crate::sweep::reap::{self, REAPED_EVENT, Reap, Reaped};
 use crate::sweep::{self, LastSweep, Look, Report, SHORT_EVENT, SWEPT_EVENT, disk::DiskUse};
 use crate::util::Canonical;
 use serde_json::json;
@@ -83,6 +84,33 @@ fn swept_row(gone: &sweep::Deleted) -> Draft {
     .with("reason", gone.why.as_str())
 }
 
+fn reaped_row(gone: &Reaped) -> Draft {
+    let repo = gone
+        .worktree
+        .repo
+        .file_name()
+        .map_or_else(|| "a repo".to_owned(), |n| n.to_string_lossy().into_owned());
+    let idle = crate::share::format_ttl(Duration::from_secs(gone.idle_secs - gone.idle_secs % 60));
+    Draft::new(
+        REAPED_EVENT,
+        format!(
+            "removed a {repo} worktree: branch {} merged into {}, {}, idle {idle}",
+            gone.worktree.branch,
+            gone.worktree.base,
+            if gone.branch_deleted {
+                "branch deleted"
+            } else {
+                "branch kept"
+            }
+        ),
+    )
+    .with("repo", repo)
+    .with("branch", gone.worktree.branch.as_str())
+    .with("base", gone.worktree.base.as_str())
+    .with("branch_deleted", gone.branch_deleted)
+    .with("idle_secs", gone.idle_secs)
+}
+
 fn short_row(high_watermark: u8, disks: usize) -> Draft {
     Draft::new(
         SHORT_EVENT,
@@ -123,6 +151,80 @@ impl Hub {
             .filter(|s| !matches!(s.state, SessionState::Exited { .. }))
             .find(|s| crate::reports::artifacts_dir(state_dir, &s.id) == dir)
             .map(|s| format!("session {} ({}) is live", s.name, s.id))
+    }
+
+    fn recorded_base(&self, path: &Path) -> Option<String> {
+        let store = self.store();
+        let same = |w: &crate::git::WorktreeRef| {
+            w.path == path || w.path.canonical().is_ok_and(|p| p == path)
+        };
+        store
+            .sessions()
+            .iter()
+            .filter_map(|s| s.worktree.as_ref())
+            .chain(store.changes().iter().map(|c| &c.worktree))
+            .find(|w| same(w))
+            .map(|w| w.base.clone())
+    }
+
+    fn forget_gone_changes(&self, reap: &mut Reap, dry_run: bool) {
+        let gone: Vec<crate::changes::Change> = self
+            .store()
+            .changes()
+            .iter()
+            .filter(|c| !c.worktree.path.exists() && c.worktree.repo.is_dir())
+            .cloned()
+            .collect();
+        for change in gone {
+            if !dry_run {
+                if let Err(e) = self.store().remove_change(&change.id) {
+                    reap.errors.push(format!("change {}: {e}", change.id));
+                    continue;
+                }
+                self.log_hub_event(
+                    "change.forgotten",
+                    change.session.as_deref(),
+                    json!({ "change": change.id, "path": change.worktree.path }),
+                );
+            }
+            reap.forgotten.push(reap::Forgotten {
+                change: change.id,
+                path: change.worktree.path,
+            });
+        }
+        if !dry_run && !reap.forgotten.is_empty() {
+            self.emit(super::HubEvent::Sessions);
+        }
+    }
+
+    fn reap_worktrees(&self, dry_run: bool, by: &str) -> Reap {
+        let (_, repos) = self.sweep_roots();
+        let sessions = |dir: &Path| self.session_in(dir);
+        let bases = |path: &Path| self.recorded_base(path);
+        let mut found = reap::survey(&reap::Survey {
+            repos: &repos,
+            bases: &bases,
+            sessions: &sessions,
+            idle: self.options.build_sweep.worktree_idle,
+            now: chrono::Utc::now(),
+        });
+        if !dry_run {
+            reap::execute(&mut found, self.state_dir(), &sessions, &mut |gone| {
+                let data = json!({
+                    "path": gone.worktree.path,
+                    "repo": gone.worktree.repo,
+                    "branch": gone.worktree.branch,
+                    "base": gone.worktree.base,
+                    "branch_deleted": gone.branch_deleted,
+                    "idle_secs": gone.idle_secs,
+                    "by": by,
+                });
+                self.log_hub_event(REAPED_EVENT, None, data);
+                self.write_activity(reaped_row(gone));
+            });
+        }
+        self.forget_gone_changes(&mut found, dry_run);
+        found
     }
 
     pub(crate) fn session_in(&self, dir: &Path) -> Option<String> {
@@ -170,6 +272,7 @@ impl Hub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let config = self.options.build_sweep;
+        let worktrees = self.reap_worktrees(dry_run, by);
         let (folders, repos) = self.sweep_roots();
         let sessions = |dir: &Path| self.session_in(dir).or_else(|| self.live_artifacts_of(dir));
         let shared = crate::budget::shared::all(&self.options.state_dir);
@@ -194,6 +297,7 @@ impl Hub {
             targets: &targets,
             all,
         });
+        report.worktrees = worktrees;
         if dry_run {
             return report;
         }
@@ -247,13 +351,23 @@ impl Hub {
         let state = sweep::disk::disk_use(&self.options.state_dir);
         let hot = self.workspace_disks().iter().any(|d| d.used_pct >= high)
             || state.is_ok_and(|d| d.used_pct >= high);
-        if hot {
+        let reaped = if hot {
             let report = self.sweep(false, false, "auto");
             if !report.deleted.is_empty() {
                 eprintln!("fw hub: build sweep: {}", sweep::summary(&report));
             }
+            report.worktrees
         } else {
             self.sweep.told_short.store(false, Ordering::SeqCst);
+            let _one = self
+                .sweep
+                .running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.reap_worktrees(false, "auto")
+        };
+        if !reaped.removed.is_empty() {
+            eprintln!("fw hub: sweep: {}", reap::summary(&reaped, false));
         }
     }
 

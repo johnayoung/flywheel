@@ -411,3 +411,169 @@ async fn a_sweep_lists_exactly_the_idle_worktrees_and_deletes_only_their_target_
     opaque.wait().unwrap();
     let _ = stop.send(());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_removes_clean_merged_idle_worktrees_and_says_why_it_keeps_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "init"]);
+    let repo = repo.canonicalize().unwrap();
+    let add = |name: &str| {
+        let path = root.join("repo.worktrees").join(name);
+        git(
+            &repo,
+            &["worktree", "add", "-q", "-b", name, &path.to_string_lossy()],
+        );
+        std::fs::write(path.join(format!("{name}.txt")), name).unwrap();
+        git(&path, &["add", "."]);
+        git(&path, &["commit", "-qm", name]);
+        path.canonicalize().unwrap()
+    };
+    let done = add("done");
+    git(&repo, &["merge", "-q", "--ff-only", "done"]);
+    let wip = add("wip");
+    let in_session = add("in-session");
+    git(&repo, &["merge", "-q", "--ff-only", "in-session"]);
+    let gone = add("gone");
+    for name in ["done", "wip", "in-session"] {
+        age(&root.join("repo.worktrees").join(name), 3 * DAY);
+        age(&repo.join(".git/worktrees").join(name), 3 * DAY);
+    }
+
+    flywheel_hub::install_crypto_provider();
+    let state = root.join("state");
+    let mut options = HubOptions::new(state.clone());
+    options.default_shell = vec!["/bin/sh".into()];
+    options.claude_config_dir = Some(root.join("claude-config"));
+    options.codex_home = Some(root.join("codex-home"));
+    let hub: Arc<Hub> = support::open_hub(options);
+    let ws = hub
+        .create_workspace(flywheel_hub::state::WorkspaceInput {
+            name: Some("reap".into()),
+            folders: None,
+            repos: Some(vec![repo.clone()]),
+        })
+        .unwrap()
+        .id;
+    let session = hub
+        .create_session(CreateSession {
+            workspace_id: ws.clone(),
+            repo: Some(in_session.clone()),
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "exec sleep 600".into()]),
+            ..CreateSession::default()
+        })
+        .unwrap();
+    let (change, _) = hub
+        .adopt_worktree(
+            None,
+            &flywheel_hub::hub::changes::Adopt {
+                path: gone.to_string_lossy().into_owned(),
+                base: Some("main".into()),
+                session: None,
+            },
+        )
+        .unwrap();
+    git(&repo, &["worktree", "remove", &gone.to_string_lossy()]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    RuntimeInfo {
+        pid: std::process::id(),
+        listen: addr,
+        public_urls: Vec::new(),
+        started_at: None,
+        log_file: None,
+        tls: None,
+    }
+    .write(&state)
+    .unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    tokio::spawn(serve(
+        listener,
+        Arc::clone(&hub),
+        ServerOptions::default(),
+        async {
+            stopped.await.ok();
+        },
+    ));
+    let state_arg = state.to_string_lossy().into_owned();
+
+    let (code, text, err) = run_cli(&["sweep", "--dry-run", "--state-dir", &state_arg]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        text.contains("worktrees (removed when clean, merged, unused and idle 1d):"),
+        "{text}"
+    );
+    let section = text
+        .split_once("worktrees (removed")
+        .map_or("", |(_, after)| after);
+    let line = |path: &Path| {
+        section
+            .lines()
+            .find(|l| l.contains(&format!(" {}  ", path.display())))
+            .unwrap_or_else(|| panic!("{} not listed: {text}", path.display()))
+            .to_owned()
+    };
+    assert!(line(&done).contains("would remove"), "{text}");
+    assert!(
+        line(&done).contains("branch done merged into main"),
+        "{text}"
+    );
+    assert!(
+        line(&wip).contains("unmerged: 1 commit main lacks"),
+        "{text}"
+    );
+    assert!(line(&in_session).contains("session: session"), "{text}");
+    assert!(
+        text.contains(&format!("would forget change {}: ", change.id)),
+        "{text}"
+    );
+    assert!(text.contains("would remove 1 of 3 worktrees"), "{text}");
+    assert!(done.exists(), "a dry run removes nothing");
+
+    let (code, out, err) = run_cli(&["sweep", "--json", "--state-dir", &state_arg]).await;
+    assert_eq!(code, 0, "{err}");
+    let report: Value = serde_json::from_str(&out).unwrap();
+    let removed = report["worktrees"]["removed"].as_array().unwrap();
+    assert_eq!(removed.len(), 1, "{report:#}");
+    assert_eq!(removed[0]["path"], done.to_string_lossy().as_ref());
+    assert!(!done.exists());
+    assert!(wip.exists() && in_session.exists());
+    assert!(hub.changes(false).iter().all(|c| c.change.id != change.id));
+
+    let rows = support::eventually_async("the reaped row", support::WAIT, async || {
+        let (code, out, err) = run_cli(&[
+            "activity",
+            "--kind",
+            "build.worktree_reaped",
+            "--json",
+            "--state-dir",
+            &state_arg,
+        ])
+        .await;
+        assert_eq!(code, 0, "{err}");
+        let rows: Value = serde_json::from_str(&out).unwrap();
+        rows["activity"]["rows"]
+            .as_array()
+            .cloned()
+            .filter(|rows| !rows.is_empty())
+    })
+    .await;
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(rows[0]["data"]["repo"], "repo");
+    assert_eq!(rows[0]["data"]["branch"], "done");
+    assert_eq!(rows[0]["data"]["branch_deleted"], true);
+    assert!(
+        !rows[0].to_string().contains(&*root.to_string_lossy()),
+        "no path in a row: {}",
+        rows[0]
+    );
+
+    hub.kill_session(&session.record.id).unwrap();
+    stop.send(()).ok();
+}

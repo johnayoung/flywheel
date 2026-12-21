@@ -32,6 +32,7 @@ window.FwHubActivity = function (ctx) {
     "plugin.ran": "plugin",
     "build.swept": "swept",
     "build.sweep_short": "disk",
+    "build.worktree_reaped": "reaped",
   };
 
   const ui = {

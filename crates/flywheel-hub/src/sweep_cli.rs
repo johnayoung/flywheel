@@ -20,8 +20,8 @@ pub(crate) struct SweepArgs {
     #[arg(long)]
     json: bool,
     /// Write a keep marker (`.fw-keep-build`) at the root of the worktree
-    /// PATH instead of sweeping: its `target/` is never swept while the
-    /// marker holds.
+    /// PATH instead of sweeping: neither it nor its `target/` is swept
+    /// while the marker holds.
     #[arg(long, value_name = "PATH", conflicts_with_all = ["dry_run", "all"])]
     keep: Option<PathBuf>,
     /// With --keep: the marker expires at TIME (RFC 3339, or a span from
@@ -184,6 +184,9 @@ fn print_report(out: &mut dyn Write, report: &Value) {
             "{opaque} processes not inspectable here were checked by command line and mounts"
         );
     }
+    if print_worktrees(out, &report["worktrees"], dry).is_err() {
+        return;
+    }
     let picked: Vec<&Value> = candidates.iter().filter(|c| c["delete"] == true).collect();
     let mut by: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     let summary = if dry {
@@ -218,4 +221,83 @@ fn print_report(out: &mut dyn Write, report: &Value) {
             "a disk stays past the high watermark: nothing more is eligible"
         );
     }
+}
+
+fn print_worktrees(out: &mut dyn Write, reap: &Value, dry: bool) -> std::io::Result<()> {
+    let list = |key: &str| reap[key].as_array().map_or(&[][..], Vec::as_slice);
+    let candidates = list("candidates");
+    let kept = list("kept");
+    if candidates.is_empty() && kept.is_empty() && list("forgotten").is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "worktrees (removed when clean, merged, unused and idle {}):",
+        str_field(reap, "idle")
+    )?;
+    for c in candidates {
+        writeln!(
+            out,
+            "  {:<12} {}  branch {} merged into {} ({}), untouched since {}",
+            if dry { "would remove" } else { "picked" },
+            str_field(c, "path"),
+            str_field(c, "branch"),
+            str_field(c, "base"),
+            str_field(&c["merged"], "state"),
+            str_field(c, "newest"),
+        )?;
+    }
+    for k in kept {
+        writeln!(
+            out,
+            "  {:<12} {}  {}: {}",
+            "kept",
+            str_field(k, "path"),
+            str_field(k, "reason"),
+            str_field(k, "detail")
+        )?;
+    }
+    for k in list("skipped") {
+        writeln!(
+            out,
+            "kept by the check before removing: {}  {}: {}",
+            str_field(k, "path"),
+            str_field(k, "reason"),
+            str_field(k, "detail")
+        )?;
+    }
+    for r in list("removed") {
+        writeln!(
+            out,
+            "removed worktree {}: {}",
+            str_field(r, "path"),
+            str_field(r, "detail")
+        )?;
+    }
+    for f in list("forgotten") {
+        writeln!(
+            out,
+            "{} change {}: {} is gone",
+            if dry { "would forget" } else { "forgot" },
+            str_field(f, "change"),
+            str_field(f, "path")
+        )?;
+    }
+    for e in list("errors") {
+        writeln!(out, "not looked at: {}", e.as_str().unwrap_or(""))?;
+    }
+    writeln!(
+        out,
+        "{}",
+        if dry {
+            format!(
+                "would remove {} of {} worktrees",
+                candidates.len(),
+                candidates.len() + kept.len()
+            )
+        } else {
+            format!("removed {} worktrees", list("removed").len())
+        }
+    )?;
+    Ok(())
 }

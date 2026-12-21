@@ -285,8 +285,10 @@ enum HubCommand {
     /// The build sweep: delete rebuildable dirs nobody uses: worktrees'
     /// target/ (merged and idle, or stale), build caches, ended sessions'
     /// build output in their artifacts, idle eval cache target/validate
-    /// trees; never paperwork; --dry-run lists them and why each other
-    /// one is kept; --keep PATH marks one kept.
+    /// trees; never paperwork; also removes clean, merged worktrees no
+    /// session or process uses once idle (build_sweep.worktree_idle);
+    /// --dry-run lists them and why each other one is kept; --keep PATH
+    /// marks one kept.
     Sweep(crate::sweep_cli::SweepArgs),
     /// Sessions' artifacts dirs, which the hub never deletes on its own
     /// (the build sweep takes only ended sessions' build output): ls

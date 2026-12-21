@@ -132,6 +132,7 @@ pub struct BuildSweepSection {
     pub low_watermark: Option<u8>,
     pub merged_idle: Option<DurationSetting>,
     pub stale_idle: Option<DurationSetting>,
+    pub worktree_idle: Option<DurationSetting>,
     pub roots: Option<Vec<String>>,
 }
 
@@ -589,6 +590,7 @@ pub const KEYS: &[(&str, Apply)] = &[
     ("build_sweep.low_watermark", Apply::Restart),
     ("build_sweep.merged_idle", Apply::Restart),
     ("build_sweep.stale_idle", Apply::Restart),
+    ("build_sweep.worktree_idle", Apply::Restart),
     ("build_sweep.roots", Apply::Restart),
     ("artifacts.warn_size", Apply::Restart),
 ];
@@ -720,6 +722,9 @@ impl Effective {
             }
             "build_sweep.stale_idle" => {
                 json!(crate::share::format_ttl(self.build_sweep.stale_idle))
+            }
+            "build_sweep.worktree_idle" => {
+                json!(crate::share::format_ttl(self.build_sweep.worktree_idle))
             }
             "build_sweep.roots" => json!(self.build_sweep_roots),
             "artifacts.warn_size" => json!(crate::record::format_size(self.artifacts_warn_bytes)),
@@ -866,6 +871,11 @@ fn resolve_sweep(
         file.stale_idle.as_ref(),
         default.stale_idle,
     );
+    let worktree_idle = idle(
+        "build_sweep.worktree_idle",
+        file.worktree_idle.as_ref(),
+        default.worktree_idle,
+    );
     sources.push(("build_sweep.enabled", source(file.enabled.is_some())));
     crate::sweep::SweepConfig {
         enabled: file.enabled.unwrap_or(default.enabled),
@@ -873,6 +883,7 @@ fn resolve_sweep(
         low_watermark: low,
         merged_idle,
         stale_idle,
+        worktree_idle,
     }
 }
 
@@ -2143,6 +2154,7 @@ high_watermark = 90        # % used: sweep down to low_watermark
 low_watermark = 85
 merged_idle = "1d"
 stale_idle = "14d"
+worktree_idle = "1d"       # clean, merged worktrees nobody uses go after this
 roots = ["~/scratch"]      # also Cargo caches, targets under these
 
 [artifacts]

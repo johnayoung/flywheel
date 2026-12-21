@@ -4765,13 +4765,13 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
     let said = lead
         .ok(
             ruling,
-            json!({"text": "No deploys after 18:00.", "enforced_by": "judgment"}),
+            json!({"text": "No deploys on Fridays.", "enforced_by": "judgment"}),
         )
         .await;
     assert!(said.starts_with("Recorded r4.\nYour rulings"), "{said}");
     let said = lead.ok(ruling, json!({"retire": "r4"})).await;
     assert!(said.starts_with("Retired r4."), "{said}");
-    assert!(!said.contains("18:00"), "{said}");
+    assert!(!said.contains("Fridays"), "{said}");
     let (refused, why) = lead.tool(ruling, json!({"retire": "r4"})).await;
     assert!(refused, "{why}");
     let (refused, why) = lead

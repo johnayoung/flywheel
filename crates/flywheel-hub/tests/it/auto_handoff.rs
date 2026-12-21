@@ -668,7 +668,7 @@ async fn tick(hub: &mut TestHub) -> Agent {
 const HARD_90: &str = "180k tokens (90%, past the hard threshold of 150k";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_finished_worker_of_a_running_lead_is_left_to_its_lead() {
+async fn a_finished_worker_below_hard_is_left_to_its_lead_and_a_failed_one_past_hard_is_not() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
@@ -678,19 +678,19 @@ async fn a_finished_worker_of_a_running_lead_is_left_to_its_lead() {
     progress_turn(&done, steps("completed", "completed")).await;
     progress_turn(&midway, steps("in_progress", "pending")).await;
 
-    over(&done, 90.0).await;
+    over(&done, 70.0).await;
     over(&midway, 90.0).await;
     done.hook("Stop", json!({})).await;
     failed(&midway).await;
+    warned(&hub, &midway, HARD_90).await;
     let next = handed_off(&hub, &midway, "midway-2").await;
     assert_eq!(next["owner"], lead.id.as_str(), "{next}");
-    assert!(!midway.typed().contains(WARNED), "{}", midway.typed());
     kept(&hub, &done, "done-2").await;
     assert!(!done.typed().contains(WARNED), "{}", done.typed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_planless_worker_of_a_running_lead_is_handed_off_only_mid_job() {
+async fn a_planless_worker_of_a_running_lead_is_handed_off_only_past_hard() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
@@ -702,36 +702,49 @@ async fn a_planless_worker_of_a_running_lead_is_handed_off_only_mid_job() {
     over(&hard, 90.0).await;
     failed(&hard).await;
     soft.hook("Stop", json!({})).await;
+    warned(&hub, &hard, HARD_90).await;
     handed_off(&hub, &hard, "hard-2").await;
-    assert!(!hard.typed().contains(WARNED), "{}", hard.typed());
     kept(&hub, &soft, "soft-2").await;
     assert!(!soft.typed().contains(WARNED), "{}", soft.typed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_worker_done_past_hard_with_unmarked_steps_is_left_to_its_lead() {
+async fn a_led_worker_working_past_hard_is_handed_off_and_stays_under_its_lead() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
-    let stale = hub.claude("stale", Some(&lead), json!({})).await;
+    let busy = hub.claude("busy", Some(&lead), json!({})).await;
+    let below = hub.claude("below", Some(&lead), json!({})).await;
     lead.turn().await;
-    progress_turn(&stale, steps("completed", "in_progress")).await;
+    progress_turn(&busy, steps("completed", "in_progress")).await;
+    progress_turn(&below, steps("completed", "in_progress")).await;
 
-    over(&stale, 90.0).await;
-    let _pace = tick(&mut hub).await;
-    stale
-        .hook(
-            "Stop",
-            json!({"last_assistant_message": "Done: A and B landed on the branch."}),
-        )
-        .await;
-    support::eventually_async("the worker done", WAIT, async || {
-        let state = hub.session(&stale.id).await["agent"]["state"].clone();
-        if state == "done" { Ok(()) } else { Err(state) }
+    over(&busy, 90.0).await;
+    over(&below, 70.0).await;
+    support::eventually_async("the workers working", WAIT, async || {
+        let states = json!([
+            hub.session(&busy.id).await["agent"]["state"],
+            hub.session(&below.id).await["agent"]["state"],
+        ]);
+        if states
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|s| s == "working")
+        {
+            Ok(())
+        } else {
+            Err(states)
+        }
     })
     .await;
-    kept(&hub, &stale, "stale-2").await;
-    hub.not_told(&stale, WARNED).await;
+    warned(&hub, &busy, HARD_90).await;
+    below.hook("Stop", json!({})).await;
+    let next = handed_off(&hub, &busy, "busy-2").await;
+    assert_eq!(next["owner"], lead.id.as_str(), "{next}");
+    assert_eq!(next["parent"], lead.id.as_str(), "{next}");
+    kept(&hub, &below, "below-2").await;
+    assert!(!below.typed().contains(WARNED), "{}", below.typed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -783,6 +796,7 @@ async fn a_worker_handed_off_after_its_lead_was_is_removed() {
 
     over(&worker, 90.0).await;
     failed(&worker).await;
+    warned(&hub, &worker, HARD_90).await;
     let next = handed_off(&hub, &worker, "worker-2").await;
     assert_eq!(next["owner"], lead_next["id"], "{next}");
     let path = format!("/api/sessions/{}", worker.id);

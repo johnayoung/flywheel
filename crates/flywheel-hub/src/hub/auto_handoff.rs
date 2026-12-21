@@ -148,14 +148,12 @@ fn step_done_in_last_turn(detail: &Detail) -> bool {
 }
 
 fn lead_owns(detail: &Detail, threshold: Threshold) -> bool {
-    match detail.snapshot.status.as_str() {
-        "working" | "done" => true,
-        "failed" => false,
-        _ => match own_plan(detail) {
-            Some(plan) => !plan.items.iter().any(|i| i.status.is_open()),
-            None => threshold == Threshold::Soft,
-        },
-    }
+    threshold == Threshold::Soft
+        && match detail.snapshot.status.as_str() {
+            "working" | "done" => true,
+            "failed" => false,
+            _ => own_plan(detail).is_none_or(|plan| !plan.items.iter().any(|i| i.status.is_open())),
+        }
 }
 
 impl Hub {
@@ -254,7 +252,7 @@ impl Hub {
                 limit,
                 threshold: threshold.as_str().to_owned(),
             };
-            if !led {
+            if !led || threshold == Threshold::Hard {
                 self.warn_context(&record, &auto);
             }
             if self.auto_handoffs().tried.contains(&record.id) {

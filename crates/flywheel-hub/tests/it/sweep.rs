@@ -525,7 +525,7 @@ async fn a_sweep_removes_clean_merged_idle_worktrees_and_says_why_it_keeps_the_r
         "{text}"
     );
     assert!(
-        line(&wip).contains("unmerged: 1 commit main lacks"),
+        line(&wip).contains("unmerged: branch wip not merged into main (1 commit it lacks)"),
         "{text}"
     );
     assert!(line(&in_session).contains("session: session"), "{text}");

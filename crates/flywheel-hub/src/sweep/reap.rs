@@ -170,16 +170,27 @@ fn judge(
     if let Some(why) = list.cannot_remove {
         return Err((Reason::Dirty, why));
     }
+    let not_merged = |why: String| {
+        Err((
+            Reason::Unmerged,
+            format!(
+                "branch {} not merged into {} ({why})",
+                worktree.branch, worktree.base
+            ),
+        ))
+    };
     let merged = match list.merged {
-        Some(m @ (Merged::Ancestor | Merged::PatchEquivalent { .. })) => m,
+        Some(m @ Merged::Ancestor) => m,
+        Some(Merged::PatchEquivalent { commits }) => {
+            return not_merged(format!(
+                "{} squashed or rebased in, not ancestors",
+                crate::util::plural(commits as usize, "commit")
+            ));
+        }
         Some(Merged::Unmerged { commits }) => {
-            return Err((
-                Reason::Unmerged,
-                format!(
-                    "{} {} lacks",
-                    crate::util::plural(commits as usize, "commit"),
-                    worktree.base
-                ),
+            return not_merged(format!(
+                "{} it lacks",
+                crate::util::plural(commits as usize, "commit")
             ));
         }
         None => {

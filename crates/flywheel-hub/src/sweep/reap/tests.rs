@@ -88,6 +88,7 @@ struct Fleet {
     dirty: PathBuf,
     untracked: PathBuf,
     unmerged: PathBuf,
+    squashed: PathBuf,
     detached: PathBuf,
     in_session: PathBuf,
     kept: PathBuf,
@@ -110,6 +111,9 @@ fn fleet() -> Fleet {
     let untracked = worktree(&repo, "untracked", false);
     std::fs::write(untracked.join("notes.md"), "keep me").unwrap();
     let unmerged = worktree(&repo, "unmerged", true);
+    let squashed = worktree(&repo, "squashed", true);
+    git(&repo, &["merge", "-q", "--squash", "squashed"]);
+    git(&repo, &["commit", "-q", "-m", "squash-merge squashed"]);
     let detached = worktree(&repo, "detached", false);
     git(&detached, &["checkout", "-q", "--detach"]);
     let in_session = worktree(&repo, "in-session", false);
@@ -122,6 +126,7 @@ fn fleet() -> Fleet {
         &dirty,
         &untracked,
         &unmerged,
+        &squashed,
         &detached,
         &in_session,
         &kept,
@@ -140,6 +145,7 @@ fn fleet() -> Fleet {
         dirty,
         untracked,
         unmerged,
+        squashed,
         detached,
         in_session,
         kept,
@@ -191,7 +197,16 @@ fn only_clean_merged_unused_idle_worktrees_are_candidates_and_each_other_says_wh
     let expect = [
         (&f.dirty, Reason::Dirty, "1 uncommitted change(s)"),
         (&f.untracked, Reason::Dirty, "1 untracked path(s)"),
-        (&f.unmerged, Reason::Unmerged, "1 commit main lacks"),
+        (
+            &f.unmerged,
+            Reason::Unmerged,
+            "branch unmerged not merged into main (1 commit it lacks)",
+        ),
+        (
+            &f.squashed,
+            Reason::Unmerged,
+            "branch squashed not merged into main (1 commit squashed or rebased in",
+        ),
         (&f.detached, Reason::Detached, "detached HEAD"),
         (&f.in_session, Reason::Session, "session worker-1"),
         (&f.kept, Reason::KeepMarker, ".fw-keep-build"),
@@ -229,6 +244,7 @@ fn a_run_removes_the_candidates_through_the_close_path_and_nothing_else() {
         &f.dirty,
         &f.untracked,
         &f.unmerged,
+        &f.squashed,
         &f.detached,
         &f.in_session,
         &f.kept,
@@ -238,6 +254,8 @@ fn a_run_removes_the_candidates_through_the_close_path_and_nothing_else() {
     }
     assert!(f.untracked.join("notes.md").exists());
     assert!(branch_exists(&f.repo, "unmerged"));
+    assert!(branch_exists(&f.repo, "squashed"));
+    assert!(branch_exists(&f.repo, "detached"));
 }
 
 #[test]

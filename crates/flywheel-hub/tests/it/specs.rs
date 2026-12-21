@@ -1293,3 +1293,147 @@ async fn idle_close_spares_the_session_of_an_open_spec() {
     assert!(view["ending"].is_null(), "{view}");
     hub.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_session_that_hands_off_stays_the_specs_build() {
+    let hub = TestHub::start().await;
+    let (id, _, _) = hub.ready_spec("dark-mode").await;
+    let (view, builder) = hub.approved(&id).await;
+    let first = view["build"]["id"].as_str().unwrap().to_owned();
+    let export = PathBuf::from(view["spec"]["export_path"].as_str().unwrap());
+    hub.fresh();
+    let (failed, said) = hub
+        .tool(
+            &builder,
+            "replace_session",
+            json!({"to": "build-dark-mode", "name": "build-dark-mode-2",
+                   "prompt": "Goal: go on building dark-mode."}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    hub.rest(&builder).await;
+    hub.launched().await;
+    support::eventually_async(
+        "the first build session to end",
+        Duration::from_secs(30),
+        async || {
+            hub.session_view(&first)
+                .await
+                .is_none_or(|v| v["state"] != "running")
+        },
+    )
+    .await;
+    let view = hub.view(&id).await;
+    let second = view["build"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(second, first, "{view}");
+    assert_eq!(view["build"]["name"], "build-dark-mode-2", "{view}");
+    assert_eq!(view["build"]["live"], true, "{view}");
+    assert_eq!(view["spec"]["build_session_id"], second.as_str(), "{view}");
+    assert_eq!(view["reopenable"], false, "{view}");
+    assert_eq!(view["buildable"], false, "{view}");
+    for verb in ["build", "reopen"] {
+        let (status, body) = hub
+            .call(
+                reqwest::Method::POST,
+                &format!("/api/specs/{id}/{verb}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{verb}: {body}");
+    }
+    assert!(export.exists(), "the successor still reads the export");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn approve_says_why_its_build_did_not_start() {
+    let hub = TestHub::start().await;
+    let (id, _, _) = hub.ready_spec("no-folder").await;
+    std::fs::remove_dir_all(&hub.repo).unwrap();
+    let view = hub
+        .hub
+        .spec_approve(&id, &Work::new(hub.dir.path()))
+        .unwrap();
+    assert_eq!(view["spec"]["state"], "approved", "{view}");
+    assert!(
+        view["build_error"].as_str().is_some_and(|e| !e.is_empty()),
+        "{view}"
+    );
+    assert_eq!(view["build"], Value::Null, "{view}");
+    assert_eq!(view["buildable"], true, "{view}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_approved_before_build_sessions_is_neither_reopened_nor_built() {
+    let hub = TestHub::start().await;
+    let (id, _, _) = hub.ready_spec("old-one").await;
+    let (view, _) = hub.approved(&id).await;
+    hub.ended(view["build"]["id"].as_str().unwrap()).await;
+    let conn = rusqlite::Connection::open(hub.dir.path().join("state").join("specs.db")).unwrap();
+    conn.execute(
+        "UPDATE specs SET legacy = 1, build_session_id = NULL WHERE id = ?1",
+        [&id],
+    )
+    .unwrap();
+    let view = hub.view(&id).await;
+    assert_eq!(view["spec"]["legacy"], true, "{view}");
+    assert_eq!(view["reopenable"], false, "{view}");
+    assert_eq!(view["buildable"], false, "{view}");
+    for verb in ["build", "reopen"] {
+        let (status, body) = hub
+            .call(
+                reqwest::Method::POST,
+                &format!("/api/specs/{id}/{verb}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{verb}: {body}");
+    }
+    let export = PathBuf::from(view["spec"]["export_path"].as_str().unwrap());
+    assert!(export.exists());
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spec_authors_successor_launches_as_a_spec_author() {
+    let hub = TestHub::start().await;
+    let (session, agent) = hub.spec_session("hand me on").await;
+    let name = hub.get(&format!("/api/sessions/{session}")).await["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    hub.fresh();
+    let (failed, said) = hub
+        .tool(
+            &agent,
+            "replace_session",
+            json!({"to": name, "name": "spec-next", "prompt": "Goal: go on with the spec."}),
+        )
+        .await;
+    assert!(!failed, "{said}");
+    hub.rest(&agent).await;
+    let successor = hub.launched().await;
+    let args = hub.args();
+    assert!(
+        args.iter().any(|a| a == "--disable-slash-commands"),
+        "{args:?}"
+    );
+    assert_eq!(
+        successor
+            .env
+            .get("CLAUDE_CODE_DISABLE_AUTO_MEMORY")
+            .map(String::as_str),
+        Some("1")
+    );
+    let next = hub.get("/api/sessions").await["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "spec-next")
+        .cloned()
+        .expect("the successor runs");
+    assert_eq!(next["labels"]["fw.spec"], "author", "{next}");
+    assert_eq!(next["continues"], session.as_str(), "{next}");
+    hub.shutdown().await;
+}

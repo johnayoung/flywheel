@@ -1952,6 +1952,7 @@ impl Hub {
                 r.first_prompt = goal;
             }
         })?;
+        self.build_handed_on(&record.id, &new_id);
         match &auto {
             Some(auto) => {
                 self.hand_over(&record.id, &new_id);
@@ -2557,7 +2558,8 @@ pub(super) fn successor_start(record: &SessionRecord, successor: &Successor) -> 
         created_at: Utc::now(),
         build_budget: record.no_build_budget.then_some(false),
         top_level: false,
-        spec: false,
+        spec: record.labels.get(crate::labels::SPEC).map(String::as_str)
+            == Some(crate::labels::SPEC_AUTHOR),
         reviewing: record.reviewing.clone(),
         labels: record
             .labels

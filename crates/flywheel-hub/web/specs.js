@@ -397,6 +397,7 @@ window.FwHubSpecs = function (ctx) {
   function whatNow(r, ph) {
     if (ph === "withdrawn") return "Withdrawn";
     if (ph === "approved") {
+      if (r.spec.legacy) return "Approved and built before build sessions";
       if (buildLive(r)) return "Approved: its build session is working; nothing needed from you";
       if (r.build) return "Approved: its build session is not running";
       return "Approved: no build session is running";
@@ -420,7 +421,7 @@ window.FwHubSpecs = function (ctx) {
     } else if (ph === "approved") {
       const build = r.build ? `<div class="sp-review"><span class="field-label">Build session</span><span class="sp-task-note">${buildLive(r) ? "working" : "not running"}</span><span class="sp-task-sess">${sessionLink(r.build)}</span></div>` : "";
       foot = `${r.spec.export_path ? `<p class="sp-note">Exported to <code>${esc(r.spec.export_path)}</code>.</p>` : ""}${build}
-        <div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab ghost" data-sp-reopen${off(r.reopenable)}>Reopen</button><button type="button" class="slab ghost" data-sp-withdraw${off(true)}>Withdraw</button><button type="button" class="slab" data-sp-build${off(!buildLive(r))}>Start build</button></div>`;
+        <div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab ghost" data-sp-reopen${off(r.reopenable)}>Reopen</button><button type="button" class="slab ghost" data-sp-withdraw${off(true)}>Withdraw</button><button type="button" class="slab" data-sp-build${off(r.buildable && !buildLive(r))}>Start build</button></div>`;
     } else if (ph === "ready") {
       foot = `<p class="sp-note">Approving locks the spec, writes it to the project's specs, and starts one build session that plans it, uses workers, and lands it.</p>
         <div class="sp-actions"><button type="button" class="slab ghost" data-sp-edit>Edit answers</button><span class="sp-spacer"></span><button type="button" class="slab" data-sp-approve${off(true)}>Approve spec</button></div>`;
@@ -716,7 +717,8 @@ window.FwHubSpecs = function (ctx) {
         ui.busy = true;
         render();
         return act(r, "approve", undefined, (out) => {
-          toast(out && out.build ? `${r.spec.name} approved: ${out.build.name} is building it.` : `${r.spec.name} approved.`);
+          if (out && out.build_error) toast(`${r.spec.name} approved, but its build did not start: ${out.build_error}`, { timeout: 6000, tone: "bad" });
+          else toast(out && out.build ? `${r.spec.name} approved: ${out.build.name} is building it.` : `${r.spec.name} approved.`);
           loadList();
           if (ctx.refresh) ctx.refresh();
         }).finally(() => {

@@ -549,7 +549,9 @@ fn a_schema_11_specs_db_drops_the_build_tables_and_renders_old_drafts() {
              CREATE TRIGGER spec_task_state_moves BEFORE UPDATE OF state ON spec_tasks
              BEGIN SELECT 1; END;
              INSERT INTO specs (id, name, request, folder, state, size, created_at, approved_at)
-             VALUES ('spec-0000dddd', 'old-spec', 'r', '/tmp', 'approved', 'L', 1, 2);",
+             VALUES ('spec-0000dddd', 'old-spec', 'r', '/tmp', 'approved', 'L', 1, 2);
+             INSERT INTO specs (id, name, request, folder, state, size, created_at)
+             VALUES ('spec-0000eeee', 'old-draft', 'r', '/tmp', 'writing', 'S', 3);",
         )
         .unwrap();
         conn.execute(
@@ -568,7 +570,13 @@ fn a_schema_11_specs_db_drops_the_build_tables_and_renders_old_drafts() {
     let markdown = render_markdown(&record.spec, &draft, 2);
     assert!(markdown.contains("- **C1**: does x"), "{markdown}");
     assert!(!markdown.contains("held-out") && !markdown.contains("cargo test"));
-    assert_eq!(store.list().unwrap().len(), 1);
+    assert!(
+        record.spec.legacy,
+        "an approved spec from the old pipeline is legacy"
+    );
+    assert_eq!(record.spec.build_session_id, None);
+    assert!(!store.get("spec-0000eeee").unwrap().spec.legacy);
+    assert_eq!(store.list().unwrap().len(), 2);
     let conn = rusqlite::Connection::open(&path).unwrap();
     let left: i64 = conn
         .query_row(

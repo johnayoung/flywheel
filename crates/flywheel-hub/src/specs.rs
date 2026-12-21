@@ -196,6 +196,17 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
         if have == 0 {
             conn.execute_batch("ALTER TABLE specs ADD COLUMN build_session_id TEXT;")?;
         }
+        let have: i64 = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('specs') WHERE name = 'legacy'",
+            [],
+            |r| r.get(0),
+        )?;
+        if have == 0 {
+            conn.execute_batch(
+                "ALTER TABLE specs ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0;
+                 UPDATE specs SET legacy = 1 WHERE state = 'approved';",
+            )?;
+        }
         conn.execute_batch(
             "DROP TRIGGER IF EXISTS spec_task_state_moves;
              DROP TABLE IF EXISTS spec_reviews;
@@ -312,6 +323,8 @@ pub struct Spec {
     pub posted_by_session: Option<String>,
     pub posted_by_name: Option<String>,
     pub build_session_id: Option<String>,
+    #[serde(default)]
+    pub legacy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -762,7 +775,7 @@ pub fn new_spec_id() -> String {
 
 const SPEC_COLUMNS: &str = "id, name, request, folder, session_id, state, created_at, \
                             approved_at, export_path, export_sha, posted_by, posted_by_session, \
-                            posted_by_name, build_session_id";
+                            posted_by_name, build_session_id, legacy";
 
 fn spec_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Spec> {
     Ok(Spec {
@@ -780,6 +793,7 @@ fn spec_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Spec> {
         posted_by_session: row.get(11)?,
         posted_by_name: row.get(12)?,
         build_session_id: row.get(13)?,
+        legacy: row.get(14)?,
     })
 }
 
@@ -1560,6 +1574,20 @@ impl SpecStore {
                 )));
             }
             read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))
+        })
+    }
+
+    pub fn follow_build(&self, from: &str, to: &str) -> Res<Vec<String>> {
+        self.transaction(|tx| {
+            let ids = tx
+                .prepare_cached("SELECT id FROM specs WHERE build_session_id = ?1")?
+                .query_map(params![from], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            tx.execute(
+                "UPDATE specs SET build_session_id = ?2 WHERE build_session_id = ?1",
+                params![from, to],
+            )?;
+            Ok(ids)
         })
     }
 

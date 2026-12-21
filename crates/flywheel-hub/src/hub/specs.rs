@@ -256,6 +256,24 @@ impl Hub {
                 "model": reported.clone().or(launched), "model_reported": reported.is_some() })
     }
 
+    pub(super) fn build_handed_on(&self, from: &str, to: &str) {
+        let moved = match self.specs.follow_build(from, to) {
+            Ok(moved) => moved,
+            Err(e) => {
+                eprintln!("fw hub: specs built by {from} do not follow its successor {to}: {e}");
+                return;
+            }
+        };
+        for id in moved {
+            self.spec_changed(
+                &id,
+                "spec.build",
+                Some(to),
+                json!({ "spec": id, "session": to, "continues": from }),
+            );
+        }
+    }
+
     fn build_running(&self, record: &SpecRecord) -> bool {
         record
             .spec
@@ -275,10 +293,13 @@ impl Hub {
             .build_session_id
             .as_deref()
             .map(|sid| self.session_ref(sid));
-        let reopenable = record.spec.state == SpecState::Approved && !self.build_running(record);
+        let open = record.spec.state == SpecState::Approved
+            && !record.spec.legacy
+            && !self.build_running(record);
         json!({
             "spec": record.spec,
-            "reopenable": reopenable,
+            "reopenable": open,
+            "buildable": open,
             "batches": record.batches,
             "questions": record.questions,
             "draft": record.draft,
@@ -417,6 +438,14 @@ impl Hub {
             ))
             .into());
         }
+        if record.spec.legacy {
+            return Err(StateError::Conflict(format!(
+                "spec {} was approved and built before build sessions: start a new spec to build \
+                 it again",
+                record.spec.name
+            ))
+            .into());
+        }
         if self.build_running(&record) {
             return Err(StateError::Conflict(format!(
                 "spec {} has its build session running already",
@@ -479,6 +508,13 @@ impl Hub {
     pub fn spec_reopen(&self, id: &str) -> Result<Value, HubError> {
         let _one = spec_lock();
         let record = self.specs.get(id).map_err(spec_err)?;
+        if record.spec.state == SpecState::Approved && record.spec.legacy {
+            return Err(StateError::Conflict(format!(
+                "spec {} was approved and built before build sessions: it is not reopened",
+                record.spec.name
+            ))
+            .into());
+        }
         if record.spec.state == SpecState::Approved && self.build_running(&record) {
             return Err(StateError::Conflict(format!(
                 "spec {}'s build session is running: end it first, then reopen the spec",

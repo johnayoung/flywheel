@@ -381,7 +381,7 @@ Every event:
 | POST | `/api/sessions/{id}/answer` | open ask: `{"answers":[{index\|indices\|yes\|text\|skipped}],"note"?,"since"?,"preview"?}` / `{"text"}` -> `text` + broadcast's |
 | GET/POST | `/api/specs` | list / start `{"request","folder","kind"?}` -> 201 `session`; poster: credential |
 | GET | `/api/specs/{id}` | `spec` (`posted_by`, `build_session_id`), `reopenable`, `batches`, `questions`, `draft`, `session`, `build` |
-| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` (exports, starts `build-<name>`), `build` (when none runs), `resume`, `withdraw`, `reopen` (409 while a build session runs); not peers |
+| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` (exports, starts `build-<name>`), `build` (when none runs), `resume`, `scrap` (deletes the spec, ends its session; `{id}` may be a spec session that has not asked; 409 once approved), `reopen` (409 while a build session runs); not peers |
 
 ## Prompt queues
 

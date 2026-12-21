@@ -1,18 +1,20 @@
 "use strict";
 
-function confirmDialog({ kicker, title, body, ok, tone }) {
+function confirmDialog({ kicker, title, body, ok, alt, tone }) {
   const dialog = $("#dlg-confirm");
   $("#confirm-kicker").textContent = kicker || "confirm";
   $("#confirm-title").textContent = title;
   $("#confirm-body").textContent = body;
   $("#confirm-ok").textContent = ok || "Confirm";
+  $("#confirm-alt").textContent = alt || "";
+  $("#confirm-alt").hidden = !alt;
   $("#confirm-ok").classList.toggle("danger", tone !== "plain");
   dialog.returnValue = "";
   if (document.body.lastElementChild !== dialog) document.body.append(dialog);
   dialog.showModal();
   $("#confirm-ok").focus();
   return new Promise((resolve) => {
-    dialog.addEventListener("close", () => resolve(dialog.returnValue === "ok"), { once: true });
+    dialog.addEventListener("close", () => resolve(dialog.returnValue === "alt" ? "alt" : dialog.returnValue === "ok"), { once: true });
   });
 }
 

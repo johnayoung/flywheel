@@ -594,20 +594,10 @@ fn a_schema_11_specs_db_drops_the_build_tables_and_renders_old_drafts() {
 }
 
 const SPEC_STATECHART: &[(&str, &[&str])] = &[
-    (
-        "asking",
-        &["asking", "writing", "ready", "approved", "withdrawn"],
-    ),
-    (
-        "writing",
-        &["asking", "writing", "ready", "approved", "withdrawn"],
-    ),
-    (
-        "ready",
-        &["asking", "writing", "ready", "approved", "withdrawn"],
-    ),
-    ("approved", &["writing", "withdrawn"]),
-    ("withdrawn", &[]),
+    ("asking", &["asking", "writing", "ready", "approved"]),
+    ("writing", &["asking", "writing", "ready", "approved"]),
+    ("ready", &["asking", "writing", "ready", "approved"]),
+    ("approved", &["writing"]),
 ];
 
 fn charted(chart: &[(&str, &[&str])], from: &str, to: &str) -> bool {
@@ -641,7 +631,7 @@ fn the_move_table_is_the_statechart_and_the_store_trigger_follows_it() {
         })
         .unwrap();
     assert!(stored.contains("spec_state_moves"), "{stored}");
-    assert_eq!(SCHEMA, 12, "{bump}");
+    assert_eq!(SCHEMA, 13, "{bump}");
 }
 
 fn approved_spec(store: &SpecStore, dir: &Path, now: i64) -> String {
@@ -671,15 +661,81 @@ fn the_store_refuses_a_move_outside_the_lifecycle_whoever_writes_it() {
         )
     });
     assert!(raw.is_err(), "a raw approved -> asking write went through");
-    store.withdraw(&id).unwrap();
-    assert!(store.withdraw(&id).is_err());
-    let raw = store.with(|c| {
-        c.execute(
-            "UPDATE specs SET state = 'approved' WHERE id = ?1",
-            params![id],
+}
+
+fn rows_of(store: &SpecStore, id: &str) -> i64 {
+    store
+        .with(|c| {
+            let mut n = c.query_row(
+                "SELECT count(*) FROM specs WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            for table in SPEC_ROWS {
+                n += c.query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE spec_id = ?1"),
+                    params![id],
+                    |r| r.get::<_, i64>(0),
+                )?;
+            }
+            Ok(n)
+        })
+        .unwrap()
+}
+
+#[test]
+fn scrap_deletes_every_row_of_one_unapproved_spec_and_frees_its_name() {
+    let (dir, store) = store();
+    let ask = |session: &str| {
+        store
+            .ask(session, dir.path(), &first_ask(&["q1"]), 1)
+            .unwrap()
+            .spec
+            .id
+    };
+    let id = ask("s1");
+    store.discuss(&id, "q1", "why?", 2).unwrap();
+    store.submit(&id, 3).unwrap();
+    store
+        .draft("s1", &parse_draft(&draft_json()).unwrap(), 4)
+        .unwrap();
+    assert!(rows_of(&store, &id) >= 5);
+    store.scrap(&id).unwrap();
+    assert_eq!(rows_of(&store, &id), 0);
+    assert!(matches!(store.scrap(&id), Err(SpecError::NotFound(_))));
+
+    let again = ask("s2");
+    assert_ne!(again, id);
+    store.scrap(&again).unwrap();
+    let approved = approved_spec(&store, dir.path(), 5);
+    let before = rows_of(&store, &approved);
+    assert!(matches!(store.scrap(&approved), Err(SpecError::Invalid(_))));
+    assert_eq!(rows_of(&store, &approved), before);
+}
+
+#[test]
+fn a_schema_12_specs_db_loses_its_withdrawn_specs_and_keeps_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SPECS_FILE);
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        migrate(&conn, 0).unwrap();
+        conn.execute_batch(
+            "INSERT INTO specs (id, name, request, folder, state, created_at)
+             VALUES ('gone', 'gone', 'r', '/tmp', 'withdrawn', 1),
+                    ('kept', 'kept', 'r', '/tmp', 'writing', 2);
+             INSERT INTO spec_batches (spec_id, batch, opened_at) VALUES ('gone', 1, 1), ('kept', 1, 1);
+             INSERT INTO spec_messages (spec_id, qid, seq, who, text, at)
+             VALUES ('gone', 'q1', 1, 'you', 't', 1);
+             INSERT INTO spec_drafts (spec_id, version, body_json, at) VALUES ('gone', 1, '{}', 1);",
         )
-    });
-    assert!(raw.is_err(), "a withdrawn spec came back");
+        .unwrap();
+        conn.pragma_update(None, "user_version", 12).unwrap();
+    }
+    let store = SpecStore::new(dir.path());
+    assert_eq!(rows_of(&store, "gone"), 0);
+    assert_eq!(rows_of(&store, "kept"), 2);
+    assert_eq!(store.get("kept").unwrap().spec.state, SpecState::Writing);
 }
 
 #[test]

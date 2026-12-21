@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 pub const SPECS_FILE: &str = "specs.db";
-const SCHEMA: i64 = 12;
+const SCHEMA: i64 = 13;
 pub const MAX_BATCH: usize = 5;
 pub const MAX_QUESTIONS: usize = 10;
 pub const MAX_CRITERIA: usize = 5;
@@ -73,6 +73,13 @@ const V1_DDL: &str = "CREATE TABLE IF NOT EXISTS specs (
                  submitted_at INTEGER,
                  PRIMARY KEY (spec_id, batch)
              );";
+
+const SPEC_ROWS: [&str; 4] = [
+    "spec_questions",
+    "spec_messages",
+    "spec_drafts",
+    "spec_batches",
+];
 
 fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
     if from < 1 {
@@ -214,6 +221,15 @@ fn migrate(conn: &rusqlite::Connection, from: i64) -> rusqlite::Result<()> {
              DROP TABLE IF EXISTS spec_sessions;
              DROP TABLE IF EXISTS spec_leftovers;",
         )?;
+    }
+    if from < 13 {
+        for table in SPEC_ROWS {
+            conn.execute_batch(&format!(
+                "DELETE FROM {table} WHERE spec_id IN \
+                 (SELECT id FROM specs WHERE state = 'withdrawn');"
+            ))?;
+        }
+        conn.execute_batch("DELETE FROM specs WHERE state = 'withdrawn';")?;
         conn.execute_batch(&moves_ddl())?;
     }
     Ok(())
@@ -262,28 +278,17 @@ pub enum SpecState {
     Writing,
     Ready,
     Approved,
-    Withdrawn,
 }
 
 impl SpecState {
-    pub const ALL: [Self; 5] = [
-        Self::Asking,
-        Self::Writing,
-        Self::Ready,
-        Self::Approved,
-        Self::Withdrawn,
-    ];
+    pub const ALL: [Self; 4] = [Self::Asking, Self::Writing, Self::Ready, Self::Approved];
 
     pub fn is_locked(self) -> bool {
-        matches!(self, Self::Approved | Self::Withdrawn)
+        matches!(self, Self::Approved)
     }
 
     pub fn can_move(self, to: Self) -> bool {
-        match (self, to) {
-            (Self::Approved, Self::Writing | Self::Withdrawn) => true,
-            (Self::Approved | Self::Withdrawn, _) => false,
-            _ => true,
-        }
+        self != Self::Approved || to == Self::Writing
     }
 
     pub fn as_str(self) -> &'static str {
@@ -292,7 +297,6 @@ impl SpecState {
             Self::Writing => "writing",
             Self::Ready => "ready",
             Self::Approved => "approved",
-            Self::Withdrawn => "withdrawn",
         }
     }
 
@@ -301,7 +305,6 @@ impl SpecState {
             "asking" => Self::Asking,
             "writing" => Self::Writing,
             "ready" => Self::Ready,
-            "withdrawn" => Self::Withdrawn,
             _ => Self::Approved,
         }
     }
@@ -1537,7 +1540,7 @@ impl SpecStore {
             let changed = tx.execute(
                 "UPDATE specs SET state = 'approved', approved_at = ?2, export_path = ?3, \
                  export_sha = ?4, build_session_id = NULL \
-                 WHERE id = ?1 AND state NOT IN ('approved', 'withdrawn')",
+                 WHERE id = ?1 AND state <> 'approved'",
                 params![id, now, path.to_string_lossy(), sha],
             )?;
             if changed == 0 {
@@ -1617,14 +1620,34 @@ impl SpecStore {
         })
     }
 
-    pub fn withdraw(&self, id: &str) -> Res<Spec> {
+    pub fn scrap(&self, id: &str) -> Res<()> {
         self.transaction(|tx| {
             let spec = read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))?;
-            if spec.state == SpecState::Withdrawn {
-                return Err(invalid(format!("spec {} is withdrawn already", spec.name)));
+            if spec.state.is_locked() {
+                return Err(invalid(format!(
+                    "spec {} is {}: only a spec that is not approved is scrapped",
+                    spec.name,
+                    spec.state.as_str()
+                )));
             }
-            set_state(tx, id, SpecState::Withdrawn)?;
-            read_spec(tx, id)?.ok_or_else(|| not_found(format!("spec {id}")))
+            for table in SPEC_ROWS {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE spec_id = ?1"),
+                    params![id],
+                )?;
+            }
+            tx.execute("DELETE FROM specs WHERE id = ?1", params![id])?;
+            Ok(())
+        })
+    }
+
+    pub fn unpost(&self, session: &str) -> Res<()> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM spec_posters WHERE session_id = ?1",
+                params![session],
+            )
+            .map(drop)
         })
     }
 
@@ -1685,6 +1708,13 @@ pub fn approved_prompt(name: &str, version: i64) -> String {
     format!(
         "From the flywheel hub: the operator approved spec {name} (draft v{version}) and a build \
          session has it now. Your part is done: change nothing and end your turn."
+    )
+}
+
+pub fn scrapped_prompt(name: &str) -> String {
+    format!(
+        "From the flywheel hub: the operator scrapped spec {name}; it is gone. Ask and draft \
+         nothing more for it."
     )
 }
 

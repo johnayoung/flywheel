@@ -139,7 +139,7 @@ try {
   check(first.author.args.includes("--disable-slash-commands"), "a spec session starts with skills and slash commands off");
   await api("DELETE", `/api/sessions/${first.session}?force=true`);
 
-  const second = await writtenSpec("withdrawable");
+  const second = await writtenSpec("scrappable");
   await api("DELETE", `/api/sessions/${second.session}?force=true`);
 
   const firstView = await api("GET", `/api/specs/${first.id}`);
@@ -156,8 +156,8 @@ try {
   const trouble = page.locator(".sp-trouble");
   await trouble.waitFor({ timeout: 15000 }).catch(() => {});
   const labels = await trouble.locator("button").allTextContents();
-  check(labels.join(",") === "Revise,Withdraw", `a ready spec with no author offers Revise and Withdraw (${labels})`);
-  await page.screenshot({ path: path.join(out, "revise-withdraw.png") });
+  check(labels.join(",") === "Revise,Scrap", `a ready spec with no author offers Revise and Scrap (${labels})`);
+  await page.screenshot({ path: path.join(out, "revise-scrap.png") });
 
   await trouble.locator("[data-sp-resume]").click();
   const reviser = await launch().catch(() => null);
@@ -166,20 +166,51 @@ try {
   check(revised.spec.session_id && revised.spec.session_id !== first.session, "the new session is bound to the spec");
 
   await page.locator(`[data-sp-pick="${second.id}"]`).click();
-  const drop = page.locator(".sp-trouble [data-sp-withdraw]");
-  await drop.waitFor({ timeout: 15000 }).catch(() => {});
+  const drop = page.locator(".sp-trouble [data-sp-scrap]");
+  const listed = (id) => page.locator(`[data-sp-pick="${id}"]`);
+  const gone = async (id) => (await api("GET", "/api/specs")).every((s) => s.id !== id);
+  await drop.click();
+  const offered = await page.locator("#dlg-confirm .sheet-foot button:visible").allTextContents();
+  check(offered.join(",") === "Cancel,Scrap and start over,Scrap", `Scrap asks once, with start over beside it (${offered})`);
+  await page.screenshot({ path: path.join(out, "scrap-confirm.png") });
+  await page.locator('#dlg-confirm button[value="cancel"]').click();
+  check(!(await gone(second.id)), "Cancel keeps the spec");
   await drop.click();
   await page.locator("#confirm-ok").click();
-  await until("the second spec is withdrawn", async () => (await api("GET", `/api/specs/${second.id}`)).spec.state === "withdrawn", 30000).catch(() => {});
-  const gone = await api("GET", `/api/specs/${second.id}`);
-  check(gone.spec.state === "withdrawn", "Withdraw withdraws the spec");
-  const shown = await page.waitForFunction(
-    (id) => !!document.querySelector(`[data-sp-pick="${id}"]`)?.closest("ul")?.previousElementSibling?.textContent?.includes("Withdrawn"),
-    second.id,
-    { timeout: 15000 },
-  ).then(() => true, () => false);
-  check(shown, "the card shows the spec under Withdrawn");
-  await page.screenshot({ path: path.join(out, "withdrawn.png") });
+  await listed(second.id).waitFor({ state: "detached", timeout: 15000 });
+  check(await gone(second.id), "Scrap deletes the spec and its row leaves the list");
+  check((await page.locator("#sp-req").inputValue()) === "", "plain Scrap leaves the new-spec form empty");
+  await page.screenshot({ path: path.join(out, "scrapped.png") });
+
+  const asking = await api("POST", "/api/specs", { request: "build again\nwith two lines", folder: repo });
+  const asker = await launch();
+  const said = await tool(asker, "spec_ask", { name: "again", request: "build again\nwith two lines", questions: [question] });
+  const askingId = JSON.parse(said.split("\n")[0]).spec;
+  const held = async () => (await api("GET", "/api/holds?kind=spec")).count;
+  check((await held()) === 1, "an asking spec holds in Needs you");
+  await listed(askingId).click();
+  await drop.waitFor();
+  await page.screenshot({ path: path.join(out, "asking-before-scrap.png") });
+  await drop.click();
+  await page.locator("#confirm-alt").click();
+  await listed(askingId).waitFor({ state: "detached", timeout: 15000 });
+  const form = page.locator("#sp-req");
+  check((await form.inputValue()) === "build again\nwith two lines", `start over fills the old request in (${JSON.stringify(await form.inputValue())})`);
+  check(await form.evaluate((el) => el === document.activeElement), "the request is focused for editing");
+  check((await page.locator("#sp-folder").inputValue()) === repo, "the folder is kept");
+  check((await gone(askingId)) && (await held()) === 0, "start over deletes the old spec and its hold");
+  const sessions = (await api("GET", "/api/sessions")).sessions;
+  check(!sessions.some((s) => s.id === asking.session), "its author session is gone");
+  await page.screenshot({ path: path.join(out, "start-over-form.png") });
+  await page.locator("[data-sp-start]").click();
+  const again = await launch();
+  check(again.args.includes("build again\nwith two lines"), "one click starts a new spec with the same request");
+  await drop.waitFor();
+  await page.screenshot({ path: path.join(out, "reading.png") });
+  await drop.click();
+  await page.locator("#confirm-ok").click();
+  await page.locator("#sp-req").waitFor();
+  check((await page.locator('[data-sp-pick^="pending:"]').count()) === 0, "a spec that has not asked yet is scrapped too");
 
   const third = await writtenSpec("approvable");
   await page.locator(`[data-sp-pick="${third.id}"]`).click();
@@ -189,6 +220,8 @@ try {
   check(!!builder && !builder.args.includes("--disable-slash-commands") && builder.list[builder.list.indexOf("--model") + 1] === "opus", "Approve starts a build session as a lead on opus");
   const approved = await api("GET", `/api/specs/${third.id}`);
   check(approved.spec.state === "approved" && !!approved.spec.export_path && fs.existsSync(approved.spec.export_path), "Approve exports the spec");
+  await page.locator(".sp-review").waitFor({ timeout: 15000 }).catch(() => {});
+  check((await page.locator("[data-sp-scrap]").count()) === 0, "an approved spec offers no Scrap");
   const badge = page.locator(".sp-review .sp-task-note");
   const working = await page.waitForFunction(() => document.querySelector(".sp-review .sp-task-note")?.textContent === "working", null, { timeout: 15000 }).then(() => true, () => false);
   check(working, `a running build session reads working (${await badge.textContent().catch(() => "")})`);

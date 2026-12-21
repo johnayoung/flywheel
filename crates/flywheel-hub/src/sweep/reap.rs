@@ -16,6 +16,7 @@ pub struct Reapable {
     #[serde(flatten)]
     pub worktree: WorktreeRef,
     pub merged: Merged,
+    pub head: String,
     pub newest: DateTime<Utc>,
 }
 
@@ -304,6 +305,7 @@ fn judge(
     Ok(Reapable {
         worktree,
         merged,
+        head: tree.head.clone(),
         newest: DateTime::<Utc>::from(newest),
     })
 }
@@ -336,12 +338,54 @@ pub fn survey(look: &Survey<'_>) -> Reap {
     reap
 }
 
+fn moved(worktree: &WorktreeRef, head: &str) -> Option<(Reason, String)> {
+    let path = &worktree.path;
+    let read = |args: &[&str]| match crate::git::git_answer(path, args) {
+        Ok((true, out)) => Ok(Some(out.trim().to_owned())),
+        Ok((false, _)) => Ok(None),
+        Err(e) => Err((Reason::Uncertain, format!("git: {e}"))),
+    };
+    let surveyed = format!("refs/heads/{}", worktree.branch);
+    let (symbolic, commit) = match (
+        read(&["symbolic-ref", "-q", "HEAD"]),
+        read(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]),
+    ) {
+        (Ok(symbolic), Ok(commit)) => (symbolic, commit),
+        (Err(held), _) | (_, Err(held)) => return Some(held),
+    };
+    if symbolic.as_deref() != Some(surveyed.as_str()) {
+        return Some((
+            Reason::Uncertain,
+            format!(
+                "HEAD moved since the survey: {} is no longer checked out ({})",
+                worktree.branch,
+                symbolic.map_or_else(
+                    || "detached".to_owned(),
+                    |s| s.trim_start_matches("refs/heads/").to_owned()
+                )
+            ),
+        ));
+    }
+    (commit.as_deref() != Some(head)).then(|| {
+        (
+            Reason::Uncertain,
+            format!(
+                "HEAD moved since the survey: {} was at {head}, now {}",
+                worktree.branch,
+                commit.as_deref().unwrap_or("nothing")
+            ),
+        )
+    })
+}
+
 fn last_look(
     worktree: &WorktreeRef,
+    head: &str,
     sessions: &dyn Fn(&Path) -> Option<String>,
 ) -> Option<(Reason, String)> {
     let path = &worktree.path;
     locked(path)
+        .or_else(|| moved(worktree, head))
         .or_else(|| unresolved(worktree))
         .or_else(|| {
             (!crate::git::is_ancestor(
@@ -375,7 +419,7 @@ pub fn execute(
     let picked = reap.candidates.clone();
     for c in picked {
         let held = RefCell::new(None);
-        let look = || match last_look(&c.worktree, sessions) {
+        let look = || match last_look(&c.worktree, &c.head, sessions) {
             Some(hold) => {
                 let why = hold.1.clone();
                 *held.borrow_mut() = Some(hold);

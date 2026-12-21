@@ -288,6 +288,14 @@ fn branch_exists(repo: &Path, branch: &str) -> bool {
     .is_ok_and(|(yes, _)| yes)
 }
 
+fn tip(dir: &Path) -> String {
+    crate::git::git_answer(dir, &["rev-parse", "HEAD"])
+        .unwrap()
+        .1
+        .trim()
+        .to_owned()
+}
+
 fn around(repo: &Path, bases: &dyn Fn(&Path) -> Option<String>) -> Reap {
     let none = |_: &Path| None;
     survey(&Survey {
@@ -339,6 +347,7 @@ fn a_base_that_does_not_resolve_keeps_the_worktree_and_its_branch() {
             base: "gone-base".into(),
         },
         merged: Merged::Ancestor,
+        head: tip(&stacked),
         newest: Utc::now(),
     });
     let none = |_: &Path| None;
@@ -517,4 +526,92 @@ fn the_recorded_base_is_the_live_session_s_else_the_newest_record_s() {
         .collect();
     assert_eq!(newest_base(&path, ended).as_deref(), Some("change"));
     assert_eq!(newest_base(Path::new("/w/none"), Vec::new()), None);
+}
+
+#[test]
+fn a_branch_squashed_or_rebased_into_its_base_is_kept_with_its_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    let squashed = worktree(&repo, "squashed", true);
+    git(&repo, &["merge", "-q", "--squash", "squashed"]);
+    git(&repo, &["commit", "-q", "-m", "squash-merge squashed"]);
+    let rebased = worktree(&repo, "rebased", true);
+    std::fs::write(repo.join("main.txt"), "main moved on").unwrap();
+    git(&repo, &["add", "main.txt"]);
+    git(&repo, &["commit", "-q", "-m", "main moved on"]);
+    git(&repo, &["cherry-pick", "rebased"]);
+    for wt in [&squashed, &rebased] {
+        idle(wt, 3 * DAY);
+    }
+    let none = |_: &Path| None;
+    let mut reap = around(&repo, &none);
+    assert!(reap.candidates.is_empty(), "{reap:#?}");
+    for (path, name) in [(&squashed, "squashed"), (&rebased, "rebased")] {
+        let (reason, detail) = kept_as(&reap, path);
+        assert_eq!(reason, Reason::Unmerged, "{detail}");
+        assert!(
+            detail.contains(&format!(
+                "branch {name} not merged into main (1 commit squashed or rebased in"
+            )),
+            "{detail}"
+        );
+    }
+    execute(&mut reap, &dir.path().join("state"), &none, &mut |_| {});
+    assert!(reap.removed.is_empty(), "{reap:#?}");
+    for (path, name) in [(&squashed, "squashed"), (&rebased, "rebased")] {
+        assert!(path.exists(), "{}", path.display());
+        assert!(branch_exists(&repo, name), "{name}");
+    }
+}
+
+#[test]
+fn a_commit_on_a_detached_head_since_the_survey_keeps_the_worktree_and_the_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    let moved = merged_idle(&repo, "moved");
+    let advanced = merged_idle(&repo, "advanced");
+    let left = merged_idle(&repo, "left");
+    for wt in [&moved, &advanced, &left] {
+        idle(wt, 3 * DAY);
+    }
+    let none = |_: &Path| None;
+    let mut reap = around(&repo, &none);
+    assert_eq!(reap.candidates.len(), 3, "{reap:#?}");
+
+    git(&moved, &["checkout", "-q", "--detach"]);
+    std::fs::write(moved.join("late.txt"), "late").unwrap();
+    git(&moved, &["add", "late.txt"]);
+    git(&moved, &["commit", "-q", "-m", "late on a detached head"]);
+    let late = tip(&moved);
+    git(
+        &advanced,
+        &["commit", "-q", "--allow-empty", "-m", "late on the branch"],
+    );
+    git(&repo, &["merge", "-q", "--no-edit", "advanced"]);
+
+    execute(&mut reap, &dir.path().join("state"), &none, &mut |_| {});
+    let skipped: BTreeMap<PathBuf, (Reason, String)> = reap
+        .skipped
+        .iter()
+        .map(|k| (k.path.clone(), (k.reason, k.detail.clone())))
+        .collect();
+    assert_eq!(skipped.len(), 2, "{reap:#?}");
+    let (reason, detail) = &skipped[&moved];
+    assert_eq!(*reason, Reason::Uncertain);
+    assert!(
+        detail.contains("HEAD moved since the survey: moved is no longer checked out (detached)"),
+        "{detail}"
+    );
+    let (reason, detail) = &skipped[&advanced];
+    assert_eq!(*reason, Reason::Uncertain);
+    assert!(detail.contains("advanced was at"), "{detail}");
+    assert!(moved.exists() && advanced.exists());
+    assert_eq!(tip(&moved), late);
+    assert!(
+        crate::git::git_answer(&repo, &["cat-file", "-e", &format!("{late}^{{commit}}")])
+            .unwrap()
+            .0
+    );
+    assert_eq!(reap.removed.len(), 1, "{reap:#?}");
+    assert!(!left.exists());
 }

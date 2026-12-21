@@ -155,16 +155,18 @@ impl Hub {
 
     fn recorded_base(&self, path: &Path) -> Option<String> {
         let store = self.store();
-        let same = |w: &crate::git::WorktreeRef| {
-            w.path == path || w.path.canonical().is_ok_and(|p| p == path)
-        };
-        store
-            .sessions()
-            .iter()
-            .filter_map(|s| s.worktree.as_ref())
-            .chain(store.changes().iter().map(|c| &c.worktree))
-            .find(|w| same(w))
-            .map(|w| w.base.clone())
+        let sessions = store.sessions();
+        let changes = store.changes();
+        reap::newest_base(
+            path,
+            sessions
+                .iter()
+                .filter_map(|s| {
+                    let live = !matches!(s.state, SessionState::Exited { .. });
+                    s.worktree.as_ref().map(|w| (live, s.created_at, w))
+                })
+                .chain(changes.iter().map(|c| (false, c.at, &c.worktree))),
+        )
     }
 
     fn forget_gone_changes(&self, reap: &mut Reap, dry_run: bool) {

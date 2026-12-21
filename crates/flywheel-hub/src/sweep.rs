@@ -188,6 +188,8 @@ pub enum Reason {
     OnBase,
     Dirty,
     Unmerged,
+    Locked,
+    IgnoredFiles,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

@@ -1031,7 +1031,38 @@ pub fn is_ignored(dir: &Path, path: &Path) -> bool {
     git_ok(dir, &["check-ignore", "-q", "--", &rel.to_string_lossy()])
 }
 
-pub fn remove_keeping_work(worktree: &WorktreeRef, state_dir: &Path) -> Result<Removed, String> {
+pub fn resolves(repo: &Path, rev: &str) -> bool {
+    git_ok(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ],
+    )
+}
+
+pub fn delete_merged_branch(repo: &Path, branch: &str, base: &str) -> bool {
+    let full = format!("refs/heads/{branch}");
+    let Ok(tip) = git(repo, &["rev-parse", "--verify", "--quiet", &full]) else {
+        return false;
+    };
+    let tip = tip.trim();
+    let checked_out = git(repo, &["worktree", "list", "--porcelain"]).map_or(true, |out| {
+        out.lines().any(|l| l == format!("branch {full}"))
+    });
+    !checked_out
+        && resolves(repo, base)
+        && is_ancestor(repo, tip, &format!("{base}^{{commit}}"))
+        && git_ok(repo, &["update-ref", "-d", &full, tip])
+}
+
+pub fn remove_keeping_work(
+    worktree: &WorktreeRef,
+    state_dir: &Path,
+    last_look: &dyn Fn() -> Result<(), String>,
+) -> Result<Removed, String> {
     let check = removal_check(worktree)?;
     if check.dirty + check.untracked > 0 {
         return Err(format!(
@@ -1041,9 +1072,11 @@ pub fn remove_keeping_work(worktree: &WorktreeRef, state_dir: &Path) -> Result<R
             check.untracked
         ));
     }
+    last_look()?;
     let repo = &worktree.repo;
     let build_dir = detach(repo, &worktree.path, false, state_dir)?;
-    let branch_deleted = check.unmerged == 0 && delete_branch(repo, &worktree.branch);
+    let branch_deleted =
+        check.unmerged == 0 && delete_merged_branch(repo, &worktree.branch, &worktree.base);
     Ok(Removed {
         path: worktree.path.clone(),
         branch: worktree.branch.clone(),

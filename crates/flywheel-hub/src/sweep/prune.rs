@@ -26,6 +26,23 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+const REBUILDABLE: [&str; 4] = ["node_modules", "__pycache__", ".venv", "dist"];
+
+pub fn rebuildable(root: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .take_while(|at| at.starts_with(root) && *at != root)
+        .any(|at| {
+            let named = |name: &str| at.file_name().is_some_and(|n| n == name);
+            REBUILDABLE.iter().any(|r| named(r))
+                || (named("target")
+                    && at
+                        .parent()
+                        .is_some_and(|p| real_file(&p.join("Cargo.toml"))))
+                || real_file(&at.join(".rustc_info.json"))
+                || super::rebuild::tagged(at)
+        })
+}
+
 pub fn is_cargo(comm: &str) -> bool {
     CARGO_PROCESSES.iter().any(|name| comm.starts_with(name))
 }

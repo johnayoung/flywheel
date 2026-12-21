@@ -441,7 +441,15 @@ async fn a_sweep_removes_clean_merged_idle_worktrees_and_says_why_it_keeps_the_r
     let in_session = add("in-session");
     git(&repo, &["merge", "-q", "--ff-only", "in-session"]);
     let gone = add("gone");
-    for name in ["done", "wip", "in-session"] {
+    let held = add("held");
+    git(&repo, &["merge", "-q", "--ff-only", "held"]);
+    git(&repo, &["worktree", "lock", &held.to_string_lossy()]);
+    let secret = add("secret");
+    std::fs::write(secret.join(".gitignore"), "target/\n.env\n").unwrap();
+    git(&secret, &["commit", "-qam", "ignore .env"]);
+    git(&repo, &["merge", "-q", "--ff-only", "secret"]);
+    std::fs::write(secret.join(".env"), "TOKEN=1").unwrap();
+    for name in ["done", "wip", "in-session", "held", "secret"] {
         age(&root.join("repo.worktrees").join(name), 3 * DAY);
         age(&repo.join(".git/worktrees").join(name), 3 * DAY);
     }
@@ -529,11 +537,20 @@ async fn a_sweep_removes_clean_merged_idle_worktrees_and_says_why_it_keeps_the_r
         "{text}"
     );
     assert!(line(&in_session).contains("session: session"), "{text}");
+    assert!(line(&held).contains("kept"), "{text}");
+    assert!(
+        line(&held).contains("locked: git worktree lock holds it"),
+        "{text}"
+    );
+    assert!(
+        line(&secret).contains("ignored .env is not build output"),
+        "{text}"
+    );
     assert!(
         text.contains(&format!("would forget change {}: ", change.id)),
         "{text}"
     );
-    assert!(text.contains("would remove 1 of 3 worktrees"), "{text}");
+    assert!(text.contains("would remove 1 of 5 worktrees"), "{text}");
     assert!(done.exists(), "a dry run removes nothing");
 
     let (code, out, err) = run_cli(&["sweep", "--json", "--state-dir", &state_arg]).await;
@@ -543,7 +560,8 @@ async fn a_sweep_removes_clean_merged_idle_worktrees_and_says_why_it_keeps_the_r
     assert_eq!(removed.len(), 1, "{report:#}");
     assert_eq!(removed[0]["path"], done.to_string_lossy().as_ref());
     assert!(!done.exists());
-    assert!(wip.exists() && in_session.exists());
+    assert!(wip.exists() && in_session.exists() && held.exists());
+    assert!(secret.join(".env").exists());
     assert!(hub.changes(false).iter().all(|c| c.change.id != change.id));
 
     let rows = support::eventually_async("the reaped row", support::WAIT, async || {

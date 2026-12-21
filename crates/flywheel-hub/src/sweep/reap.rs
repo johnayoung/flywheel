@@ -1,8 +1,10 @@
-use super::{Kept, Reason, Tree, ago, in_use, is_linked, procs};
-use crate::close::{CloseChoices, Merged, Outcome, WorktreeChoice};
+use super::{Kept, Reason, Tree, ago, in_use, is_linked, procs, prune};
+use crate::close::Merged;
 use crate::git::WorktreeRef;
+use crate::util::Canonical;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -81,8 +83,81 @@ fn ignored(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
-fn last_change(dir: &Path, cutoff: SystemTime) -> Result<(SystemTime, bool), String> {
-    let skip = ignored(dir)?;
+fn locked(path: &Path) -> Option<(Reason, String)> {
+    let Some(admin) = git_dir(path) else {
+        return Some((Reason::Uncertain, "cannot read its .git file".into()));
+    };
+    let lock = admin.join("locked");
+    if std::fs::symlink_metadata(&lock).is_err() {
+        return None;
+    }
+    let why = std::fs::read_to_string(&lock).unwrap_or_default();
+    Some((
+        Reason::Locked,
+        match why.trim() {
+            "" => "git worktree lock holds it".to_owned(),
+            why => format!("git worktree lock holds it: {why}"),
+        },
+    ))
+}
+
+fn unresolved(worktree: &WorktreeRef) -> Option<(Reason, String)> {
+    (!crate::git::resolves(&worktree.repo, &worktree.base)).then(|| {
+        (
+            Reason::Uncertain,
+            format!("base {} does not resolve", worktree.base),
+        )
+    })
+}
+
+fn first_kept(dir: &Path, ignored: &Path) -> Option<PathBuf> {
+    let mut stack = vec![ignored.to_path_buf()];
+    let mut found: Option<PathBuf> = None;
+    while let Some(at) = stack.pop() {
+        if prune::rebuildable(dir, &at) {
+            continue;
+        }
+        let is_dir = std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir());
+        match std::fs::read_dir(&at) {
+            Ok(entries) if is_dir => stack.extend(entries.flatten().map(|e| e.path())),
+            _ => found = Some(found.map_or(at.clone(), |f| f.min(at))),
+        }
+    }
+    found
+}
+
+fn precious(dir: &Path, ignored: &[PathBuf]) -> Option<(Reason, String)> {
+    ignored
+        .iter()
+        .filter_map(|path| first_kept(dir, path))
+        .min()
+        .map(|path| {
+            (
+                Reason::IgnoredFiles,
+                format!(
+                    "ignored {} is not build output; removing would delete it",
+                    path.strip_prefix(dir).unwrap_or(&path).display()
+                ),
+            )
+        })
+}
+
+pub fn newest_base<'a>(
+    path: &Path,
+    records: impl IntoIterator<Item = (bool, DateTime<Utc>, &'a WorktreeRef)>,
+) -> Option<String> {
+    records
+        .into_iter()
+        .filter(|(_, _, w)| w.path == path || w.path.canonical().is_ok_and(|p| p == path))
+        .max_by_key(|(live, at, _)| (*live, *at))
+        .map(|(_, _, w)| w.base.clone())
+}
+
+fn last_change(
+    dir: &Path,
+    cutoff: SystemTime,
+    skip: &[PathBuf],
+) -> Result<(SystemTime, bool), String> {
     let mut newest = SystemTime::UNIX_EPOCH;
     let mut stack = vec![dir.to_path_buf()];
     if let Some(admin) = git_dir(dir) {
@@ -132,7 +207,8 @@ fn judge(
     if !is_linked(&tree.path) {
         return Err((Reason::NotLinked, "not a linked worktree".into()));
     }
-    if let Some(held) = in_use(&tree.path, scan, look.sessions, now) {
+    if let Some(held) = in_use(&tree.path, scan, look.sessions, now).or_else(|| locked(&tree.path))
+    {
         return Err(held);
     }
     let Some(branch) = tree.branch.clone() else {
@@ -166,6 +242,9 @@ fn judge(
         branch,
         base,
     };
+    if let Some(held) = unresolved(&worktree) {
+        return Err(held);
+    }
     let list = crate::close::checklist(&tree.path, Some(&worktree), Vec::new());
     if let Some(why) = list.cannot_remove {
         return Err((Reason::Dirty, why));
@@ -203,11 +282,15 @@ fn judge(
             ));
         }
     };
+    let skip = ignored(&tree.path).map_err(|e| (Reason::Uncertain, e))?;
+    if let Some(held) = precious(&tree.path, &skip) {
+        return Err(held);
+    }
     let cutoff = wall
         .checked_sub(look.idle)
         .unwrap_or(SystemTime::UNIX_EPOCH);
-    let (newest, idle) =
-        last_change(&tree.path, cutoff).map_err(|e| (Reason::Uncertain, format!("walk: {e}")))?;
+    let (newest, idle) = last_change(&tree.path, cutoff, &skip)
+        .map_err(|e| (Reason::Uncertain, format!("walk: {e}")))?;
     if !idle {
         return Err((
             Reason::Fresh,
@@ -253,17 +336,34 @@ pub fn survey(look: &Survey<'_>) -> Reap {
     reap
 }
 
-fn branch_exists(repo: &Path, branch: &str) -> bool {
-    crate::git::git_answer(
-        repo,
-        &[
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
-    )
-    .is_ok_and(|(yes, _)| yes)
+fn last_look(
+    worktree: &WorktreeRef,
+    sessions: &dyn Fn(&Path) -> Option<String>,
+) -> Option<(Reason, String)> {
+    let path = &worktree.path;
+    locked(path)
+        .or_else(|| unresolved(worktree))
+        .or_else(|| {
+            (!crate::git::is_ancestor(
+                &worktree.repo,
+                &format!("refs/heads/{}", worktree.branch),
+                &format!("{}^{{commit}}", worktree.base),
+            ))
+            .then(|| {
+                (
+                    Reason::Unmerged,
+                    format!(
+                        "branch {} not merged into {}",
+                        worktree.branch, worktree.base
+                    ),
+                )
+            })
+        })
+        .or_else(|| match ignored(path) {
+            Ok(found) => precious(path, &found),
+            Err(e) => Some((Reason::Uncertain, e)),
+        })
+        .or_else(|| in_use(path, &procs::Scan::take(), sessions, Utc::now()))
 }
 
 pub fn execute(
@@ -274,45 +374,47 @@ pub fn execute(
 ) {
     let picked = reap.candidates.clone();
     for c in picked {
-        let path = c.worktree.path.clone();
-        let skip = |reason: Reason, detail: String| Kept {
-            path: path.clone(),
-            reason,
-            detail,
+        let held = RefCell::new(None);
+        let look = || match last_look(&c.worktree, sessions) {
+            Some(hold) => {
+                let why = hold.1.clone();
+                *held.borrow_mut() = Some(hold);
+                Err(why)
+            }
+            None => Ok(()),
         };
-        if let Some((reason, detail)) = in_use(&path, &procs::Scan::take(), sessions, Utc::now()) {
-            reap.skipped.push(skip(reason, detail));
-            continue;
-        }
-        let choices = CloseChoices {
-            worktree: Some(WorktreeChoice::Remove),
-            ..CloseChoices::default()
-        };
-        let done = crate::close::apply(
-            &choices,
-            &path,
-            Some(&c.worktree),
-            Vec::new(),
-            state_dir,
-            CLOSER,
-            None,
-            crate::telemetry::now_ms(),
-        );
-        match done.worktree {
-            Outcome::Done { detail } => {
+        match crate::git::remove_keeping_work(&c.worktree, state_dir, &look) {
+            Ok(done) => {
                 let gone = Reaped {
-                    branch_deleted: !branch_exists(&c.worktree.repo, &c.worktree.branch),
+                    branch_deleted: done.branch_deleted,
                     idle_secs: u64::try_from((Utc::now() - c.newest).num_seconds()).unwrap_or(0),
+                    detail: format!(
+                        "removed {}; branch {} {}{}",
+                        done.path.display(),
+                        done.branch,
+                        if done.branch_deleted {
+                            "deleted (fully merged)"
+                        } else {
+                            "kept"
+                        },
+                        done.build_dir
+                            .as_deref()
+                            .map(|said| format!("; {said}"))
+                            .unwrap_or_default()
+                    ),
                     worktree: c.worktree,
-                    detail,
                 };
                 removed(&gone);
                 reap.removed.push(gone);
             }
-            Outcome::Refused { why } => reap.skipped.push(skip(Reason::Uncertain, why)),
-            Outcome::Kept => reap
-                .skipped
-                .push(skip(Reason::Uncertain, "the close kept it".into())),
+            Err(why) => {
+                let (reason, detail) = held.take().unwrap_or((Reason::Uncertain, why));
+                reap.skipped.push(Kept {
+                    path: c.worktree.path.clone(),
+                    reason,
+                    detail,
+                });
+            }
         }
     }
 }

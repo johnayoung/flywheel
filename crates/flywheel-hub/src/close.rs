@@ -354,7 +354,7 @@ pub fn apply(
         },
         (WorktreeChoice::Remove, Some(w)) => match &checklist.cannot_remove {
             Some(why) => Outcome::Refused { why: why.clone() },
-            None => match git::remove_keeping_work(w, state_dir) {
+            None => match git::remove_keeping_work(w, state_dir, &|| Ok(())) {
                 Ok(removed) => Outcome::Done {
                     detail: format!(
                         "removed {}; branch {} {}{}",

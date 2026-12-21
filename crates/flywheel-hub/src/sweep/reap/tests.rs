@@ -274,3 +274,247 @@ fn the_check_before_removing_keeps_one_a_session_took_since_the_survey() {
     assert_eq!(reap.skipped[0].reason, Reason::Session);
     assert!(!f.on_integration.exists());
 }
+
+fn branch_exists(repo: &Path, branch: &str) -> bool {
+    crate::git::git_answer(
+        repo,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .is_ok_and(|(yes, _)| yes)
+}
+
+fn around(repo: &Path, bases: &dyn Fn(&Path) -> Option<String>) -> Reap {
+    let none = |_: &Path| None;
+    survey(&Survey {
+        repos: std::slice::from_ref(&repo.to_path_buf()),
+        bases,
+        sessions: &none,
+        idle: Duration::from_secs(DAY),
+        now: Utc::now(),
+    })
+}
+
+fn kept_as(reap: &Reap, path: &Path) -> (Reason, String) {
+    reap.kept
+        .iter()
+        .find(|k| k.path == path)
+        .map(|k| (k.reason, k.detail.clone()))
+        .unwrap_or_else(|| panic!("{} not kept: {reap:#?}", path.display()))
+}
+
+fn merged_idle(repo: &Path, name: &str) -> PathBuf {
+    let path = worktree(repo, name, true);
+    git(repo, &["merge", "-q", "--ff-only", name]);
+    path
+}
+
+#[test]
+fn a_base_that_does_not_resolve_keeps_the_worktree_and_its_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    let stacked = worktree(&repo, "stacked", true);
+    git(&repo, &["branch", "-q", "backup", "stacked"]);
+    idle(&stacked, 3 * DAY);
+    let gone = |_: &Path| Some("gone-base".to_owned());
+    let mut reap = around(&repo, &gone);
+    assert!(reap.candidates.is_empty(), "{reap:#?}");
+    let (reason, detail) = kept_as(&reap, &stacked);
+    assert_eq!(reason, Reason::Uncertain);
+    assert!(
+        detail.contains("base gone-base does not resolve"),
+        "{detail}"
+    );
+
+    let state = dir.path().join("state");
+    reap.candidates.push(Reapable {
+        worktree: WorktreeRef {
+            repo: repo.clone(),
+            path: stacked.clone(),
+            branch: "stacked".into(),
+            base: "gone-base".into(),
+        },
+        merged: Merged::Ancestor,
+        newest: Utc::now(),
+    });
+    let none = |_: &Path| None;
+    execute(&mut reap, &state, &none, &mut |_| {});
+    assert!(reap.removed.is_empty(), "{reap:#?}");
+    assert!(reap.skipped[0].detail.contains("does not resolve"));
+    assert!(stacked.exists());
+    assert!(branch_exists(&repo, "stacked"));
+}
+
+#[test]
+fn the_close_removal_never_deletes_a_branch_that_is_not_an_ancestor_of_its_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    let stacked = worktree(&repo, "stacked", true);
+    git(&repo, &["branch", "-q", "backup", "stacked"]);
+    std::fs::remove_dir_all(stacked.join("target")).unwrap();
+    let w = WorktreeRef {
+        repo: repo.clone(),
+        path: stacked.clone(),
+        branch: "stacked".into(),
+        base: "gone-base".into(),
+    };
+    let state = dir.path().join("state");
+    let done = crate::git::remove_keeping_work(&w, &state, &|| Ok(())).unwrap();
+    assert!(!stacked.exists());
+    assert!(!done.branch_deleted, "{done:?}");
+    assert!(branch_exists(&repo, "stacked"));
+}
+
+#[test]
+fn a_repo_with_no_default_branch_and_no_recorded_base_keeps_its_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    let feat = merged_idle(&repo, "feat");
+    git(&repo, &["checkout", "-q", "--detach"]);
+    idle(&feat, 3 * DAY);
+    let none = |_: &Path| None;
+    let reap = around(&repo, &none);
+    assert!(reap.candidates.is_empty(), "{reap:#?}");
+    let (reason, detail) = kept_as(&reap, &feat);
+    assert_eq!(reason, Reason::Uncertain);
+    assert!(detail.contains("no default branch"), "{detail}");
+}
+
+struct Sleeper(std::process::Child);
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+fn sleep_in(dir: &Path) -> Sleeper {
+    Sleeper(
+        std::process::Command::new("sleep")
+            .arg("600")
+            .current_dir(dir)
+            .spawn()
+            .unwrap(),
+    )
+}
+
+#[test]
+fn a_process_working_in_a_worktree_keeps_it_at_survey_and_at_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    let early = merged_idle(&repo, "early");
+    let late = merged_idle(&repo, "late");
+    idle(&early, 3 * DAY);
+    idle(&late, 3 * DAY);
+    let _early = sleep_in(&early);
+    let none = |_: &Path| None;
+    let mut reap = around(&repo, &none);
+    assert_eq!(kept_as(&reap, &early).0, Reason::Process, "{reap:#?}");
+    assert_eq!(reap.candidates.len(), 1, "{reap:#?}");
+    let _late = sleep_in(&late);
+    execute(&mut reap, &dir.path().join("state"), &none, &mut |_| {});
+    assert!(reap.removed.is_empty(), "{reap:#?}");
+    assert_eq!(reap.skipped[0].reason, Reason::Process);
+    assert!(early.exists() && late.exists());
+}
+
+#[test]
+fn ignored_files_outside_build_output_keep_a_worktree_and_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    std::fs::write(
+        repo.join(".gitignore"),
+        "target/\n.env\nnode_modules/\n__pycache__/\n.venv/\ndist/\n",
+    )
+    .unwrap();
+    git(&repo, &["commit", "-q", "-am", "ignore more"]);
+    let secret = merged_idle(&repo, "secret");
+    std::fs::write(secret.join(".env"), "TOKEN=1").unwrap();
+    let rebuilt = merged_idle(&repo, "rebuilt");
+    for out in ["node_modules/x", "src/__pycache__", ".venv/bin", "dist"] {
+        std::fs::create_dir_all(rebuilt.join(out)).unwrap();
+        std::fs::write(rebuilt.join(out).join("f"), "f").unwrap();
+    }
+    let late = merged_idle(&repo, "late");
+    for wt in [&secret, &rebuilt, &late] {
+        idle(wt, 3 * DAY);
+    }
+    let none = |_: &Path| None;
+    let mut reap = around(&repo, &none);
+    let (reason, detail) = kept_as(&reap, &secret);
+    assert_eq!(reason, Reason::IgnoredFiles);
+    assert!(detail.contains("ignored .env"), "{detail}");
+    let mut picked: Vec<&Path> = reap
+        .candidates
+        .iter()
+        .map(|c| c.worktree.path.as_path())
+        .collect();
+    picked.sort();
+    assert_eq!(picked, [late.as_path(), rebuilt.as_path()], "{reap:#?}");
+
+    std::fs::write(late.join(".env"), "TOKEN=2").unwrap();
+    execute(&mut reap, &dir.path().join("state"), &none, &mut |_| {});
+    assert!(late.join(".env").exists());
+    assert_eq!(reap.skipped.len(), 1, "{reap:#?}");
+    assert_eq!(reap.skipped[0].reason, Reason::IgnoredFiles);
+    assert!(!rebuilt.exists());
+}
+
+#[test]
+fn a_locked_worktree_is_kept_as_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = fixture(&dir.path().canonical().unwrap());
+    let held = merged_idle(&repo, "held");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "on a usb disk",
+            held.to_str().unwrap(),
+        ],
+    );
+    idle(&held, 3 * DAY);
+    let none = |_: &Path| None;
+    let reap = around(&repo, &none);
+    assert!(reap.candidates.is_empty(), "{reap:#?}");
+    let (reason, detail) = kept_as(&reap, &held);
+    assert_eq!(reason, Reason::Locked);
+    assert!(detail.contains("on a usb disk"), "{detail}");
+}
+
+#[test]
+fn the_recorded_base_is_the_live_session_s_else_the_newest_record_s() {
+    let path = PathBuf::from("/w/feat");
+    let at = |base: &str| WorktreeRef {
+        repo: PathBuf::from("/w/repo"),
+        path: path.clone(),
+        branch: "feat".into(),
+        base: base.into(),
+    };
+    let (old, change, live) = (at("old"), at("change"), at("live"));
+    let other = WorktreeRef {
+        path: PathBuf::from("/w/other"),
+        ..at("other")
+    };
+    let t = |days: i64| Utc::now() - chrono::Duration::days(days);
+    let records = vec![
+        (false, t(9), &old),
+        (true, t(5), &live),
+        (false, t(1), &change),
+        (true, t(0), &other),
+    ];
+    assert_eq!(newest_base(&path, records.clone()).as_deref(), Some("live"));
+    let ended: Vec<_> = records
+        .into_iter()
+        .map(|(_, when, w)| (false, when, w))
+        .collect();
+    assert_eq!(newest_base(&path, ended).as_deref(), Some("change"));
+    assert_eq!(newest_base(Path::new("/w/none"), Vec::new()), None);
+}

@@ -724,9 +724,7 @@ fn scrap_deletes_every_row_of_one_unapproved_spec_and_frees_its_name() {
     let id = ask("s1");
     store.discuss(&id, "q1", "why?", 2).unwrap();
     store.submit(&id, 3).unwrap();
-    store
-        .draft("s1", &parse_draft(&draft_json()).unwrap(), 4)
-        .unwrap();
+    redraft(&store, "s1", &parse_draft(&draft_json()).unwrap(), 4).unwrap();
     assert!(rows_of(&store, &id) >= 5);
     store.scrap(&id).unwrap();
     assert_eq!(rows_of(&store, &id), 0);

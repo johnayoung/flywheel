@@ -1426,14 +1426,19 @@ async fn a_spec_authors_successor_launches_as_a_spec_author() {
             .map(String::as_str),
         Some("1")
     );
-    let next = hub.get("/api/sessions").await["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["name"] == "spec-next")
-        .cloned()
-        .expect("the successor runs");
+    let next = support::eventually_async(
+        "the successor to record whom it continues",
+        Duration::from_secs(30),
+        async || {
+            hub.get("/api/sessions").await["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == "spec-next" && s["continues"] == session.as_str())
+                .cloned()
+        },
+    )
+    .await;
     assert_eq!(next["labels"]["fw.spec"], "author", "{next}");
-    assert_eq!(next["continues"], session.as_str(), "{next}");
     hub.shutdown().await;
 }

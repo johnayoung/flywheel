@@ -122,7 +122,7 @@ impl Hub {
         end_id: &str,
         by: Option<&str>,
         ended: Option<(String, bool)>,
-        auto_drop: bool,
+        closing: super::ended::Closing,
     ) {
         let hub = Arc::clone(self);
         let id = record.id.clone();
@@ -133,6 +133,7 @@ impl Hub {
         let spawned = std::thread::Builder::new()
             .name("hub-close".into())
             .spawn(move || {
+                let closing = closing;
                 let mut said = Vec::new();
                 let mut failed = false;
                 if !choices.removes_only() {
@@ -142,7 +143,7 @@ impl Hub {
                 }
                 if choices.session == Some(crate::close::SessionChoice::Remove)
                     && failed
-                    && auto_drop
+                    && closing.auto_drop
                 {
                     hub.keep_ended(&record.id);
                     said.push("kept it on the hub (a close step was refused)".to_owned());

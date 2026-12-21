@@ -681,6 +681,46 @@ function families(sessions) {
 
 const endedSession = (s) => s.state !== "running";
 
+const foldLine = (id, dot, label, names, title, onclick) =>
+  el("li", { className: "session-fold", dataset: { id } },
+    el("button", { type: "button", className: "fold-line", title, onclick },
+      el("span", { className: `dot ${dot}`, "aria-hidden": "true" }),
+      el("b", { textContent: label }),
+      el("span", { className: "fold-names", textContent: names })));
+
+const kidList = (id, rows) =>
+  el("li", { className: "session-kids", dataset: { id: `kids:${id}` } }, el("ul", { className: "sessions kids" }, rows));
+
+function toggleEnded(key) {
+  if (!state.endedOpen.delete(key)) state.endedOpen.add(key);
+  render();
+}
+
+const leadGone = (s) => endedSession(s) && !s.parent && s.owner !== "operator" && !!(s.owner || s.opened_by);
+
+function splitLeadGone(list, needs) {
+  const kept = [];
+  const gone = [];
+  for (const f of list) {
+    const members = [f.root, ...f.kids];
+    if (leadGone(f.root) && members.every((s) => endedSession(s) && !needs.has(s.id))) gone.push(...members);
+    else kept.push(f);
+  }
+  return { kept, gone };
+}
+
+function leadGoneRows(gone, scope) {
+  if (!gone.length) return [];
+  const key = `lead-gone:${scope}`;
+  const open = state.endedOpen.has(key);
+  const shown = open ? gone : gone.filter((s) => s.id === state.attached);
+  const names = open ? "" : gone.filter((s) => s.id !== state.attached).map((s) => s.name).join(", ");
+  const rows = [foldLine(`ended:${key}`, "stopped", `${gone.length} ended`, names,
+    open ? "Fold the ended sessions whose lead left the hub" : "Show the ended sessions whose lead left the hub", () => toggleEnded(key))];
+  if (shown.length) rows.push(kidList(key, shown.map((s) => renderSession(s, { child: true }))));
+  return rows;
+}
+
 function familyRows({ root, kids }, needs = new Set()) {
   const ended = kids.filter((k) => !needs.has(k.id) && endedSession(k));
   const waiting = kids.filter((k) => needs.has(k.id));
@@ -688,28 +728,18 @@ function familyRows({ root, kids }, needs = new Set()) {
   const open = state.endedOpen.has(root.id);
   const rows = [renderSession(root, { kids: kids.filter((k) => !endedSession(k)) })];
   if (!kids.length) return rows;
-  const quiet = (key, dot, label, names, title, onclick) =>
-    el("li", { className: "session-fold", dataset: { id: `${key}:${root.id}` } },
-      el("button", { type: "button", className: "fold-line", title, onclick },
-        el("span", { className: `dot ${dot}`, "aria-hidden": "true" }),
-        el("b", { textContent: label }),
-        el("span", { className: "fold-names", textContent: names })));
   const inner = listed.map((k) => renderSession(k, { child: true }));
   if (waiting.length) {
-    inner.push(quiet("needs", "asking", `${waiting.length} in Needs you`, waiting.map((k) => k.name).join(", "),
+    inner.push(foldLine(`needs:${root.id}`, "asking", `${waiting.length} in Needs you`, waiting.map((k) => k.name).join(", "),
       "Shown in Needs you above: open the first", () => openSession(waiting[0].id)));
   }
   if (ended.length) {
-    inner.push(quiet("ended", "stopped", `${ended.length} ended`, open ? "" : ended.map((k) => k.name).join(", "),
-      open ? "Fold the ended sessions" : "Show the ended sessions", () => {
-        if (open) state.endedOpen.delete(root.id);
-        else state.endedOpen.add(root.id);
-        render();
-      }));
+    inner.push(foldLine(`ended:${root.id}`, "stopped", `${ended.length} ended`, open ? "" : ended.map((k) => k.name).join(", "),
+      open ? "Fold the ended sessions" : "Show the ended sessions", () => toggleEnded(root.id)));
     if (open) inner.push(...ended.map((k) => renderSession(k, { child: true })));
   }
   if (inner.length) {
-    rows.push(el("li", { className: "session-kids", dataset: { id: `kids:${root.id}` } }, el("ul", { className: "sessions kids" }, inner)));
+    rows.push(kidList(root.id, inner));
   }
   return rows;
 }
@@ -825,7 +855,8 @@ function renderAllList() {
   if (filterTerms(state.filter).length) return renderMatches(orderedSessions());
   const moving = [];
   const resting = [];
-  for (const family of families(orderedSessions())) {
+  const { kept, gone } = splitLeadGone(families(orderedSessions()), needs);
+  for (const family of kept) {
     const groups = needs.has(family.root.id) ? family.kids.map((k) => ({ root: k, kids: [] })) : [family];
     for (const f of groups) {
       if (needs.has(f.root.id)) continue;
@@ -838,7 +869,11 @@ function renderAllList() {
   if (nextExpiry !== Infinity) movingTimer = setTimeout(() => backgroundRender(), nextExpiry - now + 50);
   const rows = (list, group) => el("ul", { className: "sessions", dataset: { id: `group:${group}` } }, list.flatMap((f) => familyRows(f, needs)));
   const count = (list) => list.reduce((n, f) => n + 1 + f.kids.filter((k) => !needs.has(k.id) && !endedSession(k)).length, 0);
-  if (state.groupBy && state.sessions.length) return groupedList([...moving, ...resting], rows, count);
+  const goneList = () => el("ul", { className: "sessions", dataset: { id: "group:lead-gone" } }, leadGoneRows(gone, "all"));
+  if (state.groupBy && state.sessions.length) {
+    const grouped = [...moving, ...resting];
+    return [...(grouped.length || !gone.length ? groupedList(grouped, rows, count) : []), ...(gone.length ? [goneList()] : [])];
+  }
   const out = [];
   if (!needs.size && !attention.handoffCount() && !moving.length) {
     out.push(el("div", { className: "list-calm", textContent: "Nothing needs you. Nothing is moving." }));
@@ -860,7 +895,7 @@ function renderAllList() {
     }));
     out.push(heading, rows(moving, "moving"));
   }
-  if (resting.length) {
+  if (resting.length || gone.length) {
     resting.sort((a, b) => restedAt(b) - restedAt(a));
     const open = state.restingOpen;
     out.push(el(
@@ -879,11 +914,12 @@ function renderAllList() {
       el("span", { className: "chev" }, icon("chev")),
       el("span", { className: "list-group-name", textContent: "Resting" }),
       el("span", { className: "list-group-n", textContent: String(count(resting)) }),
-      open ? null : el("span", { className: "list-group-names", textContent: resting.map((f) => f.root.name).join(", ") }),
+      open ? null : el("span", { className: "list-group-names", textContent: [...resting.map((f) => f.root.name), ...(gone.length ? [`${gone.length} ended`] : [])].join(", ") }),
     ));
     const attachedIn = (f) => f.root.id === state.attached || f.kids.some((k) => k.id === state.attached);
     const shown = open ? resting : resting.filter(attachedIn);
     if (shown.length) out.push(rows(shown, "resting"));
+    if (gone.length && (open || gone.some((s) => s.id === state.attached))) out.push(goneList());
   }
   return out;
 }
@@ -921,6 +957,7 @@ function renderWorkspaceList(workspace) {
   const error = state.wsErrors[workspace.id];
   const elsewhere = attention.entries().filter((e) => e.level < 2 && e.session.workspace_id !== workspace.id).length;
   const filtering = filterTerms(state.filter).length > 0;
+  const { kept, gone } = splitLeadGone(families(sessions), attention.shownIds());
   return [
     workspace.machine ? machines.header(workspace.machine) : null,
     elsewhere
@@ -968,7 +1005,7 @@ function renderWorkspaceList(workspace) {
       )
       : filtering
         ? renderMatches(sessions)
-        : el("ul", { className: "sessions" }, families(sessions).flatMap((f) => familyRows(f))),
+        : el("ul", { className: "sessions" }, kept.flatMap((f) => familyRows(f)), leadGoneRows(gone, workspace.id)),
     filtering ? null : worktrees.changesBlock(workspace, render),
   ].flat().filter(Boolean);
 }

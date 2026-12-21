@@ -1381,6 +1381,7 @@ impl Hub {
                     if !hub.queue_runtime().is_paused() {
                         hub.watch_tick();
                         hub.auto_handoff_tick();
+                        hub.ended_tick();
                         if hub.idle_close_due() {
                             hub.idle_close_tick();
                         }

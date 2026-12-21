@@ -3,6 +3,7 @@ mod budget;
 mod capture;
 pub mod changes;
 mod close;
+mod ended;
 mod endings;
 mod fencing;
 mod handover;
@@ -103,6 +104,7 @@ pub struct HubOptions {
     pub queue_ack_timeout: Duration,
     pub lease_stuck: (Duration, Duration),
     pub lease_stuck_look_ms: i64,
+    pub ended_recheck_every: Duration,
     pub build_budget: crate::budget::BudgetConfig,
     pub budget_sample_every: Duration,
     pub build_sweep: crate::sweep::SweepConfig,
@@ -157,6 +159,7 @@ impl HubOptions {
                 Duration::from_millis(crate::leases::DEFAULT_STUCK_MS as u64),
             ),
             lease_stuck_look_ms: crate::hub::leases::STUCK_LOOK_MS,
+            ended_recheck_every: ended::RECHECK_EVERY,
             build_budget: crate::budget::BudgetConfig::off(),
             budget_sample_every: crate::budget::SAMPLE_EVERY,
             build_sweep: crate::sweep::SweepConfig::off(),
@@ -525,6 +528,7 @@ pub struct Hub {
     capture: telemetry::Capture,
     audit: std::sync::OnceLock<crate::audit::AuditRecorder>,
     auto_handoffs: Mutex<auto_handoff::AutoHandoffs>,
+    ended: ended::EndedRuntime,
     _serve_lock: ServeLock,
 }
 
@@ -638,6 +642,7 @@ impl Hub {
             specs: crate::specs::SpecStore::new(&options.state_dir),
             capture: telemetry::Capture::load(&options.state_dir),
             auto_handoffs: auto_handoff::new_state(),
+            ended: ended::EndedRuntime::default(),
             commands: CommandBook::new(
                 options.claude_config_dir.clone(),
                 options.codex_home.clone(),

@@ -7,6 +7,7 @@ The left sidebar: a rail of tiles (Everything, one per workspace, New workspace,
 - `sb-everything`: `Everything` tile lists Needs you cards, `Moving`, and a folded `Resting` group (names inline when folded).
 - `sb-workspace`: a workspace tile scopes the list to it; the list title becomes its name with `N sessions`; clicking the picked tile again hides or shows the list (desktop only).
 - `sb-row`: a session row (`NAME, KIND, STATE`) attaches it; the active row has `aria-current`.
+- `sb-ended`: ended sessions fold into one `N ended` line with their names: under their lead while it is on the hub, else one line at the end of the list (in `Resting` in Everything). Click opens it; the attached one shows while it is folded; one the operator started stays a row.
 - `sb-filter`: `Filter sessions` box takes name words, `ws:WORKSPACE`, `is:STATE`; `Enter` attaches the first match, `Escape` clears.
 - `sb-tools`: rail tools `Search every session`, `Fleet board`, `Loops`, `Activity`, `Settings`, `More` (palette, fan-out, theme, alerts, relaunch all, machines, sharing, sign out).
 - `sb-empty`: no sessions shows `No sessions yet. start one`; nothing active shows `Nothing needs you. Nothing is moving.`
@@ -40,6 +41,7 @@ Phone (`fw hub drive viewport phone`, `fw hub drive open /`):
 - Names match by substring. A tile's name gains its needs (`verify: 1 needs you`, `Everything: 1 needs you`), so `--exact` on a tile fails while anything asks; pick workspace names that are not prefixes of each other. Rows: `"NAME, KIND"`.
 - The phone drawer slides off-canvas but stays in the aria tree: prove it closed by screenshot and `document.title` / `body` lacking `side-open`, never `wait --gone` on a row. `#term-header` on a phone holds only `Show sessions`, not the crumb.
 - `Show sessions` gains a suffix (`Show sessions (1 done elsewhere)`): never `--exact`.
+- An ended worker leaves the hub once its branch is landed or gone: looked at again when its lead ends or is removed, at hub start, and every 2 minutes. To see the lead-gone `N ended` line, end workers with unlanded commits in their own worktrees, then the lead (`end_session`; the lead leaves only if its checkout is clean).
 - Scope, `Resting` open, list hidden, and dense rows persist in the browser profile: a later recipe starts where this one left. `Resting` defaults open on a phone, folded on desktop.
 - `--side` must stay 18.5rem on desktop (16.5rem at 761-1100px): wider squeezes the header path meter. Layout regressions: `scripts/hub-e2e.sh layout`.
 - Needs-you cards in this list are covered in [needs-you.md](needs-you.md).

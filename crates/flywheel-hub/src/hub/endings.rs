@@ -323,7 +323,7 @@ pub(super) fn exited_cleanly(record: &SessionRecord) -> bool {
     )
 }
 
-fn legacy_drops_off(record: &SessionRecord, end: &EndRecord) -> bool {
+pub(super) fn legacy_drops_off(record: &SessionRecord, end: &EndRecord) -> bool {
     end.kept.is_none() && exited_cleanly(record) && unkept_drops_off(end)
 }
 
@@ -500,7 +500,11 @@ impl Hub {
         record: &SessionRecord,
     ) -> (Vec<ProcessNote>, Option<DirtyNote>) {
         let killed = self.end_processes(record);
-        let dirty = match &record.worktree {
+        (killed, self.work_left(record))
+    }
+
+    pub(super) fn work_left(&self, record: &SessionRecord) -> Option<DirtyNote> {
+        match &record.worktree {
             Some(worktree) => Some(match git::removal_check(worktree) {
                 Err(why) => DirtyNote {
                     path: worktree.path.clone(),
@@ -509,6 +513,7 @@ impl Hub {
                     untracked: 0,
                     unmerged: 0,
                     elsewhere: 0,
+                    shared: false,
                     unreadable: Some(why),
                 },
                 Ok(c) => {
@@ -529,6 +534,7 @@ impl Hub {
                         untracked: c.untracked,
                         unmerged: c.unmerged,
                         elsewhere: c.unmerged.saturating_sub(alone),
+                        shared: false,
                         unreadable: None,
                     }
                 }
@@ -540,12 +546,13 @@ impl Hub {
                 untracked: s.untracked,
                 unmerged: 0,
                 elsewhere: 0,
+                shared: record.opened_by.is_some()
+                    && record.owner.as_deref() != Some(OPERATOR_OWNER),
                 unreadable: None,
             }),
             None => None,
         }
-        .filter(|n| n.unreadable.is_some() || n.dirty + n.untracked + n.unmerged > 0);
-        (killed, dirty)
+        .filter(|n| n.unreadable.is_some() || n.dirty + n.untracked + n.unmerged > 0)
     }
 
     pub(super) fn end_processes(&self, record: &SessionRecord) -> Vec<ProcessNote> {
@@ -1785,6 +1792,7 @@ impl Hub {
                     .filter(|p| !inside.contains(&p.pid))
                     .map(|p| (p.pid, p.command.clone()))
                     .collect();
+                let closing = self.closing(&fresh.id);
                 let end = self.record_end(&fresh, &ending, killed, dirty);
                 self.note_ending(&fresh.id, &ending.by);
                 if let Err(e) = self.kill_session(&fresh.id) {
@@ -1792,7 +1800,7 @@ impl Hub {
                 }
                 hang_up_outside(outside);
                 drop(turn);
-                self.announce_end(&fresh, &ending, &end, true);
+                self.announce_end(&fresh, &ending, &end, true, closing);
             }
         }
     }
@@ -2028,8 +2036,9 @@ impl Hub {
 
     fn finish_end(self: &Arc<Self>, record: &SessionRecord, ending: &Ending, killed: bool) {
         let (_, dirty) = self.end_losses(record);
+        let closing = self.closing(&record.id);
         let end = self.record_end(record, ending, Vec::new(), dirty);
-        self.announce_end(record, ending, &end, killed);
+        self.announce_end(record, ending, &end, killed, closing);
     }
 
     fn announce_end(
@@ -2038,6 +2047,7 @@ impl Hub {
         ending: &Ending,
         end: &EndRecord,
         killed: bool,
+        mut closing: super::ended::Closing,
     ) {
         if let Some(successor) = &end.successor {
             let held: Vec<QueueItem> = ending
@@ -2056,9 +2066,10 @@ impl Hub {
             || ending.idle_close.is_some()
             || !killed
             || !work_of(&end.killed).is_empty()
-            || end.dirty.as_ref().is_some_and(DirtyNote::at_risk);
+            || end.dirty.as_ref().is_some_and(|d| d.shared || d.at_risk());
         let mut close = ending.close.clone();
         let auto_drop = drops_off(end) && close.as_ref().is_none_or(|c| c.session.is_none());
+        closing.auto_drop = auto_drop;
         if auto_drop {
             close.get_or_insert_with(Default::default).session =
                 Some(crate::close::SessionChoice::Remove);
@@ -2072,7 +2083,7 @@ impl Hub {
                     &ending.id,
                     by.as_deref(),
                     words.map(|said| (said, unexpected)),
-                    auto_drop,
+                    closing,
                 );
                 None
             }
@@ -2806,6 +2817,7 @@ mod tests {
                 untracked: 1,
                 unmerged: 3,
                 elsewhere: 0,
+                shared: false,
                 unreadable: None,
             }),
         );

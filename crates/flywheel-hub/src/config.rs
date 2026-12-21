@@ -273,18 +273,18 @@ pub struct Handoff {
     pub auto: bool,
     pub soft_pct: u32,
     pub hard_pct: u32,
-    pub soft_tokens: u64,
-    pub hard_tokens: u64,
+    pub soft_tokens: Option<u64>,
+    pub hard_tokens: Option<u64>,
 }
 
 impl Default for Handoff {
     fn default() -> Self {
         Self {
             auto: true,
-            soft_pct: 50,
-            hard_pct: 75,
-            soft_tokens: 200_000,
-            hard_tokens: 350_000,
+            soft_pct: 85,
+            hard_pct: 95,
+            soft_tokens: None,
+            hard_tokens: None,
         }
     }
 }
@@ -1505,36 +1505,28 @@ fn resolve_handoff(
     } else {
         (soft_pct, hard_pct)
     };
-    let mut tokens = |key: &'static str, value: Option<u64>, default: u64| {
+    let mut tokens = |key: &'static str, value: Option<u64>| {
         source(key, value.is_some());
         match value {
-            None => default,
-            Some(n) if (HANDOFF_TOKENS_MIN..=HANDOFF_TOKENS_MAX).contains(&n) => n,
-            Some(n) => {
+            Some(n) if !(HANDOFF_TOKENS_MIN..=HANDOFF_TOKENS_MAX).contains(&n) => {
                 errors.push(format!(
                     "{key}: {n} is outside {HANDOFF_TOKENS_MIN}..={HANDOFF_TOKENS_MAX}"
                 ));
-                default
+                None
             }
+            value => value,
         }
     };
-    let soft_tokens = tokens(
-        "handoff.soft_tokens",
-        section.soft_tokens,
-        defaults.soft_tokens,
-    );
-    let hard_tokens = tokens(
-        "handoff.hard_tokens",
-        section.hard_tokens,
-        defaults.hard_tokens,
-    );
-    let (soft_tokens, hard_tokens) = if soft_tokens > hard_tokens {
-        errors.push(format!(
-            "handoff.soft_tokens: {soft_tokens} is above handoff.hard_tokens {hard_tokens}"
-        ));
-        (defaults.soft_tokens, defaults.hard_tokens)
-    } else {
-        (soft_tokens, hard_tokens)
+    let soft_tokens = tokens("handoff.soft_tokens", section.soft_tokens);
+    let hard_tokens = tokens("handoff.hard_tokens", section.hard_tokens);
+    let (soft_tokens, hard_tokens) = match (soft_tokens, hard_tokens) {
+        (Some(soft), Some(hard)) if soft > hard => {
+            errors.push(format!(
+                "handoff.soft_tokens: {soft} is above handoff.hard_tokens {hard}"
+            ));
+            (defaults.soft_tokens, defaults.hard_tokens)
+        }
+        pair => pair,
     };
     Handoff {
         auto: section.auto.unwrap_or(defaults.auto),
@@ -2124,10 +2116,10 @@ close_idle_after = "1h"    # or "off"
 
 [handoff]                  # the hub hands a session to a fresh one at a boundary
 auto = true
-soft_pct = 50              # context %: warn, then hand off after a finished step
-hard_pct = 75              # context %: hand off at any rest
-soft_tokens = 200000       # or this many tokens, whichever is lower
-hard_tokens = 350000
+soft_pct = 85              # context %: warn, then hand off after a finished step
+hard_pct = 95              # context %: hand off at any rest
+# soft_tokens = 200000     # optional cap: this many tokens if lower than the %
+# hard_tokens = 350000
 
 [specs.models]             # model per role
 spec = "opus"
@@ -2188,6 +2180,40 @@ mod tests {
             let leaf = key.rsplit('.').next().unwrap();
             assert!(EXAMPLE.contains(&format!("{leaf} =")), "{key}");
         }
+    }
+
+    #[test]
+    fn handoff_token_caps_are_optional_and_ordered_when_both_set() {
+        let e = resolve(&FileConfig::default(), &Flags::default(), home()).unwrap();
+        assert_eq!(e.handoff, Handoff::default());
+        assert_eq!(e.value("handoff.soft_tokens"), Value::Null);
+        assert_eq!(e.value("handoff.hard_pct"), json!(95));
+        let e = resolve(
+            &parse("[handoff]\nhard_tokens = 300000\n").unwrap(),
+            &Flags::default(),
+            home(),
+        )
+        .unwrap();
+        assert_eq!(
+            (e.handoff.soft_tokens, e.handoff.hard_tokens),
+            (None, Some(300_000))
+        );
+        assert_eq!(e.source("handoff.hard_tokens"), Source::File);
+        let file = parse("[handoff]\nsoft_tokens = 400000\nhard_tokens = 300000\n").unwrap();
+        let errors = resolve(&file, &Flags::default(), home()).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("is above handoff.hard_tokens")),
+            "{errors:?}"
+        );
+        let file = parse("[handoff]\nsoft_tokens = 10\n").unwrap();
+        let errors = resolve(&file, &Flags::default(), home()).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("handoff.soft_tokens: 10 is outside"))
+        );
     }
 
     #[test]

@@ -65,8 +65,9 @@ impl Threshold {
     }
 }
 
-pub(crate) fn effective_limit(tokens: u64, pct: u32, window: u64) -> u64 {
-    tokens.min(window.saturating_mul(u64::from(pct)) / 100)
+pub(crate) fn effective_limit(cap: Option<u64>, pct: u32, window: u64) -> u64 {
+    let share = window.saturating_mul(u64::from(pct)) / 100;
+    cap.map_or(share, |cap| cap.min(share))
 }
 
 pub(crate) fn kilo(tokens: u64) -> String {
@@ -498,11 +499,22 @@ mod tests {
 
     #[test]
     fn the_lower_of_the_token_and_percent_limits_fires() {
-        assert_eq!(effective_limit(200_000, 50, 1_000_000), 200_000);
-        assert_eq!(effective_limit(350_000, 75, 1_000_000), 350_000);
-        assert_eq!(effective_limit(200_000, 50, 258_400), 129_200);
-        assert_eq!(effective_limit(350_000, 75, 258_400), 193_800);
+        assert_eq!(effective_limit(Some(200_000), 50, 1_000_000), 200_000);
+        assert_eq!(effective_limit(Some(350_000), 75, 1_000_000), 350_000);
+        assert_eq!(effective_limit(Some(200_000), 50, 258_400), 129_200);
+        assert_eq!(effective_limit(Some(350_000), 75, 258_400), 193_800);
         assert_eq!(kilo(129_200), "129k");
         assert_eq!(kilo(209_600), "210k");
+    }
+
+    #[test]
+    fn with_no_token_cap_the_percent_of_the_window_fires() {
+        let d = crate::config::Handoff::default();
+        assert_eq!((d.soft_pct, d.hard_pct), (85, 95));
+        assert_eq!((d.soft_tokens, d.hard_tokens), (None, None));
+        assert_eq!(effective_limit(None, d.soft_pct, 1_000_000), 850_000);
+        assert_eq!(effective_limit(None, d.hard_pct, 1_000_000), 950_000);
+        assert_eq!(effective_limit(None, d.soft_pct, 400_000), 340_000);
+        assert_eq!(effective_limit(None, d.hard_pct, 400_000), 380_000);
     }
 }

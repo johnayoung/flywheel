@@ -3,6 +3,17 @@ use super::*;
 const WARNED: &str = "save_state now if your state changed; the hub hands you off at your next \
                       boundary.";
 
+async fn pinned(caps: Option<(u64, u64)>) -> TestHub {
+    let hub = TestHub::start().await;
+    let mut tunables = hub.hub.tunables();
+    tunables.handoff.soft_pct = 50;
+    tunables.handoff.hard_pct = 75;
+    tunables.handoff.soft_tokens = caps.map(|c| c.0);
+    tunables.handoff.hard_tokens = caps.map(|c| c.1);
+    hub.hub.set_tunables(tunables);
+    hub
+}
+
 async fn context(agent: &Agent, pct: f64) {
     context_of(agent, pct, 200_000).await;
 }
@@ -104,7 +115,7 @@ async fn handoff_events(hub: &TestHub) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn past_soft_a_session_is_warned_once_and_handed_off_after_a_finished_step() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let worker = hub.claude("worker", None, json!({})).await;
@@ -159,7 +170,7 @@ async fn past_soft_a_session_is_warned_once_and_handed_off_after_a_finished_step
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn past_hard_any_rest_hands_off_but_never_an_open_tool_or_an_open_ask() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let busy = hub.claude("busy", None, json!({})).await;
@@ -228,7 +239,7 @@ async fn past_hard_any_rest_hands_off_but_never_an_open_tool_or_an_open_ask() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_context_reading_or_handoff_auto_off_hands_nothing_off() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let blind = hub.claude("blind", None, json!({})).await;
@@ -261,7 +272,7 @@ async fn no_context_reading_or_handoff_auto_off_hands_nothing_off() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_a_large_window_the_token_thresholds_fire_before_the_percent_ones() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(Some((200_000, 350_000))).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let under = hub.claude("under", None, json!({})).await;
@@ -335,10 +346,44 @@ async fn on_a_large_window_the_token_thresholds_fire_before_the_percent_ones() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn by_default_the_threshold_is_a_percent_of_each_sessions_own_window() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let big = hub.claude("big", None, json!({})).await;
+    let full = hub.claude("full", None, json!({})).await;
+    let small = hub.claude("small", None, json!({})).await;
+    lead.turn().await;
+    for agent in [&big, &full, &small] {
+        progress_turn(agent, steps("in_progress", "pending")).await;
+    }
+
+    over_of(&big, 40.0, 1_000_000).await;
+    over_of(&full, 86.0, 1_000_000).await;
+    over_of(&small, 345_000.0 / 400_000.0 * 100.0, 400_000).await;
+
+    big.hook("Stop", json!({})).await;
+    warned(
+        &hub,
+        &full,
+        "860k tokens (86%, past the soft threshold of 850k",
+    )
+    .await;
+    warned(
+        &hub,
+        &small,
+        "345k tokens (86%, past the soft threshold of 340k",
+    )
+    .await;
+    kept(&hub, &big, "big-2").await;
+    assert!(!big.typed().contains(WARNED), "{}", big.typed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spec_builder_or_reviewer_past_hard_at_rest_is_never_handed_off() {
     use flywheel_hub::specs::SpecStore;
     use flywheel_hub::specs::build::{PlannedTask, TaskState};
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let builder = hub.claude("builder", None, json!({})).await;
@@ -409,7 +454,7 @@ async fn a_spec_builder_or_reviewer_past_hard_at_rest_is_never_handed_off() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_saved_nothing_hands_its_first_prompt_on_shortened() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let short = hub
@@ -472,7 +517,7 @@ async fn a_session_that_saved_nothing_hands_its_first_prompt_on_shortened() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_handoff_while_a_queued_message_is_being_delivered() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let worker = hub.claude("worker", None, json!({})).await;
@@ -502,7 +547,7 @@ async fn no_handoff_while_a_queued_message_is_being_delivered() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_handoff_while_the_operator_types_into_the_session() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let worker = hub.claude("worker", None, json!({})).await;
@@ -545,7 +590,7 @@ async fn no_handoff_while_the_operator_types_into_the_session() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_manual_replace_racing_the_auto_handoff_yields_one_successor() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let worker = hub.claude("worker", None, json!({})).await;
@@ -602,7 +647,7 @@ async fn a_manual_replace_racing_the_auto_handoff_yields_one_successor() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_successor_name_already_taken_counts_on_to_the_next_free_one() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let worker = hub.claude("worker", None, json!({})).await;
@@ -627,7 +672,7 @@ async fn a_successor_name_already_taken_counts_on_to_the_next_free_one() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_already_past_the_threshold_at_rest_waits_for_its_next_turn() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let idle = hub.claude("idle", None, json!({})).await;
     let mut tunables = hub.hub.tunables();
     tunables.handoff.auto = false;
@@ -669,7 +714,7 @@ const HARD_90: &str = "180k tokens (90%, past the hard threshold of 150k";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finished_worker_below_hard_is_left_to_its_lead_and_a_failed_one_past_hard_is_not() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let done = hub.claude("done", Some(&lead), json!({})).await;
@@ -691,7 +736,7 @@ async fn a_finished_worker_below_hard_is_left_to_its_lead_and_a_failed_one_past_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_planless_worker_of_a_running_lead_is_handed_off_only_past_hard() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let soft = hub.claude("soft", Some(&lead), json!({})).await;
@@ -710,7 +755,7 @@ async fn a_planless_worker_of_a_running_lead_is_handed_off_only_past_hard() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_led_worker_working_past_hard_is_handed_off_and_stays_under_its_lead() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let busy = hub.claude("busy", Some(&lead), json!({})).await;
@@ -749,7 +794,7 @@ async fn a_led_worker_working_past_hard_is_handed_off_and_stays_under_its_lead()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_led_worker_done_past_hard_is_kept_only_if_its_plan_is_finished() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let finished = hub.claude("finished", Some(&lead), json!({})).await;
@@ -769,7 +814,7 @@ async fn a_led_worker_done_past_hard_is_kept_only_if_its_plan_is_finished() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_of_a_lead_that_was_handed_off_still_belongs_to_the_lead() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let review = hub.claude("review", Some(&lead), json!({})).await;
@@ -798,7 +843,7 @@ async fn a_worker_of_a_lead_that_was_handed_off_still_belongs_to_the_lead() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_handed_off_after_its_lead_was_is_removed() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let worker = hub.claude("worker", Some(&lead), json!({})).await;
@@ -833,7 +878,7 @@ async fn a_worker_handed_off_after_its_lead_was_is_removed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_waiting_on_a_relaunch_is_never_handed_off() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let held = hub.claude("held", None, json!({})).await;
     held.turn().await;
     hub.hub.set_never_relaunch(&held.id, true).unwrap();
@@ -850,7 +895,7 @@ async fn a_session_waiting_on_a_relaunch_is_never_handed_off() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chained_auto_successor_hands_on_the_original_goal() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let first = hub
         .claude("first", None, json!({"prompt": "Goal: port the parser."}))
         .await;
@@ -882,7 +927,7 @@ async fn a_chained_auto_successor_hands_on_the_original_goal() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_threshold_crossed_by_a_status_line_after_the_turn_ended_counts_that_turn() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let late = hub.claude("late", None, json!({})).await;
     late.turn().await;
     context(&late, 30.0).await;
@@ -897,7 +942,7 @@ async fn a_threshold_crossed_by_a_status_line_after_the_turn_ended_counts_that_t
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_back_past_the_threshold_after_compaction_is_warned_again() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let big = hub.claude("big", None, json!({})).await;
     big.turn().await;
     over(&big, 90.0).await;
@@ -921,7 +966,7 @@ async fn a_session_back_past_the_threshold_after_compaction_is_warned_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_done_worker_of_an_ended_lead_is_handed_off() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
     let worker = hub.claude("worker", Some(&lead), json!({})).await;
@@ -942,7 +987,7 @@ async fn a_done_worker_of_an_ended_lead_is_handed_off() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_chained_auto_successor_of_a_promptless_session_hands_on_no_goal() {
-    let mut hub = TestHub::start().await;
+    let mut hub = pinned(None).await;
     let bare = hub.claude("bare", None, json!({})).await;
     bare.turn().await;
     over(&bare, 90.0).await;

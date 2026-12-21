@@ -147,13 +147,20 @@ fn step_done_in_last_turn(detail: &Detail) -> bool {
         .any(|i| i.status == ItemStatus::Done && i.finished.is_some_and(|at| at >= turn_start))
 }
 
-fn lead_owns(detail: &Detail, threshold: Threshold) -> bool {
-    threshold == Threshold::Soft
-        && match detail.snapshot.status.as_str() {
+fn plan_open(detail: &Detail) -> Option<bool> {
+    own_plan(detail).map(|plan| plan.items.iter().any(|i| i.status.is_open()))
+}
+
+fn lead_owns(detail: &Detail, threshold: Threshold, warned: bool) -> bool {
+    let status = detail.snapshot.status.as_str();
+    match threshold {
+        Threshold::Hard => status == "done" && plan_open(detail).map_or(!warned, |open| !open),
+        Threshold::Soft => match status {
             "working" | "done" => true,
             "failed" => false,
-            _ => own_plan(detail).is_none_or(|plan| !plan.items.iter().any(|i| i.status.is_open())),
-        }
+            _ => plan_open(detail) != Some(true),
+        },
+    }
 }
 
 impl Hub {
@@ -243,7 +250,8 @@ impl Hub {
                 (Threshold::Soft, soft)
             };
             let led = self.lead_alive(&record);
-            if !worked_since(&detail, seen) || (led && lead_owns(&detail, threshold)) {
+            let warned = self.auto_handoffs().warned.contains(&record.id);
+            if !worked_since(&detail, seen) || (led && lead_owns(&detail, threshold, warned)) {
                 continue;
             }
             let auto = AutoHandoff {

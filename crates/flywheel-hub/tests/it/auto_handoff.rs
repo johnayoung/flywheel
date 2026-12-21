@@ -748,6 +748,26 @@ async fn a_led_worker_working_past_hard_is_handed_off_and_stays_under_its_lead()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_led_worker_done_past_hard_is_kept_only_if_its_plan_is_finished() {
+    let mut hub = TestHub::start().await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let finished = hub.claude("finished", Some(&lead), json!({})).await;
+    let open = hub.claude("open", Some(&lead), json!({})).await;
+    lead.turn().await;
+    progress_turn(&finished, steps("completed", "completed")).await;
+    progress_turn(&open, steps("completed", "in_progress")).await;
+
+    context(&finished, 90.0).await;
+    context(&open, 90.0).await;
+    warned(&hub, &open, HARD_90).await;
+    let next = handed_off(&hub, &open, "open-2").await;
+    assert_eq!(next["owner"], lead.id.as_str(), "{next}");
+    kept(&hub, &finished, "finished-2").await;
+    assert!(!finished.typed().contains(WARNED), "{}", finished.typed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_worker_of_a_lead_that_was_handed_off_still_belongs_to_the_lead() {
     let mut hub = TestHub::start().await;
     let lead = hub.claude("lead", None, json!({})).await;

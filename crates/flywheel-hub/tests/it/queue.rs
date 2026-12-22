@@ -1123,6 +1123,12 @@ async fn a_typed_in_message_the_transcript_has_is_never_sent_again() {
     support::status_is(&hub, &agent.id, "done").await;
     sleep(QUIET + Duration::from_millis(500)).await;
     let text = "From lead in flywheel: read this once.";
+    let line = json!({
+        "type": "user", "uuid": "u-1", "sessionId": "c",
+        "timestamp": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        "message": {"role": "user", "content": text},
+    });
+    std::fs::write(&agent.transcript, format!("{line}\n")).unwrap();
     let (sender, id) = (Arc::clone(&hub.hub), agent.id.clone());
     tokio::task::spawn_blocking(move || sender.send_or_queue(&id, text))
         .await
@@ -1130,13 +1136,20 @@ async fn a_typed_in_message_the_transcript_has_is_never_sent_again() {
         .unwrap();
     let want = pasted(text);
     agent.typed_becomes(&want).await;
-    let line = json!({
-        "type": "user", "uuid": "u-1", "sessionId": "c",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
-        "message": {"role": "user", "content": text},
-    });
-    std::fs::write(&agent.transcript, format!("{line}\n")).unwrap();
-    sleep(ACK + Duration::from_millis(1500)).await;
+    let deadline = Instant::now() + ACK + WAIT;
+    let reason = loop {
+        let queue = hub.queue(&agent.id).await;
+        if let Some(reason) = queue["stalled"]["reason"].as_str() {
+            break reason.to_owned();
+        }
+        assert!(Instant::now() < deadline, "never judged: {queue}");
+        sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        reason.contains("did not start a turn") && !reason.contains("sent twice"),
+        "{reason}"
+    );
+    sleep(Duration::from_millis(1500)).await;
     assert_eq!(
         String::from_utf8_lossy(&agent.typed()),
         String::from_utf8_lossy(&want),

@@ -61,7 +61,7 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 - Seen is per client id (REST: anyone): a visible, focused page used in 5 min; a turn watched from start, to 30 min.
 - Rollup: a workspace's most urgent shown session, blocked > working > done > idle. Fan-out candidates roll up `idle` until a pick; an unseen grading is one `done`.
 - Claude: `--session-id <uuid>` (`agent_session_id`), hooks via `--settings` (merged with yours) POST to the hub or run `<this binary> hub report`.
-- Codex 0.156+: 12 hooks by `-c hooks.*`, trusted by the hashes `codex app-server` lists for exactly those commands (cached per version in `codex-hooks.json`; never "trust all"), `--no-daemon`. Older, or no hashes: `notify` and the screen only (`fw hub explain`, doctor say so). The rollout adds tokens, quota, failed turns.
+- Codex 0.156+: 12 hooks by `-c hooks.*`, trusted by the hashes `codex app-server` lists for exactly those commands (cached per login and version in `codex-hooks.json`; never "trust all"), in one `hooks.state` with the trust a login carries over, `--no-daemon`. Older, or no hashes: `notify` and the screen only (`fw hub explain`, doctor say so). The rollout adds tokens, quota, failed turns.
 
 ## Detection manifests
 
@@ -137,5 +137,5 @@ ntfy-compatible POST when an agent becomes **blocked** or **done**. Config: [hub
 
 `fw hub doctor`: `ok | info | warn | FAIL` per finding, each with a `fix:`; read-only.
 
-Checks: `fw` / `flywheel` on PATH (a script or other program: FAIL; another build: warn), the running `hub`'s version, `claude` / `codex` and `claude hooks` / `codex hooks` (missing, no `--version`, too old, hooks refused), `codex login`,
+Checks: `fw` / `flywheel` on PATH (a script or other program: FAIL; another build: warn), the running `hub`'s version, `claude` / `codex` and `claude hooks` / `codex hooks` (missing, no `--version`, too old, hooks refused), `codex login`, each per login,
 state dir and secrets (owner, 0700 / 0600), config files (`fw hub config check`), `recordings` (90%: info, past `dir_cap`: warn), `port`, `tailscale`, `browser`, `systemd` (linger, WSL, unit `Type`), `clock`, `disk` (< 2 GiB warn, < 512 MiB FAIL).

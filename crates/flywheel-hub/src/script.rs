@@ -1459,8 +1459,9 @@ pub(crate) struct RelaunchArgs {
     #[arg(long, conflicts_with_all = ["never", "auto"])]
     all: bool,
     /// Update the agents' CLIs first (`claude update`, and `codex update`
-    /// when a Codex session relaunches, on the hub's machine); a failed
-    /// update relaunches nothing.
+    /// when a Codex session relaunches, on the hub's machine). A failed
+    /// update keeps that agent's sessions running and exits 1; the others
+    /// relaunch.
     #[arg(long, conflicts_with_all = ["never", "auto"])]
     update: bool,
     /// With --all: only sessions of this kind (claude, codex; repeatable).
@@ -1569,17 +1570,24 @@ fn relaunch_running(
             );
         }
     }
-    if done["relaunched"] != json!(true) {
-        for update in done["updates"].as_array().into_iter().flatten() {
-            let tail = str_field(update, "output");
-            if !tail.is_empty() {
-                let _ = writeln!(err, "{}", crate::search_cli::plain(tail));
-            }
+    let failed: Vec<&Value> = done["updates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|u| u["ok"] == json!(false))
+        .collect();
+    for update in &failed {
+        let tail = str_field(update, "output");
+        if !tail.is_empty() {
+            let _ = writeln!(err, "{}", crate::search_cli::plain(tail));
         }
+    }
+    let code = i32::from(!failed.is_empty());
+    if done["relaunched"] != json!(true) {
         return 1;
     }
     if !args.wait {
-        return 0;
+        return code;
     }
     let mut last = None;
     loop {
@@ -1593,8 +1601,13 @@ fn relaunch_running(
             .filter(|s| ids.is_empty() || ids.iter().any(|id| s["id"] == id.as_str()))
             .collect();
         if pending.is_empty() {
-            let _ = writeln!(out, "every session was relaunched");
-            return 0;
+            let which = if failed.is_empty() {
+                "every"
+            } else {
+                "every other"
+            };
+            let _ = writeln!(out, "{which} session was relaunched");
+            return code;
         }
         let line = format!(
             "{} to relaunch: {}",

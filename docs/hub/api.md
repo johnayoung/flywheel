@@ -41,7 +41,7 @@ Routes, WebSockets, plugins; [every mounted route](#route-index) and the event l
 | POST | `/api/changes/{id}/close` | as `/close` above |
 | POST | `/api/sessions/{id}/relaunch` | `{"cols"?,"rows"?}`: an ended session, same id; 409 running. `{"never"}`: no upgrade relaunches |
 | POST | `/api/sessions/{id}/restart` | old `/relaunch` |
-| POST | `/api/sessions/relaunch-all` | `{"update"?,"kinds"?,"ids"?,"now"?}`: agents at their next safe point; `update`: `claude update` first |
+| POST | `/api/sessions/relaunch-all` | `{"update"?,"kinds"?,"ids"?,"now"?}`: agents at their next safe point; `update`: each agent's CLI first; one that fails keeps its sessions (`updates[].kept`) |
 | POST | `/api/sessions/{id}/continue` | `{"handoff"?,"prompt"?,"name"?,"account"?,"another"?}` (default: pending): linked successor, 201; 409 one runs |
 | DELETE | `/api/sessions/{id}/handoffs/{handoff}` | dismiss a pending one (204) |
 | POST/DELETE | `/api/sessions/{id}/starts/{start}` | start `{"prompt"?,"name"?}` (201) / decline (204) a waiting start |

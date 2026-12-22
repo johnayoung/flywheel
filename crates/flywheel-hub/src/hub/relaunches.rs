@@ -86,15 +86,7 @@ impl Hub {
         now: bool,
     ) -> Vec<(String, Option<String>)> {
         let at = Utc::now();
-        let records: Vec<SessionRecord> = self
-            .store()
-            .sessions()
-            .iter()
-            .filter(|s| s.state.is_running() && s.runs_agent())
-            .filter(|s| kinds.is_empty() || kinds.contains(&s.kind))
-            .filter(|s| ids.is_empty() || ids.contains(&s.id))
-            .cloned()
-            .collect();
+        let records = self.relaunchable(kinds, ids);
         let mut marked = Vec::new();
         for record in &records {
             let held = self.relaunch_held(record, mode);
@@ -126,6 +118,17 @@ impl Hub {
             self.emit(HubEvent::Sessions);
         }
         marked
+    }
+
+    fn relaunchable(&self, kinds: &[SessionKind], ids: &[String]) -> Vec<SessionRecord> {
+        self.store()
+            .sessions()
+            .iter()
+            .filter(|s| s.state.is_running() && s.runs_agent())
+            .filter(|s| kinds.is_empty() || kinds.contains(&s.kind))
+            .filter(|s| ids.is_empty() || ids.contains(&s.id))
+            .cloned()
+            .collect()
     }
 
     fn relaunch_held(&self, record: &SessionRecord, mode: RelaunchMode) -> Option<String> {
@@ -434,6 +437,8 @@ pub struct AgentUpdate {
     pub after: Option<String>,
     pub ok: bool,
     pub output: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
 }
 
 impl AgentUpdate {
@@ -442,8 +447,13 @@ impl AgentUpdate {
         let version = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".to_owned());
         if !self.ok {
             let why = self.output.lines().rev().find(|l| !l.trim().is_empty());
+            let kept = match self.kept.as_slice() {
+                [] => String::new(),
+                [one] => format!(" ({one} keeps running as it is)"),
+                many => format!(" ({} keep running as they are)", many.join(", ")),
+            };
             return format!(
-                "{name} update failed: {}",
+                "{name} update failed: {}{kept}",
                 why.unwrap_or("no output").trim()
             );
         }
@@ -472,13 +482,17 @@ impl Hub {
             after: None,
             ok: false,
             output: String::new(),
+            kept: Vec::new(),
         };
         let Some(path) = crate::agent::which_agent(program) else {
             update.output = format!("{program} is not on this hub's PATH or in ~/.local/bin");
             return Some(update);
         };
         update.program = path.display().to_string();
-        let out = self.options.state_dir.join("agent-update.out");
+        let out = self
+            .options
+            .state_dir
+            .join(format!("agent-update-{}.out", kind.as_str()));
         update.before = version_of(&path, &out);
         match run_capped(&path, args, &out, UPDATE_TIMEOUT) {
             Ok((ok, output)) => {
@@ -509,17 +523,47 @@ pub struct RelaunchAllSession {
 }
 
 impl Hub {
-    fn updates_for(&self, kind: SessionKind, kinds: &[SessionKind], ids: &[String]) -> bool {
-        if !kinds.is_empty() {
-            return kinds.contains(&kind);
+    fn relaunch_kind(
+        &self,
+        kind: SessionKind,
+        update: bool,
+        ids: &[String],
+        now: bool,
+    ) -> (Option<AgentUpdate>, Vec<RelaunchAllSession>) {
+        let mut updated = (update && self.updates_for(kind, ids))
+            .then(|| self.update_agent(kind))
+            .flatten();
+        let names: Vec<String> = self
+            .relaunchable(&[kind], ids)
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        if names.is_empty() {
+            return (updated, Vec::new());
         }
-        (ids.is_empty() && kind.traits().expected)
-            || self
-                .store()
-                .sessions()
-                .iter()
-                .filter(|s| s.kind == kind && s.state.is_running())
-                .any(|s| ids.is_empty() || ids.contains(&s.id))
+        if let Some(failed) = updated.as_mut().filter(|u| !u.ok) {
+            failed.kept = names;
+            return (updated, Vec::new());
+        }
+        let cause = match updated.as_ref().filter(|u| u.before != u.after) {
+            Some(u) => format!(
+                "after the {} update to {}",
+                kind.traits().label,
+                u.after.as_deref().unwrap_or("a new version")
+            ),
+            None if ids.is_empty() => "on the operator's relaunch of every session".to_owned(),
+            None => "on the operator's relaunch".to_owned(),
+        };
+        let sessions = self
+            .relaunch_all(&[kind], ids, &cause, now)
+            .into_iter()
+            .map(|(name, held)| RelaunchAllSession { name, held })
+            .collect();
+        (updated, sessions)
+    }
+
+    fn updates_for(&self, kind: SessionKind, ids: &[String]) -> bool {
+        (ids.is_empty() && kind.traits().expected) || !self.relaunchable(&[kind], ids).is_empty()
     }
 
     pub fn relaunch_every(
@@ -545,40 +589,37 @@ impl Hub {
             ))
             .into());
         }
-        let updates: Vec<AgentUpdate> = if update {
-            SessionKind::agents()
-                .filter(|kind| self.updates_for(*kind, kinds, ids))
-                .filter_map(|kind| self.update_agent(kind))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let said: Vec<String> = updates.iter().map(AgentUpdate::summary).collect();
-        if updates.iter().any(|u| !u.ok) {
+        let wanted: Vec<SessionKind> = SessionKind::agents()
+            .filter(|kind| kinds.is_empty() || kinds.contains(kind))
+            .collect();
+        let done: Vec<(Option<AgentUpdate>, Vec<RelaunchAllSession>)> =
+            std::thread::scope(|scope| {
+                let running: Vec<_> = wanted
+                    .iter()
+                    .map(|kind| scope.spawn(|| self.relaunch_kind(*kind, update, ids, now)))
+                    .collect();
+                running
+                    .into_iter()
+                    .map(|one| {
+                        one.join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
+        let (updates, sessions): (Vec<_>, Vec<_>) = done.into_iter().unzip();
+        let updates: Vec<AgentUpdate> = updates.into_iter().flatten().collect();
+        let sessions: Vec<RelaunchAllSession> = sessions.into_iter().flatten().collect();
+        let mut message: Vec<String> = updates.iter().map(AgentUpdate::summary).collect();
+        if sessions.is_empty() && updates.iter().any(|u| !u.ok) {
             return Ok(RelaunchAll {
-                message: format!("{}; nothing relaunched", said.join("; ")),
+                message: format!("{}; nothing relaunched", message.join("; ")),
                 updates,
                 relaunched: false,
-                sessions: Vec::new(),
+                sessions,
             });
         }
-        let cause = match updates.iter().find(|u| u.before != u.after) {
-            Some(u) => format!(
-                "after the {} update to {}",
-                u.kind.traits().label,
-                u.after.as_deref().unwrap_or("a new version")
-            ),
-            None if ids.is_empty() => "on the operator's relaunch of every session".to_owned(),
-            None => "on the operator's relaunch".to_owned(),
-        };
-        let sessions: Vec<RelaunchAllSession> = self
-            .relaunch_all(kinds, ids, &cause, now)
-            .into_iter()
-            .map(|(name, held)| RelaunchAllSession { name, held })
-            .collect();
         let held = sessions.iter().filter(|s| s.held.is_some()).count();
         let due = sessions.len() - held;
-        let mut message = said;
         let due_text = match due {
             1 => "1 session relaunches at its next safe point".to_owned(),
             n => format!("{n} sessions relaunch at their next safe point, one at a time"),
@@ -706,6 +747,7 @@ mod tests {
             after: Some(after.into()),
             ok,
             output: output.into(),
+            kept: Vec::new(),
         };
         assert_eq!(
             update("2.1.3", "2.1.5", true, "").summary(),

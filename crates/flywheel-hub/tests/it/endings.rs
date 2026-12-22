@@ -4159,6 +4159,110 @@ async fn relaunch_all_relaunches_every_agent_at_its_next_safe_point() {
     respawned(&hub, &busy, &busy_before).await;
 }
 
+fn fail_updates(program: &Path) {
+    let real = program.with_extension("real");
+    std::fs::rename(program, &real).unwrap();
+    support::write_script(
+        program,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = update ] && {{ echo 'no network'; exit 1; }}\n\
+             exec '{}' \"$@\"\n",
+            real.display()
+        ),
+    );
+}
+
+async fn resumable_codex(hub: &TestHub, name: &str) -> Agent {
+    let thread = "01a07c85-9201-7123-8801-041350ceed6a";
+    let day = hub.root.join("codex-home/sessions/2026/11/02");
+    std::fs::create_dir_all(&day).unwrap();
+    let meta = json!({"timestamp": "2026-11-02T10:00:00Z", "type": "session_meta",
+        "payload": {"id": thread, "timestamp": "2026-11-02T10:00:00Z"}});
+    std::fs::write(
+        day.join(format!("rollout-2026-11-02T10-00-00-{thread}.jsonl")),
+        format!("{meta}\n"),
+    )
+    .unwrap();
+    let view = hub
+        .post(
+            "/api/sessions",
+            json!({"workspace_id": hub.workspace, "kind": "codex", "name": name,
+                   "cols": 100, "rows": 30}),
+        )
+        .await;
+    let agent = Agent {
+        name: name.into(),
+        id: view["id"].as_str().unwrap().to_owned(),
+        log: hub.root.join("log"),
+        transcript: hub.root.join("log/none.jsonl"),
+        hub: format!("http://{}", hub.addr),
+        http: hub.http.clone(),
+    };
+    let env = agent.env(None).await;
+    report::send(
+        Path::new(&env[report::SOCKET_ENV]),
+        &report::Report {
+            session: agent.id.clone(),
+            secret: env[report::SECRET_ENV].clone(),
+            source: "codex".into(),
+            event: "notify".into(),
+            detail: None,
+            payload: Some(json!({
+                "type": "agent-turn-complete", "thread-id": thread, "turn-id": "t1",
+                "last-assistant-message": "done",
+            })),
+        },
+    )
+    .unwrap();
+    agent
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_agent_update_holds_back_only_that_agents_sessions() {
+    for (fails, label) in [("codex", "Codex"), ("claude", "Claude Code")] {
+        let mut hub = TestHub::start().await;
+        let codex_bin = hub.root.join("bin/no-codex");
+        std::fs::copy(hub.root.join("bin/claude"), &codex_bin).unwrap();
+        let claude = hub.claude("cl", None, json!({})).await;
+        claude.turn().await;
+        let codex = resumable_codex(&hub, "cx").await;
+        let (broken, kept, moved) = if fails == "codex" {
+            (codex_bin, &codex, &claude)
+        } else {
+            (hub.root.join("bin/claude"), &claude, &codex)
+        };
+        fail_updates(&broken);
+        let kept_before = kept.env(None).await[report::SECRET_ENV].clone();
+        let moved_before = moved.env(None).await[report::SECRET_ENV].clone();
+
+        let done = hub
+            .post("/api/sessions/relaunch-all", json!({ "update": true }))
+            .await;
+        assert_eq!(done["relaunched"], true, "{done}");
+        let sessions = done["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{done}");
+        assert_eq!(sessions[0]["name"], moved.name.as_str(), "{done}");
+        for update in done["updates"].as_array().unwrap() {
+            assert_eq!(update["ok"], update["kind"] != fails, "{done}");
+        }
+        let message = done["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!(
+                "{label} update failed: no network ({} keeps running as it is)",
+                kept.name
+            )) && message.contains(&format!("{} relaunches at its next safe point", moved.name)),
+            "{message}"
+        );
+
+        respawned(&hub, moved, &moved_before).await;
+        sleep(WOULD_HAVE).await;
+        assert_eq!(kept.env(None).await[report::SECRET_ENV], kept_before);
+        let view = hub.session(&kept.id).await;
+        assert!(view["stale"].is_null(), "{view}");
+        assert_eq!(view["state"], "running", "{view}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relaunching_a_selection_relaunches_only_those() {
     let mut hub = TestHub::start().await;

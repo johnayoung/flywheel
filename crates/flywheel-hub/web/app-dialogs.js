@@ -65,7 +65,7 @@ async function relaunchAllDialog(ids) {
     const on = machine ? `${machine}: ` : "";
     try {
       const done = await rawApi("POST", `${machine ? machines.prefix(machine) : ""}/api/sessions/relaunch-all`, { update, ids: list });
-      commands.toast(`${on}${done.message}`, { tone: done.relaunched ? "" : "bad", timeout: 9000 });
+      commands.toast(`${on}${done.message}`, { tone: done.relaunched && (done.updates || []).every((u) => u.ok) ? "" : "bad", timeout: 9000 });
     } catch (err) {
       commands.toast(`${on}relaunch failed: ${err.message}`, { tone: "bad" });
     }

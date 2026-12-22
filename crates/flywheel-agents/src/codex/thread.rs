@@ -72,7 +72,8 @@ impl ThreadNormalizer {
         }
     }
 
-    pub fn thread_opened(&mut self, thread_id: &str) {
+    pub fn thread_opened(&mut self, thread_id: &str, model: Option<&str>) {
+        self.limits.set_model(model);
         self.thread_id = Some(thread_id.to_string());
     }
 
@@ -94,6 +95,10 @@ impl ThreadNormalizer {
 
     pub fn over_limit(&self) -> bool {
         self.over_limit
+    }
+
+    pub fn remember_limits(&mut self, snapshot: &Value) {
+        self.limits.remember(snapshot);
     }
 
     pub fn rate_limits(&mut self, snapshot: &Value, native_type: &str) -> Vec<AgentEvent> {

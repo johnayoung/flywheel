@@ -280,6 +280,10 @@ async fn a_handshake_refusal_is_a_startup_failure() {
         let failure = done.failure.unwrap();
         assert_eq!(failure.error_type, "agent_startup_failed");
         assert!(failure.message.contains(reason), "{}", failure.message);
+        let lost = done
+            .fault
+            .is_some_and(|fault| fault.kind == "conversation_lost");
+        assert_eq!(lost, name == "unknown_thread", "{name}");
     }
 }
 
@@ -370,6 +374,8 @@ async fn a_limit_without_a_reset_time_asks_codex_for_it() {
     for (name, resets_at) in [
         ("limit_reread", Some(1_751_990_400.0)),
         ("limit_undated", None),
+        ("other_limit", None),
+        ("own_limit", Some(1_751_990_400.0)),
     ] {
         let (done, _) = run(scenario(dir.path(), name)).await;
         assert_eq!(done.fault.unwrap().kind, "session_limit", "{name}");

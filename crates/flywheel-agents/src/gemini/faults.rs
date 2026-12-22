@@ -1,11 +1,12 @@
 use super::session::{EMPTY_RESPONSE, MAX_TURNS, PERMISSION_DENIED, QUESTION_UNANSWERED};
-use crate::faults::{AUTH, INFRA, QUOTA, SESSION_LIMIT};
+use crate::faults::{AUTH, CONVERSATION_LOST, INFRA, QUOTA, SESSION_LIMIT};
 use crate::models::{AgentFault, FaultEvidence};
 use crate::patterns::static_regex;
 use regex::Regex;
 use std::sync::OnceLock;
 
 pub const USAGE_LIMIT: &str = "usage_limit";
+pub const RATE_LIMITED: &str = "rate_limited";
 pub const NO_MODELS: &str = "agy could not load its model list";
 
 macro_rules! pattern {
@@ -25,6 +26,7 @@ pattern!(
     status_code_re,
     r"(?i)(?:code|status|http|error)\W{1,4}(\d{3})\b"
 );
+pattern!(lost_re, r"^gemini session failed: Session not found\b");
 pattern!(credits_re, r"(?i)out of (ai )?credits|billing");
 pattern!(
     limit_re,
@@ -92,6 +94,10 @@ pub fn classify_gemini_fault(evidence: &FaultEvidence) -> Option<AgentFault> {
     let stderr = evidence.stderr.as_deref().unwrap_or_default();
     let (kind, message) = if subtype == Some(USAGE_LIMIT) {
         (SESSION_LIMIT, message)
+    } else if subtype == Some(RATE_LIMITED) {
+        (INFRA, message)
+    } else if evidence.native_stop.is_none() && lost_re().is_match(message) {
+        (CONVERSATION_LOST, message)
     } else if let Some(kind) = fault_kind(message) {
         (kind, message)
     } else if evidence.native_stop.is_none() {

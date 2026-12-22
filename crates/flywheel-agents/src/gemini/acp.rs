@@ -1,7 +1,7 @@
 use super::approval::{REQUEST_PERMISSION, approval_request, enforceable, response};
-use super::faults::{NO_MODELS, USAGE_LIMIT, error_status, fault_kind};
+use super::faults::{NO_MODELS, RATE_LIMITED, USAGE_LIMIT, error_status, fault_kind};
 use super::options::{GeminiOptions, agy_plan, without_mcp_secrets};
-use super::quota::{exhausted_bucket, read_usage, rejected_event};
+use super::quota::{Quota, quota_of, read_usage, rejected_event};
 use super::session::{EMPTY_RESPONSE, Ending, Params, SessionNormalizer};
 use crate::BoxFuture;
 use crate::adapter::{
@@ -28,6 +28,8 @@ const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_EXIT_GRACE: Duration = Duration::from_secs(30);
 const AUTHENTICATION_REQUIRED: i64 = -32000;
+const SESSION_NOT_FOUND: i64 = -32002;
+const LOAD: &str = "session/load";
 const PROMPT: &str = "session/prompt";
 const CANCEL: &str = "session/cancel";
 const DEFAULT_MODE: &str = "default";
@@ -201,6 +203,7 @@ impl AgentControl for GeminiControl {
 enum Phase {
     Initializing(u64),
     Opening(u64),
+    Confirming(u64),
     Configuring(u64),
     Running,
 }
@@ -210,6 +213,7 @@ impl Phase {
         match self {
             Phase::Initializing(id) => Some(("initialize", id)),
             Phase::Opening(id) => Some(("the session request", id)),
+            Phase::Confirming(id) => Some(("the session lookup", id)),
             Phase::Configuring(id) => Some(("the session settings", id)),
             Phase::Running => None,
         }
@@ -225,6 +229,7 @@ pub struct AcpAgent {
     request: RunRequest,
     options: GeminiOptions,
     phase: Phase,
+    unopened: Option<AgentError>,
     settings: VecDeque<(&'static str, Value)>,
     normalizer: SessionNormalizer,
     queue: VecDeque<AgentEvent>,
@@ -271,6 +276,7 @@ pub async fn start_acp_agent(
         live,
         host: services.host.clone(),
         phase: Phase::Initializing(initialize),
+        unopened: None,
         settings: VecDeque::new(),
         normalizer: SessionNormalizer::new(cfg.max_turns, options.partial_messages),
         queue: crate::options::warning_events(&options.warnings).into(),
@@ -361,6 +367,11 @@ impl AcpAgent {
             Some(Incoming::Request { id, method, params }) => {
                 self.client_request(&id, &method, &params).await?;
             }
+            Some(Incoming::Notification { method, .. })
+                if matches!(self.phase, Phase::Confirming(_)) =>
+            {
+                self.queue.push_back(raw_object_event(&obj, Some(&method)));
+            }
             Some(Incoming::Notification { method, params }) if method == "session/update" => {
                 let events = self.normalizer.update(&params);
                 self.queue.extend(events);
@@ -411,15 +422,31 @@ impl AcpAgent {
                 let shown = without_mcp_secrets(&params);
                 self.phase = Phase::Opening(self.rpc.send_recorded(method, params, Some(shown))?);
             }
-            Phase::Opening(expected) if expected == id => {
-                let answer = result.map_err(|e| startup_error("session", &e))?;
-                self.opened(&answer)?;
+            Phase::Opening(expected) if expected == id => match result {
+                Ok(answer) => self.opened(&answer)?,
+                Err(error) => self.not_opened(error)?,
+            },
+            Phase::Confirming(expected) if expected == id => {
+                let refused = self.unopened.take();
+                return Err(match (result, refused) {
+                    (Err(error), _) if error.code == SESSION_NOT_FOUND => {
+                        startup_error("session", &error)
+                    }
+                    (_, Some(refused)) => refused,
+                    (_, None) => {
+                        AgentError::AgentStartup("agy did not open the conversation".into())
+                    }
+                });
             }
             Phase::Configuring(expected) if expected == id => {
                 result.map_err(|e| startup_error("session settings", &e))?;
                 self.configure()?;
             }
-            Phase::Initializing(_) | Phase::Opening(_) | Phase::Configuring(_) | Phase::Running => {
+            Phase::Initializing(_)
+            | Phase::Opening(_)
+            | Phase::Confirming(_)
+            | Phase::Configuring(_)
+            | Phase::Running => {
                 let (ours, last) = {
                     let mut live = locked(&self.live);
                     (live.prompts.remove(&id), live.prompts.is_empty())
@@ -431,6 +458,20 @@ impl AcpAgent {
             }
         }
         Ok(true)
+    }
+
+    fn not_opened(&mut self, error: RpcError) -> Result<(), AgentError> {
+        let settled = matches!(error.code, AUTHENTICATION_REQUIRED | SESSION_NOT_FOUND);
+        if self.options.resume.is_none() || settled {
+            return Err(startup_error("session", &error));
+        }
+        let (_, params) = self
+            .options
+            .open_session_request(&self.request.working_directory);
+        let shown = without_mcp_secrets(&params);
+        self.unopened = Some(startup_error("session", &error));
+        self.phase = Phase::Confirming(self.rpc.send_recorded(LOAD, params, Some(shown))?);
+        Ok(())
     }
 
     fn opened(&mut self, answer: &Value) -> Result<(), AgentError> {
@@ -514,11 +555,7 @@ impl AcpAgent {
         }
         let (reason, native, subtype, message) = match ending {
             Ending::Failed(message) => {
-                let subtype = if self.hit_usage_limit(&message).await {
-                    USAGE_LIMIT
-                } else {
-                    TURN_FAILED
-                };
+                let subtype = self.limit_hit(&message).await.unwrap_or(TURN_FAILED);
                 (
                     StopReason::Error,
                     TURN_FAILED.to_string(),
@@ -532,16 +569,17 @@ impl AcpAgent {
                 subtype,
                 message,
             } => {
-                let limited = subtype == Some(EMPTY_RESPONSE)
-                    && self
-                        .hit_usage_limit(message.as_deref().unwrap_or_default())
-                        .await;
-                let subtype = if limited { Some(USAGE_LIMIT) } else { subtype };
+                let limit = if subtype == Some(EMPTY_RESPONSE) {
+                    self.limit_hit(message.as_deref().unwrap_or_default()).await
+                } else {
+                    None
+                };
+                let subtype = limit.or(subtype);
                 (reason, native, subtype, message)
             }
         };
         if let Some(message) = message {
-            let status = if subtype == Some(USAGE_LIMIT) {
+            let status = if matches!(subtype, Some(USAGE_LIMIT | RATE_LIMITED)) {
                 Some(429)
             } else {
                 error_status(&message).filter(|_| subtype == Some(TURN_FAILED))
@@ -567,36 +605,45 @@ impl AcpAgent {
         ));
     }
 
-    async fn hit_usage_limit(&mut self, message: &str) -> bool {
+    async fn limit_hit(&mut self, message: &str) -> Option<&'static str> {
         let named = match fault_kind(message) {
             Some(SESSION_LIMIT) => true,
             Some(QUOTA) => {
                 self.queue.push_back(rejected_event(None, message));
-                return false;
+                return None;
             }
-            Some(_) => return false,
+            Some(_) => return None,
             None => false,
         };
         let usage = match read_usage(self.host.as_ref(), &self.request).await {
-            Ok(usage) => Some(usage),
+            Ok(usage) => usage,
             Err(err) => {
-                self.queue.push_back(AgentEvent::with_native(
-                    EventType::Warning,
-                    "agy usage",
-                    json!({"message": format!("could not read agy usage: {err}")}),
-                ));
-                None
+                self.usage_warning(format!("could not read agy usage: {err}"));
+                Value::Null
             }
         };
         let model = locked(&self.live).model.clone();
-        let bucket = usage
-            .as_ref()
-            .and_then(|usage| exhausted_bucket(usage, model.as_deref()));
-        if !named && bucket.is_none() {
-            return false;
+        match quota_of(&usage, model.as_deref()) {
+            Quota::Empty(bucket) => self.queue.push_back(rejected_event(Some(bucket), message)),
+            Quota::Left if named => {
+                self.usage_warning(
+                    "agy refused the turn with a rate limit while its usage shows quota left"
+                        .to_string(),
+                );
+                return Some(RATE_LIMITED);
+            }
+            Quota::Unknown if named => self.queue.push_back(rejected_event(None, message)),
+            Quota::Left | Quota::Unknown => return None,
         }
-        self.queue.push_back(rejected_event(bucket, message));
-        true
+        Some(USAGE_LIMIT)
+    }
+
+    fn usage_warning(&mut self, message: String) {
+        self.queue.push_back(AgentEvent::with_native(
+            EventType::Warning,
+            "agy usage",
+            json!({"message": message}),
+        ));
     }
 
     async fn client_request(

@@ -66,7 +66,7 @@ flywheel autopilot --once --dry-run     # decide only: no agent, nothing emitted
 | --- | --- | --- |
 | `--tasks-dir` | path | Work queue directory (default: the project's `tasks/`) |
 | `--model` | string | Agent model for discovery and authoring (overrides `model`) |
-| `--agent` | string | Agent adapter (`claude-code` default, `codex`) |
+| `--agent` | string | Agent adapter (`claude-code` default, `codex`, `gemini`) |
 | `--target-depth` | int | Fill the queue to this depth (default 5) |
 | `--interval` | float | Seconds between daemon cycles (default 300) |
 | `--once` | flag | Run one refill pass and exit; no daemon loop |

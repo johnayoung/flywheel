@@ -206,4 +206,4 @@ A Rust library (`flywheel-core`), embeddable in CI pipelines, task queues, and o
 
 ## Requirements
 
-- An agent CLI on `PATH` — `claude` (Claude Code, driven in headless stream-json mode) or `codex`. The loop invokes the agent as a subprocess through the `flywheel-agents` adapters; there is no in-process SDK.
+- An agent CLI on `PATH` — `claude` (Claude Code, driven in headless stream-json mode) `codex`, or `agy` (`--agent gemini`). The loop invokes the agent as a subprocess through the `flywheel-agents` adapters; there is no in-process SDK.

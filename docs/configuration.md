@@ -64,7 +64,7 @@ Distinct features that a config key would not fit are flags on the verb that use
 | `--require-triage-receipt` | `fw worker --source github` | run only issues a triage pass marked ready (team mode) |
 | `--sandbox worktree\|container` | `fw worker` | the execution backend; [container-backend.md](container-backend.md) |
 | `--image IMAGE` | `fw worker --sandbox container` | the container image (required there) |
-| `--agent claude-code\|codex` | `fw worker`, `fw autopilot` | the agent adapter; [agent-harness.md](agent-harness.md) |
+| `--agent claude-code\|codex\|gemini` | `fw worker`, `fw autopilot` | the agent adapter; [agent-harness.md](agent-harness.md) |
 | `--account NAME` | `fw worker` (worktree backend, claude-code) | the Claude account token (`$FLYWHEEL_HOME/hub/claude-accounts/NAME.token`, read at each agent spawn); no config key or env var selects it; [cli.md](cli.md) |
 
 | `--base BRANCH` | `fw worker` | the local branch tasks are cut from and land onto (default: the checked-out branch); [cli.md](cli.md) |

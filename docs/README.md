@@ -49,7 +49,7 @@ Driving many tasks over a prerequisite DAG, landing the results, and isolating t
 
 ## Design rationale
 
-- [agent-harness.md](agent-harness.md) — the `flywheel-agents` multi-agent execution layer: architecture, per-section status markers, and the remaining backlog. claude-code and codex adapters shipped; `--agent` selects one (default `claude-code`). Agents run only through their CLIs.
+- [agent-harness.md](agent-harness.md) — the `flywheel-agents` multi-agent execution layer: architecture, per-section status markers, and the remaining backlog. claude-code, codex and gemini adapters shipped; `--agent` selects one (default `claude-code`). Agents run only through their CLIs.
 - [research/](research/) — cited design rationale for the `fw-*` authoring skills. Not part of the normative spec set.
 
 ---

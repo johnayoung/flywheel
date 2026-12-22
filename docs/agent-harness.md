@@ -4,7 +4,7 @@
 
 ## 1. Objective
 
-One consistent way to run coding-agent harnesses — Claude Code, OpenAI Codex, Gemini CLI, Qwen Code, OpenCode, Amp, and others — as the brain inside flywheel's loop. The crate invokes the **real agent harnesses**, preserving their native authentication, subscription plans, tools, configuration, MCP servers, model selection, and permission systems.
+One consistent way to run coding-agent harnesses — Claude Code, OpenAI Codex, Google's Antigravity CLI (`agy`), Qwen Code, OpenCode, Amp, and others — as the brain inside flywheel's loop. The crate invokes the **real agent harnesses**, preserving their native authentication, subscription plans, tools, configuration, MCP servers, model selection, and permission systems.
 
 It is **not**: an LLM router, a model API abstraction, an OpenAI-compatible proxy, a common re-implementation of coding-agent behavior, or a TUI screen-scraper.
 
@@ -16,7 +16,7 @@ flywheel-agents runtime  ── normalized events + CompletedRun fold
     │
     ├── claude-code adapter ── CLI stream-json, bidirectional control protocol (any host)
     ├── codex adapter ──────── app-server JSON-RPC (exec JSONL fallback)
-    ├── gemini adapter ─────── ACP (backlog)
+    ├── gemini adapter ─────── Google's agy CLI over ACP
     ├── qwen adapter ────────── ACP (backlog)
     └── other adapters ─────── best available structured interface
 ```
@@ -91,20 +91,29 @@ crates/flywheel-agents/
 │   │   ├── common.rs          # shared usage/stop normalization
 │   │   ├── probe.rs
 │   │   └── faults.rs          # session-limit fault classification
-│   └── codex/
-│       ├── mod.rs             # adapter + transport routing
-│       ├── app_server.rs      # app-server handshake, control, model discovery
-│       ├── thread.rs          # app-server notification normalizer
-│       ├── approval.rs        # approval request/answer mapping
-│       ├── cli.rs             # codex exec --json plan + normalizer
-│       ├── items.rs           # item and usage normalization both transports share
-│       ├── options.rs         # adapter_options: honoured, reported, refused
+│   ├── codex/
+│   │   ├── mod.rs             # adapter + transport routing
+│   │   ├── app_server.rs      # app-server handshake, control, model discovery
+│   │   ├── thread.rs          # app-server notification normalizer
+│   │   ├── approval.rs        # approval request/answer mapping
+│   │   ├── cli.rs             # codex exec --json plan + normalizer
+│   │   ├── items.rs           # item and usage normalization both transports share
+│   │   ├── options.rs         # adapter_options: honoured, reported, refused
+│   │   ├── faults.rs          # usage-limit, quota, auth, infra classification
+│   │   └── probe.rs
+│   └── gemini/
+│       ├── mod.rs             # adapter
+│       ├── acp.rs             # agy acp handshake, control, turn ending
+│       ├── session.rs         # session/update normalizer, what counts as success
+│       ├── approval.rs        # session/request_permission mapping
+│       ├── options.rs         # adapter_options, MCP translation, model discovery
+│       ├── quota.rs           # reset time from agy usage --json
 │       ├── faults.rs          # usage-limit, quota, auth, infra classification
 │       └── probe.rs
 └── tests/                     # contract suites, normalizer/plan/host/probe tests, scripted fake agents (tests/common)
 ```
 
-The ACP transport module, the auth-policy subsystem, and the MCP canonical schema arrive with their backlog items (§ 16), as do additional adapters (`gemini/`, `qwen/`, ...).
+The auth-policy subsystem and the MCP canonical schema arrive with their backlog items (§ 16), as do additional adapters (`qwen/`, ...).
 
 ## 5. Domain model
 
@@ -114,7 +123,7 @@ Plain Rust structs and enums with `serde` (de)serialization; enums serialize keb
 
 ```rust
 pub struct AgentDescriptor {
-    pub id: String,                  // "claude-code", "codex", ...
+    pub id: String,                  // "claude-code", "codex", "gemini"
     pub display_name: String,
     pub adapter_version: String,
     pub vendor: Option<String>,
@@ -163,7 +172,7 @@ pub struct AgentCapabilities {
 }
 ```
 
-Capabilities describe the **adapter implementation**, not theoretical vendor functionality. Shipped declarations: claude-code sets everything except `model_discovery`, `mode_selection`, `hook_events` (hook frames are forwarded RAW), and `slash_commands`; codex sets everything except `subagents` (the CLI takes no inline definitions), `mode_selection`, `hook_events`, and `slash_commands`. The codex flags describe the default app-server transport; `exec` has no control, approvals, context usage, or live rate limits.
+Capabilities describe the **adapter implementation**, not theoretical vendor functionality. Shipped declarations: claude-code sets everything except `model_discovery`, `mode_selection`, `hook_events` (hook frames are forwarded RAW), and `slash_commands`; codex sets everything except `subagents` (the CLI takes no inline definitions), `mode_selection`, `hook_events`, and `slash_commands`. The codex flags describe the default app-server transport; `exec` has no control, approvals, context usage, or live rate limits. gemini sets everything codex does except `rate_limit_events`: agy sends none, so a limit is reported only once it is hit.
 
 ### 5.3 Configuration
 
@@ -198,6 +207,18 @@ Codex never drops an option silently (`codex/options.rs`):
 | `warning` event | `allowed_tools`, `setting_sources`, `skills` other than `all`, `fallback_model`, `max_thinking_tokens`, `suppress_coauthor`, any unknown key |
 
 \* App-server only. `exec` refuses `system_prompt`, `mcp_strict` and `Plan`, and warns that `max_turns` is not enforced.
+
+Gemini follows the same rule (`gemini/options.rs`):
+
+| Outcome | Options |
+| --- | --- |
+| Honoured | `transport` (`acp` only), `effort` (or `reasoning_id`), `append_system_prompt`, `resume`, `fork_session`, `mcp_servers`, `add_dirs`, `include_partial_messages`, `extra_cli_args`, `max_turns`, `approval_timeout_seconds`, `exit_grace_seconds`, `control_timeout_seconds` |
+| Refused (`UnsupportedCapability`) | codex's list, plus `system_prompt` (agy can only append) and `mcp_strict` (agy always loads its own MCP config) |
+| `warning` event | codex's list |
+
+Gemini permission policies: `Auto` launches `agy acp --dangerously-skip-permissions`; `Supervised` runs agy's `default` mode and answers its permission requests from the resolver, but a command agy's own saved allow rules cover runs without asking. `Plan` and `ReadOnly` are refused: agy's plan mode is an instruction the model can ignore, not a restriction.
+
+`max_turns` counts model responses. agy has no limit of its own, so the adapter cancels when a response past the limit begins; a response that is only a tool call shows itself late, so that call may start before the cancel lands.
 
 ## 6. Adapter contract
 
@@ -238,6 +259,8 @@ Mid-turn control is capability-gated: a transport that cannot steer returns `Non
 
 **codex** controls a turn over the app server: `turn/interrupt`, `turn/steer`, `turn/settings/update` (model; needs codex's under-development `step_model_switching` feature, enabled per thread), and context usage from the latest token report. It cannot change permission policy mid-turn (`UnsupportedCapability`). `transport = "exec"` exposes no control.
 
+**gemini**: `session/cancel`, a second `session/prompt` while the first runs (agy ends the first and continues; their usage is summed), `session/set_model` or `session/set_config_option`, and context usage from the latest `usage_update`. It cannot change permission policy mid-turn. agy resets model and effort on resume and fork, so the adapter sets both again after every open.
+
 ### 6.2 The fold: `CompletedRun`
 
 The supported contract for flywheel. The runtime drains the event stream and folds it (`AgentRuntime::run`, `src/runtime.rs`; `EventFolder`, `src/fold.rs`):
@@ -262,7 +285,18 @@ pub struct CompletedRun {
 pub enum StopReason { Completed, MaxTokens, MaxTurns, Cancelled, Error, Unknown }
 ```
 
-Native stop strings are preserved alongside the normalized enum. `StopInfo.finished` is true only when the agent emitted its terminal envelope (a stream-json `result`, a codex `turn.completed`).
+Native stop strings are preserved alongside the normalized enum. `StopInfo.finished` is true only when the agent emitted its terminal envelope (a stream-json `result`, a codex `turn.completed`, the answer to agy's last `session/prompt`).
+
+agy answers `end_turn` to turns that failed. The gemini adapter reports `end_turn` only for a real completion; otherwise `is_error` is set and the native stop is one of:
+
+| Native stop | When |
+| --- | --- |
+| `permission_denied` | a denied request ended the turn with no further text |
+| `question_unanswered` | the model called `ask_question` |
+| `empty_response` | the turn produced no text |
+| `turn_failed` | the turn closed on agy's own warning line (network, quota, internal error), or the prompt was refused; subtype `usage_limit` for a limit |
+
+`total_cost_usd` is `None` for codex and gemini: neither reports a cost. A subagent's tokens are missing from gemini usage: agy reports only the parent's.
 
 ## 7. Execution hosts
 
@@ -317,7 +351,7 @@ warning  error  raw
 ```rust
 pub struct RawAgentEvent {
     pub adapter_id: String,
-    pub protocol: String,          // "jsonl" | "jsonrpc" (codex app server)
+    pub protocol: String,          // "jsonl" | "jsonrpc" (codex app server, agy acp)
     pub stream: String,            // "stdout" | "stderr" | "stdin" | "adapter"
     pub data: Value,
     pub native_type: Option<String>,
@@ -345,8 +379,8 @@ Transports solve protocol mechanics and contain no product behavior. They consum
 
 - **JSON lines (shipped)** — `src/jsonl.rs`: the shared `JsonLinesAgent` plus `ControlChannel` (request ids, responses, timeouts for the claude-code `control_request` protocol, inbound `can_use_tool` approval requests). Tolerates interleaved non-JSON lines and malformed JSON (preserved as `raw`, never dropped). claude-code and `codex exec` ride it with their own `LineNormalizer`.
 - **Transport option** — claude-code has only `cli`. codex takes `app-server` (default) or `exec` (alias `cli`); it never falls back on its own. Any other value fails the run with `UnsupportedCapability`. The claude-code CLI transport speaks the same stream-json control protocol the vendor SDKs wrap.
-- **JSON-RPC (shipped)** — `src/jsonrpc.rs`: request ids, responses, server requests, timeouts over newline-delimited stdio. `codex app-server` is its one user. The turn carries the sandbox and approval policy, not the thread: setting them on `thread/start` makes codex persist a trust entry for the directory in `~/.codex/config.toml`.
-- **ACP (backlog, not built)** — Agent Client Protocol client: initialization, session creation, prompts, mode/model selection, permission requests, cancellation, plan and tool events. Gemini CLI, Qwen Code, and future ACP agents share it.
+- **JSON-RPC (shipped)** — `src/jsonrpc.rs`: request ids, responses, server requests, timeouts over newline-delimited stdio. `codex app-server` and `agy acp` use it. The codex turn carries the sandbox and approval policy, not the thread: setting them on `thread/start` makes codex persist a trust entry for the directory in `~/.codex/config.toml`.
+- **ACP (shipped for agy)** — `gemini/acp.rs` over the JSON-RPC module: initialize, `session/new`|`resume`|`fork`, model/effort/mode, prompt, permission requests, cancel. It uses agy's `_meta.antigravity` extensions (appended instructions, per-turn usage), so another ACP agent needs its own normalizer. Every launch sets `AGY_CLI_DISABLE_AUTO_UPDATE=true`. MCP env and header values are masked in the raw record.
 
 ## 12. Approvals (narrowed)
 
@@ -360,7 +394,7 @@ pub type ApprovalResolver =
 
 The default (`deny_all_resolver`) denies every request; an approval the resolver does not answer within `approval_timeout_seconds` (default 60 s) resolves to deny. Under `Auto`, adapters launch in the agent's native bypass mode, so approval traffic is not expected. No approval queue, UI, or persistence.
 
-**Status:** shipped for claude-code's stream-json input mode (inbound `can_use_tool` requests are routed to the resolver and answered on stdin) and the codex app server (command, file change, permission, and MCP elicitation requests). Codex cannot run a changed input, so an allow with a different `updated_input` becomes a deny. Every flywheel call site uses the default deny resolver.
+**Status:** shipped for claude-code's stream-json input mode (inbound `can_use_tool` requests are routed to the resolver and answered on stdin) and the codex app server (command, file change, permission, and MCP elicitation requests). Gemini answers agy's `session/request_permission` the same way. Codex and agy cannot run a changed input, so an allow with a different `updated_input` becomes a deny. Every flywheel call site uses the default deny resolver.
 
 ## 13. Authentication, environment, and MCP
 
@@ -379,7 +413,7 @@ pub struct AgentProbeResult {
 }
 ```
 
-Never claim subscription billing is guaranteed when it cannot be verified. Shipped probes: claude-code and codex. `flywheel init`'s auth report (`report_agent_auth`, `crates/flywheel-orchestrator/src/workflow/init.rs`) is separate; routing it through `probe()` is future work (§ 16 Later).
+Never claim subscription billing is guaranteed when it cannot be verified. Shipped probes: claude-code, codex, and gemini (which checks only that agy's login file exists; a login kept in the system keyring shows as `installation-only`). `flywheel init`'s auth report (`report_agent_auth`, `crates/flywheel-orchestrator/src/workflow/init.rs`) is separate; routing it through `probe()` is future work (§ 16 Later).
 
 ### 13.2 Auth material propagation
 
@@ -394,7 +428,7 @@ Never claim subscription billing is guaranteed when it cannot be verified. Shipp
 
 Adapters declare their env-var names and config dirs; the guard against a subscription mode being silently shadowed by a present API key (`ClaudeAuth::resolve`) becomes generic.
 
-**Status:** `AccountOnly` strips the vendor API key through `denied_environment` (`ANTHROPIC_API_KEY` for claude-code, `OPENAI_API_KEY` and `CODEX_API_KEY` for codex); the claude probe reports the mixed-credentials warning. The *generalized* per-adapter declaration and the `ClaudeAuth` replacement in flywheel-container are future work (§ 16 Later).
+**Status:** `AccountOnly` strips the vendor API key through `denied_environment` (`ANTHROPIC_API_KEY` for claude-code, `OPENAI_API_KEY` and `CODEX_API_KEY` for codex, `GEMINI_API_KEY` and `AGY_ADC_AUTH` for gemini); the claude probe reports the mixed-credentials warning. The *generalized* per-adapter declaration and the `ClaudeAuth` replacement in flywheel-container are future work (§ 16 Later).
 
 ### 13.3 Environment policy
 
@@ -406,13 +440,13 @@ Target: child environments constructed, not inherited — base safe set (`HOME`,
 
 One canonical `McpServerConfig` (name, command, args, environment, url, transport) that adapters translate into their native launch configuration (`mcpServers`, `mcp_servers`, ...). Config-**file** writing is out of scope for v1; flywheel's committed repo `.mcp.json` remains the operative mechanism.
 
-**Status: canonical type not built.** The claude-code adapter resolves `mcp_servers` (a list of names looked up in the sandbox's `.mcp.json`, or an object / config path string) into `--mcp-config` and passes `mcp_strict` as `--strict-mcp-config`. The codex adapter takes the same forms and translates each entry to a per-thread `mcp_servers` override; `mcp_strict` also disables the servers in codex's own config, apps, and plugins. SSE servers and `${VAR}` expansion are refused, except `"X": "${X}"` in `env`, which becomes codex's `env_vars`.
+**Status: canonical type not built.** The claude-code adapter resolves `mcp_servers` (a list of names looked up in the sandbox's `.mcp.json`, or an object / config path string) into `--mcp-config` and passes `mcp_strict` as `--strict-mcp-config`. The codex adapter takes the same forms and translates each entry to a per-thread `mcp_servers` override; `mcp_strict` also disables the servers in codex's own config, apps, and plugins. SSE servers and `${VAR}` expansion are refused, except `"X": "${X}"` in `env`, which becomes codex's `env_vars`. The gemini adapter sends them in `session/new` (stdio and HTTP), next to the servers agy loads itself, and refuses SSE and every `${VAR}`.
 
 ## 14. Errors, registry, versioning
 
 - One error enum, `AgentError` (`src/errors.rs`): `UnknownAgent`, `AdapterAlreadyRegistered`, `AgentNotInstalled`, `AgentAuthentication`, `AuthenticationPolicy`, `UnsupportedCapability`, `AgentStartup`, `AgentProtocol`, `AgentProcessExited`, `ApprovalTimeout`, `ControlRequest` — each with a stable `code()` and `retryable()`. Never include secrets or environment dumps in error messages.
-- Registry: `default_registry()` registers the first-party adapters (claude-code, codex) at compile time (`src/registry.rs`); there is no runtime plugin discovery. An embedder adds adapters with `AdapterRegistry::register` or `register_plugin` (a fallible factory: an error, duplicate id, or panic is recorded on `load_failures` and never prevents the registry from loading).
-- Each adapter exposes `AdapterCompatibility` (minimum / maximum-tested / pinned versions). The startup warning outside the tested range is not wired yet — neither shipped adapter declares bounds (§ 16 Later).
+- Registry: `default_registry()` registers the first-party adapters (claude-code, codex, gemini) at compile time (`src/registry.rs`); there is no runtime plugin discovery. An embedder adds adapters with `AdapterRegistry::register` or `register_plugin` (a fallible factory: an error, duplicate id, or panic is recorded on `load_failures` and never prevents the registry from loading).
+- Each adapter exposes `AdapterCompatibility` (minimum / maximum-tested / pinned versions). The startup warning outside the tested range is not wired yet — no shipped adapter declares bounds (§ 16 Later).
 
 ## 15. Flywheel integration
 
@@ -438,7 +472,7 @@ The seam is the harness `InvokeFn` (one `InvocationRequest` in, one `IterationRe
 | `context_observer` | `AgentControl::context_usage`, polled by the in-run control watcher |
 | operator `interrupt` / `say` / `set_model`, recovery request, checkpoint nudge | `AgentControl`, driven by the in-run control watcher |
 
-The bridge also enforces transcript-grader hard limits mid-run (`enforce_transcript_limits`, cancelling the run on the first breach) and salvages a lost closing envelope on a cleanly finished iteration (native stop `end_turn` or codex `turn.completed`) by resuming the same native session with `ENVELOPE_SALVAGE_PROMPT`; only a valid re-emitted envelope is adopted. `hook_events` is always empty (no CLI equivalent of SDK hook callbacks).
+The bridge also enforces transcript-grader hard limits mid-run (`enforce_transcript_limits`, cancelling the run on the first breach) and salvages a lost closing envelope on a cleanly finished iteration (native stop `end_turn`, or codex `turn.completed`) by resuming the same native session with `ENVELOPE_SALVAGE_PROMPT`; only a valid re-emitted envelope is adopted. `hook_events` is always empty (no CLI equivalent of SDK hook callbacks).
 
 ### 15.2 Invocation sites routed through the runtime
 
@@ -470,13 +504,14 @@ The in-loop verification gate (`docs/loop.md`) applies to every phase that touch
 3. **Core bridge — SHIPPED.** Every invocation site routes through the runtime (§ 15.2); there is no legacy path.
 4. **Container rebase — SHIPPED.** `DockerExecHost` + the claude-code CLI transport; the hang watchdog and per-event telemetry are live in containers; exec timeout and nonzero exits fold to structured failures (`error_type = "timeout"` / `"agent_exit"`).
 5. **Second agent — SHIPPED (codex).** App-server JSON-RPC by default, `codex exec --json` as the fallback, under any execution host: resume, fork, steer, interrupt, model change, approvals, plan mode, MCP, model discovery, rate limits, and fault classification. The § 18 agent-swap acceptance test passes. Checked live with codex-cli 0.179.0 on `LocalHost` (2026-12-22, `tests/it/live_codex.rs`); the app server has not been run live under `DockerExecHost`.
+6. **Third agent — SHIPPED (gemini).** Google's unmodified `agy` over ACP: resume, fork, steer, interrupt, model change, approvals, MCP, model discovery, turn limit, and fault classification. agy sends no rate-limit events, so when a turn fails on a quota error, or for no stated reason, the adapter runs `agy usage --json` (no model call) and takes the reset time from the empty bucket of the model's group; without one it reports the limit with no reset. Checked live with agy 1.6.2 on `LocalHost` (2026-12-22, `tests/it/live_gemini.rs`, and one `fw worker` task). **Never seen live:** a real quota error (its wording and status come from agy's documentation and changelog), `AGY_ERROR` lines, ACP `plan` updates, and a run under `DockerExecHost`.
 
-Later (consolidated backlog): the `loop.md` detection-table rewrite and session-limit regex consolidation (§ 15.5); persisting `native_session_id` onto `lifecycles.session_id` (§ 15.5); generalized auth propagation replacing `ClaudeAuth` and auth-policy wiring into `init` (§ 13.1, § 13.2); constructed-environment hardening (§ 13.3); the canonical MCP schema (§ 13.4); ACP transport (§ 11); managed-executable (`npx`) fallback and compatibility-range warnings (§ 10, § 14); option discovery surfaces; additional agents (Gemini/Qwen via ACP); a service layer via the interactivity program.
+Later (consolidated backlog): the `loop.md` detection-table rewrite and session-limit regex consolidation (§ 15.5); persisting `native_session_id` onto `lifecycles.session_id` (§ 15.5); generalized auth propagation replacing `ClaudeAuth` and auth-policy wiring into `init` (§ 13.1, § 13.2); constructed-environment hardening (§ 13.3); the canonical MCP schema (§ 13.4); managed-executable (`npx`) fallback and compatibility-range warnings (§ 10, § 14); option discovery surfaces; additional agents (Qwen via ACP); a service layer via the interactivity program.
 
 ## 17. Testing strategy
 
-- **Contract tests** every adapter must pass (`tests/it/contract_claude.rs`, `tests/it/contract_codex.rs`, which runs both codex transports): start emits `session.started`; a prompt produces events; completion emits `session.finished`; cancel kills the tree; unknown native events surface as `raw`; stderr is captured; cwd and environment policy are respected; unsupported capabilities and transports fail explicitly.
-- **Fake agents** — scripted test executables (`tests/common/mod.rs`: `fake_claude`, `fake_codex`) emulating JSONL output, delays, malformed JSON, native session ids, crashes, hangs, and control traffic. CI never depends on real vendor CLIs; `tests/it/live_codex.rs` does, and is `#[ignore]`d because it spends quota.
+- **Contract tests** every adapter must pass (`tests/it/contract_claude.rs`, `tests/it/contract_codex.rs`, which runs both codex transports, `tests/it/contract_gemini.rs`): start emits `session.started`; a prompt produces events; completion emits `session.finished`; cancel kills the tree; unknown native events surface as `raw`; stderr is captured; cwd and environment policy are respected; unsupported capabilities and transports fail explicitly.
+- **Fake agents** — scripted test executables (`tests/common/mod.rs`: `fake_claude`, `fake_codex`, `fake_agy`) emulating JSONL output, delays, malformed JSON, native session ids, crashes, hangs, and control traffic. CI never depends on real vendor CLIs; `tests/it/live_codex.rs` and `tests/it/live_gemini.rs` do, and are `#[ignore]`d because they spend quota.
 - **Fixtures** — normalizers, plan builders, and the fold are tested offline (`tests/it/claude_normalizer.rs`, `tests/it/codex_normalizer.rs`, `tests/it/claude_plan.rs`). Recording sanitized transcripts from real runs is the stronger future form.
 - **Real integration tests** — conditional on installed infrastructure; never mandatory in CI. Docker-backed tests skip without a daemon; a conditional real-`claude` run is future work.
 

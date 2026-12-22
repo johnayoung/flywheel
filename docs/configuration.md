@@ -137,6 +137,7 @@ Secrets live in the environment or your user `config.toml`, never in a committed
 |----------|----------|-------|
 | `FLYWHEEL_HOME` | the flywheel home | default `~/.flywheel` |
 | `FLYWHEEL_PG_DSN` | Postgres DSN | sets the effective `store` (source `env`, above personal/repo/user); an empty value is unset |
+| `FLYWHEEL_CONTAINER_CODEX_HOME` | Codex login for containers | the directory mounted as Codex's home under `--sandbox container` ([container-backend.md](container-backend.md#codex-and-gemini)) |
 | `FLYWHEEL_DB` | SQLite store path fallback | the audit stream's `--db` fallback outside the shell's resolution (`crates/flywheel-core/src/audit.rs`) |
 | `ANTHROPIC_API_KEY` | raw API-key agent auth | `crates/flywheel-container/src/auth.rs` |
 | `CLAUDE_CODE_OAUTH_TOKEN` | container backend auth | preferred by the detected auth mode |

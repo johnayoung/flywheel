@@ -666,6 +666,14 @@ impl RunTask for CoreRunTask {
 pub fn container_agent_configuration(spec: &ContainerInvokeSpec) -> AgentConfiguration {
     let mut configuration = AgentConfiguration::new(&spec.agent_id);
     configuration.model_id = Some(spec.model.clone());
+    configuration.reasoning_id = spec.effort.clone();
+    configuration.command_override = spec.launch.command.clone();
+    if !spec.launch.extra_cli_args.is_empty() {
+        configuration.adapter_options.insert(
+            "extra_cli_args".into(),
+            serde_json::json!(spec.launch.extra_cli_args),
+        );
+    }
     configuration.permission_policy = match spec.permission_policy.as_str() {
         "auto" => PermissionPolicy::Auto,
         "plan" => PermissionPolicy::Plan,
@@ -2800,8 +2808,12 @@ mod tests {
             model: "claude-c".into(),
             permission_policy: "auto".into(),
             timeout_seconds: Some(5.0),
+            effort: Some("low".into()),
+            launch: Default::default(),
         };
         let configuration = container_agent_configuration(&spec);
+        assert_eq!(configuration.reasoning_id.as_deref(), Some("low"));
+        assert!(configuration.adapter_options.is_empty());
         assert_eq!(configuration.agent_id, "claude-code");
         assert_eq!(configuration.model_id.as_deref(), Some("claude-c"));
         assert_eq!(configuration.permission_policy, PermissionPolicy::Auto);

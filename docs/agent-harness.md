@@ -420,18 +420,16 @@ Never claim subscription billing is guaranteed when it cannot be verified. Shipp
 
 ### 13.2 Auth material propagation
 
-`ClaudeAuth` (`crates/flywheel-container/src/auth.rs`) carries an agent-generic taxonomy under Claude names:
+`ContainerAuth` (`crates/flywheel-container/src/auth.rs`) resolves the login each agent gets inside a container ([container-backend.md](container-backend.md)):
 
-| Mode | Mechanism | Claude mapping today |
-| --- | --- | --- |
-| `token-env` | vendor token env var injected | `CLAUDE_CODE_OAUTH_TOKEN` |
-| `session-mount` | vendor config/credential dir mounted or inherited | `~/.claude` bind-mount |
-| `api-key` | raw API key env var | `ANTHROPIC_API_KEY` |
-| `none` | environment pre-authenticated | pre-baked image |
+| Mode | Mechanism | Claude | Codex | Gemini |
+| --- | --- | --- | --- | --- |
+| `token-env` | vendor token env var injected | `CLAUDE_CODE_OAUTH_TOKEN` | - | - |
+| `session-mount` | vendor config/credential dir mounted or inherited | `~/.claude` bind-mount | the directory in `FLYWHEEL_CONTAINER_CODEX_HOME` | the ADC file in `GOOGLE_APPLICATION_CREDENTIALS` |
+| `api-key` | raw API key env var | `ANTHROPIC_API_KEY` | `OPENAI_API_KEY`, `CODEX_API_KEY` | `GEMINI_API_KEY` |
+| `none` | environment pre-authenticated | pre-baked image | - | - |
 
-Adapters declare their env-var names and config dirs; the guard against a subscription mode being silently shadowed by a present API key (`ClaudeAuth::resolve`) becomes generic.
-
-**Status:** `AccountOnly` strips the vendor API key through `denied_environment` (`ANTHROPIC_API_KEY` for claude-code, `OPENAI_API_KEY` and `CODEX_API_KEY` for codex, `GEMINI_API_KEY` and `AGY_ADC_AUTH` for gemini); the claude probe reports the mixed-credentials warning. The *generalized* per-adapter declaration and the `ClaudeAuth` replacement in flywheel-container are future work (§ 16 Later).
+**Status:** `AccountOnly` strips the vendor API key through `denied_environment` (`ANTHROPIC_API_KEY` for claude-code, `OPENAI_API_KEY` and `CODEX_API_KEY` for codex, `GEMINI_API_KEY` and `AGY_ADC_AUTH` for gemini); the claude probe reports the mixed-credentials warning.
 
 ### 13.3 Environment policy
 
@@ -486,7 +484,6 @@ Every agent invocation goes through the runtime: the worker invoker (`AgentsInvo
 - `--agent ID` (worker, autopilot) selects the adapter (default `claude-code`); the `model` config key stays an opaque per-agent string. Transports: § 11.
 - `permission_mode` maps to `PermissionPolicy` at the workflow boundary (`permission_policy_for`, `crates/flywheel-core/src/workflow.rs`: `bypassPermissions` -> `Auto`, `plan` -> `Plan`, anything else -> `Supervised`); the built-in default is `bypassPermissions`.
 - The sandbox capabilities (built-in defaults) ride claude-code `adapter_options` on the worktree backend (`build_agent_configuration`); the container backend builds its configuration from model and permission policy only — see `docs/sandbox.md`.
-- Container auth modes generalizing to the per-agent auth modes of § 13.2: future (`ClaudeAuth` unchanged today).
 
 ### 15.4 Container backend
 
@@ -509,7 +506,7 @@ The in-loop verification gate (`docs/loop.md`) applies to every phase that touch
 5. **Second agent — SHIPPED (codex).** App-server JSON-RPC by default, `codex exec --json` as the fallback, under any execution host: resume, fork, steer, interrupt, model change, approvals, plan mode, MCP, model discovery, rate limits, and fault classification. The § 18 agent-swap acceptance test passes. Checked live with codex-cli 0.179.0 on `LocalHost` (2026-12-22, `tests/it/live_codex.rs`); the app server has not been run live under `DockerExecHost`.
 6. **Third agent — SHIPPED (gemini).** Google's unmodified `agy` over ACP: resume, fork, steer, interrupt, model change, approvals, MCP, model discovery, turn limit, and fault classification. agy sends no rate-limit events, so when a turn fails on a quota error, or for no stated reason, the adapter runs `agy usage --json` (no model call) and takes the reset time from the empty bucket of the model's group; without one it reports the limit with no reset. Checked live with agy 1.6.2 on `LocalHost` (2026-12-22, `tests/it/live_gemini.rs`, and one `fw worker` task). **Never seen live:** a real quota error (its wording and status come from agy's documentation and changelog), `AGY_ERROR` lines, ACP `plan` updates, and a run under `DockerExecHost`.
 
-Later (consolidated backlog): the `loop.md` detection-table rewrite and session-limit regex consolidation (§ 15.5); persisting `native_session_id` onto `lifecycles.session_id` (§ 15.5); generalized auth propagation replacing `ClaudeAuth` and auth-policy wiring into `init` (§ 13.1, § 13.2); constructed-environment hardening (§ 13.3); the canonical MCP schema (§ 13.4); managed-executable (`npx`) fallback and compatibility-range warnings (§ 10, § 14); option discovery surfaces; additional agents (Qwen via ACP); a service layer via the interactivity program.
+Later (consolidated backlog): the `loop.md` detection-table rewrite and session-limit regex consolidation (§ 15.5); persisting `native_session_id` onto `lifecycles.session_id` (§ 15.5); auth-policy wiring into `init` (§ 13.1, § 13.2); constructed-environment hardening (§ 13.3); the canonical MCP schema (§ 13.4); managed-executable (`npx`) fallback and compatibility-range warnings (§ 10, § 14); option discovery surfaces; additional agents (Qwen via ACP); a service layer via the interactivity program.
 
 ## 17. Testing strategy
 

@@ -6,7 +6,7 @@ pub mod jobserver;
 pub mod network;
 pub mod submit;
 
-pub use auth::{API_KEY_ENV, AuthError, ClaudeAuth, OAUTH_TOKEN_ENV};
+pub use auth::{API_KEY_ENV, AuthError, ContainerAuth, OAUTH_TOKEN_ENV};
 pub use config::{
     ConfigError, build_container_config, container_config_from_policy, maybe_wrap_for_backend,
     resolve_auth,

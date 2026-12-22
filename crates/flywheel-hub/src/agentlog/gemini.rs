@@ -1,6 +1,7 @@
 use super::*;
 
 const REQUEST_OPEN: &str = "<USER_REQUEST>\n";
+const STARTED_AGO_MS: i64 = 60_000;
 const REQUEST_CLOSE: &str = "\n</USER_REQUEST>";
 
 pub fn request_text(content: &str) -> &str {
@@ -115,10 +116,12 @@ pub(crate) fn drafts(bytes: &[u8]) -> Vec<Draft> {
     if !telemetry::gemini::is_checkpoint(bytes) {
         return Vec::new();
     }
+    let now = telemetry::now_ms();
     let at = serde_json::from_slice::<Value>(bytes)
         .ok()
         .and_then(|row| str_of(&row, "created_at").and_then(telemetry::ms_of))
-        .unwrap_or_else(telemetry::now_ms);
+        .filter(|at| now - at > STARTED_AGO_MS)
+        .unwrap_or(now);
     ["pre", "post"]
         .map(|phase| {
             Draft::new(

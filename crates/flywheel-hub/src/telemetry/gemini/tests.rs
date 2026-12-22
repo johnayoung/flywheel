@@ -130,8 +130,8 @@ fn an_approval_is_asked_once_and_its_answer_resumes_the_turn() {
     started(
         &mut track,
         ROOT,
-        "write_to_file",
-        json!({ "TargetFile": "/r/a.txt" }),
+        "write_file",
+        json!({ "Path": "/r/a.txt" }),
     );
     let asked = feed(&mut track, &status("tool_use", true));
     assert_eq!(names(&asked), ["PermissionRequest"]);
@@ -255,4 +255,59 @@ fn a_checkpoint_row_added_since_the_last_look_is_a_compaction() {
     std::fs::write(&path, &text).unwrap();
     assert!(track.compacted(&path));
     assert!(!track.compacted(&path));
+}
+
+#[test]
+fn a_command_still_running_at_the_stop_is_background_work_until_it_ends() {
+    let mut track = Track::default();
+    prompted(&mut track, "go");
+    let call = json!({ "id": "c1", "name": "run_command", "args": { "CommandLine": "sleep 12" } });
+    feed(
+        &mut track,
+        &hook("PreToolUse", ROOT, json!({ "toolCall": call })),
+    );
+    let steps = feed(&mut track, &hook("Stop", ROOT, json!({})));
+    assert_eq!(names(&steps), [BACKGROUND, "Stop"]);
+    let draft = background(&steps[0]).unwrap();
+    assert!(
+        matches!(&draft.what, What::BackgroundStarted { task, summary, .. }
+            if task == "c1" && summary.as_deref() == Some("sleep 12")),
+    );
+    let done = json!({ "toolCall": call, "result": "Command exited with code 0." });
+    let steps = feed(&mut track, &hook("PostToolUse", ROOT, done));
+    assert_eq!(names(&steps), [BACKGROUND_END, "PostToolUse"]);
+    assert_eq!(names(&prompted(&mut track, "go")), [RESUMED]);
+}
+
+#[test]
+fn agys_tool_names_become_the_ones_the_hub_groups_by() {
+    for (raw, args, name) in [
+        ("read_file", json!({ "Path": "/r/a" }), "Read"),
+        (
+            "write_file",
+            json!({ "Path": "/r/a", "Content": "x" }),
+            "Write",
+        ),
+        (
+            "edit_file",
+            json!({ "Path": "/r/a", "Target": "x" }),
+            "Edit",
+        ),
+        (
+            "replace_file_content",
+            json!({ "TargetFile": "/r/a" }),
+            "Edit",
+        ),
+    ] {
+        let (named, input) = call(raw, &args);
+        assert_eq!(
+            (named.as_str(), &input["file_path"]),
+            (name, &json!("/r/a"))
+        );
+    }
+    assert_eq!(
+        call("mcp_flywheel_ask_operator", &json!({})).0,
+        "mcp__flywheel__ask_operator"
+    );
+    assert_eq!(call("send_message", &json!({})).0, "send_message");
 }

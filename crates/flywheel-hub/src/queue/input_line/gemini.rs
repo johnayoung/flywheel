@@ -1,5 +1,6 @@
 use super::{chars, is_rule};
 
+const MODE_HINT: [&str; 3] = ["(shift+tab", "to", "cycle)"];
 const DIALOG_FOOTER: &str = "↑/↓ Navigate";
 
 pub(super) fn unsent(rows: &[&str]) -> Option<usize> {
@@ -19,7 +20,8 @@ pub(super) fn unsent(rows: &[&str]) -> Option<usize> {
                     && rows[*top].chars().count() == rows[*bottom].chars().count()
             })?;
     let first = rows[top + 1].strip_prefix('>')?;
-    Some(chars(
-        std::iter::once(first).chain(rows[top + 2..bottom].iter().copied()),
-    ))
+    let typed = || std::iter::once(first).chain(rows[top + 2..bottom].iter().copied());
+    let words: Vec<&str> = typed().flat_map(str::split_whitespace).collect();
+    let hint = words.get(1) == Some(&"mode:") && words.ends_with(&MODE_HINT);
+    Some(if hint { 0 } else { chars(typed()) })
 }

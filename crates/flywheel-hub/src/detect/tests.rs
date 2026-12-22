@@ -619,6 +619,8 @@ fn gemini_rules_read_captured_agy_screens() {
     for (name, state, rule) in [
         ("gemini-idle", Idle, "prompt"),
         ("gemini-interrupted", Idle, "prompt"),
+        ("gemini-mode-hint", Idle, "prompt"),
+        ("gemini-redraw", Hold, "redraw"),
         ("gemini-working", Working, "turn_spinner"),
         ("gemini-trust", Blocked, "folder_trust"),
         ("gemini-approval-command", Blocked, "permission_prompt"),

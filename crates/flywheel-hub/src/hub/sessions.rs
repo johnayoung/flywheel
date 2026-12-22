@@ -901,6 +901,10 @@ impl Hub {
             .first()
             .and_then(|p| std::path::Path::new(p).file_name())
             .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| match p.as_str() {
+                crate::agent::gemini::PROGRAM => SessionKind::Gemini.as_str().to_owned(),
+                _ => p,
+            })
             .unwrap_or_else(|| "shell".into());
         let store = self.store();
         let sessions = store.sessions();

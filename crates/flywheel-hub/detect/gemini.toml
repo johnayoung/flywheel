@@ -66,11 +66,25 @@ line = ['^\s*[⠁-⣿]\s+\S']
 id = "subagent_running"
 state = "working"
 lines = 10
-line = ['^\s*●\s+Agent\(.*\bRunning\b']
+line = ['^\s*●\s+Agent\(.* · (?:\d+[hm] ?)*\d+[smh]\s*$']
+
+[[rule]]
+id = "redraw"
+state = "hold"
+lines = 100
+line = ['· ctx \d+%\s*$']
+not_line = ['^\s*[─>●○▸└?┃╭│]', '(?i)\bnavigate\b', '^\s*[⠁-⣿]\s']
 
 [[rule]]
 id = "prompt"
 state = "idle"
 lines = 10
-line = ['^>(?:\s|$)']
+line = ['^>\s*(?:$|(?:Accept-edits|Auto|Plan) mode: )']
+none = ["↑/↓ navigate"]
+
+[[rule]]
+id = "draft"
+state = "hold"
+lines = 10
+line = ['^>\s+\S']
 none = ["↑/↓ navigate"]

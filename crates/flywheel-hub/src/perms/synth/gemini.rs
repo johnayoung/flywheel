@@ -103,7 +103,11 @@ pub fn from_screen(rows: &[String], cwd: &Path) -> Option<Request> {
 }
 
 pub(crate) fn yes_key(options: &[String]) -> Option<&'static str> {
-    if let Some(yes) = options.iter().find(|o| o.starts_with("1. Yes")) {
+    if let Some(yes) = options
+        .iter()
+        .map(|o| o.trim_start_matches(['>', ' ']))
+        .find(|o| o.starts_with("1. Yes"))
+    {
         return (!yes.contains("always") && !yes.contains("settings.json")).then_some("1");
     }
     options

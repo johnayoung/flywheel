@@ -676,6 +676,20 @@ fn requests_are_read_off_codex_screens() {
         hub_side::yes_key(SessionKind::Claude, &fixture("claude-idle")),
         None
     );
+    for (name, key) in [
+        ("gemini-approval-command", Some("1")),
+        ("gemini-approval-edit", Some("1")),
+        ("gemini-approval-mcp", Some("1")),
+        ("gemini-approval-subagent", Some("\u{b}")),
+        ("gemini-question", None),
+        ("gemini-idle", None),
+    ] {
+        assert_eq!(
+            hub_side::yes_key(SessionKind::Gemini, &fixture(name)),
+            key,
+            "{name}"
+        );
+    }
 }
 
 #[test]

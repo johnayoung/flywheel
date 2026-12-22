@@ -45,7 +45,7 @@ impl Hub {
         let options = options_of(record);
         let theirs = cli::user_settings(self.gemini_home());
         let cwd = record.cwd.to_string_lossy();
-        let trusted = self.gemini_trusted().iter().any(|dir| *dir == record.cwd);
+        let trusted = self.gemini_trusted().contains(&record.cwd);
         let dir = self.gemini_dir(record);
         let written = dir.write(&cli::Wiring {
             report: wiring.report,
@@ -145,6 +145,13 @@ impl Hub {
             }
             steps
         };
+        let (tasks, steps): (Vec<_>, Vec<_>) = steps
+            .into_iter()
+            .partition(|s| matches!(s.event, gemini::BACKGROUND | gemini::BACKGROUND_END));
+        self.telemetry.record(
+            session,
+            tasks.iter().filter_map(gemini::background).collect(),
+        );
         steps
             .into_iter()
             .map(|step| {

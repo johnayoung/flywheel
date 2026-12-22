@@ -4,17 +4,18 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 pub const RESUMED: &str = "TurnResumed";
+pub const BACKGROUND: &str = "BackgroundStarted";
+pub const BACKGROUND_END: &str = "BackgroundFinished";
 
 const MCP_CALL: &str = "call_mcp_tool";
+const MCP_NAME: &str = "mcp_";
 const SPAWN: &str = "invoke_subagent";
 const QUESTION: &str = "ask_question";
 const COMMAND: &str = "run_command";
-const EDITS: [&str; 5] = [
-    "write_to_file",
+const EDITS: [&str; 3] = [
     "replace_file_content",
     "multi_replace_file_content",
     "edit_file",
-    "create_file",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +49,7 @@ pub struct Track {
     waiting: bool,
     children: Vec<Child>,
     open: Vec<Open>,
+    background: Vec<String>,
     compaction: Option<(PathBuf, u64)>,
 }
 
@@ -62,6 +64,7 @@ pub fn call(name: &str, args: &Value) -> (String, Value) {
     let text = |keys: &[&str]| keys.iter().find_map(|k| str_of(args, k));
     let path = || {
         text(&[
+            "Path",
             "TargetFile",
             "AbsolutePath",
             "DirectoryPath",
@@ -90,9 +93,11 @@ pub fn call(name: &str, args: &Value) -> (String, Value) {
             }),
         ),
         QUESTION => ("AskUserQuestion".to_owned(), questions(args)),
-        "write_to_file" | "create_file" => ("Write".to_owned(), json!({ "file_path": path() })),
+        "write_file" | "write_to_file" | "create_file" => {
+            ("Write".to_owned(), json!({ "file_path": path() }))
+        }
         name if EDITS.contains(&name) => ("Edit".to_owned(), json!({ "file_path": path() })),
-        "view_file" => ("Read".to_owned(), json!({ "file_path": path() })),
+        "read_file" | "view_file" => ("Read".to_owned(), json!({ "file_path": path() })),
         "list_dir" => ("LS".to_owned(), json!({ "path": path() })),
         "grep_search" => (
             "Grep".to_owned(),
@@ -106,7 +111,10 @@ pub fn call(name: &str, args: &Value) -> (String, Value) {
             "WebSearch".to_owned(),
             json!({ "query": text(&["query", "Query"]) }),
         ),
-        other => (other.to_owned(), args.clone()),
+        other => match other.strip_prefix(MCP_NAME).and_then(|t| t.split_once('_')) {
+            Some((server, tool)) => (format!("mcp__{server}__{tool}"), args.clone()),
+            None => (other.to_owned(), args.clone()),
+        },
     }
 }
 
@@ -299,8 +307,37 @@ impl Track {
             }
             None => "PostToolUse",
         };
+        if let Some(at) = self.background.iter().position(|b| *b == id) {
+            self.background.remove(at);
+            let status = if event == "PostToolUse" {
+                "completed"
+            } else {
+                "failed"
+            };
+            steps.push(self.step(
+                BACKGROUND_END,
+                agent,
+                json!({ "task": id, "status": status }),
+            ));
+        }
         steps.push(self.step(event, agent, body));
         steps
+    }
+
+    fn left_running(&mut self) -> Vec<Step> {
+        let left: Vec<Open> = self
+            .open
+            .iter()
+            .filter(|o| o.agent.is_none() && o.name == "Bash")
+            .cloned()
+            .collect();
+        self.background.extend(left.iter().map(|o| o.id.clone()));
+        left.into_iter()
+            .map(|o| {
+                let body = json!({ "task": o.id, "tool": o.name, "summary": o.input["command"] });
+                self.step(BACKGROUND, None, body)
+            })
+            .collect()
     }
 
     fn stopped(&mut self, agent: Option<&str>, payload: &Value) -> Vec<Step> {
@@ -313,8 +350,9 @@ impl Track {
             return steps;
         }
         self.running = false;
+        let mut steps = self.left_running();
         self.open.retain(|o| o.agent.is_some());
-        self.may_wake = self.child_running();
+        self.may_wake = self.child_running() || !self.background.is_empty();
         let reason = str_of(payload, "terminationReason").unwrap_or_default();
         if let Some(error) = str_of(payload, "error").or((reason == "ERROR").then_some("error")) {
             self.turn = false;
@@ -325,12 +363,13 @@ impl Track {
                 "error": if limited { "rate_limit" } else { "error" },
                 "error_details": error,
             });
-            return vec![self.step("StopFailure", None, body)];
+            steps.push(self.step("StopFailure", None, body));
+            return steps;
         }
-        if self.child_running() {
-            return Vec::new();
+        if !self.child_running() {
+            steps.push(self.end_turn(json!({})));
         }
-        vec![self.end_turn(json!({}))]
+        steps
     }
 
     pub fn status(&mut self, payload: &Value) -> Vec<Step> {
@@ -458,6 +497,26 @@ fn call_id(payload: &Value, tool: &Value, name: &str) -> String {
         },
         str::to_owned,
     )
+}
+
+pub fn background(step: &Step) -> Option<Draft> {
+    let text = |key: &str| str_of(&step.payload, key).map(str::to_owned);
+    let task = text("task")?;
+    let what = if step.event == BACKGROUND {
+        What::BackgroundStarted {
+            task,
+            tool: text("tool")?,
+            summary: text("summary").map(|s| summary::text(&s)),
+            timeout_ms: None,
+        }
+    } else {
+        What::BackgroundFinished {
+            task,
+            status: text("status")?,
+            queued: false,
+        }
+    };
+    Some(Draft::new(super::now_ms(), what))
 }
 
 pub fn without_account(mut payload: Value) -> Value {

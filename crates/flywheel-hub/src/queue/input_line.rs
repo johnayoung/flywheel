@@ -115,5 +115,14 @@ mod tests {
         assert_eq!(unsent("gemini-working"), Some(0));
         assert_eq!(unsent("gemini-approval-command"), None);
         assert_eq!(unsent("gemini-mcp-screen"), None);
+        assert_eq!(unsent("gemini-mode-hint"), Some(0));
+        let rule = "─".repeat(40);
+        let screen = |typed: &str| rows(&format!("{rule}\n> {typed}\n{rule}\nstatus"));
+        let typed = |text: &str| unsent_on_screen(SessionKind::Gemini, &screen(text));
+        assert_eq!(
+            typed("Plan mode: research & plan only (shift+tab\n  to cycle)"),
+            Some(0)
+        );
+        assert_eq!(typed("fix it"), Some(6));
     }
 }

@@ -1926,10 +1926,10 @@ impl Hub {
         let operator_owned = record.owner.as_deref() == Some(OPERATOR_OWNER);
         request.top_level = operator_owned;
         let auto = successor.auto.clone();
-        if let (Some(prompt), Some(brief)) = (
-            &request.prompt,
-            self.handover_brief(&record.id, auto.is_some(), auto.is_some()),
-        ) {
+        if let Some(prompt) = &request.prompt
+            && let Some(brief) =
+                self.handover_brief(&record.id, prompt, auto.is_some(), auto.is_some())
+        {
             request.prompt = Some(format!("{}\n\n{brief}", prompt.trim_end()));
         }
         let prompt_chars = request.prompt.as_deref().map_or(0, |p| p.chars().count());

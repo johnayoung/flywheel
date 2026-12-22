@@ -171,29 +171,22 @@ fn bulleted(heading: &str, items: &[String]) -> String {
 }
 
 fn section_recovery_handoff(handoff: &RecoveryHandoff) -> String {
-    const PLACEHOLDER: &str = "(none recorded)";
-    let or_placeholder = |value: &str| -> String {
-        if value.is_empty() {
-            PLACEHOLDER.to_owned()
-        } else {
-            value.to_owned()
+    let slots = [
+        ("Work done", &handoff.work_done),
+        ("Work remaining", &handoff.work_remaining),
+        ("Key decisions", &handoff.key_decisions),
+        ("Suggested next step", &handoff.suggested_next_step),
+    ];
+    let mut section = "# Recovery handoff\n\n\
+                       A prior attempt ran out of context and left its changes in this \
+                       worktree; continue from here rather than repeating its discovery."
+        .to_owned();
+    for (heading, text) in slots {
+        if !text.trim().is_empty() {
+            section.push_str(&format!("\n\n## {heading}\n\n{text}"));
         }
-    };
-    format!(
-        "# Recovery handoff\n\n\
-         A prior attempt approached the agent's context-window capacity \
-         and was finalized by the harness. The structured summary below \
-         is your starting point on a fresh context — continue from here \
-         rather than re-running the prior attempt's discovery.\n\n\
-         ## Work done\n\n{}\n\n\
-         ## Work remaining\n\n{}\n\n\
-         ## Key decisions\n\n{}\n\n\
-         ## Suggested next step\n\n{}",
-        or_placeholder(&handoff.work_done),
-        or_placeholder(&handoff.work_remaining),
-        or_placeholder(&handoff.key_decisions),
-        or_placeholder(&handoff.suggested_next_step),
-    )
+    }
+    section
 }
 
 #[derive(Clone, Copy)]
@@ -867,7 +860,7 @@ Add exponential backoff to the HTTP client.
 
 # Recovery handoff
 
-A prior attempt approached the agent's context-window capacity and was finalized by the harness. The structured summary below is your starting point on a fresh context — continue from here rather than re-running the prior attempt's discovery.
+A prior attempt ran out of context and left its changes in this worktree; continue from here rather than repeating its discovery.
 
 ## Work done
 
@@ -876,10 +869,6 @@ Added backoff() in src/flywheel/http/client.py; tests/http/test_backoff.py writt
 ## Work remaining
 
 Wire Retry-After parsing; run the full suite.
-
-## Key decisions
-
-(none recorded)
 
 ## Suggested next step
 
@@ -1187,7 +1176,7 @@ Missing, malformed, duplicated, or truncated envelopes are protocol failures and
     }
 
     #[test]
-    fn parity_recovery_handoff_with_empty_slot_placeholder() {
+    fn parity_recovery_handoff_omits_an_empty_slot() {
         let task = minimal_task();
         let mut lc = lifecycle(&task, "run-1");
         lc.status = Status::Ready;

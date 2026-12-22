@@ -9,7 +9,9 @@ pub const MAX_NOTE_CHARS: usize = 200;
 pub const MAX_TOPIC_CHARS: usize = 64;
 pub const BRIEF_MAX_CHARS: usize = 6000;
 pub const SHORT_CHARS: usize = 100;
-const LEFT_OUT_ROOM: usize = 160;
+const COMPACT_CHARS: usize = 500;
+const COMPACT_NOTED_CHARS: usize = 200;
+const LEFT_OUT_ROOM: usize = 100;
 pub const MAX_POINTER_CHARS: usize = 200;
 pub const RECORDED_EVENT: &str = "ruling.recorded";
 pub const LINKED_EVENT: &str = "ruling.linked";
@@ -140,6 +142,14 @@ pub struct Ruling {
     pub once: bool,
 }
 
+impl Ruling {
+    pub fn mechanical(&self) -> bool {
+        self.enforced_by
+            .as_ref()
+            .is_some_and(|e| e.kind != EnforcementKind::Judgment)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct RulingError(pub String);
@@ -225,9 +235,9 @@ pub fn validate_topic(topic: &str) -> Result<(), RulingError> {
     }
 }
 
-fn next_id(rulings: &[Ruling]) -> String {
+fn next_id<'a>(rulings: impl IntoIterator<Item = &'a Ruling>) -> String {
     let top = rulings
-        .iter()
+        .into_iter()
         .filter_map(|r| r.id.strip_prefix('r')?.parse::<u32>().ok())
         .max()
         .unwrap_or(0);
@@ -266,7 +276,7 @@ pub fn record(
         )));
     }
     let ruling = Ruling {
-        id: next_id(rulings),
+        id: next_id(rulings.iter()),
         topic,
         text: text.to_owned(),
         note,
@@ -326,14 +336,16 @@ pub fn inherit(rulings: &mut Vec<Ruling>, inherited: &[Ruling]) -> usize {
             continue;
         }
         let mut copy = ruling.clone();
-        copy.id = next_id(rulings);
+        if rulings.iter().any(|r| r.id == copy.id) {
+            copy.id = next_id(rulings.iter().chain(inherited));
+        }
         rulings.push(copy);
         added += 1;
     }
     added
 }
 
-fn line(ruling: &Ruling, chars: Option<usize>) -> String {
+fn words(ruling: &Ruling, chars: Option<usize>, noted: bool) -> String {
     let topic = ruling
         .topic
         .as_ref()
@@ -350,15 +362,20 @@ fn line(ruling: &Ruling, chars: Option<usize>) -> String {
     let note = ruling
         .note
         .as_ref()
+        .filter(|_| noted)
         .map(|n| format!(" -- {n}"))
         .unwrap_or_default();
+    format!("- {}{topic}{once} \"{text}\"{note}", ruling.id)
+}
+
+fn line(ruling: &Ruling, chars: Option<usize>) -> String {
     let enforced = ruling
         .enforced_by
         .as_ref()
         .map_or_else(|| "[unenforced]".to_owned(), Enforcement::tag);
     format!(
-        "- {}{topic}{once} \"{text}\"{note} ({}, {}) {enforced}",
-        ruling.id,
+        "{} ({}, {}) {enforced}",
+        words(ruling, chars, true),
         ruling.by,
         ruling.at.format("%Y-%m-%d %H:%M UTC")
     )
@@ -394,34 +411,59 @@ fn chars(lines: &[String]) -> usize {
     lines.iter().map(|l| l.chars().count() + 1).sum()
 }
 
-pub fn lines_within(rulings: &[Ruling], budget: usize) -> Vec<String> {
-    let full: Vec<String> = rulings.iter().map(|r| line(r, None)).collect();
-    if chars(&full) <= budget {
-        return full;
+pub fn compact_lines(rulings: &[Ruling], citing: &str, budget: usize) -> Vec<String> {
+    let cited: std::collections::HashSet<&str> = citing
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .collect();
+    let is_cited = |r: &Ruling| cited.contains(r.id.as_str());
+    let held: Vec<&Ruling> = rulings
+        .iter()
+        .filter(|r| !r.mechanical() || is_cited(r))
+        .collect();
+    let whole: Vec<String> = held.iter().map(|r| words(r, None, true)).collect();
+    if chars(&whole) <= budget {
+        return whole;
     }
     let room = budget.saturating_sub(LEFT_OUT_ROOM);
-    let mut out = Vec::new();
+    let least = |r: &Ruling| words(r, Some(SHORT_CHARS), !is_cited(r));
+    let (first, rest): (Vec<usize>, Vec<usize>) =
+        (0..held.len()).rev().partition(|&at| is_cited(held[at]));
+    let mut reserved: usize = first
+        .iter()
+        .map(|&at| least(held[at]).chars().count() + 1)
+        .sum();
+    let mut out: Vec<(usize, String)> = Vec::new();
     let mut used = 0;
     let mut shortened = 0;
-    for ruling in rulings.iter().rev() {
-        let whole = line(ruling, None);
-        let short = line(ruling, Some(SHORT_CHARS));
-        let chosen = if used + whole.chars().count() < room {
-            whole
-        } else if used + short.chars().count() < room {
-            shortened += 1;
-            short
+    for at in first.into_iter().chain(rest) {
+        let ruling = held[at];
+        let short = least(ruling);
+        if is_cited(ruling) {
+            reserved -= short.chars().count() + 1;
+        }
+        let most = if ruling.note.is_some() {
+            COMPACT_NOTED_CHARS
         } else {
-            break;
+            COMPACT_CHARS
         };
-        used += chosen.chars().count() + 1;
-        out.push(chosen);
+        let fits = |line: &String, kept: usize| used + kept + line.chars().count() < room;
+        let line = [most, SHORT_CHARS]
+            .into_iter()
+            .map(|n| words(ruling, Some(n), true))
+            .find(|line| fits(line, reserved))
+            .or_else(|| Some(short).filter(|line| fits(line, 0)));
+        let Some(line) = line else {
+            continue;
+        };
+        used += line.chars().count() + 1;
+        shortened += usize::from(line != whole[at]);
+        out.push((at, line));
     }
-    out.reverse();
-    let left_out = rulings.len() - out.len();
+    out.sort_by_key(|(at, _)| *at);
+    let left_out = held.len() - out.len();
+    let mut out: Vec<String> = out.into_iter().map(|(_, line)| line).collect();
     let tail = format!(
-        "({shortened} shortened, {left_out} older left out: record_ruling with no arguments lists \
-         them all in full; retire the ones that no longer hold.)"
+        "({left_out} left out, {shortened} shortened: record_ruling with no arguments lists them.)"
     );
     if used + tail.chars().count() < budget {
         out.push(tail);
@@ -580,6 +622,83 @@ mod tests {
     }
 
     #[test]
+    fn an_inherited_ruling_keeps_its_id_unless_the_receiver_holds_it() {
+        let mut old = Vec::new();
+        for n in 1..=5 {
+            let ruling = NewRuling {
+                once: n == 4,
+                ..new(&format!("rule {n}"), None)
+            };
+            record(&mut old, &ruling, "lead", at(n)).unwrap();
+        }
+        retire(&mut old, "r2").unwrap();
+        let ids = |rulings: &[Ruling]| -> Vec<(String, String)> {
+            rulings
+                .iter()
+                .map(|r| (r.id.clone(), r.text.clone()))
+                .collect()
+        };
+        let pair = |id: &str, text: &str| (id.to_owned(), text.to_owned());
+        let mut fresh = Vec::new();
+        assert_eq!(inherit(&mut fresh, &old), 3);
+        assert_eq!(
+            ids(&fresh),
+            [
+                pair("r1", "rule 1"),
+                pair("r3", "rule 3"),
+                pair("r5", "rule 5")
+            ]
+        );
+        let (next, _) = record(&mut fresh, &new("later", None), "lead-2", at(6)).unwrap();
+        assert_eq!(next.id, "r6");
+
+        let mut holding = Vec::new();
+        record(&mut holding, &new("mine", None), "lead-2", at(6)).unwrap();
+        assert_eq!(inherit(&mut holding, &old), 3);
+        assert_eq!(
+            ids(&holding),
+            [
+                pair("r1", "mine"),
+                pair("r6", "rule 1"),
+                pair("r3", "rule 3"),
+                pair("r5", "rule 5")
+            ]
+        );
+        let (next, _) = record(&mut holding, &new("later", None), "lead-2", at(7)).unwrap();
+        assert_eq!(next.id, "r7");
+    }
+
+    #[test]
+    fn a_cited_ruling_with_a_long_note_and_topic_still_shows_in_the_least_room() {
+        let mut rulings = Vec::new();
+        let topic = "t".repeat(MAX_TOPIC_CHARS);
+        for n in 1..=3 {
+            let noted = NewRuling {
+                note: Some("n".repeat(MAX_NOTE_CHARS)),
+                ..new(
+                    &format!("{n} {}", "y".repeat(300)),
+                    (n == 1).then_some(&topic),
+                )
+            };
+            record(&mut rulings, &noted, "lead", at(n)).unwrap();
+        }
+        let budget = 260 + LEFT_OUT_ROOM;
+        let shown = compact_lines(&rulings, "STOPPED by r1.", budget);
+        assert_eq!(
+            shown,
+            [
+                format!("- r1 [{topic}] \"1 {}... (shortened)\"", "y".repeat(98)),
+                "(2 left out, 1 shortened: record_ruling with no arguments lists them.)".to_owned()
+            ]
+        );
+        assert!(chars(&shown) <= budget, "{}", chars(&shown));
+        assert_eq!(
+            compact_lines(&rulings, "", budget),
+            ["(3 left out, 0 shortened: record_ruling with no arguments lists them.)"]
+        );
+    }
+
+    #[test]
     fn the_brief_keeps_the_newest_in_full() {
         let mut rulings = Vec::new();
         for n in 0..12 {
@@ -619,24 +738,81 @@ mod tests {
     }
 
     #[test]
-    fn lines_within_never_pass_the_budget_and_say_what_is_left_out() {
+    fn compact_lines_never_pass_the_budget_and_say_what_is_left_out() {
         let mut rulings = Vec::new();
         for n in 0..MAX_RULINGS as u32 {
             let text = format!("{n} {}", "y".repeat(900));
             record(&mut rulings, &new(&text, None), "lead", at(n % 60)).unwrap();
         }
-        for budget in [0, 50, 200, 1200, 2500] {
-            let shown = lines_within(&rulings, budget);
+        for budget in [0, 50, 200, 800, 2500] {
+            let shown = compact_lines(&rulings, "", budget);
             assert!(chars(&shown) <= budget, "{budget}: {}", chars(&shown));
         }
-        let shown = lines_within(&rulings, 2500);
+        let shown = compact_lines(&rulings, "", 800);
         let newest = &shown[shown.len() - 2];
-        assert!(newest.starts_with("- r40 \"39 yyy"), "{newest}");
-        assert!(!newest.contains("(shortened)"), "{newest}");
-        assert!(shown[0].contains("(shortened)"), "{}", shown[0]);
-        assert!(shown.last().unwrap().contains("older left out"));
-        let few = &rulings[..2];
-        assert_eq!(lines_within(few, usize::MAX), lines(few));
+        assert_eq!(
+            *newest,
+            format!("- r40 \"39 {}... (shortened)\"", "y".repeat(497))
+        );
+        assert!(shown[0].starts_with("- r39 \"38 yyy"), "{}", shown[0]);
+        assert_eq!(
+            shown.last().unwrap(),
+            "(38 left out, 2 shortened: record_ruling with no arguments lists them.)"
+        );
+        let cited = compact_lines(&rulings, "STOPPED by r3, not xr5 or r6_b or r404.", 800);
+        assert!(cited[0].starts_with("- r3 \"2 yyy"), "{}", cited[0]);
+        assert!(cited[1].starts_with("- r40 "), "{}", cited[1]);
+        assert_eq!(cited.len(), 3, "{cited:?}");
+        let several = compact_lines(&rulings, "r1 r2 r3 r4", 800);
+        for (line, id) in several.iter().zip(["r1", "r2", "r3", "r4"]) {
+            assert!(line.starts_with(&format!("- {id} ")), "{several:?}");
+        }
+        assert!(chars(&several) <= 800, "{several:?}");
+    }
+
+    #[test]
+    fn a_compact_line_has_no_author_and_mechanical_rulings_are_neither_shown_nor_counted() {
+        let mut rulings = Vec::new();
+        let noted = NewRuling {
+            note: Some("why".into()),
+            ..new(&"n".repeat(400), Some("style"))
+        };
+        record(&mut rulings, &new("plain", None), "lead", at(1)).unwrap();
+        for kind in [
+            EnforcementKind::Hook,
+            EnforcementKind::Lint,
+            EnforcementKind::Test,
+            EnforcementKind::Structure,
+            EnforcementKind::Judgment,
+        ] {
+            let linked = NewRuling {
+                enforced_by: Some(enforced(kind, Some("scripts/guard.sh"))),
+                ..new(kind.as_str(), None)
+            };
+            record(&mut rulings, &linked, "lead", at(2)).unwrap();
+        }
+        assert_eq!(
+            compact_lines(&rulings, "", usize::MAX),
+            ["- r1 \"plain\"", "- r6 \"judgment\""]
+        );
+        assert_eq!(
+            compact_lines(&rulings, "STOPPED by r2", usize::MAX),
+            ["- r1 \"plain\"", "- r2 \"hook\"", "- r6 \"judgment\""]
+        );
+        record(&mut rulings, &noted, "lead", at(3)).unwrap();
+        let whole = compact_lines(&rulings, "", 800);
+        assert_eq!(
+            whole[2..],
+            [format!("- r7 [style] \"{}\" -- why", "n".repeat(400))]
+        );
+        let shown = compact_lines(&rulings, "", 400);
+        assert_eq!(
+            shown[2..],
+            [
+                format!("- r7 [style] \"{}... (shortened)\" -- why", "n".repeat(200)),
+                "(0 left out, 1 shortened: record_ruling with no arguments lists them.)".to_owned()
+            ]
+        );
     }
 
     fn enforced(kind: EnforcementKind, pointer: Option<&str>) -> Enforcement {

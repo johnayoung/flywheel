@@ -379,12 +379,12 @@ fn handoff_tool() -> Value {
                         the next phase deserves a clean context. Write the new session's first \
                         prompt, at most {HANDOFF_PROMPT_MAX} characters: the goal and what only \
                         you know that the hub does not add. The hub appends a short note (at \
-                        most {} characters) with your rulings, saved state, open plan steps, \
-                        watches, children, and open ask, so do not restate them; leave out \
-                        anything a tool call or the repo answers. The result shows the whole \
-                        first prompt the new session gets and its size: retire stale rulings or \
-                        save a shorter state before you end your turn if it carries what no \
-                        longer holds. The operator starts it with one click.",
+                        most {} characters) with your whole saved state, open plan steps, \
+                        watches, children, open ask, and the rulings that fit (cited \
+                        first): do not restate them; omit what a tool call or the repo \
+                        answers. The result shows the whole prompt and its size: retire \
+                        stale rulings or save the state again before you end your turn if it \
+                        carries what no longer holds. The operator starts it with one click.",
                         crate::hub::HANDOVER_MAX_CHARS),
         "inputSchema": {
             "type": "object",
@@ -742,7 +742,7 @@ fn ruling_tool() -> Value {
         "description": "Keep a ruling the operator gave you (how the work goes, what not to do, \
                         a decision): the hub says your rulings again after each compaction and \
                         hands them to your successor, so they hold when your context is \
-                        summarized. text: the operator's words, quoted, not your summary. topic: \
+                        summarized (one linked to a check only if your state cites it). text: the operator's words, quoted, not your summary. topic: \
                         a short key; a later ruling on it replaces this one. scope once: it \
                         holds for this session only (a one-off call, this task's go-ahead) and \
                         is not handed on. retire: an id or topic that no longer holds. No arguments: list them. A ruling that can be \
@@ -817,14 +817,14 @@ fn state_tool() -> Value {
     json!({
         "name": STATE_TOOL,
         "title": "Save your working state",
-        "description": "Keep what only you know about the work, as it stands now: decisions \
-                        taken and why, what is in flight, what comes next, what to avoid. Each \
-                        save replaces the last (send the whole state, not what changed), so it \
-                        never grows like a notes file; every save is kept, so history: N reads \
-                        the past ones back instead of a log you append to. The hub says it \
-                        again after each compaction and hands it to your successor (shortened \
-                        there if long). Leave out what a tool call, the repo, your plan \
-                        (report_progress), or your rulings answer. No arguments: read it back.",
+        "description": "Keep what only you know about the work, as it stands now: the next \
+                        action first, then decisions taken and why, what is in flight, what to \
+                        avoid; no finished work unless it constrains what comes next. Each save \
+                        replaces the last (send the whole state, not what changed); every save \
+                        is kept, and history: N reads the past ones back. The hub says it again \
+                        after each compaction and hands it whole to your successor. Leave out \
+                        what a tool call, the repo, your plan (report_progress), or your \
+                        rulings answer. No arguments: read it back.",
         "inputSchema": {
             "type": "object",
             "properties": {

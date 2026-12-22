@@ -231,6 +231,9 @@ Fields (all required, strings; empty string accepted when a slot has nothing to 
 - `key_decisions`: design choices, trade-offs, or constraints the resuming agent must respect.
 - `suggested_next_step`: the single next action the resuming agent should take.
 
+The resuming agent works in the same worktree and sees the changes there:
+leave out what the diff shows, and keep each field to a few sentences.
+
 Emit the envelope exactly once. Missing, malformed, duplicate, or
 truncated envelopes are treated as summarizer-infrastructure failures
 and abort recovery.
@@ -366,6 +369,9 @@ Fields (all required, strings; empty string accepted when a slot has nothing to 
 - `work_remaining`: what still has to happen for the task goal to be reached.
 - `key_decisions`: design choices, trade-offs, or constraints the resuming agent must respect.
 - `suggested_next_step`: the single next action the resuming agent should take.
+
+The resuming agent works in the same worktree and sees the changes there:
+leave out what the diff shows, and keep each field to a few sentences.
 
 Emit the envelope exactly once. Missing, malformed, duplicate, or
 truncated envelopes are treated as summarizer-infrastructure failures

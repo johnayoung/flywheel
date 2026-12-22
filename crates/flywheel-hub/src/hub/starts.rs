@@ -280,16 +280,6 @@ impl Hub {
         let prompt = agent::validate_prompt(Some(&start.prompt))
             .map_err(StateError::Invalid)?
             .ok_or_else(|| refused("give the new session's whole first prompt"))?;
-        let prompt = if start.top_level {
-            prompt
-        } else {
-            format!(
-                "From the flywheel hub: you were started by {lead} for one job. Do it, report it \
-                 by ending your turn, and stop; {lead} ends this session after. Do not take on \
-                 further work.\n\n{prompt}",
-                lead = from.name
-            )
-        };
         let workspace = match trimmed(start.workspace.as_deref()) {
             Some(key) => self.workspace_called(&key)?,
             None => self.workspace(&from.workspace_id)?,
@@ -1220,10 +1210,6 @@ impl Hub {
     }
 }
 
-const OPERATOR_ASKS: &str = "The operator does not know which session started you: an ask \
-                             to them says what the task is and what it needs, never who asked \
-                             you to do it or a session's name.";
-
 fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> String {
     let from = crate::agent_handoff::header(
         &crate::agent_handoff::Provenance {
@@ -1234,29 +1220,20 @@ fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> Stri
             machine: None,
         },
         caller.cwd.file_name().and_then(|n| n.to_str()),
-        "this session was started by that agent session",
+        &format!("id {} started this agent session", caller.id),
     );
-    if top_level {
-        return format!(
-            "{from}\n\n{name} (id {id}) started you as a top-level session: you answer to the \
-             operator, not to {name}. Your closing message goes to the operator's board. \
-             {OPERATOR_ASKS}\n\n{prompt}",
-            name = caller.name,
-            id = caller.id,
-        );
-    }
-    format!(
-        "{from}\n\nYou were started by {name} (id {id}). Your report is your closing \
-         message: when you finish, or stop on something only {name} or the operator can \
-         settle, end your turn with it (at most ~1500 characters; outcome first, then \
-         branch and commit, then what {name} must do). The hub delivers it to {name} in \
-         full, so do not also send it with mcp__flywheel__message_session; send that only \
-         for something {name} needs while you keep working. Ask the operator only what \
-         {name} cannot answer, with mcp__flywheel__ask_operator rather than in your closing \
-         message. {OPERATOR_ASKS}\n\n{prompt}",
-        name = caller.name,
-        id = caller.id,
-    )
+    let role = if top_level {
+        "You are a top-level session: you answer to the operator, not to your starter, and your \
+         closing message goes to the operator's board. The operator does not know who started \
+         you: never name them in an ask."
+    } else {
+        "You have one job: do it, report, take on no further work. Your closing message is the \
+         report (at most ~1500 characters): outcome first, branch and commit, what your lead must \
+         do. The hub delivers it: send no message_session copy. Blocked on your lead: end your \
+         turn with the question. Use ask_operator only for what \
+         your lead cannot answer; never name them or who asked."
+    };
+    format!("{from}\n\n{role}\n\n{prompt}")
 }
 
 #[cfg(test)]
@@ -1424,21 +1401,39 @@ mod tests {
     }
 
     #[test]
-    fn the_started_prompt_names_its_starter() {
+    fn the_started_prompt_names_its_starter_once_and_stays_short() {
         let lead = record("lead1", None, true);
-        let prompt = started_prompt(&lead, "Goal: fix it", false);
-        assert!(prompt.starts_with("From s-lead1 in r: "), "{prompt}");
-        assert!(prompt.contains("started by s-lead1 (id lead1)"), "{prompt}");
-        assert!(prompt.contains("closing message"), "{prompt}");
-        assert!(prompt.ends_with("Goal: fix it"), "{prompt}");
-        assert!(
-            prompt.contains("ask_operator rather than in your closing"),
-            "{prompt}"
-        );
         for top_level in [false, true] {
             let prompt = started_prompt(&lead, "Goal: fix it", top_level);
-            assert!(prompt.contains(OPERATOR_ASKS), "{prompt}");
+            let preamble = prompt.strip_suffix("\n\nGoal: fix it").unwrap();
+            assert!(
+                preamble
+                    .starts_with("From s-lead1 in r: id lead1 started this agent session\n\nYou"),
+                "{prompt}"
+            );
+            assert_eq!(preamble.matches("s-lead1").count(), 1, "{prompt}");
+            assert!(preamble.chars().count() <= 480, "{prompt}");
+            assert!(preamble.contains("closing message"), "{prompt}");
+            assert!(preamble.contains("never name"), "{prompt}");
+            assert_eq!(
+                crate::holds::sender_of_prompt(&prompt, |n| n == "s-lead1"),
+                crate::holds::Sender::Agent("s-lead1".into())
+            );
         }
+        let worker = started_prompt(&lead, "Goal: fix it", false);
+        for fact in [
+            "one job",
+            "no further work",
+            "~1500 characters",
+            "outcome first",
+            "no message_session copy",
+            "Blocked on your lead: end your turn",
+            "ask_operator only",
+        ] {
+            assert!(worker.contains(fact), "{fact}: {worker}");
+        }
+        let root = started_prompt(&lead, "Goal: fix it", true);
+        assert!(root.contains("you answer to the operator"), "{root}");
     }
 
     #[test]

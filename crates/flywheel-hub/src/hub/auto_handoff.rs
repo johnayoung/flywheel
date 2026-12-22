@@ -89,13 +89,8 @@ pub(crate) fn successor_name(name: &str, taken: &[&str]) -> String {
         .unwrap_or_else(|| format!("{stem}-{}", n.saturating_add(1)))
 }
 
-pub(crate) fn first_line(predecessor: &str, auto: &AutoHandoff) -> String {
-    format!(
-        "From the flywheel hub: automatic context handoff from {predecessor} (at {} tokens, {}% \
-         of its context window); you continue its work.",
-        kilo(auto.used),
-        auto.pct
-    )
+pub(crate) fn first_line(predecessor: &str) -> String {
+    format!("From the flywheel hub: you continue {predecessor}'s work in a fresh context.")
 }
 
 fn worked_since(detail: &Detail, seen: i64) -> bool {
@@ -357,7 +352,7 @@ impl Hub {
         let successor = Successor {
             name,
             model: None,
-            prompt: first_line(&record.name, &auto),
+            prompt: first_line(&record.name),
             folder: None,
             worktree: None,
             auto: Some(auto),

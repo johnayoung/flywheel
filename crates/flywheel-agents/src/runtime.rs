@@ -319,7 +319,18 @@ async fn drive(
             stderr: exit.stderr_tail.clone(),
         }),
         Halt::Eof => match exit.returncode {
-            Some(0) | None => None,
+            Some(0) | None if folder.has_finished() || !adapter.reports_every_turn_end() => None,
+            Some(0) | None => {
+                let early = AgentError::AgentProcessExited(
+                    "agent closed its output before the turn finished".into(),
+                );
+                Some(RunFailure {
+                    error_type: early.code().into(),
+                    message: early.to_string(),
+                    exit_code: exit.returncode,
+                    stderr: exit.stderr_tail.clone(),
+                })
+            }
             Some(code) => Some(RunFailure {
                 error_type: "agent_exit".into(),
                 message: format!("agent exited {code}"),

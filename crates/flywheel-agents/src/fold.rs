@@ -156,6 +156,10 @@ impl EventFolder {
         self.session_id.as_deref()
     }
 
+    pub fn has_finished(&self) -> bool {
+        self.finished.is_some()
+    }
+
     pub fn error_message(&self) -> Option<&str> {
         self.last_error.as_deref()
     }

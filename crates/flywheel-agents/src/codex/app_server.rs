@@ -19,8 +19,10 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::time::Instant;
 
 const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_EXIT_GRACE: Duration = Duration::from_secs(30);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -147,6 +149,7 @@ pub fn start_turn_params(
         "threadId": thread_id,
         "input": [{"type": "text", "text": request.prompt}],
         "approvalPolicy": approval,
+        "approvalsReviewer": "user",
         "sandboxPolicy": sandbox,
     });
     if let Some(effort) = &options.effort {
@@ -282,6 +285,18 @@ enum Phase {
     Running,
 }
 
+impl Phase {
+    fn awaited(self) -> Option<(&'static str, u64)> {
+        match self {
+            Phase::Initializing(id) => Some(("initialize", id)),
+            Phase::ReadingConfig(id) => Some(("config/read", id)),
+            Phase::OpeningThread(id) => Some(("thread", id)),
+            Phase::StartingTurn(id) => Some(("turn/start", id)),
+            Phase::Running => None,
+        }
+    }
+}
+
 pub struct AppServerAgent {
     process: Box<dyn RunningProcess>,
     recorder: Arc<RunRecorder>,
@@ -298,6 +313,8 @@ pub struct AppServerAgent {
     failure: Option<AgentError>,
     approval_resolver: ApprovalResolver,
     approval_timeout: Duration,
+    handshake_timeout: Duration,
+    handshake_deadline: Instant,
     exit_grace: Duration,
     limit_enforced: bool,
     finished: bool,
@@ -320,6 +337,8 @@ pub async fn start_app_server_agent(
         services.recorder.clone(),
         control_timeout,
     ));
+    let handshake_timeout =
+        cfg.option_duration("handshake_timeout_seconds", DEFAULT_HANDSHAKE_TIMEOUT);
     let initialize = rpc.send("initialize", initialize_params(options.partial_messages))?;
     let live = Arc::new(Mutex::new(LiveTurn::default()));
     Ok(Box::new(AppServerAgent {
@@ -339,6 +358,8 @@ pub async fn start_app_server_agent(
         failure: None,
         approval_resolver: services.approval_resolver.clone(),
         approval_timeout: cfg.option_duration("approval_timeout_seconds", DEFAULT_APPROVAL_TIMEOUT),
+        handshake_timeout,
+        handshake_deadline: Instant::now() + handshake_timeout,
         exit_grace: cfg.option_duration("exit_grace_seconds", DEFAULT_EXIT_GRACE),
         request: request.clone(),
         options,
@@ -383,6 +404,16 @@ impl AppServerAgent {
                         Ok(None)
                     }
                 }
+            } else if let Some((step, _)) = self.handshake_step() {
+                match tokio::time::timeout_at(self.handshake_deadline, self.process.next_line())
+                    .await
+                {
+                    Ok(read) => read,
+                    Err(_) => Err(AgentError::AgentStartup(format!(
+                        "codex did not finish its handshake within {}s: no usable answer to {step}",
+                        self.handshake_timeout.as_secs_f64()
+                    ))),
+                }
             } else {
                 self.process.next_line().await
             };
@@ -409,6 +440,22 @@ impl AppServerAgent {
         }
     }
 
+    fn handshake_step(&self) -> Option<(&'static str, u64)> {
+        self.phase
+            .awaited()
+            .filter(|_| self.normalizer.turn_id().is_none())
+    }
+
+    fn lost_turn_end(&self, line: &str) -> bool {
+        let named = line
+            .split_once(r#""threadId":""#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(thread, _)| thread);
+        !self.finished
+            && line.contains(r#""method":"turn/completed""#)
+            && (named.is_none() || named == self.normalizer.thread_id())
+    }
+
     fn record(&self, line: &str, native_type: Option<&str>) {
         self.recorder.emit_raw(
             PROTOCOL,
@@ -422,13 +469,27 @@ impl AppServerAgent {
         let Ok(Some(obj)) = parse_object_line(line) else {
             self.record(line, None);
             self.queue.push_back(raw_line_event(line));
+            if self.lost_turn_end(line) {
+                return Err(AgentError::AgentProtocol(
+                    "codex sent a turn/completed that cannot be read".into(),
+                ));
+            }
             return Ok(());
         };
         let incoming = parse_incoming(&obj);
         let native_type = obj.get("method").and_then(Value::as_str);
         self.record(line, native_type);
         match incoming {
-            None => self.queue.push_back(raw_object_event(&obj, native_type)),
+            None => {
+                self.queue.push_back(raw_object_event(&obj, native_type));
+                let id = obj.get("id").and_then(Value::as_u64);
+                if let Some((step, _)) = self.phase.awaited().filter(|(_, want)| id == Some(*want))
+                {
+                    return Err(AgentError::AgentProtocol(format!(
+                        "codex answered {step} without a result"
+                    )));
+                }
+            }
             Some(Incoming::Response { id, result }) => {
                 if !self.response(id, result)? {
                     self.queue.push_back(raw_object_event(&obj, None));

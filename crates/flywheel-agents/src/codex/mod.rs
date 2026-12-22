@@ -111,6 +111,10 @@ impl AgentAdapter for CodexAdapter {
         })
     }
 
+    fn reports_every_turn_end(&self) -> bool {
+        true
+    }
+
     fn classify_fault(&self, evidence: &FaultEvidence) -> Option<AgentFault> {
         classify_codex_fault(evidence)
     }

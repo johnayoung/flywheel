@@ -193,9 +193,9 @@ Codex never drops an option silently (`codex/options.rs`):
 
 | Outcome | Options |
 | --- | --- |
-| Honoured | `transport`, `effort` (or `reasoning_id`), `append_system_prompt`, `system_prompt`\*, `resume`, `fork_session`, `mcp_servers`, `mcp_strict`\*, `add_dirs`, `include_partial_messages`\*, `skip_git_repo_check`, `extra_cli_args`, `max_turns`\*, `approval_timeout_seconds`\*, `exit_grace_seconds`\*, `control_timeout_seconds`\* |
+| Honoured | `transport`, `effort` (or `reasoning_id`), `append_system_prompt`, `system_prompt`\*, `resume`, `fork_session`, `mcp_servers`, `mcp_strict`\*, `add_dirs`, `include_partial_messages`\*, `skip_git_repo_check`, `extra_cli_args`, `max_turns`\*, `approval_timeout_seconds`\*, `exit_grace_seconds`\*, `control_timeout_seconds`\*, `handshake_timeout_seconds`\* |
 | Refused (`UnsupportedCapability`) | `agents`, `tools`, `disallowed_tools`, `sandbox_exec`, `hooks`, `settings`, `session_id`, `continue_conversation`, `max_budget_usd` |
-| `warning` event | `allowed_tools`, `setting_sources`, `skills` other than `all`, `fallback_model`, `max_thinking_tokens`, `suppress_coauthor`, any unknown key |
+| `warning` event | `add_dirs` under `ReadOnly` or `Plan`, `allowed_tools`, `setting_sources`, `skills` other than `all`, `fallback_model`, `max_thinking_tokens`, `suppress_coauthor`, any unknown key |
 
 \* App-server only. `exec` refuses `system_prompt`, `mcp_strict` and `Plan`, and warns that `max_turns` is not enforced.
 
@@ -208,9 +208,12 @@ pub trait AgentAdapter: Send + Sync {
     fn discover_options(&self, context: DiscoveryContext) -> BoxFuture<'_, AgentOptions>;
     fn start(&self, request: RunRequest, services: AdapterServices)
         -> BoxFuture<'_, Result<Box<dyn RunningAgent>, AgentError>>;
+    fn reports_every_turn_end(&self) -> bool { false }
     fn classify_fault(&self, _evidence: &FaultEvidence) -> Option<AgentFault> { None }
 }
 ```
+
+`reports_every_turn_end` makes a stream that ends before the turn does an `agent_process_exited` failure, even on exit 0 (codex).
 
 `classify_fault` lets adapters own recognition of vendor-specific fault strings (e.g. `"Claude AI usage limit reached|<epoch>"`) and map them to a normalized taxonomy (`session_limit` with `resets_at_epoch`, `auth`, `quota`, `infra`).
 

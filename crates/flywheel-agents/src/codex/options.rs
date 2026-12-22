@@ -4,7 +4,7 @@ use crate::events::{AgentEvent, EventType};
 use crate::mcp::{PROJECT_MCP_CONFIG, select_project_mcp_servers};
 use crate::models::RunRequest;
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::path::{Path, absolute};
 
 pub const OPENAI_API_KEY: &str = "OPENAI_API_KEY";
 pub const CODEX_API_KEY: &str = "CODEX_API_KEY";
@@ -112,6 +112,7 @@ impl CodexOptions {
         if options.fork && options.resume.is_none() {
             return Err(refuse("fork_session", "it needs resume to name the thread"));
         }
+        options.resolve_add_dirs(cfg.permission_policy, &request.working_directory)?;
         if let Some(value) = cfg.option("mcp_servers") {
             options.load_mcp_servers(value, &request.working_directory)?;
         }
@@ -119,6 +120,25 @@ impl CodexOptions {
             options.check_exec(cfg)?;
         }
         Ok(options)
+    }
+
+    fn resolve_add_dirs(&mut self, policy: PermissionPolicy, cwd: &Path) -> Result<(), AgentError> {
+        let writable = matches!(
+            policy,
+            PermissionPolicy::Auto | PermissionPolicy::Supervised
+        );
+        if !writable && !self.add_dirs.is_empty() {
+            self.add_dirs.clear();
+            self.warnings.push(format!(
+                "adapter option add_dirs ignored: the {policy} permission policy writes nowhere"
+            ));
+        }
+        for dir in &mut self.add_dirs {
+            let resolved = absolute(cwd.join(dir.as_str()))
+                .map_err(|err| refuse("add_dirs", &format!("{dir:?} has no path: {err}")))?;
+            *dir = resolved.to_string_lossy().into_owned();
+        }
+        Ok(())
     }
 
     fn check_exec(&mut self, cfg: &AgentConfiguration) -> Result<(), AgentError> {
@@ -201,7 +221,8 @@ fn option_warning(key: &str, value: &Value) -> Option<String> {
         | "extra_cli_args"
         | "approval_timeout_seconds"
         | "exit_grace_seconds"
-        | "control_timeout_seconds" => return None,
+        | "control_timeout_seconds"
+        | "handshake_timeout_seconds" => return None,
         "skills" if value.as_str() == Some("all") => return None,
         "skills" => "codex loads every skill it finds; the selection is not applied",
         _ if is_unset(value) => return None,

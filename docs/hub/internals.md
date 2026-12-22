@@ -60,7 +60,8 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 - Hook / `notify` reports win; screen rules fill gaps. Esc fires no Claude hook: a seen turn at the prompt 3 s is `idle`, a dialog closing onto a running turn `working`.
 - Seen is per client id (REST: anyone): a visible, focused page used in 5 min; a turn watched from start, to 30 min.
 - Rollup: a workspace's most urgent shown session, blocked > working > done > idle. Fan-out candidates roll up `idle` until a pick; an unseen grading is one `done`.
-- Claude: `--session-id <uuid>` (`agent_session_id`), hooks via `--settings` (merged with yours) POST to the hub or run `<this binary> hub report`. Codex 0.156+: 12 hooks by `-c hooks.*`, trusted by the hashes `codex app-server` lists for exactly those commands (cached per version in `codex-hooks.json`; never "trust all"), `--no-daemon`. Older, or no hashes: `notify` and the screen only (`fw hub explain`, doctor say so). The rollout adds tokens, quota, failed turns.
+- Claude: `--session-id <uuid>` (`agent_session_id`), hooks via `--settings` (merged with yours) POST to the hub or run `<this binary> hub report`.
+- Codex 0.156+: 12 hooks by `-c hooks.*`, trusted by the hashes `codex app-server` lists for exactly those commands (cached per version in `codex-hooks.json`; never "trust all"), `--no-daemon`. Older, or no hashes: `notify` and the screen only (`fw hub explain`, doctor say so). The rollout adds tokens, quota, failed turns.
 
 ## Detection manifests
 

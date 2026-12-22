@@ -45,12 +45,14 @@ pub const LOG_PREFIX: &str = "[autopilot]";
 pub const USAGE: &str = "usage: flywheel autopilot [-h] [--tasks-dir TASKS_DIR] [--model MODEL]
                           [--target-depth TARGET_DEPTH] [--interval INTERVAL]
                           [--once] [--dry-run] [--activity-file ACTIVITY_FILE]
-                          [--pause] [--resume] [--agent AGENT]";
+                          [--pause] [--resume] [--agent AGENT]
+                          [--effort EFFORT]";
 
 const HELP: &str = "usage: flywheel autopilot [-h] [--tasks-dir TASKS_DIR] [--model MODEL]
                           [--target-depth TARGET_DEPTH] [--interval INTERVAL]
                           [--once] [--dry-run] [--activity-file ACTIVITY_FILE]
                           [--pause] [--resume] [--agent AGENT]
+                          [--effort EFFORT]
 
 Keep the work queue full with verifiable, tier-prioritized tasks. Runs as a
 neverending daemon by default; --once runs a single refill pass and exits.
@@ -74,9 +76,11 @@ options:
                         <activity file>.paused) and exit.
   --resume              Let a paused daemon run cycles again and exit.
   --agent AGENT         The agent adapter discovery and authoring run on
-                        (claude-code default, codex, or gemini).";
+                        (claude-code default, codex, or gemini).
+  --effort EFFORT       The reasoning effort discovery and authoring run at, as
+                        the agent names it (default: the agent's own).";
 
-const LONG_OPTIONS: [&str; 11] = [
+const LONG_OPTIONS: [&str; 12] = [
     "--help",
     "--tasks-dir",
     "--model",
@@ -88,6 +92,7 @@ const LONG_OPTIONS: [&str; 11] = [
     "--pause",
     "--resume",
     "--agent",
+    "--effort",
 ];
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -102,6 +107,7 @@ pub struct AutopilotArgs {
     pub resume: bool,
     pub dry_run: bool,
     pub agent: Option<String>,
+    pub effort: Option<String>,
     pub help: bool,
 }
 
@@ -242,6 +248,10 @@ pub fn parse_args(argv: &[String]) -> Result<AutopilotArgs, String> {
             "--tasks-dir" => args.tasks_dir = Some(take_value(option, inline, &mut iter)?),
             "--model" => args.model = Some(take_value(option, inline, &mut iter)?),
             "--agent" => args.agent = Some(take_value(option, inline, &mut iter)?),
+            "--effort" => {
+                let raw = take_value(option, inline, &mut iter)?;
+                args.effort = Some(crate::policy::parse_effort(&raw)?);
+            }
             "--dry-run" => {
                 reject_inline(option, inline)?;
                 args.dry_run = true;
@@ -464,6 +474,7 @@ pub struct SinglePassSpec {
     pub model: Option<String>,
     pub deadlines: Option<DeadlineConfig>,
     pub agent_id: Option<String>,
+    pub effort: Option<String>,
     pub agent_transport: Option<String>,
     pub authoring_concurrency: usize,
     pub discovery_cache: Option<PathBuf>,
@@ -481,6 +492,7 @@ impl SinglePassSpec {
             model: None,
             deadlines: None,
             agent_id: None,
+            effort: None,
             agent_transport: None,
             authoring_concurrency: usize::try_from(DEFAULT_AUTOPILOT_AUTHORING_CONCURRENCY)
                 .unwrap_or(1),
@@ -502,6 +514,7 @@ pub async fn run_single_pass(
     options.queue_depth = queue_depth;
     options.deadlines = spec.deadlines.clone();
     options.agent_id = spec.agent_id.clone();
+    options.effort = spec.effort.clone();
     options.agent_transport = spec.agent_transport.clone();
     options.authoring_concurrency = spec.authoring_concurrency.max(1);
     options.discovery_cache = spec.discovery_cache.clone();
@@ -1249,6 +1262,7 @@ pub fn run_main(argv: &[String], host: &dyn AutopilotHost) -> i32 {
         model,
         deadlines: policy.map(|p| p.deadlines.clone()),
         agent_id: policy.and_then(|p| p.agent_id.clone()),
+        effort: args.effort.clone(),
         agent_transport: None,
         authoring_concurrency: policy
             .map_or(DEFAULT_AUTOPILOT_AUTHORING_CONCURRENCY, |p| {
@@ -1533,6 +1547,7 @@ mod tests {
                 resume: false,
                 dry_run: false,
                 agent: Some("codex".into()),
+                effort: None,
                 help: false,
             }
         );

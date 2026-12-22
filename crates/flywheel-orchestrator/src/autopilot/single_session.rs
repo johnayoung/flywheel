@@ -1,7 +1,7 @@
 use super::{
-    DEFAULT_DISCOVERY_MAX_TURNS, DiscoverySessionRunner, InvokeError, RUNTIME_TIMEOUT,
-    SessionFuture, Tier, TierVerdict, agent_deadline, extract_json_object, parse_tier_verdict,
-    tier_prompt, verdict_from_data,
+    DEFAULT_AGENT_ID, DEFAULT_DISCOVERY_MAX_TURNS, DiscoverySessionRunner, InvokeError,
+    RUNTIME_TIMEOUT, SessionFuture, Tier, TierVerdict, agent_deadline, extract_json_object,
+    parse_tier_verdict, tier_description, tier_prompt, verdict_from_data,
 };
 use crate::autopilot_context::prompt_with_digest;
 use flywheel_agents::{
@@ -23,8 +23,6 @@ pub const SUBAGENT_READONLY_TOOLS: [&str; 3] = ["Read", "Grep", "Glob"];
 
 pub const DEFAULT_DISCOVERY_SUBAGENT_MAX_TURNS: u32 = 8;
 pub const DEFAULT_DISCOVERY_SUBAGENT_EFFORT: DiscoveryEffort = DiscoveryEffort::Low;
-
-pub const SUBAGENT_SESSION_AGENT_ID: &str = "claude-code";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -157,9 +155,50 @@ pub fn orchestrator_prompt_for(repo_root: &Path, tiers: &[Tier]) -> String {
     )
 }
 
+pub fn dispatches_subagents(agent_id: &str) -> bool {
+    flywheel_agents::default_registry()
+        .get(agent_id)
+        .is_ok_and(|adapter| adapter.descriptor().capabilities.subagents)
+}
+
+pub fn direct_prompt_for(repo_root: &Path, tiers: &[Tier], digest: Option<&str>) -> String {
+    let remits = tiers
+        .iter()
+        .map(|tier| {
+            let (name, description) = tier_description(*tier);
+            format!("- tier {} ({name}): {description}", tier.value())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let n = tiers.len();
+    let prompt = format!(
+        "You are autopilot's discovery agent for the repository at {}.\n\n\
+         Judge each of these {n} tiers for THIS codebase, in order:\n{remits}\n\n\
+         Read the repository, but change nothing in it. Relevance is per-codebase: if a tier \
+         does not apply, say so -- do not invent work to fill it. For a relevant tier surface \
+         zero or more concrete findings, each backed by evidence you actually observed in the \
+         repo, and estimate on a 0-10 scale: urgency (how fast cost grows if untouched), \
+         importance (value/risk-reduction if done), blocks (how many other efforts it \
+         unblocks), effort (cost to do). Set ready=true when the work can start now.\n\n\
+         Finish with exactly one fenced JSON block holding one verdict per tier, all {n} of \
+         them; a not-relevant verdict carries relevant=false, a reason, and an empty findings \
+         list:\n\
+         ```json\n\
+         {{\"verdicts\": [{{\"tier\": 1, \"relevant\": true, \"reason\": \"one sentence\", \
+         \"findings\": [{{\"id\": \"short-slug\", \"title\": \"...\", \"detail\": \"...\", \
+         \"evidence\": [\"path:line or observation\"], \"urgency\": 0, \"importance\": 0, \
+         \"blocks\": 0, \"effort\": 0, \"ready\": true}}]}}]}}\n\
+         ```",
+        repo_root.display(),
+    );
+    prompt_with_digest(prompt, digest)
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SingleSessionOptions {
+    pub agent_id: String,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub max_turns: u32,
     pub subagent_max_turns: u32,
     pub subagent_effort: DiscoveryEffort,
@@ -172,7 +211,9 @@ pub struct SingleSessionOptions {
 impl Default for SingleSessionOptions {
     fn default() -> Self {
         Self {
+            agent_id: DEFAULT_AGENT_ID.to_owned(),
             model: None,
+            effort: None,
             max_turns: DEFAULT_DISCOVERY_MAX_TURNS,
             subagent_max_turns: DEFAULT_DISCOVERY_SUBAGENT_MAX_TURNS,
             subagent_effort: DEFAULT_DISCOVERY_SUBAGENT_EFFORT,
@@ -198,11 +239,15 @@ pub fn build_single_session_configuration(
     repo_root: &Path,
     options: &SingleSessionOptions,
 ) -> AgentConfiguration {
-    let mut configuration = AgentConfiguration::new(SUBAGENT_SESSION_AGENT_ID);
+    let mut configuration = AgentConfiguration::new(options.agent_id.as_str());
     configuration.model_id = options.model.clone();
+    configuration.reasoning_id = options.effort.clone();
     configuration.max_turns = Some(options.max_turns);
     configuration.permission_policy = PermissionPolicy::Auto;
     configuration.command_override = options.command_override.clone();
+    if !dispatches_subagents(&options.agent_id) {
+        return configuration;
+    }
     let agents = build_tier_agents_for(
         repo_root,
         &options.tiers,
@@ -450,12 +495,29 @@ fn collect_source(used_tool: bool, used_aggregated: bool, used_error: bool) -> C
     }
 }
 
+fn turn_error(result: &IterationResult) -> String {
+    if result.signals.usage_limited {
+        return "usage limit reached".to_owned();
+    }
+    result
+        .signals
+        .result_subtype
+        .clone()
+        .or_else(|| result.signals.stop_reason.clone())
+        .unwrap_or_else(|| "no reason given".to_owned())
+}
+
 pub async fn run_single_session_discovery(
     repo_root: &Path,
     session_runner: Option<&dyn DiscoverySessionRunner>,
     options: &SingleSessionOptions,
 ) -> Result<Vec<TierVerdict>, InvokeError> {
-    let prompt = orchestrator_prompt_for(repo_root, &options.tiers);
+    let subagents = dispatches_subagents(&options.agent_id);
+    let prompt = if subagents {
+        orchestrator_prompt_for(repo_root, &options.tiers)
+    } else {
+        direct_prompt_for(repo_root, &options.tiers, options.digest.as_deref())
+    };
     let result = match session_runner {
         Some(runner) => runner.run(&prompt).await?,
         None => {
@@ -464,5 +526,20 @@ pub async fn run_single_session_discovery(
                 .await?
         }
     };
+    if !subagents {
+        if let Some(failure) = &result.failure {
+            return Err(InvokeError::Other(format!(
+                "{}: {}",
+                failure.error_type, failure.message
+            )));
+        }
+        if result.signals.result_is_error == Some(true) {
+            return Err(InvokeError::Other(format!(
+                "the {} discovery turn failed: {}",
+                options.agent_id,
+                turn_error(&result)
+            )));
+        }
+    }
     Ok(collect_tier_verdicts_for(&result, &options.tiers).verdicts)
 }

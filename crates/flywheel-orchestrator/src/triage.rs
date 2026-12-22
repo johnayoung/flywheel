@@ -841,6 +841,7 @@ pub struct TriageAgentOptions {
     pub agent_id: String,
     pub agent_transport: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub max_turns: u32,
     pub deadline_seconds: Option<f64>,
 }
@@ -851,6 +852,7 @@ impl Default for TriageAgentOptions {
             agent_id: DEFAULT_TRIAGE_AGENT_ID.to_string(),
             agent_transport: None,
             model: None,
+            effort: None,
             max_turns: DEFAULT_TRIAGE_MAX_TURNS,
             deadline_seconds: Some(DEFAULT_AUTOPILOT_AGENT_SECONDS),
         }
@@ -863,6 +865,7 @@ impl TriageAgentOptions {
             agent_id: self.agent_id.clone(),
             agent_transport: self.agent_transport.clone(),
             model: self.model.clone(),
+            effort: self.effort.clone(),
             max_turns: self.max_turns,
             deadline_seconds: self.deadline_seconds,
             command_override: None,
@@ -2598,6 +2601,7 @@ mod tests {
     fn agents_invoker_configures_a_cold_session_from_options() {
         let options = TriageAgentOptions {
             agent_id: "codex".into(),
+            effort: None,
             agent_transport: Some("cli".into()),
             model: Some("m".into()),
             max_turns: 9,

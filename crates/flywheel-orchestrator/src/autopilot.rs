@@ -16,10 +16,10 @@ pub use single_session::{
     AgentsSingleSessionRunner, COLLECT_SOURCE_AGGREGATED, COLLECT_SOURCE_ERROR,
     COLLECT_SOURCE_MIXED, COLLECT_SOURCE_TOOL_RESULT, CollectSource,
     DEFAULT_DISCOVERY_SUBAGENT_EFFORT, DEFAULT_DISCOVERY_SUBAGENT_MAX_TURNS, DiscoveryCollection,
-    DiscoveryEffort, SUBAGENT_READONLY_TOOLS, SUBAGENT_SESSION_AGENT_ID, SUBAGENT_TOOL_NAMES,
-    SingleSessionOptions, TierAgentDefinition, build_single_session_configuration,
-    build_single_session_runner, build_tier_agents, build_tier_agents_for, collect_tier_verdicts,
-    collect_tier_verdicts_for, orchestrator_prompt, orchestrator_prompt_for,
+    DiscoveryEffort, SUBAGENT_READONLY_TOOLS, SUBAGENT_TOOL_NAMES, SingleSessionOptions,
+    TierAgentDefinition, build_single_session_configuration, build_single_session_runner,
+    build_tier_agents, build_tier_agents_for, collect_tier_verdicts, collect_tier_verdicts_for,
+    direct_prompt_for, dispatches_subagents, orchestrator_prompt, orchestrator_prompt_for,
     run_single_session_discovery, single_session_allowed_tools, tier_agent_key,
 };
 
@@ -237,6 +237,7 @@ pub struct RepoInvokerOptions {
     pub agent_id: String,
     pub agent_transport: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub max_turns: u32,
     pub deadline_seconds: Option<f64>,
     pub command_override: Option<Vec<String>>,
@@ -248,6 +249,7 @@ impl Default for RepoInvokerOptions {
             agent_id: DEFAULT_AGENT_ID.to_owned(),
             agent_transport: None,
             model: None,
+            effort: None,
             max_turns: DEFAULT_DISCOVERY_MAX_TURNS,
             deadline_seconds: Some(DEFAULT_AUTOPILOT_AGENT_SECONDS),
             command_override: None,
@@ -268,6 +270,7 @@ impl RepoInvokerOptions {
 fn repo_invoker_configuration(options: &RepoInvokerOptions) -> AgentConfiguration {
     let mut configuration = AgentConfiguration::new(options.agent_id.as_str());
     configuration.model_id = options.model.clone();
+    configuration.reasoning_id = options.effort.clone();
     configuration.max_turns = Some(options.max_turns);
     configuration.permission_policy = PermissionPolicy::Auto;
     configuration.command_override = options.command_override.clone();
@@ -759,6 +762,7 @@ pub struct RefillPassOptions<'a> {
     pub control: Option<&'a dyn ClaimStore>,
     pub now: Option<&'a ClockFn<'a>>,
     pub agent_id: Option<String>,
+    pub effort: Option<String>,
     pub agent_transport: Option<String>,
     pub authoring_concurrency: usize,
     pub discovery_cache: Option<PathBuf>,
@@ -782,6 +786,7 @@ impl<'a> RefillPassOptions<'a> {
             control: None,
             now: None,
             agent_id: None,
+            effort: None,
             agent_transport: None,
             authoring_concurrency: usize::try_from(DEFAULT_AUTOPILOT_AUTHORING_CONCURRENCY)
                 .unwrap_or(1),
@@ -855,6 +860,7 @@ pub async fn run_refill_pass(
                 &options.repo_root,
                 RepoInvokerOptions {
                     model: options.model.clone(),
+                    effort: options.effort.clone(),
                     max_turns: DEFAULT_AUTHORING_MAX_TURNS,
                     deadline_seconds: autopilot_ceiling,
                     ..RepoInvokerOptions::from_policy(
@@ -873,7 +879,12 @@ pub async fn run_refill_pass(
         (None, Some(runner)) => (DiscoveryDriver::SingleSession(runner), "single_session"),
         (None, None) => (
             DiscoveryDriver::Production(SingleSessionOptions {
+                agent_id: options
+                    .agent_id
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_AGENT_ID.to_owned()),
                 model: options.model.clone(),
+                effort: options.effort.clone(),
                 deadline_seconds: autopilot_ceiling,
                 ..SingleSessionOptions::default()
             }),
@@ -1121,7 +1132,7 @@ fn epoch_seconds(at: DateTime<Utc>) -> f64 {
 }
 
 fn discovery_config_fingerprint(options: &RefillPassOptions<'_>, driver: &str) -> String {
-    json!({
+    let mut config = json!({
         "driver": driver,
         "model": options.model,
         "agent_id": options.agent_id,
@@ -1130,8 +1141,11 @@ fn discovery_config_fingerprint(options: &RefillPassOptions<'_>, driver: &str) -
         "subagent_max_turns": DEFAULT_DISCOVERY_SUBAGENT_MAX_TURNS,
         "subagent_effort": DEFAULT_DISCOVERY_SUBAGENT_EFFORT.as_str(),
         "dispatcher": sha256_hex(&orchestrator_prompt(&options.repo_root)),
-    })
-    .to_string()
+    });
+    if let Some(effort) = &options.effort {
+        config["effort"] = json!(effort);
+    }
+    config.to_string()
 }
 
 fn persist_cache(
@@ -1998,7 +2012,7 @@ mod tests {
             ..SingleSessionOptions::default()
         };
         let configuration = build_single_session_configuration(&repo(), &options);
-        assert_eq!(configuration.agent_id, SUBAGENT_SESSION_AGENT_ID);
+        assert_eq!(configuration.agent_id, DEFAULT_AGENT_ID);
         assert_eq!(configuration.model_id.as_deref(), Some("claude-fake-1"));
         assert_eq!(configuration.max_turns, Some(DEFAULT_DISCOVERY_MAX_TURNS));
         assert_eq!(configuration.permission_policy, PermissionPolicy::Auto);
@@ -2012,6 +2026,69 @@ mod tests {
         assert_eq!(agents.keys().cloned().collect::<BTreeSet<_>>(), expected);
         assert_eq!(agents["tier-1"]["model"], json!("claude-fake-1"));
         assert!(configuration.option("transport").is_none());
+    }
+
+    #[test]
+    fn an_agent_without_subagents_gets_its_model_and_effort_and_no_claude_options() {
+        for agent_id in ["codex", "gemini"] {
+            let options = SingleSessionOptions {
+                agent_id: agent_id.to_owned(),
+                model: Some("small".to_owned()),
+                effort: Some("low".to_owned()),
+                ..SingleSessionOptions::default()
+            };
+            let configuration = build_single_session_configuration(&repo(), &options);
+            assert_eq!(configuration.agent_id, agent_id);
+            assert_eq!(configuration.model_id.as_deref(), Some("small"));
+            assert_eq!(configuration.reasoning_id.as_deref(), Some("low"));
+            assert!(configuration.adapter_options.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_without_subagents_judges_every_tier_itself() {
+        for agent_id in ["codex", "gemini"] {
+            let options = SingleSessionOptions {
+                agent_id: agent_id.to_owned(),
+                digest: Some("digest of the repository".to_owned()),
+                ..SingleSessionOptions::default()
+            };
+            let captured = Arc::new(Mutex::new(String::new()));
+            let runner =
+                {
+                    let captured = captured.clone();
+                    move |prompt: String| {
+                        let captured = captured.clone();
+                        async move {
+                            *captured.lock().unwrap() = prompt;
+                            let verdicts = Tier::ALL.iter().map(|t| json!({
+                            "tier": t.value(), "relevant": false, "reason": "no", "findings": []
+                        }));
+                            let answer = json!({"verdicts": verdicts.collect::<Vec<_>>()});
+                            Ok(session_result(Vec::new(), &fenced(&answer)))
+                        }
+                    }
+                };
+            let verdicts = run_single_session_discovery(&repo(), Some(&runner), &options)
+                .await
+                .unwrap();
+            assert_eq!(verdicts.len(), Tier::ALL.len());
+            assert!(verdicts.iter().all(|v| v.reason == "no"), "{verdicts:?}");
+            let prompt = captured.lock().unwrap().clone();
+            assert!(!prompt.contains("subagent"), "{prompt}");
+            assert!(prompt.contains("digest of the repository"));
+
+            let limited = |_prompt: String| async move {
+                let mut result = session_result(Vec::new(), "");
+                result.signals.result_is_error = Some(true);
+                result.signals.usage_limited = true;
+                Ok(result)
+            };
+            let err = run_single_session_discovery(&repo(), Some(&limited), &options)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("usage limit reached"), "{err}");
+        }
     }
 
     #[tokio::test]

@@ -201,6 +201,7 @@
   .ns-k { width: 5.1rem; letter-spacing: .02em; }
   .ns-row { gap: .3rem; }
   .ns-options { gap: .1rem; }
+  .ns-rows .wt-fields input { padding: 0 .25rem; }
   body.kb-open .ns-head { padding-block: .3rem .5rem; }
   body.kb-open .ns-head .sheet-kicker { display: none; }
 }

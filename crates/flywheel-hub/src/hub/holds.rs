@@ -173,6 +173,21 @@ fn request_text(request: &Request) -> (String, String) {
     }
 }
 
+fn refuses(answer: &str) -> bool {
+    matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "no" | "decline" | "deny"
+    )
+}
+
+fn permission_answers(kind: crate::agent::SessionKind) -> Vec<String> {
+    let mut answers = vec!["yes".to_owned()];
+    if kind.traits().no_ends_turn {
+        answers.push("no".into());
+    }
+    answers
+}
+
 pub(crate) fn permission_decision(
     record: &SessionRecord,
     request: &Request,
@@ -278,6 +293,12 @@ impl Hub {
         out
     }
 
+    fn no_ends_turn(&self, session: &str) -> bool {
+        self.store()
+            .session(session)
+            .is_ok_and(|r| r.kind.traits().no_ends_turn)
+    }
+
     fn blocked_hold(&self, record: &SessionRecord) -> Option<Hold> {
         let status = self.agent_status(&record.id)?;
         if status.status != AgentStatus::Blocked {
@@ -313,7 +334,7 @@ impl Hub {
                 HoldKind::Permission,
                 cause,
                 question,
-                vec!["yes".into()],
+                permission_answers(record.kind),
             ));
         }
         let snap = self.telemetry().snapshot(&record.id);
@@ -509,6 +530,16 @@ impl Hub {
                 } else {
                     self.decline_end(session, rest)
                         .map(|()| "declined".to_owned())
+                }
+            }
+            "perm" if refuses(answer) && self.no_ends_turn(session) => {
+                let record = self.store().session(session)?.clone();
+                let folder = Folder::resolve(&record.cwd).map_err(StateError::Invalid)?;
+                let (answered, note) = self.perms_refuse(&record, &folder);
+                if answered {
+                    Ok(note)
+                } else {
+                    Err(StateError::Conflict(note).into())
                 }
             }
             "perm" => {

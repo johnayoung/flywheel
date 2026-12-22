@@ -240,6 +240,8 @@ pub struct Iteration {
     pub changed: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_pct: Option<f64>,
     pub receipts: Receipts,
@@ -730,6 +732,7 @@ mod tests {
                 commit: None,
                 changed: Vec::new(),
                 cost_usd: None,
+                cost_estimated: false,
                 quota_pct: None,
                 receipts: Receipts::default(),
                 note: None,
@@ -852,6 +855,7 @@ mod tests {
             commit: None,
             changed: vec![],
             cost_usd: None,
+            cost_estimated: false,
             quota_pct: None,
             receipts: Receipts::default(),
             note: None,
@@ -900,6 +904,7 @@ mod tests {
             commit: None,
             changed: vec![],
             cost_usd: None,
+            cost_estimated: false,
             quota_pct: None,
             receipts: Receipts::default(),
             note: None,

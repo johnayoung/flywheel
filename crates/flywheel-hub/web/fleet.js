@@ -294,7 +294,7 @@ window.FwHubFleet = function (ctx) {
     return cell(
       "cost",
       snap.usage
-        ? el("span", { className: "fl-line fl-num", textContent: snap.usage.cost_usd == null ? "-" : dollars(snap.usage.cost_usd), title: parts.usageTitle(snap.usage) })
+        ? el("span", { className: "fl-line fl-num", textContent: snap.usage.cost_usd == null ? "-" : dollars(snap.usage.cost_usd, snap.usage.cost_estimated), title: parts.usageTitle(snap.usage) })
         : dash(),
       top
         ? el("span", { className: `fl-line fl-sub fl-num${top.used_pct >= 85 ? " hot" : ""}`, textContent: parts.rateText(top), title: `Rate limits: ${rates.map(resets).join(" · ")}` })
@@ -495,7 +495,7 @@ window.FwHubFleet = function (ctx) {
     const hosts = !ui.filter.size && !hasMore()
       ? new Set(ui.rows.map((r) => r.snap.host)).size
       : (local().hosts || 0) + ui.sources.filter((s) => s.machine && s.ok && s.total > 0 && !ui.copied.has(s.host)).length;
-    const bits = [plural(sessions, "session"), dollars(spent)];
+    const bits = [plural(sessions, "session"), dollars(spent, ui.rows.some((r) => r.snap.usage && r.snap.usage.cost_estimated))];
     if (hosts > 1) bits.push(`${hosts} hosts`);
     if (ui.filter.size) bits.push(`showing ${ui.rows.length}`);
     line.replaceChildren(el("b", { textContent: `last ${HOURS} h` }), ` ${bits.join(" · ")}`);
@@ -696,7 +696,7 @@ window.FwHubFleet = function (ctx) {
       batch
         ? el("span", { className: "fl-card-sub fl-num", textContent: `${dollars(batch.cost_usd)}${batch.budget_usd ? ` of ${dollars(batch.budget_usd)}` : ""} · ${plural(batch.sessions, "run")}` })
         : snap && snap.usage && snap.usage.cost_usd != null
-          ? el("span", { className: "fl-card-sub fl-num", textContent: `${dollars(snap.usage.cost_usd)}${snap.context ? ` · ctx ${Math.round(snap.context.pct)}%` : ""}` })
+          ? el("span", { className: "fl-card-sub fl-num", textContent: `${dollars(snap.usage.cost_usd, snap.usage.cost_estimated)}${snap.context ? ` · ctx ${Math.round(snap.context.pct)}%` : ""}` })
           : null,
     );
   }
@@ -792,7 +792,7 @@ window.FwHubFleet = function (ctx) {
     report.replaceChildren(
       windows,
       section("Projects", "", [["project"], ["sessions", 1], ["tool time", 1], ["calls", 1], ["failed", 1], ["cost", 1]],
-        found.projects.map((p) => [[p.project], [String(p.sessions), 1], [took(p.tool_ms), 1], [String(p.calls), 1], [String(p.errors), 1, p.errors ? "fl-err" : ""], [dollars(p.cost_usd), 1]])),
+        found.projects.map((p) => [[p.project], [String(p.sessions), 1], [took(p.tool_ms), 1], [String(p.calls), 1], [String(p.errors), 1, p.errors ? "fl-err" : ""], [dollars(p.cost_usd, p.cost_estimated), 1]])),
       section("Time by command", wait.ms ? `Wait loops (sleep, until, while) took ${took(wait.ms)}: ${pctOf(wait.ms, wait.shell_ms)}% of shell time, ${took(wait.ms / Math.max(1, wait.calls))} each on average${wait.reread ? `; the steps after them re-read about ${tokens(wait.reread)} tokens of context${wait.reread_usd ? ` (${dollars(wait.reread_usd)} where priced)` : ""}` : ""}. Waiting on a run is not waste; each wait is one more step that re-reads the context, so a few long waits cost less than many short ones.` : "",
         [["command"], ["time", 1], ["share", 1], ["calls", 1], ["sessions", 1], ["failed", 1]],
         found.time.map((row) => [[shapeName(row), 0, row.shape.startsWith("wait loop") ? "fl-warn" : ""], [took(row.ms), 1], [`${pctOf(row.ms, toolMs)}%`, 1], [String(row.calls), 1], [String(row.sessions), 1], [String(row.errors || ""), 1]])),
@@ -837,7 +837,7 @@ window.FwHubFleet = function (ctx) {
       bits.push(`${plural(member.ahead, "commit")}${reviewed >= member.ahead ? ", reviewed" : reviewed ? `, ${reviewed} reviewed` : ", not reviewed"}`);
     }
     if (member.dirty) bits.push(`${plural(member.dirty, "file")} uncommitted`);
-    if (member.cost_usd != null) bits.push(dollars(member.cost_usd));
+    if (member.cost_usd != null) bits.push(dollars(member.cost_usd, member.cost_estimated));
     return bits.join(" · ");
   }
 
@@ -890,7 +890,7 @@ window.FwHubFleet = function (ctx) {
         "h3",
         { className: "fl-lane-head" },
         el("span", { textContent: stream.lead.name }),
-        stream.cost_usd > 0 ? el("b", { className: "fl-num", textContent: dollars(stream.cost_usd) }) : null,
+        stream.cost_usd > 0 ? el("b", { className: "fl-num", textContent: dollars(stream.cost_usd, stream.cost_estimated) }) : null,
       ),
       el("p", { className: "fl-wk-headline", textContent: stream.headline }),
       el("div", { className: "fl-wk-cards" }, memberCard(stream.lead), ...stream.members.map(memberCard)),

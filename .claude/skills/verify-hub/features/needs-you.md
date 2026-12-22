@@ -9,6 +9,7 @@ What agents ask of the operator, as cards: decisions with options, approvals (bi
 - `ny-pane`: in a session with an ask, the `needs you` pill and the `Needs you` pane beside the terminal (opens on its own on desktop); `Escape` closes it.
 - `ny-approve`: `hold: awaiting_approval`, or a `decide` with exactly two options, shows two large buttons; the one the recommendation starts with is filled and tagged `recommended`; `Later` sits apart.
 - `ny-stepper`: `questions` render one per step (`Question 1 of N`, `Next`, `Back`, `Take all recommended`, a review step, `Send answers`); a single question renders inline with `Send`. Keys `1`-`9` / letters pick, `Shift+Tab` back.
+- `ny-permission`: a blocked Codex session's row in the sheet has `No, ends the turn` and `Yes (once)`; the phone's quick answers mark `No` with `ends the turn`. A Claude row opens its session instead.
 - `ny-reply`: `Reply to NAME` box: `Enter` sends, `Shift+Enter` new line.
 - `ny-later`: `Later` snoozes for an hour on every device; `Wake` brings it back.
 - `ny-cli`: `fw hub needs`, `fw hub needs answer N --recommended`, `fw hub holds`.

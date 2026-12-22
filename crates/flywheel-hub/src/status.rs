@@ -630,6 +630,10 @@ impl StatusBoard {
             .collect()
     }
 
+    pub(crate) fn generation(&self, session_id: &str) -> Option<u64> {
+        self.entries.get(session_id).map(|e| e.key.generation)
+    }
+
     pub fn raw_status(
         &self,
         session_id: &str,

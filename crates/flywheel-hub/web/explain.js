@@ -62,6 +62,7 @@ window.FwHubExplain = function (ctx) {
         el("button", { type: "button", className: "why-close", "aria-label": "Close", onclick: close }, "×")),
       data.status ? row("set by", sourceText(data.source, data.source_label)) : row("status", "shell sessions have no agent status"),
       data.status && data.status.detail ? row("waits on", data.status.detail) : null,
+      data.limits ? row("limited", data.limits) : null,
       row("screen now", screenLine),
       evidence,
       row("manifest", `${manifest.file} (${origin}, version ${manifest.version})`),

@@ -163,35 +163,21 @@ impl Hub {
         if request.worktree.is_some() && !crate::state::is_git_root(&cwd) {
             return Err(StateError::Invalid(git::not_a_repo_root(&cwd)).into());
         }
-        let account = match request.account.as_deref().map(str::trim) {
-            None | Some("") => None,
-            Some(_) if !request.kind.traits().takes_account => {
-                return Err(StateError::Invalid(
-                    "an account is for claude sessions (a Claude Code token)".into(),
-                )
-                .into());
+        let asked = request.account.as_deref();
+        let (resumed, account) = match request.resume.as_deref() {
+            Some(resume) => {
+                let id = self.resume_target(
+                    request.kind,
+                    &cwd,
+                    resume,
+                    asked,
+                    request.prompt.is_some(),
+                    request.worktree.is_some(),
+                )?;
+                let account = self.account_to_resume(request.kind, &id, asked)?;
+                (Some(id), account)
             }
-            Some(name) => {
-                crate::accounts::validate_name(name)
-                    .map_err(|e| StateError::Invalid(e.to_string()))?;
-                if !crate::accounts::exists(&self.options.state_dir, name) {
-                    return Err(StateError::Invalid(format!(
-                        "no Claude account {name:?} (`fw hub account ls` lists them)"
-                    ))
-                    .into());
-                }
-                Some(name.to_owned())
-            }
-        };
-        let resumed = match request.resume.as_deref() {
-            Some(resume) => Some(self.resume_target(
-                request.kind,
-                &cwd,
-                resume,
-                request.prompt.is_some(),
-                request.worktree.is_some(),
-            )?),
-            None => None,
+            None => (None, self.chosen_account(request.kind, asked)?),
         };
         let command = match (request.kind, request.command) {
             (SessionKind::Shell, Some(argv)) if argv.is_empty() || argv[0].trim().is_empty() => {
@@ -459,6 +445,7 @@ impl Hub {
         kind: SessionKind,
         cwd: &std::path::Path,
         resume: &str,
+        account: Option<&str>,
         prompt: bool,
         worktree: bool,
     ) -> Result<String, HubError> {
@@ -484,8 +471,7 @@ impl Hub {
             ));
         }
         let id = if resume == RESUME_LATEST {
-            self.list_conversations(kind, cwd, 1)
-                .and_then(|found| found.into_iter().next())
+            self.latest_conversation(kind, cwd, account)
                 .map(|c| c.id)
                 .ok_or_else(|| {
                     refuse(format!(
@@ -553,6 +539,7 @@ impl Hub {
                     )
                 ))
             })?;
+        let logins = self.conversation_logins(kind);
         Ok(list
             .into_iter()
             .map(|conversation| {
@@ -562,9 +549,11 @@ impl Hub {
                             id: s.id,
                             name: s.name,
                         });
+                let account = logins.get(&conversation.id).cloned();
                 ConversationView {
                     conversation,
                     open_in,
+                    account,
                 }
             })
             .collect())
@@ -733,19 +722,26 @@ impl Hub {
             .chain([report::SOCKET_ENV, report::SECRET_ENV])
             .map(str::to_owned)
             .collect();
+        let mut login = None;
         if let Some(account) = record
             .account
             .as_deref()
             .filter(|_| kind.traits().takes_account)
         {
-            let token = crate::accounts::token(&self.options.state_dir, account)
-                .map_err(|e| StateError::Invalid(e.to_string()))?;
-            env.push((crate::accounts::TOKEN_ENV.to_owned(), token));
-            env_remove.extend(
-                crate::accounts::OUTRANKING_ENV
-                    .iter()
-                    .map(|v| (*v).to_owned()),
-            );
+            let mut found = crate::accounts::launch(
+                kind,
+                &self.options.state_dir,
+                account,
+                self.options.codex_home.as_deref(),
+            )
+            .map_err(|e| StateError::Invalid(e.to_string()))?;
+            env.append(&mut found.env);
+            env_remove.extend(found.env_remove.iter().map(|name| (*name).to_owned()));
+            login = Some(found);
+        } else if std::env::var_os(crate::accounts::codex::HOME_ENV)
+            .is_some_and(|home| crate::accounts::codex::is_login_home(std::path::Path::new(&home)))
+        {
+            env_remove.push(crate::accounts::codex::HOME_ENV.to_owned());
         }
         if kind.is_agent() {
             let key = self
@@ -787,6 +783,7 @@ impl Hub {
                 record,
                 &Wiring {
                     report,
+                    login: login.as_ref(),
                     hub_url: hub_url.as_deref(),
                     artifacts: artifacts.as_deref(),
                     lead: lead.as_deref(),

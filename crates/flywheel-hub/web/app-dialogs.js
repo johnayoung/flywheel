@@ -26,7 +26,7 @@ async function relaunchAllDialog(ids) {
   const agents = all
     ? state.sessions.filter((s) => running(s) && !s.machine)
     : ids.map(sessionById).filter(running);
-  const updated = window.FwHubAgents.list.filter((a) => a.update);
+  const updated = window.FwHubAgents.list.filter((a) => a.update && ((all && a.kind === "claude") || agents.some((s) => s.kind === a.kind)));
   const n = agents.length;
   const skipped = all ? 0 : ids.length - n;
   const one = !all && n === 1 ? agents[0] : null;
@@ -65,7 +65,7 @@ async function relaunchAllDialog(ids) {
     const on = machine ? `${machine}: ` : "";
     try {
       const done = await rawApi("POST", `${machine ? machines.prefix(machine) : ""}/api/sessions/relaunch-all`, { update, ids: list });
-      commands.toast(`${on}${done.message}`, { tone: done.relaunched ? "" : "bad", timeout: 9000 });
+      commands.toast(`${on}${done.message}`, { tone: done.relaunched && (done.updates || []).every((u) => u.ok) ? "" : "bad", timeout: 9000 });
     } catch (err) {
       commands.toast(`${on}relaunch failed: ${err.message}`, { tone: "bad" });
     }

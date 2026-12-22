@@ -17,7 +17,7 @@ pub(crate) mod running;
 #[cfg(test)]
 use crate::review::runner;
 pub use agents::hooks_shape;
-use agents::{agent_check, hooks_check};
+use agents::{agent_check, codex_checks, hooks_check};
 pub use files::{config_checks, state_dir_checks};
 pub use machine::service_check;
 use machine::{browser_check, clock_check, systemd_checks};
@@ -203,7 +203,12 @@ fn run_checks(
                 let program = agent::resolve_program(kind.as_str(), path);
                 checks.push(hooks_check(program.as_deref(), exe));
             }
-            SessionKind::Codex | SessionKind::Shell => {}
+            SessionKind::Codex => {
+                if let Some(program) = agent::resolve_program(kind.as_str(), path) {
+                    checks.extend(codex_checks(&program, exe, dir));
+                }
+            }
+            SessionKind::Shell => {}
         }
     }
     checks.extend(state_dir_checks(dir));

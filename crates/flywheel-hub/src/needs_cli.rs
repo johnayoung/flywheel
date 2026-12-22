@@ -742,7 +742,12 @@ fn answer_hold(
     }
     let options = item.options();
     let answer = if args.approve || args.decline {
-        let word = if args.approve { "approve" } else { "decline" };
+        let word = match (args.approve, options.iter().any(|o| o == "no")) {
+            (true, _) if options.iter().any(|o| o == "yes") => "yes",
+            (true, _) => "approve",
+            (false, true) => "no",
+            (false, false) => "decline",
+        };
         if !options.iter().any(|o| o == word) {
             return Err(format!(
                 "{} is not an approval: answer it {}",

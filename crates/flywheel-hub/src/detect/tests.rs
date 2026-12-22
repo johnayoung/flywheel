@@ -171,6 +171,19 @@ fn codex_rules_read_codex_tui_screens() {
         Some(Blocked),
         Some("legacy_approval"),
     );
+    for (name, rule) in [
+        ("codex-trust-current", "folder_trust"),
+        ("codex-hooks-review", "hooks_review"),
+        ("codex-mcp-approval", "mcp_form"),
+        ("codex-approval-edit", "approval"),
+    ] {
+        assert_reads(codex, name, Some(Blocked), Some(rule));
+    }
+    assert_reads(codex, "codex-starting", Some(Hold), Some("starting"));
+    assert_ne!(
+        read(codex, "codex-started").rule.as_deref(),
+        Some("starting")
+    );
     assert_reads(codex, "codex-question", Some(Blocked), Some("question"));
     assert_reads(codex, "codex-working", Some(Working), Some("turn_status"));
     assert_reads(codex, "codex-idle", Some(Idle), Some("composer"));

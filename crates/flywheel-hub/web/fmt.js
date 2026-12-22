@@ -8,11 +8,12 @@ window.FwHubFmt = (() => {
     return `${(n / 1e6).toFixed(2)}M`;
   }
 
-  function dollars(usd) {
+  function dollars(usd, estimated) {
     if (!usd) return "$0";
-    if (usd < 0.01) return `$${usd.toFixed(4)}`;
-    if (usd < 100) return `$${usd.toFixed(2)}`;
-    return `$${Math.round(usd)}`;
+    const about = estimated ? "~" : "";
+    if (usd < 0.01) return `${about}$${usd.toFixed(4)}`;
+    if (usd < 100) return `${about}$${usd.toFixed(2)}`;
+    return `${about}$${Math.round(usd)}`;
   }
 
   function plural(n, word) {

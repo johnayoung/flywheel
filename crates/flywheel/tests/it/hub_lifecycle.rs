@@ -33,14 +33,19 @@ impl Env {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut argv: Vec<&str> = vec!["hub", args[0], "--state-dir", self.state.to_str().unwrap()];
+        let mut argv: Vec<&str> = vec![args[0], "--state-dir", self.state.to_str().unwrap()];
         argv.extend_from_slice(&args[1..]);
+        self.raw(&argv)
+    }
+
+    fn raw(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_fw"));
         let path = std::env::var_os("PATH").unwrap_or_default();
         let mut paths = vec![self.root.join("bin")];
         paths.extend(std::env::split_paths(&path));
         command
-            .args(&argv)
+            .arg("hub")
+            .args(args)
             .env("SHELL", "/bin/sh")
             .env("HOME", &self.root)
             .env("PATH", std::env::join_paths(paths).unwrap())
@@ -124,7 +129,7 @@ fn fake_agents(env: &Env) {
     std::fs::create_dir_all(&bin).unwrap();
     let log = |name: &str| {
         format!(
-            "{{ echo \"cwd=$PWD\"; echo \"secret=$FLYWHEEL_HUB_REPORT_SECRET\"; \
+            "{{ echo \"cwd=$PWD\"; echo \"codex_home=$CODEX_HOME\"; echo \"secret=$FLYWHEEL_HUB_REPORT_SECRET\"; \
              printf 'arg=%s\\n' \"$@\"; echo ---; }} >> '{}'\n",
             env.root.join(format!("{name}.log")).display()
         )
@@ -139,7 +144,9 @@ fn fake_agents(env: &Env) {
         log("claude")
     );
     let codex = format!(
-        "#!/bin/sh\n{}\
+        "#!/bin/sh\n\
+         if [ \"$1 $2\" = 'login status' ]; then [ -e \"$CODEX_HOME/signed-in\" ]; exit; fi\n\
+         {}\
          case \" $* \" in *\" resume \"*) ;; *)\n\
          \x20 id=0199a213-81c0-7800-8aa1-bbab2a035a53\n\
          \x20 mkdir -p \"$CODEX_HOME/sessions/2026/11/02\"\n\
@@ -310,6 +317,88 @@ fn restore_resumes_agent_conversations_natively() {
     let sessions = env.sessions();
     assert!(by_name(&sessions, "cc").get("fallback_command").is_none());
     env.ok(&["stop"]);
+}
+
+#[test]
+fn a_codex_login_is_managed_on_the_command_line_and_kept_across_a_hub_restart() {
+    let env = Env::new();
+    fake_agents(&env);
+    let repo = env.repo("repo");
+    let account = |args: &[&str]| {
+        let mut argv = vec![
+            "account",
+            args[0],
+            "--state-dir",
+            env.state.to_str().unwrap(),
+        ];
+        argv.extend_from_slice(&args[1..]);
+        env.raw(&argv).output().unwrap()
+    };
+    let said = |output: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let home = env.state.join("codex-accounts/work");
+    let added = account(&["add", "work", "--agent", "codex"]);
+    assert!(added.status.success(), "{}", said(&added));
+    let login = format!("CODEX_HOME={} codex login", home.display());
+    assert!(said(&added).contains(&login), "{}", said(&added));
+    let check = account(&["check", "work", "--agent", "codex"]);
+    assert_eq!(check.status.code(), Some(1), "{}", said(&check));
+    assert!(said(&check).contains(&login), "{}", said(&check));
+    std::fs::write(home.join("signed-in"), "").unwrap();
+    assert!(
+        account(&["check", "work", "--agent", "codex"])
+            .status
+            .success()
+    );
+    let listed = said(&account(&["ls"]));
+    assert!(listed.contains("codex  signed in"), "{listed}");
+    let refused = account(&["rm", "work", "--agent", "codex"]);
+    assert!(!refused.status.success() && home.exists());
+
+    env.ok(&["start", "--port", "0"]);
+    env.ok(&[
+        "new",
+        "proj",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--create",
+        "--kind",
+        "codex",
+        "--name",
+        "cx",
+        "--account",
+        "work",
+    ]);
+    env.read_until("cx", "codex-ready");
+    wait_for("codex's thread id", WAIT, || {
+        env.sessions()
+            .iter()
+            .any(|s| s["agent_session_id"].is_string())
+    });
+    env.ok(&["stop"]);
+    env.ok(&["start", "--port", "0"]);
+    wait_for("the restored codex", WAIT, || {
+        launches(&env, "codex").len() == 2
+    });
+    for launch in launches(&env, "codex") {
+        assert_eq!(field(&launch, "codex_home="), home.to_str().unwrap());
+    }
+    let launched = launches(&env, "codex");
+    assert!(args_of(&launched[1]).contains(&"resume"));
+    assert_eq!(env.sessions()[0]["account"], "work");
+    env.ok(&["stop"]);
+
+    let shared = env.root.join("codex/sessions/2026/11/02");
+    assert!(shared.is_dir(), "conversations are in the shared home");
+    std::fs::remove_file(home.join("signed-in")).unwrap();
+    let removed = account(&["rm", "work", "--agent", "codex", "--yes"]);
+    assert!(removed.status.success(), "{}", said(&removed));
+    assert!(!home.exists() && shared.is_dir());
 }
 
 fn status_code(env: &Env) -> i32 {

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
-pub const PRICE_SOURCE: &str = "Anthropic API pricing (claude-api reference, cached 2026-11-03: per-model input/output/cache-read rates; cache writes 1.25x input for 5-minute TTL, 2x for 1-hour; fast mode 2x) and OpenAI API pricing (openai.com/api/pricing, 2025-11) for GPT-5 models; first-party API list prices, not Bedrock/Vertex or subscription plans";
+pub const PRICE_SOURCE: &str = "Anthropic API pricing (claude-api reference, cached 2026-11-03: per-model input/output/cache-read rates; cache writes 1.25x input for 5-minute TTL, 2x for 1-hour; fast mode 2x) and OpenAI API pricing (developers.openai.com/api/docs/pricing, 2026-12-22) for GPT models: estimates, as Codex reports no cost; first-party API list prices, not Bedrock/Vertex or subscription plans";
 pub const PRICE_AS_OF: &str = "2026-10-06";
 pub const KEEP_DAYS: i64 = 62;
 pub(crate) const RECENT_TURNS: usize = 512;
@@ -73,6 +73,7 @@ pub struct ModelPrice {
     pub base: Rate,
     pub long_context: Option<(u64, Rate)>,
     pub fast: Option<f64>,
+    pub estimate: bool,
 }
 
 const fn rate(input: f64, output: f64, cache_read: f64) -> Rate {
@@ -89,6 +90,26 @@ const fn model(id: &'static str, base: Rate) -> ModelPrice {
         base,
         long_context: None,
         fast: None,
+        estimate: false,
+    }
+}
+
+const OPENAI_LONG_CONTEXT: u64 = 272_000;
+
+const fn openai(id: &'static str, base: Rate) -> ModelPrice {
+    ModelPrice {
+        estimate: true,
+        ..model(id, base)
+    }
+}
+
+const fn openai_long(id: &'static str, base: Rate) -> ModelPrice {
+    ModelPrice {
+        long_context: Some((
+            OPENAI_LONG_CONTEXT,
+            rate(base.input * 2.0, base.output * 1.5, base.cache_read * 2.0),
+        )),
+        ..openai(id, base)
     }
 }
 
@@ -143,12 +164,23 @@ pub const PRICES: &[ModelPrice] = &[
         ..model("claude-haiku-5-5", rate(0.10, 0.50, 0.01))
     },
     model("claude-haiku-4-5", rate(1.0, 5.0, 0.10)),
-    model("gpt-5", rate(1.25, 10.0, 0.125)),
-    model("gpt-5-codex", rate(1.25, 10.0, 0.125)),
-    model("gpt-5.1", rate(1.25, 10.0, 0.125)),
-    model("gpt-5.1-codex", rate(1.25, 10.0, 0.125)),
-    model("gpt-5-mini", rate(0.25, 2.0, 0.025)),
-    model("gpt-5.1-codex-mini", rate(0.25, 2.0, 0.025)),
+    openai_long("gpt-6.3-astra", rate(8.0, 40.0, 0.40)),
+    openai_long("gpt-6.2-astra", rate(8.0, 40.0, 0.40)),
+    openai_long("gpt-6-astra", rate(10.0, 50.0, 1.0)),
+    openai_long("gpt-6.2-sol", rate(2.0, 10.0, 0.10)),
+    openai_long("gpt-6.1-sol", rate(2.0, 10.0, 0.10)),
+    openai_long("gpt-6-sol", rate(2.0, 10.0, 0.20)),
+    openai_long("gpt-6.1-terra", rate(1.0, 5.0, 0.05)),
+    openai_long("gpt-6-luna", rate(0.10, 0.50, 0.01)),
+    openai_long("gpt-5.6-sol", rate(5.0, 30.0, 0.50)),
+    openai_long("gpt-5.6-terra", rate(2.0, 12.0, 0.20)),
+    openai_long("gpt-5.6-luna", rate(0.20, 1.20, 0.02)),
+    openai("gpt-5", rate(1.25, 10.0, 0.125)),
+    openai("gpt-5-codex", rate(1.25, 10.0, 0.125)),
+    openai("gpt-5.1", rate(1.25, 10.0, 0.125)),
+    openai("gpt-5.1-codex", rate(1.25, 10.0, 0.125)),
+    openai("gpt-5-mini", rate(0.25, 2.0, 0.025)),
+    openai("gpt-5.1-codex-mini", rate(0.25, 2.0, 0.025)),
 ];
 
 pub fn price_of(model: &str) -> Option<&'static ModelPrice> {
@@ -252,7 +284,10 @@ impl Ledger {
         for (key, tokens) in &self.0 {
             cost.tokens.add(tokens);
             match key.cost(tokens) {
-                Some(usd) => cost.cost_usd += usd,
+                Some(usd) => {
+                    cost.cost_usd += usd;
+                    cost.cost_estimated |= price_of(&key.model).is_some_and(|p| p.estimate);
+                }
                 None => {
                     let label = key.label();
                     if !cost.unpriced_models.contains(&label) {
@@ -273,6 +308,8 @@ pub struct Cost {
     pub total_tokens: u64,
     pub cost_usd: f64,
     pub priced: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpriced_models: Vec<String>,
 }
@@ -284,6 +321,7 @@ impl Default for Cost {
             total_tokens: 0,
             cost_usd: 0.0,
             priced: true,
+            cost_estimated: false,
             unpriced_models: Vec::new(),
         }
     }
@@ -725,6 +763,35 @@ mod tests {
                 .unwrap(),
             1.25 + 0.125 + 10.0
         ));
+    }
+
+    #[test]
+    fn a_codex_turn_is_priced_as_an_estimate_and_an_unknown_model_shows_none() {
+        let line = json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400,
+                "cache_write_input_tokens": 100, "output_tokens": 50},
+        }}});
+        let priced = |model: &str| {
+            let mut cursor = CodexCursor::default();
+            let context = json!({"type": "turn_context", "payload": {"model": model}});
+            assert!(cursor.feed(codex_line(&context).unwrap()).is_none());
+            let turn = cursor.feed(codex_line(&line).unwrap()).unwrap();
+            assert_eq!(turn.tokens.input, 500);
+            assert_eq!(turn.tokens.cache_write_5m, 100);
+            let mut usage = SessionUsage::default();
+            usage.observe(&turn);
+            usage.total.cost()
+        };
+        let luna = priced("gpt-6-luna");
+        assert!(luna.priced && luna.cost_estimated);
+        assert!(close(
+            luna.cost_usd,
+            (500.0 * 0.10 + 400.0 * 0.01 + 100.0 * 0.125 + 50.0 * 0.50) / 1e6
+        ));
+        let unknown = priced("gpt-99-comet");
+        assert!(!unknown.priced && !unknown.cost_estimated);
+        assert_eq!(unknown.unpriced_models, ["gpt-99-comet"]);
+        assert!(!price_of("claude-opus-5-5").unwrap().estimate);
     }
 
     fn assistant(id: &str, model: &str, ts: &str, input: u64, output: u64) -> serde_json::Value {

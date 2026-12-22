@@ -26,6 +26,8 @@ pub struct ProjectUse {
     pub tool_ms: u64,
     pub errors: u64,
     pub cost_usd: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -206,6 +208,7 @@ impl Store {
                     tool_ms: row.get::<_, i64>(3)? as u64,
                     errors: row.get::<_, i64>(4)? as u64,
                     cost_usd: 0.0,
+                    cost_estimated: false,
                 })
             })?
             .filter_map(Result::ok)
@@ -215,7 +218,8 @@ impl Store {
         let mut sessions = conn.prepare_cached(
             "SELECT host, session, cost, json_extract(snap, '$.dir'), json_extract(snap, '$.label'),
                     json_extract(snap, '$.model'), json_extract(snap, '$.usage.cache_read'),
-                    json_extract(snap, '$.context.used'), json_extract(snap, '$.usage.output')
+                    json_extract(snap, '$.context.used'), json_extract(snap, '$.usage.output'),
+                    json_extract(snap, '$.usage.cost_estimated')
              FROM sessions WHERE last_ts >= ?1 AND (?2 IS NULL OR host = ?2)",
         )?;
         let rows = sessions.query_map(params![since, host], |row| {
@@ -229,16 +233,20 @@ impl Store {
                 row.get::<_, Option<i64>>(6)?,
                 row.get::<_, Option<i64>>(7)?,
                 row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<bool>>(9)?.unwrap_or(false),
             ))
         })?;
         for row in rows.filter_map(Result::ok) {
-            let (host, session, cost, dir, label, model, cache_read, used, output) = row;
+            let (host, session, cost, dir, label, model, cache_read, used, output, estimated) = row;
             let place = project_of(dir.as_deref());
             if project.is_some_and(|p| p != place) {
                 continue;
             }
             match projects.iter_mut().find(|p| p.project == place) {
-                Some(found) => found.cost_usd += cost,
+                Some(found) => {
+                    found.cost_usd += cost;
+                    found.cost_estimated |= estimated;
+                }
                 None => projects.push(ProjectUse {
                     project: place.clone(),
                     sessions: 1,
@@ -246,6 +254,7 @@ impl Store {
                     tool_ms: 0,
                     errors: 0,
                     cost_usd: cost,
+                    cost_estimated: estimated,
                 }),
             }
             let Some(read) = cache_read.map(|r| r.max(0) as u64).filter(|r| *r > 0) else {

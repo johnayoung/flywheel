@@ -114,7 +114,7 @@ function paletteCommands() {
   for (const t of THEMES) {
     cmd(`Theme: ${t}`, t === theme ? "current" : "", () => applyTheme(t), "gear");
   }
-  cmd("Relaunch all agent sessions", "at their next safe point; update Claude Code first", () => relaunchAllDialog(), "redo");
+  cmd("Relaunch all agent sessions", "at their next safe point; update their CLIs first", () => relaunchAllDialog(), "redo");
   cmd("Keyboard shortcuts", settings.keyOf("keys.show"), () => settings.showKeys(), "chev");
   settings.paletteItems(cmd);
   onboarding.paletteItems(cmd);

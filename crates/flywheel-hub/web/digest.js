@@ -10,7 +10,7 @@ window.FwHubDigest = function (ctx) {
   let shown = null;
   let form = null;
 
-  const money = (n) => window.FwHubFmt.dollars(Number(n || 0));
+  const money = (n, estimated) => window.FwHubFmt.dollars(Number(n || 0), estimated);
   const local = (iso) => new Date(iso).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
 
   function countsLine(c) {
@@ -27,7 +27,7 @@ window.FwHubDigest = function (ctx) {
     add(c.autopilot_decisions, "autopilot decision", "autopilot decisions");
     add(c.gates_waiting, "gate waiting", "gates waiting");
     add(c.queue_stalls, "queue stall", "queue stalls");
-    if (c.spend_today_usd > 0 || c.spend_week_usd > 0) parts.push(`${money(c.spend_today_usd)} today, ${money(c.spend_week_usd)} this week`);
+    if (c.spend_today_usd > 0 || c.spend_week_usd > 0) parts.push(`${money(c.spend_today_usd, c.spend_estimated)} today, ${money(c.spend_week_usd, c.spend_estimated)} this week`);
     return parts.join(", ");
   }
 
@@ -101,7 +101,7 @@ window.FwHubDigest = function (ctx) {
         stat(t.fanouts_graded || 0, "fan-outs graded"),
         stat(t.autopilot_decisions || 0, "autopilot decisions"),
         stat(t.queue_stalls || 0, "queue stalls", "bad"),
-        el("div", { className: `away-stat${t.spend_today_usd ? "" : " zero"}` }, el("b", { textContent: money(t.spend_today_usd) }), el("span", { textContent: `today (${money(t.spend_week_usd)} week)` })),
+        el("div", { className: `away-stat${t.spend_today_usd ? "" : " zero"}` }, el("b", { textContent: money(t.spend_today_usd, t.spend_estimated) }), el("span", { textContent: `today (${money(t.spend_week_usd, t.spend_estimated)} week)` })),
       ),
       report.empty ? el("p", { className: "away-note", textContent: "Nothing happened, and nothing waits on you." }) : null,
       needs.length ? el("ul", { className: "away-list" }, needs) : null,

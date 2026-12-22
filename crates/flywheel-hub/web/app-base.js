@@ -160,6 +160,7 @@ const settings = window.FwHubSettings({
   rawApi: (...args) => rawApi(...args),
   digestSection: (rerender) => digests.settingsSection(rerender),
   toast: (...args) => commands.toast(...args),
+  copyText: (text) => commands.copyText(text),
   attachedLocal: () => {
     const session = sessionById(state.attached);
     return session && !session.machine ? session.id : null;

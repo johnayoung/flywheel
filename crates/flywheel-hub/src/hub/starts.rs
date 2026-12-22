@@ -854,20 +854,22 @@ impl Hub {
                 } - target.created_at.timestamp_millis()
             )
         ));
-        if let Some(cost) = snap
-            .as_ref()
-            .and_then(|s| s.usage.as_ref())
-            .and_then(|u| u.cost_usd)
-        {
+        let own = snap.as_ref().and_then(|s| s.usage.as_ref());
+        let about = if own.is_some_and(|u| u.cost_estimated) {
+            "~"
+        } else {
+            ""
+        };
+        if let Some(cost) = own.and_then(|u| u.cost_usd) {
             let (under, count) = self.cost_under(&target.id);
             if count > 0 {
                 lines.push(format!(
-                    "cost: ${cost:.2}; ${:.2} with the {} under it",
+                    "cost: {about}${cost:.2}; {about}${:.2} with the {} under it",
                     cost + under,
                     super::endings::plural(count, "session")
                 ));
             } else {
-                lines.push(format!("cost: ${cost:.2}"));
+                lines.push(format!("cost: {about}${cost:.2}"));
             }
         }
         if target.runs_agent() {

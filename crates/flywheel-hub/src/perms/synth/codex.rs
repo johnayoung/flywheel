@@ -6,6 +6,71 @@ fn option_row(line: &str) -> bool {
     digits > 0 && t[digits..].starts_with(". ")
 }
 
+fn patched_file(patch: &str) -> Option<&str> {
+    patch.lines().find_map(|line| {
+        let (verb, path) = line.strip_prefix("*** ")?.split_once(" File: ")?;
+        matches!(verb, "Update" | "Add" | "Delete").then_some(path.trim())
+    })
+}
+
+pub fn from_hook(payload: &serde_json::Value, cwd: &Path) -> Option<Request> {
+    let tool = payload.get("tool_name")?.as_str()?.trim();
+    let command = payload
+        .pointer("/tool_input/command")
+        .and_then(serde_json::Value::as_str)
+        .filter(|c| !c.trim().is_empty());
+    let (tool, target) = match tool {
+        "" => return None,
+        "Bash" => (
+            "exec",
+            Target::Command {
+                command: command?.trim().to_owned(),
+            },
+        ),
+        "apply_patch" => (
+            "patch",
+            Target::Edit {
+                path: absolute(patched_file(command?)?, cwd),
+            },
+        ),
+        other => (
+            other,
+            Target::Tool {
+                name: other.to_owned(),
+            },
+        ),
+    };
+    Some(Request::new(
+        SessionKind::Codex,
+        tool.to_owned(),
+        target,
+        "hook",
+    ))
+}
+
+fn mcp_request(rows: &[&str]) -> Option<Request> {
+    let ask = rows
+        .iter()
+        .rposition(|r| r.trim().to_ascii_lowercase().starts_with("field 1/1"))
+        .and_then(|at| {
+            rows[at + 1..]
+                .iter()
+                .map(|r| r.trim())
+                .find(|r| !r.is_empty())
+        })?;
+    let (server, tool) = ask
+        .strip_prefix("Allow the ")?
+        .strip_suffix("\"?")?
+        .split_once(" MCP server to run tool \"")?;
+    let name = format!("mcp__{server}__{tool}");
+    Some(Request::new(
+        SessionKind::Codex,
+        name.clone(),
+        Target::Tool { name },
+        "screen",
+    ))
+}
+
 pub fn from_screen(rows: &[String], cwd: &Path) -> Option<Request> {
     let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
     if let Some(at) = rows
@@ -74,7 +139,7 @@ pub fn from_screen(rows: &[String], cwd: &Path) -> Option<Request> {
             "screen",
         ));
     }
-    None
+    mcp_request(&rows)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -153,6 +218,13 @@ pub fn propose(request: &Request, anchors: &Anchors, repo: &Path) -> Proposal {
     {
         proposal.notes.push(
             "this pipes into a shell or interpreter: approve it each time (no rule is safe)".into(),
+        );
+        return proposal;
+    }
+    if let Target::Tool { .. } = &request.target {
+        proposal.notes.push(
+            "Codex keeps its own answer for an MCP tool: pick \"Always allow\" in the terminal"
+                .into(),
         );
         return proposal;
     }
@@ -242,4 +314,12 @@ pub fn yes_key(options: &[String]) -> Option<&'static str> {
         .iter()
         .any(|o| o == "1. Yes, proceed (y)" || o == "Yes (y)")
         .then_some("y")
+}
+
+pub fn form_key(rows: &[String]) -> Option<&'static str> {
+    let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
+    mcp_request(&rows)?;
+    rows.iter()
+        .any(|r| r.trim_start().starts_with("› 1. Allow "))
+        .then_some("\r")
 }

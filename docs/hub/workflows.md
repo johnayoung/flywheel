@@ -15,7 +15,10 @@ fw hub commands "$id" --last > next.sh  # its newest shell block
 ## Agent launcher
 
 - **Resume** (`--resume ID`, `--continue`, the dialog's **Conversation**): a new session resumes a folder's Claude Code or Codex conversation (`fw hub conversations WS --kind K`) none has open; relaunch, restarts resume their own.
-- **Accounts** (Claude): `claude setup-token` as the other account, Settings > Agents (or `fw hub account add work`), then `--account work` or the dialog's **Account** (per workspace). Spawns get `CLAUDE_CODE_OAUTH_TOKEN` (rows: `@work`); Claude's `env` setting outranks it.
+- **Accounts**: Settings > Agents or `fw hub account add work`, then `--account work` or the dialog's **Account** (per workspace and agent; rows: `@work`). An account is one agent's only.
+  - Claude: a token from `claude setup-token`, run as the other account; Claude's `env` setting outranks it.
+  - Codex: `add work --agent codex` prints the `CODEX_HOME=... codex login` to run; `account check` says if it took. Settings, conversations, skills and rules stay the ones in `~/.codex`; plugins and MCP logins are the login's own.
+  - A Codex conversation resumes only under its own login; for another, `continue SESSION --prompt TEXT --account NAME`.
 - **First prompt** (`--prompt`, 32 KiB): create only. **Model**: `claude --model` / `codex -m`.
 - **Permissions**: Claude `--permission-mode` (`bypassPermissions` warns, marks it `unchecked`); Codex `-a` approval, `-s` sandbox; reapplied on relaunch and restore.
 - **Templates** (per workspace): kind, prompt, model, permissions, worktree; a taken name needs `--replace` or `--edit`. Launch: palette, `new --template NAME` (flags win). Defaults: `[agents.*]`.
@@ -33,7 +36,7 @@ Fenced blocks, **exactly as written**.
 
 ## Usage and cost
 
-- From transcripts (Claude `message.usage` incl. subagents, Codex `token_count`) at list prices (unknown models: tokens only); ~1-2% under Claude's.
+- From transcripts (Claude `message.usage` incl. subagents, Codex `token_count`) at list prices (unknown models: tokens only); ~1-2% under Claude's. Codex reports no cost: an estimate, shown `~$`.
 - Header meter, sidebar, `fw hub ls`; 62 days a session.
 
 ## Worktrees and companion shells
@@ -178,12 +181,12 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 - **Fleet** (`fw hub fleet [--lanes|--work]`): lanes (needs you, moving, waiting, finished, idle), **Work** (per lead: commit headline, reviews), list, **Insights**, **Map**, **Velocity**; header: build slots, bound, disk, last sweep (`fw hub budget`), artifacts (`fw hub artifacts`; an ended dir's **Contents** deletes an entry).
 - **Map** (`fw hub map`): components at HEAD (package, first `src/` module), imports, cycles; a session's changed files bind it at its stage (claimed, changing, committed, reviewed); two on one: contested. Commit drift: imports added, cycles made.
 - **Velocity** (`fw hub velocity`): first-parent landings; reworked: a 14d fix/revert edits 3+ non-.md lines (escaped >24h); **Enforced rules** (non-judgment links), **Verifying** spend share, **Scorecard** (7d vs 7d, regressions shown).
-- **Needs you** (sidebar, `fw hub inbox`/`holds`/`needs`): blocked, `asking` (closing question, `ask_operator`); cards: session pane, sheet (heading; `J` `K`), start screen. Holds: kind (`needs_input` `awaiting_approval` `permission` `gate` `spec`) + cause; alike ones fold. Kept: `fw hub decisions`.
+- **Needs you** (sidebar, `fw hub inbox`/`holds`/`needs`): blocked, `asking` (closing question, `ask_operator`); cards: session pane, sheet (heading; `J` `K`), start screen. A Codex permission takes Yes or No here; No ends its turn. Holds: kind (`needs_input` `awaiting_approval` `permission` `gate` `spec`) + cause; alike ones fold. Kept: `fw hub decisions`.
 - **Pinned answer**: a turn you prompted pins its closing message over the terminal.
 - **Inbox**: an ask answered before (same cause, 7d) offers **Same answer**; **Later** snoozes it an hour hub-wide (`holds --snooze`).
 - **Handoffs**: the `handoff` tool (`prompt`, `name`?, `reason`?) saves one: a Needs you row to **Start** (**Review** edits) or **Dismiss**. `fw hub continue SESSION [--handoff ID]` starts one, linked; refused while a successor runs unless `--another`; its queue moves there. Prompt: 1500 chars + a hub note (max 3000; tool shows both): led count, ask, watches, open steps, rulings, state.
 - **Auto handoff** (hub.toml `handoff.*`): past `soft_pct` (85%) of its window (or lower `soft_tokens`, if set) a session is told once to `save_state`; at rest, no ask or queued message, after a finished step (past `hard_pct` 95%/`hard_tokens`: any rest), the hub replaces it with `NAME-N`; event `handoff.auto`. Live-led worker: past hard, not done with its plan finished; successor keeps the lead.
-- **Compaction**: Claude compacts at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); after, the hub restores a children count, watches, open ask, rulings, saved state, a reload hint.
+- **Compaction**: Claude compacts at 400k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); Codex at its own limit; after, the hub restores a children count, watches, open ask, rulings, saved state, a reload hint.
 - **Mid-turn**: a lead's message to its working child, or any `priority` one, goes in at once: Claude Enter (next tool call; `priority` or Haiku: Ctrl-X Ctrl-S on CLI 2.1.281+, else after the turn), Codex Enter (steer). Never while ending, compacting, typed into; others wait.
 - **Fencing**: while a successor runs, the old session may only read, message it, hand off, end; messages to it go there.
 - **Rulings** (`record_ruling`: `topic` replaces, `retire` drops, `scope` `once` never passes on, `link`+`enforced_by`+`pointer` names the check; unlinked: debt (inspector, `fw hub rulings`)) and **saved state** (`save_state`: 1500 chars) pass on handoff.
@@ -203,7 +206,7 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 - **Captured runs** (`fw hub capture install`): `claude -p`/SDK/terminal runs roll up by hub session or `FLYWHEEL_BATCH` (`fw worker`'s); over `_BUDGET`: flagged.
 - **Work** (**work** pill, `fw hub fleet SESSION --turns`): live **map** (stations open; turns replay); plan; per turn a call strip, files, commands, cost, ending. Rows: call or thinking, age.
 - **Progress**: observed (turns, subagents, calls) and declared (todo or task tools, Codex's plan, `report_progress`): a claim, no percentage.
-- **Capture**: Claude Code hooks POST to the hub (a process per event only for `SessionStart` before CLI 2.1.322, or under `allowedHttpHookUrls`); its status line: context, cost, quota. Codex: its rollout; hub tools over MCP.
+- **Capture**: Claude Code hooks POST to the hub (a process per event only for `SessionStart` before CLI 2.1.322, or under `allowedHttpHookUrls`); its status line: context, cost, quota. Codex: hooks, its rollout (context, cost, quota); hub tools over MCP.
 - **Many hosts**: `[telemetry] upstream = "NAME"` batches events to that machine (`fw hub machine add`); its Fleet lists all hubs' sessions. `start_session` `machine` (`auto`: idlest): the child runs there from your pushed branch (`allowed`; machines both ways, its upstream yours); message, status, end it (no `force`); it starts none.
 
 ## Digests

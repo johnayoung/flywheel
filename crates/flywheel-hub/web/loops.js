@@ -184,7 +184,7 @@ window.FwHubLoops = function (ctx) {
       el(
         "p",
         { className: "lp-sub" },
-        `${plural(receipts.calls || 0, "tool call")}${row.cost_usd ? ` · ${dollars(row.cost_usd)}` : ""} · oracle v${row.oracle_version}${row.note ? ` · ran under the note "${row.note}"` : ""} · `,
+        `${plural(receipts.calls || 0, "tool call")}${row.cost_usd ? ` · ${dollars(row.cost_usd, row.cost_estimated)}` : ""} · oracle v${row.oracle_version}${row.note ? ` · ran under the note "${row.note}"` : ""} · `,
         row.session ? el("button", { type: "button", className: "text-btn", textContent: `open ${row.session_name}`, onclick: () => { drawer.close(); openSession(row.session); } }) : "",
       ),
       checks,
@@ -204,7 +204,7 @@ window.FwHubLoops = function (ctx) {
       el("span", { className: "lp-n", textContent: String(row.n) }),
       el("i", { className: `lp-swatch ${row.outcome}` }),
       el("span", { className: "lp-why" }, el("b", { textContent: row.outcome }), ` ${row.why}`),
-      el("span", { className: "lp-sub", textContent: `${row.delivered} delivered${row.cost_usd ? ` · ${dollars(row.cost_usd)}` : ""}` }),
+      el("span", { className: "lp-sub", textContent: `${row.delivered} delivered${row.cost_usd ? ` · ${dollars(row.cost_usd, row.cost_estimated)}` : ""}` }),
     )));
   }
 

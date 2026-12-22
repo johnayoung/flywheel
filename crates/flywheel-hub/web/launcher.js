@@ -38,17 +38,18 @@ window.FwHubLauncher = function (ctx) {
 
   function costText(cost) {
     if (!cost) return "";
-    if (cost.priced) return dollars(cost.cost_usd);
-    return cost.cost_usd ? `${dollars(cost.cost_usd)}+` : `${tokens(cost.total_tokens)} tok`;
+    if (cost.priced) return dollars(cost.cost_usd, cost.cost_estimated);
+    return cost.cost_usd ? `${dollars(cost.cost_usd, cost.cost_estimated)}+` : `${tokens(cost.total_tokens)} tok`;
   }
 
   function costTitle(label, cost) {
     if (!cost) return "";
     const t = cost.tokens || {};
     const lines = [
-      `${label}: ${tokens(cost.total_tokens)} tokens${cost.priced || cost.cost_usd ? `, ${dollars(cost.cost_usd)}` : ""}`,
+      `${label}: ${tokens(cost.total_tokens)} tokens${cost.priced || cost.cost_usd ? `, ${dollars(cost.cost_usd, cost.cost_estimated)}` : ""}`,
       `  input ${tokens(t.input)} · output ${tokens(t.output)} · cache read ${tokens(t.cache_read)} · cache write ${tokens((t.cache_write_5m || 0) + (t.cache_write_1h || 0))}`,
     ];
+    if (cost.cost_estimated) lines.push("  ~ is an estimate: this agent reports no cost, so its tokens are priced at list rates");
     if (!cost.priced) lines.push(`  no price known for ${(cost.unpriced_models || []).join(", ")} (tokens only)`);
     return lines.join("\n");
   }
@@ -233,26 +234,41 @@ window.FwHubLauncher = function (ctx) {
     loadAccounts();
   }
 
-  const syncAccountNote = window.FwHubAccounts.hint(accountSelect, $("#agent-account-note"));
+  const accountNote = $("#agent-account-note");
+  let accountsOf = null;
   let accountsSeq = 0;
   async function loadAccounts() {
     const seq = ++accountsSeq;
-    window.FwHubAccounts.fill(accountSelect, el, [], workspaceId);
+    accountsOf = null;
+    window.FwHubAccounts.fill(accountSelect, el, [], "");
     accountBox.hidden = true;
-    syncAccountNote();
-    const agent = Agents.of(kind);
-    if (!agent || !agent.accounts || !workspaceId) return;
-    const list = await window.FwHubAccounts.list(api);
-    if (seq !== accountsSeq || !list || !list.length) return;
-    window.FwHubAccounts.fill(accountSelect, el, list, workspaceId);
-    accountBox.hidden = false;
-    syncAccountNote();
+    accountChanged();
+    if (!Agents.is(kind) || !workspaceId) return;
+    const agents = await window.FwHubAccounts.agents(api);
+    if (seq !== accountsSeq) return;
+    accountsOf = agents.find((a) => a.kind === kind) || null;
+    if (accountsOf && accountsOf.accounts.length) {
+      window.FwHubAccounts.fill(accountSelect, el, accountsOf.accounts, window.FwHubAccounts.remembered(workspaceId, kind));
+      accountBox.hidden = false;
+    }
+    accountChanged();
   }
-  accountSelect.addEventListener("change", () => window.FwHubAccounts.remember(workspaceId, accountSelect.value));
+  function accountChanged() {
+    const unsupported = !!accountsOf && !accountsOf.supported;
+    accountNote.textContent = accountsOf ? accountsOf.note : "";
+    accountNote.hidden = !accountNote.textContent || !(unsupported || accountSelect.value);
+    renderConversations();
+  }
+  accountSelect.addEventListener("change", () => {
+    window.FwHubAccounts.remember(workspaceId, accountSelect.value, kind);
+    accountChanged();
+  });
 
+  let conversations = [];
   let conversationsSeq = 0;
   async function loadConversations() {
     const seq = ++conversationsSeq;
+    conversations = [];
     const agent = Agents.of(kind);
     const fresh = el("option", { value: "", textContent: "New conversation" });
     resumeSelect.replaceChildren(fresh);
@@ -269,21 +285,35 @@ window.FwHubLauncher = function (ctx) {
       return;
     }
     if (seq !== conversationsSeq) return;
-    const open = (c) => (c.open_in ? ` (open in ${c.open_in.name})` : "");
+    conversations = list;
+    fresh.textContent = list.length ? "New conversation" : "New conversation (none to resume here)";
+    renderConversations();
+  }
+
+  function renderConversations() {
+    const fresh = resumeSelect.options[0];
+    if (!fresh) return;
+    const was = resumeSelect.value;
+    const held = (c) => !!accountsOf && !!accountsOf.binds_conversations && (c.account || "") !== accountSelect.value;
+    const open = (c) => {
+      if (c.open_in) return ` (open in ${c.open_in.name})`;
+      return held(c) ? ` (held under ${c.account ? `@${c.account}` : "the CLI login"})` : "";
+    };
     const about = (c) => c.title || c.prompt || c.id;
-    const options = list.map((c) => el("option", {
+    const options = conversations.map((c) => el("option", {
       value: c.id,
       textContent: `${ctx.age(c.modified)} ago · ${about(c)}${open(c)}`,
-      title: [c.title, c.prompt, c.id].filter(Boolean).join("\n"),
-      disabled: !!c.open_in,
+      title: [c.title, c.prompt, c.id, held(c) ? "Another login may not be able to read its history: pick its own login, or hand its session over to a new one" : ""].filter(Boolean).join("\n"),
+      disabled: !!c.open_in || held(c),
     }));
-    const latest = list.find((c) => !c.open_in);
-    if (latest && latest === list[0]) {
+    const latest = conversations[0];
+    if (latest && !latest.open_in && !held(latest)) {
       options.unshift(el("option", { value: "latest", textContent: `Continue the latest: ${about(latest)}` }));
     }
-    fresh.textContent = list.length ? "New conversation" : "New conversation (none to resume here)";
     resumeSelect.replaceChildren(fresh, ...options);
-    resumeSelect.disabled = !list.length;
+    resumeSelect.disabled = !conversations.length;
+    resumeSelect.value = options.some((o) => o.value === was && !o.disabled) ? was : "";
+    resumeChanged();
   }
 
   function resumeChanged() {
@@ -338,7 +368,7 @@ window.FwHubLauncher = function (ctx) {
     const model = modelInput.value.trim();
     if (model) body.model = model;
     for (const [key, value] of Object.entries(chosen())) if (value) body[key] = value;
-    if (agent.accounts && !accountBox.hidden && accountSelect.value) body.account = accountSelect.value;
+    if (!accountBox.hidden && accountSelect.value) body.account = accountSelect.value;
     return body;
   }
 
@@ -588,45 +618,52 @@ window.FwHubLauncher = function (ctx) {
 };
 
 window.FwHubAccounts = {
-  key: (workspaceId) => `fw-hub.claude-account.${workspaceId}`,
-  note: "",
-  async list(api, path = "/api/claude-accounts") {
+  key: (workspaceId, kind = "claude") => (kind === "claude" ? `fw-hub.claude-account.${workspaceId}` : `fw-hub.account.${kind}.${workspaceId}`),
+  async agents(api, base = "") {
     try {
-      const listed = await api("GET", path);
-      if (listed.note) this.note = listed.note;
-      return listed.accounts || [];
+      return (await api("GET", `${base}/api/accounts`)).agents || [];
+    } catch (_) {
+      try {
+        const listed = await api("GET", `${base}/api/claude-accounts`);
+        return [{ kind: "claude", label: "Claude", supported: true, note: listed.note || "", accounts: listed.accounts || [] }];
+      } catch (_) {
+        return [];
+      }
+    }
+  },
+  ready: (account) => account.signed_in !== false,
+  options(el, accounts) {
+    return accounts.map((a) => el("option", {
+      value: a.name,
+      textContent: this.ready(a) ? a.name : `${a.name} (signed out)`,
+      disabled: !this.ready(a),
+    }));
+  },
+  quotaText(account) {
+    const label = { five_hour: "5h", seven_day: "7d" };
+    return (account.quota || []).map((w) => `${label[w.window] || w.window.replace(/_/g, " ")} ${Math.round(w.used_pct)}%`).join(" · ");
+  },
+  read(key) {
+    try {
+      return localStorage.getItem(key);
     } catch (_) {
       return null;
     }
   },
-  hint(select, hint) {
-    const sync = () => {
-      hint.textContent = this.note;
-      hint.hidden = !select.value || !this.note;
-    };
-    select.addEventListener("change", sync);
-    sync();
-    return sync;
-  },
-  remembered(workspaceId) {
+  write(key, value) {
     try {
-      return localStorage.getItem(this.key(workspaceId)) || "";
-    } catch (_) {
-      return "";
-    }
-  },
-  remember(workspaceId, name) {
-    try {
-      localStorage.setItem(this.key(workspaceId), name);
+      localStorage.setItem(key, value);
     } catch (_) {
     }
   },
-  fill(select, el, list, workspaceId, pick) {
-    select.replaceChildren(
-      el("option", { value: "", textContent: "CLI login" }),
-      ...list.map((a) => el("option", { value: a.name, textContent: a.name })),
-    );
-    const want = pick === undefined ? this.remembered(workspaceId) : pick;
-    select.value = list.some((a) => a.name === want) ? want : "";
+  remembered(workspaceId, kind) {
+    return this.read(this.key(workspaceId, kind)) || "";
+  },
+  remember(workspaceId, name, kind) {
+    this.write(this.key(workspaceId, kind), name);
+  },
+  fill(select, el, accounts, want) {
+    select.replaceChildren(el("option", { value: "", textContent: "CLI login" }), ...this.options(el, accounts));
+    select.value = accounts.some((a) => a.name === want && this.ready(a)) ? want : "";
   },
 };

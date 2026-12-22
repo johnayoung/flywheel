@@ -1,0 +1,13 @@
+
+  >_ OpenAI Codex (v0.179.0)
+     ~/.flywheel/hub/artifacts/cb7ae1ce8f0b42aaab52d154b6624201/scratch/repoA
+
+  Tip: Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost.
+
+  Local  ^x b cycle
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+› Ask Codex to do anything
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  GPT-6-Luna low · ~/.flywheel/hub/artifacts/cb7ae1ce8f0b42aaab52d154b6624201/scratch/repoA
+  ← for agents · ? for shortcuts                                                                                             ⚠ 1 warning · f2 to view
+

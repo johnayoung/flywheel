@@ -15,6 +15,8 @@ pub struct CandidateSpec {
     pub kind: SessionKind,
     #[serde(flatten)]
     pub launch: AgentLaunch,
+    #[serde(default)]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,7 +55,7 @@ pub(crate) fn default_true() -> bool {
 pub struct Validated {
     pub name: Option<String>,
     pub prompt: String,
-    pub candidates: Vec<(SessionKind, AgentLaunch)>,
+    pub candidates: Vec<(SessionKind, AgentLaunch, Option<String>)>,
     pub graders: Vec<GraderSpec>,
     pub timeout_secs: u64,
     pub protect: Vec<String>,
@@ -87,7 +89,7 @@ impl CreateFanout {
                 .launch
                 .validated(spec.kind)
                 .map_err(|e| format!("candidate {}: {e}", i + 1))?;
-            candidates.push((spec.kind, launch));
+            candidates.push((spec.kind, launch, spec.account.clone()));
         }
         if self.graders.is_empty() {
             return Err(

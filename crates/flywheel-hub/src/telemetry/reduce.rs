@@ -171,6 +171,8 @@ pub struct Totals {
     pub cache_write: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub at: i64,
 }
 
@@ -274,6 +276,8 @@ pub struct SessionState {
     labels: crate::labels::Labels,
     #[serde(default = "observed")]
     observed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hooked: bool,
 }
 
 fn observed() -> bool {
@@ -515,6 +519,7 @@ impl SessionState {
                 if new_process(source.as_deref()) && !self.ended && self.harness.is_some() {
                     self.process_gone(ts);
                 }
+                self.hooked |= source.is_some();
                 self.harness = Some(harness.clone());
                 if let Some(links) = links {
                     self.links = links.clone();
@@ -561,6 +566,7 @@ impl SessionState {
             What::SessionFinished { .. } => {
                 self.process_gone(ts);
                 self.ended = true;
+                self.hooked = false;
             }
             What::TurnStarted {
                 title,
@@ -927,6 +933,12 @@ impl SessionState {
                     cache_read: *cache_read,
                     cache_write: *cache_write,
                     cost_usd: *cost_usd,
+                    cost_estimated: cost_usd.is_some()
+                        && self
+                            .harness
+                            .as_deref()
+                            .and_then(SessionKind::parse)
+                            .is_some_and(|kind| kind.traits().cost_from_prices),
                     at: ts,
                 });
             }

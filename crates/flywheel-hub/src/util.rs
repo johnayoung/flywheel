@@ -236,6 +236,14 @@ pub fn dollars(usd: f64) -> String {
     }
 }
 
+pub fn dollars_or_estimate(usd: f64, estimated: bool) -> String {
+    if estimated && usd > 0.0 {
+        format!("~{}", dollars(usd))
+    } else {
+        dollars(usd)
+    }
+}
+
 pub(crate) fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }

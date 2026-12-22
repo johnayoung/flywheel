@@ -17,13 +17,17 @@ pub const TRAITS: Traits = Traits {
         "CLAUDE_PID",
         "CLAUDE_EFFORT",
     ],
-    conversation_key: Some("session_id"),
+    conversation_keys: &["session_id"],
     preassigned_conversation: true,
     takes_account: true,
     takes_hub_models: true,
     hooks_cover_turns: true,
     hooks_ask_permission: true,
+    hooks_precede_dialogs: false,
+    no_ends_turn: false,
     hides_hub_calls: false,
+    cost_from_prices: false,
+    defers_tools: true,
     ctrl_j_newline: true,
     screen_file: "claude.toml",
     screen_rules: include_str!("../../detect/claude.toml"),
@@ -242,15 +246,7 @@ pub fn launch_args(session_id: &str, resume: bool, wiring: &Wiring<'_>) -> Vec<S
         if let Some(url) = wiring.hub_url {
             args.push("--mcp-config".to_owned());
             args.push(mcp_config(url).to_string());
-            let system = match wiring.artifacts {
-                Some(dir) => format!(
-                    "{} Your artifacts dir is {}; your scratch dir is {}.",
-                    crate::telemetry::mcp::NUDGE,
-                    dir.display(),
-                    crate::artifacts::scratch_dir(dir).display()
-                ),
-                None => crate::telemetry::mcp::NUDGE.to_owned(),
-            };
+            let system = with_session_dirs(crate::telemetry::mcp::NUDGE, wiring.artifacts);
             args.push("--append-system-prompt".to_owned());
             args.push(with_lead_instructions(system, wiring.lead_instructions));
         }

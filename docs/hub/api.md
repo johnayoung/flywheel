@@ -41,8 +41,8 @@ Routes, WebSockets, plugins; [every mounted route](#route-index) and the event l
 | POST | `/api/changes/{id}/close` | as `/close` above |
 | POST | `/api/sessions/{id}/relaunch` | `{"cols"?,"rows"?}`: an ended session, same id; 409 running. `{"never"}`: no upgrade relaunches |
 | POST | `/api/sessions/{id}/restart` | old `/relaunch` |
-| POST | `/api/sessions/relaunch-all` | `{"update"?,"kinds"?,"ids"?,"now"?}`: agents at their next safe point; `update`: `claude update` first |
-| POST | `/api/sessions/{id}/continue` | `{"handoff"?,"prompt"?,"name"?,"another"?}` (default: pending): linked successor, 201; 409 one runs |
+| POST | `/api/sessions/relaunch-all` | `{"update"?,"kinds"?,"ids"?,"now"?}`: agents at their next safe point; `update`: each agent's CLI first; one that fails keeps its sessions (`updates[].kept`) |
+| POST | `/api/sessions/{id}/continue` | `{"handoff"?,"prompt"?,"name"?,"account"?,"another"?}` (default: pending): linked successor, 201; 409 one runs |
 | DELETE | `/api/sessions/{id}/handoffs/{handoff}` | dismiss a pending one (204) |
 | POST/DELETE | `/api/sessions/{id}/starts/{start}` | start `{"prompt"?,"name"?}` (201) / decline (204) a waiting start |
 | POST/DELETE | `/api/sessions/{id}/ends/{end}` | approve (200) / decline (204) an agent's end |
@@ -66,9 +66,10 @@ Routes, WebSockets, plugins; [every mounted route](#route-index) and the event l
 | GET | `/api/worktrees/plan?folder=&task=&base=` | `{"plan"\|null,"error"}` |
 | GET | `/api/sessions/{id}/ws` | terminal WebSocket (below) |
 | GET | `/api/kinds` | session kinds, each `available` |
-| GET | `/api/claude-accounts` | `{accounts:[{name,updated}],note}` (no tokens); create takes `"account":NAME` |
-| POST | `/api/claude-accounts` | `{name,token,replace?}` -> 201 `{name,updated}` (taken: 409 unless `replace`) |
-| DELETE | `/api/claude-accounts/{name}` | 204 |
+| GET | `/api/accounts` | per agent `supported`, `accounts` (no tokens; Codex: `signed_in`, `login_command`); create takes `"account"` |
+| POST | `/api/accounts/{kind}` | `{name,token?,replace?}` -> 201; 409 taken |
+| GET/DELETE | `/api/accounts/{kind}/{name}` | check / 204, 409 in use |
+| GET/POST/DELETE | `/api/claude-accounts` | Claude's alone (DELETE: `/{name}`) |
 | GET | `/api/workspaces/{id}/conversations` | `?kind=claude\|codex&folder?&limit?` (1-200, 30): newest first; create takes `"resume":ID\|"latest"` |
 | GET | `/api/usage` | hub and per-workspace `today` / `week` / `total` |
 | GET | `/api/search?q=[&regex=&case=&ws=&session=&kind=&source=&limit=&per_session=&offset=]` | hits per session; `truncated`, `partial` ([hub-internals](internals.md#search)) |
@@ -131,7 +132,7 @@ A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_sessio
 | POST | `/api/flywheel/steer/interrupt` | `{"folder","run"}`: as `say`, for `fw interrupt` |
 | POST | `/api/flywheel/pauses/clear` | `{"folder","ids"?\|"account"?\|"all"?,"reason"}` -> `{"cleared":[id]}`; 409 no match |
 | POST | `/api/flywheel/reland` | `{"folder","task","workspace_id"?,"cols"?,"rows"?}` -> 201 its session; 409 nothing to re-land or running |
-| POST | `/api/flywheel/worker` | `{"folder","workspace_id"?,"another"?,"tasks"?,"with_prereqs"?,"account"?,"cols"?,"rows"?}` -> 201 its session; 409 running, unless `another` |
+| POST | `/api/flywheel/worker` | `{"folder","workspace_id"?,"another"?,"tasks"?,"with_prereqs"?,"agent"?,"account"?,"cols"?,"rows"?}` -> 201 its session; 409 running, unless `another` |
 
 Fan-outs off: 503.
 

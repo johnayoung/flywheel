@@ -4,6 +4,8 @@ use super::*;
 pub struct CodexTotals {
     pub input: u64,
     pub cached: u64,
+    #[serde(default)]
+    pub cache_write: u64,
     pub output: u64,
 }
 
@@ -13,26 +15,31 @@ impl CodexTotals {
         Some(Self {
             input: count(value, "input_tokens"),
             cached: count(value, "cached_input_tokens"),
+            cache_write: count(value, "cache_write_input_tokens"),
             output: count(value, "output_tokens"),
         })
     }
 
     pub(super) fn tokens(&self) -> Tokens {
         Tokens {
-            input: self.input.saturating_sub(self.cached),
+            input: self
+                .input
+                .saturating_sub(self.cached)
+                .saturating_sub(self.cache_write),
             cache_read: self.cached.min(self.input),
+            cache_write_5m: self.cache_write.min(self.input.saturating_sub(self.cached)),
             output: self.output,
             ..Tokens::default()
         }
     }
 
     fn since(&self, before: &Self) -> Option<Self> {
-        (self.input >= before.input && self.cached >= before.cached && self.output >= before.output)
-            .then(|| Self {
-                input: self.input - before.input,
-                cached: self.cached - before.cached,
-                output: self.output - before.output,
-            })
+        Some(Self {
+            input: self.input.checked_sub(before.input)?,
+            cached: self.cached.checked_sub(before.cached)?,
+            cache_write: self.cache_write.saturating_sub(before.cache_write),
+            output: self.output.checked_sub(before.output)?,
+        })
     }
 }
 

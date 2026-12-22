@@ -866,6 +866,7 @@ impl TriageAgentOptions {
             max_turns: self.max_turns,
             deadline_seconds: self.deadline_seconds,
             command_override: None,
+            credential: None,
         }
     }
 }

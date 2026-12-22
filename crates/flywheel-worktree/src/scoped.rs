@@ -95,7 +95,7 @@ impl WorkerScope {
         let ceiling = policy.map_or(DEFAULT_SESSION_PAUSE_CEILING_SECONDS, |p| {
             p.worker_session_pause_ceiling_seconds
         });
-        let pause_account = (ceiling > 0.0).then(|| pause_account_of(policy).to_owned());
+        let pause_account = (ceiling > 0.0).then(|| pause_account_of(policy));
         Ok(Some(Self {
             plan,
             scope,

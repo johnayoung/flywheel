@@ -143,7 +143,7 @@ struct NewArgs {
     /// a prompt mid-iteration; Codex's policy: `[agents.codex]`).
     #[arg(long, value_name = "MODE")]
     permission_mode: Option<String>,
-    /// A Claude account (`fw hub account ls`).
+    /// An account of the loop's agent (`fw hub account ls`).
     #[arg(long, value_name = "NAME")]
     account: Option<String>,
     /// Run it now.
@@ -429,7 +429,14 @@ fn print_loop(out: &mut dyn Write, lp: &Value) {
             receipts["edited"].as_array().map_or(0, Vec::len),
             row["cost_usd"]
                 .as_f64()
-                .map(|c| format!(", ${c:.2}"))
+                .map(|c| {
+                    let about = if row["cost_estimated"] == true {
+                        "~"
+                    } else {
+                        ""
+                    };
+                    format!(", {about}${c:.2}")
+                })
                 .unwrap_or_default()
         );
     }

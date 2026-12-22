@@ -259,27 +259,46 @@ pub fn completed_run_to_iteration_result(
 
 pub const MAX_CREDENTIAL_BYTES: usize = 4096;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialSource {
+    TokenFile(PathBuf),
+    HomeDir(PathBuf),
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct AgentCredential {
     pub env: String,
-    pub token_file: PathBuf,
+    pub source: CredentialSource,
     pub removed_env: Vec<String>,
+    pub cli_args: Vec<String>,
 }
 
 impl fmt::Debug for AgentCredential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentCredential")
             .field("env", &self.env)
-            .field("token_file", &self.token_file)
+            .field("source", &self.source)
             .field("removed_env", &self.removed_env)
+            .field("cli_args", &self.cli_args)
             .finish()
     }
 }
 
 impl AgentCredential {
-    pub fn read_token(&self) -> Result<String, AgentError> {
-        let path = self.token_file.display();
-        let raw = std::fs::read(&self.token_file).map_err(|e| {
+    pub fn value(&self) -> Result<String, AgentError> {
+        match &self.source {
+            CredentialSource::TokenFile(file) => Self::read_token(file),
+            CredentialSource::HomeDir(dir) if dir.is_dir() => Ok(dir.to_string_lossy().into()),
+            CredentialSource::HomeDir(dir) => Err(AgentError::AgentAuthentication(format!(
+                "agent home {} is missing",
+                dir.display()
+            ))),
+        }
+    }
+
+    fn read_token(file: &Path) -> Result<String, AgentError> {
+        let path = file.display();
+        let raw = std::fs::read(file).map_err(|e| {
             AgentError::AgentAuthentication(match e.kind() {
                 std::io::ErrorKind::NotFound => format!("credential file {path} is missing"),
                 _ => format!("credential file {path}: {}", e.kind()),
@@ -305,14 +324,23 @@ impl AgentCredential {
     }
 
     pub fn apply(&self, configuration: &mut AgentConfiguration) -> Result<(), AgentError> {
-        let token = self.read_token()?;
+        let value = self.value()?;
         for name in &self.removed_env {
             configuration.environment.remove(name);
             if !configuration.denied_environment.contains(name) {
                 configuration.denied_environment.push(name.clone());
             }
         }
-        configuration.environment.insert(self.env.clone(), token);
+        configuration.environment.insert(self.env.clone(), value);
+        if !self.cli_args.is_empty() {
+            let mut args = configuration
+                .option_string_list("extra_cli_args")
+                .unwrap_or_default();
+            args.extend(self.cli_args.iter().cloned());
+            configuration
+                .adapter_options
+                .insert("extra_cli_args".into(), json!(args));
+        }
         Ok(())
     }
 }
@@ -1662,9 +1690,40 @@ mod credential_tests {
     fn credential(file: &Path) -> AgentCredential {
         AgentCredential {
             env: "CLAUDE_CODE_OAUTH_TOKEN".into(),
-            token_file: file.to_path_buf(),
+            source: CredentialSource::TokenFile(file.to_path_buf()),
+            cli_args: Vec::new(),
             removed_env: vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_AUTH_TOKEN".into()],
         }
+    }
+
+    #[test]
+    fn a_home_dir_credential_names_the_home_and_adds_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let credential = AgentCredential {
+            env: "CODEX_HOME".into(),
+            source: CredentialSource::HomeDir(dir.path().to_path_buf()),
+            removed_env: vec!["OPENAI_API_KEY".into()],
+            cli_args: vec!["-c".into(), "a=1".into()],
+        };
+        let mut configuration = AgentConfiguration::new("codex");
+        configuration
+            .adapter_options
+            .insert("extra_cli_args".into(), json!(["--x"]));
+        credential.apply(&mut configuration).unwrap();
+        assert_eq!(
+            configuration.environment["CODEX_HOME"],
+            dir.path().to_string_lossy()
+        );
+        assert_eq!(configuration.denied_environment, ["OPENAI_API_KEY"]);
+        assert_eq!(
+            configuration.option_string_list("extra_cli_args").unwrap(),
+            ["--x", "-c", "a=1"]
+        );
+        let gone = AgentCredential {
+            source: CredentialSource::HomeDir(dir.path().join("gone")),
+            ..credential
+        };
+        assert!(gone.apply(&mut configuration).is_err());
     }
 
     #[test]
@@ -1699,13 +1758,13 @@ mod credential_tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("work.token");
         let credential = credential(&file);
-        let missing = credential.read_token().unwrap_err().to_string();
+        let missing = credential.value().unwrap_err().to_string();
         assert!(missing.contains("missing"), "{missing}");
         std::fs::write(&file, "two words-secret\n").unwrap();
-        let bad = credential.read_token().unwrap_err().to_string();
+        let bad = credential.value().unwrap_err().to_string();
         assert!(!bad.contains("words-secret"), "{bad}");
         assert!(!format!("{credential:?}").contains("words-secret"));
         std::fs::write(&file, "\n").unwrap();
-        assert!(credential.read_token().is_err());
+        assert!(credential.value().is_err());
     }
 }

@@ -78,6 +78,7 @@ window.FwHubAttention = function (ctx) {
   let leaseHolds = [];
   let specHolds = [];
   const isCred = (h) => /^cred:/.test(h.id);
+  let refusable = new Map();
   let previousByHold = new Map();
   let snoozedHolds = [];
   const snoozedIds = () => new Set(snoozedHolds.map((h) => h.id));
@@ -109,12 +110,17 @@ window.FwHubAttention = function (ctx) {
         const next = (listed.groups || [])
           .map((g) => ({ ...g, holds: (g.holds || []).filter((h) => !isLease(h) && !isSpec(h)) }))
           .filter((g) => g.holds.length > 1);
+        const permits = new Map();
+        for (const g of listed.groups || []) {
+          for (const h of g.holds || []) if (h.kind === "permission" && h.session && (h.answers || []).includes("no")) permits.set(h.session, h.id);
+        }
         const previous = new Map();
         for (const g of listed.groups || []) if (g.previous) for (const h of g.holds || []) previous.set(h.id, g.previous);
         const changed =
           JSON.stringify(next) !== JSON.stringify(holdGroups) ||
           JSON.stringify(leases) !== JSON.stringify(leaseHolds) ||
           JSON.stringify(specs) !== JSON.stringify(specHolds) ||
+          JSON.stringify([...permits]) !== JSON.stringify([...refusable]) ||
           JSON.stringify([...previous]) !== JSON.stringify([...previousByHold]) ||
           JSON.stringify(listed.snoozed || []) !== JSON.stringify(snoozedHolds);
         snoozedHolds = listed.snoozed || [];
@@ -122,6 +128,7 @@ window.FwHubAttention = function (ctx) {
         leaseHolds = leases;
         specHolds = specs;
         previousByHold = previous;
+        refusable = permits;
         if (!changed) return;
         ctx.rerender();
       })
@@ -402,6 +409,7 @@ window.FwHubAttention = function (ctx) {
       if (pending) body.handoff = pending.id;
       if (edits && edits.prompt != null && (!pending || edits.prompt !== pending.prompt)) body.prompt = edits.prompt;
       if (edits && edits.name && (!pending || edits.name !== (pending.name || ""))) body.name = edits.name;
+      if (edits && edits.account && edits.account !== (session.account || "default")) body.account = edits.account;
       const url = `/api/sessions/${encodeURIComponent(session.id)}/continue`;
       let next;
       try {
@@ -1097,8 +1105,40 @@ window.FwHubAttention = function (ctx) {
           el("span", { className: "attn-age", textContent: age(ask ? new Date(ask.since).toISOString() : agent.since) }),
         ),
       ),
-      ask ? askBox(session, ask) : null,
+      ask ? askBox(session, ask) : agent.status === "blocked" ? permitActions(session) : null,
     );
+  }
+
+  function permitActions(session) {
+    const id = mode === "side" ? null : refusable.get(session.id);
+    if (!id) return null;
+    const button = (label, answer, ghost) =>
+      el("button", {
+        type: "button",
+        className: `slab${ghost ? " ghost" : ""}`,
+        textContent: label,
+        onclick: (event) => answerPermit(id, answer, event.target.closest("li")),
+      });
+    return el(
+      "div",
+      { className: "attn-ask attn-pending" },
+      el("div", { className: "attn-handoff-actions" }, button("No, ends the turn", "no", true), button("Yes (once)", "yes")),
+    );
+  }
+
+  async function answerPermit(id, answer, node) {
+    if (node) node.classList.add("busy");
+    try {
+      const done = await ctx.api("POST", "/api/holds/answer", { holds: [id], answer, overrides: {} });
+      const result = (done.results || [])[0] || {};
+      ctx.toast(result.ok ? result.said : `Not answered: ${result.error}`, { tone: result.ok ? "" : "bad" });
+    } catch (error) {
+      ctx.toast(`Not answered: ${error.message}`, { tone: "bad" });
+    } finally {
+      if (node) node.classList.remove("busy");
+      holdsAt = 0;
+      refreshHolds(holdsSig);
+    }
   }
 
   let finishedOpen = false;

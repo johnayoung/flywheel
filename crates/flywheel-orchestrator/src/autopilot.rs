@@ -41,7 +41,7 @@ use flywheel_agents::hosts::DEFAULT_KILL_GRACE;
 use flywheel_agents::{
     AgentConfiguration, AgentError, AgentRuntime, ExecutionHost, PermissionPolicy,
 };
-use flywheel_core::agents_invoke::{ColdSession, ColdSessionError};
+use flywheel_core::agents_invoke::{AgentCredential, ColdSession, ColdSessionError};
 use flywheel_core::deadline::{DeadlineExceeded, run_with_deadline};
 use flywheel_core::deadline_config::{
     DEFAULT_AUTOPILOT_AGENT_SECONDS, DeadlineClass, DeadlineConfig,
@@ -240,6 +240,7 @@ pub struct RepoInvokerOptions {
     pub max_turns: u32,
     pub deadline_seconds: Option<f64>,
     pub command_override: Option<Vec<String>>,
+    pub credential: Option<AgentCredential>,
 }
 
 impl Default for RepoInvokerOptions {
@@ -251,6 +252,7 @@ impl Default for RepoInvokerOptions {
             max_turns: DEFAULT_DISCOVERY_MAX_TURNS,
             deadline_seconds: Some(DEFAULT_AUTOPILOT_AGENT_SECONDS),
             command_override: None,
+            credential: None,
         }
     }
 }
@@ -344,7 +346,8 @@ pub fn build_repo_invoker(
 ) -> AgentsRepoInvoker {
     AgentsRepoInvoker {
         session: ColdSession::with_configuration(repo_invoker_configuration(&options))
-            .with_timeout_seconds(options.deadline_seconds),
+            .with_timeout_seconds(options.deadline_seconds)
+            .with_credential(options.credential),
         repo_root: repo_root.into(),
         deadline_seconds: options.deadline_seconds,
     }
@@ -568,7 +571,7 @@ async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
 pub enum DiscoveryDriver<'a> {
     PerTier(&'a dyn AutopilotInvoker),
     SingleSession(&'a dyn DiscoverySessionRunner),
-    Production(SingleSessionOptions),
+    Production(Box<SingleSessionOptions>),
 }
 
 pub async fn run_discovery(
@@ -611,7 +614,7 @@ pub async fn run_discovery_for(
             let options = SingleSessionOptions {
                 tiers,
                 digest: digest.map(str::to_owned),
-                ..options
+                ..*options
             };
             run_single_session_discovery(repo_root, None, &options).await
         }
@@ -760,6 +763,7 @@ pub struct RefillPassOptions<'a> {
     pub now: Option<&'a ClockFn<'a>>,
     pub agent_id: Option<String>,
     pub agent_transport: Option<String>,
+    pub credential: Option<AgentCredential>,
     pub authoring_concurrency: usize,
     pub discovery_cache: Option<PathBuf>,
     pub discovery_cache_ttl_seconds: f64,
@@ -783,6 +787,7 @@ impl<'a> RefillPassOptions<'a> {
             now: None,
             agent_id: None,
             agent_transport: None,
+            credential: None,
             authoring_concurrency: usize::try_from(DEFAULT_AUTOPILOT_AUTHORING_CONCURRENCY)
                 .unwrap_or(1),
             discovery_cache: None,
@@ -857,6 +862,7 @@ pub async fn run_refill_pass(
                     model: options.model.clone(),
                     max_turns: DEFAULT_AUTHORING_MAX_TURNS,
                     deadline_seconds: autopilot_ceiling,
+                    credential: options.credential.clone(),
                     ..RepoInvokerOptions::from_policy(
                         options.agent_id.as_deref(),
                         options.agent_transport.as_deref(),
@@ -872,11 +878,15 @@ pub async fn run_refill_pass(
         (Some(invoker), _) => (DiscoveryDriver::PerTier(invoker), "per_tier"),
         (None, Some(runner)) => (DiscoveryDriver::SingleSession(runner), "single_session"),
         (None, None) => (
-            DiscoveryDriver::Production(SingleSessionOptions {
+            DiscoveryDriver::Production(Box::new(SingleSessionOptions {
                 model: options.model.clone(),
                 deadline_seconds: autopilot_ceiling,
+                credential: options.credential.clone().filter(|_| {
+                    options.agent_id.as_deref().unwrap_or(DEFAULT_AGENT_ID)
+                        == SUBAGENT_SESSION_AGENT_ID
+                }),
                 ..SingleSessionOptions::default()
-            }),
+            })),
             "single_session",
         ),
     };

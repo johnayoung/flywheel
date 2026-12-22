@@ -109,7 +109,7 @@ window.FwHubActivity = function (ctx) {
       `${(digest.blocked_now || []).length} blocked now`,
       plural((digest.fanouts_graded || []).length, "fan-out graded", "fan-outs graded"),
       plural(n(digest.commands_suggested), "command", "commands"),
-      dollars(n(digest.cost_usd)),
+      dollars(n(digest.cost_usd), digest.cost_estimated),
     ];
     $("#act-sum").replaceChildren(
       el("b", { textContent: ui.since ? "since then" : "last 24 h" }),
@@ -464,7 +464,7 @@ window.FwHubActivity = function (ctx) {
         stat(blocked.length, "blocked now", "bad"),
         stat(fanouts.length, "fan-outs graded"),
         stat(digest.commands_suggested || 0, "commands"),
-        el("div", { className: `away-stat${cost ? "" : " zero"}` }, el("b", { textContent: window.FwHubFmt.dollars(cost) }), el("span", { textContent: "spent" })),
+        el("div", { className: `away-stat${cost ? "" : " zero"}` }, el("b", { textContent: window.FwHubFmt.dollars(cost, digest.cost_estimated) }), el("span", { textContent: "spent" })),
       ),
       lines.length ? el("ul", { className: "away-list" }, lines) : null,
       missed.length ? el("p", { className: "away-note", textContent: `Not included: ${missed.map((m) => m.name).join(", ")} (unreachable).` }) : null,

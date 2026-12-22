@@ -1,14 +1,17 @@
 mod claude;
-mod codex;
+pub(super) mod codex;
 
 use super::Hub;
+use super::telemetry::{mark_relayed, name_session};
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::conversations::Conversation;
 use crate::state::SessionRecord;
+use crate::telemetry::{Draft, What};
 use std::path::Path;
 
 pub(super) struct Wiring<'a> {
     pub report: Option<&'a [String]>,
+    pub login: Option<&'a crate::accounts::Launch>,
     pub hub_url: Option<&'a str>,
     pub artifacts: Option<&'a Path>,
     pub lead: Option<&'a str>,
@@ -77,7 +80,8 @@ impl Hub {
             SessionKind::Claude => {
                 claude::trust(self.options.claude_config_dir.as_deref(), folder, dir)
             }
-            SessionKind::Codex | SessionKind::Shell => Ok(()),
+            SessionKind::Codex => codex::trust(self.options.codex_home.as_deref(), folder),
+            SessionKind::Shell => Ok(()),
         }
     }
 
@@ -86,7 +90,7 @@ impl Hub {
             Ok(record) => record.kind,
             Err(_) => return,
         };
-        if kind.traits().hides_hub_calls {
+        if kind.traits().hides_hub_calls && !self.telemetry.hooked(session) {
             self.synthesize_hub_call(session, tool, args);
         }
     }
@@ -100,7 +104,41 @@ impl Hub {
     ) -> bool {
         match kind {
             SessionKind::Claude => self.record_claude_report(session, event, payload),
-            SessionKind::Codex | SessionKind::Shell => false,
+            SessionKind::Codex => {
+                self.record_codex_report(session, event, payload);
+                false
+            }
+            SessionKind::Shell => false,
+        }
+    }
+
+    fn record_hook(
+        &self,
+        session: &str,
+        kind: SessionKind,
+        prompt: Option<&str>,
+        mut drafts: Vec<Draft>,
+    ) {
+        if let Some(prompt) = prompt {
+            if !self.note_prompt(session, prompt) {
+                mark_relayed(&mut drafts);
+            }
+            self.mark_sender(&mut drafts, prompt);
+            self.note_answer_prompt(session, prompt);
+        } else {
+            self.note_answer_turn_end(session, &drafts);
+        }
+        if let Ok(record) = self.store().session(session) {
+            name_session(&mut drafts, kind, record);
+        }
+        let rate_limited = drafts
+            .iter()
+            .any(|d| matches!(d.what, What::RateLimited { .. }));
+        self.telemetry.record(session, drafts);
+        if rate_limited {
+            self.arm_rate_limit_resume(session);
+        } else if prompt.is_some() {
+            self.drop_rate_limit_resume(session);
         }
     }
 

@@ -5646,7 +5646,10 @@ fn worker_account_credential_flows_into_agent_primitives_and_nothing_else() {
 
     let credential = flywheel_core::agents_invoke::AgentCredential {
         env: crate::account::TOKEN_ENV.to_owned(),
-        token_file: PathBuf::from("/home/x/hub/claude-accounts/work.token"),
+        source: flywheel_core::agents_invoke::CredentialSource::TokenFile(PathBuf::from(
+            "/home/x/hub/claude-accounts/work.token",
+        )),
+        cli_args: Vec::new(),
         removed_env: crate::account::OUTRANKING_ENV
             .iter()
             .map(|v| (*v).to_owned())

@@ -17,6 +17,8 @@ pub struct Member {
     pub reviewed: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub last: i64,
 }
 
@@ -41,6 +43,8 @@ pub struct Workstream {
     pub reviewed: u32,
     pub uncommitted: u32,
     pub cost_usd: f64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub last: i64,
 }
 
@@ -119,6 +123,7 @@ fn fold(lead: Member, members: Vec<Member>) -> Workstream {
         .iter()
         .filter_map(|m| m.cost_usd)
         .fold(0.0, |a, b| a + b);
+    let cost_estimated = all.iter().any(|m| m.cost_estimated);
     let last = all.iter().map(|m| m.last).max().unwrap_or(0);
     let headline = headline(&lead, &members, &states, committed, reviewed, uncommitted);
     Workstream {
@@ -130,6 +135,7 @@ fn fold(lead: Member, members: Vec<Member>) -> Workstream {
         reviewed,
         uncommitted,
         cost_usd,
+        cost_estimated,
         last,
     }
 }
@@ -193,6 +199,7 @@ mod tests {
             dirty: 0,
             reviewed: None,
             cost_usd: None,
+            cost_estimated: false,
             last: 0,
         }
     }

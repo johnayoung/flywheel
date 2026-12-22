@@ -7,7 +7,7 @@ use crate::autopilot_context::prompt_with_digest;
 use flywheel_agents::{
     AgentConfiguration, AgentRuntime, ExecutionHost, PermissionPolicy, RunOptions, RunRequest,
 };
-use flywheel_core::agents_invoke::completed_run_to_iteration_result;
+use flywheel_core::agents_invoke::{AgentCredential, completed_run_to_iteration_result};
 use flywheel_core::deadline_config::DEFAULT_AUTOPILOT_AGENT_SECONDS;
 use flywheel_core::invoker::{IterationResult, ToolResultContent, ToolResultObservation};
 use serde::{Deserialize, Serialize};
@@ -167,6 +167,7 @@ pub struct SingleSessionOptions {
     pub command_override: Option<Vec<String>>,
     pub tiers: Vec<Tier>,
     pub digest: Option<String>,
+    pub credential: Option<AgentCredential>,
 }
 
 impl Default for SingleSessionOptions {
@@ -180,6 +181,7 @@ impl Default for SingleSessionOptions {
             command_override: None,
             tiers: Tier::ALL.to_vec(),
             digest: None,
+            credential: None,
         }
     }
 }
@@ -226,6 +228,7 @@ pub struct AgentsSingleSessionRunner {
     runtime: Arc<AgentRuntime>,
     host: Option<Arc<dyn ExecutionHost>>,
     configuration: AgentConfiguration,
+    credential: Option<AgentCredential>,
     repo_root: PathBuf,
     deadline_seconds: Option<f64>,
 }
@@ -265,10 +268,14 @@ impl AgentsSingleSessionRunner {
 impl DiscoverySessionRunner for AgentsSingleSessionRunner {
     fn run<'a>(&'a self, prompt: &'a str) -> SessionFuture<'a> {
         Box::pin(async move {
+            let mut configuration = self.configuration.clone();
+            if let Some(credential) = &self.credential {
+                credential.apply(&mut configuration)?;
+            }
             let request = RunRequest {
                 prompt: prompt.to_owned(),
                 working_directory: self.repo_root.clone(),
-                configuration: self.configuration.clone(),
+                configuration,
                 timeout_seconds: self.deadline_seconds,
             };
             let options = RunOptions {
@@ -301,6 +308,7 @@ pub fn build_single_session_runner(
         runtime: Arc::new(AgentRuntime::new()),
         host: None,
         configuration: build_single_session_configuration(&repo_root, options),
+        credential: options.credential.clone(),
         repo_root,
         deadline_seconds: options.deadline_seconds,
     }

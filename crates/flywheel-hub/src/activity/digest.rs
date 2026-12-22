@@ -43,6 +43,8 @@ pub struct DigestWorkspace {
     pub turns_finished: u64,
     pub commands_suggested: u64,
     pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub events: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
@@ -57,6 +59,8 @@ pub struct Digest {
     pub fanouts_graded: Vec<DigestFanout>,
     pub commands_suggested: u64,
     pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub exited: u64,
     pub reviews: u64,
     pub events: u64,
@@ -81,6 +85,7 @@ impl Digest {
             fanouts_graded: Vec::new(),
             commands_suggested: 0,
             cost_usd: 0.0,
+            cost_estimated: false,
             exited: 0,
             reviews: 0,
             events: 0,
@@ -129,7 +134,10 @@ impl Digest {
             };
             digest.turns_finished += turns;
             digest.commands_suggested += commands;
+            let estimated =
+                cost > 0.0 && row.data.get("cost_estimated").and_then(Value::as_bool) == Some(true);
             digest.cost_usd += cost;
+            digest.cost_estimated |= estimated;
             if row.workspace_id.is_none() && row.workspace.is_none() {
                 continue;
             }
@@ -147,6 +155,7 @@ impl Digest {
                         turns_finished: 0,
                         commands_suggested: 0,
                         cost_usd: 0.0,
+                        cost_estimated: false,
                         events: 0,
                         machine: None,
                     });
@@ -157,6 +166,7 @@ impl Digest {
             entry.turns_finished += turns;
             entry.commands_suggested += commands;
             entry.cost_usd += cost;
+            entry.cost_estimated |= estimated;
             entry.events += 1;
         }
         digest.cost_usd = round_cents(digest.cost_usd);
@@ -175,6 +185,7 @@ impl Digest {
         self.turns_finished += other.turns_finished;
         self.commands_suggested += other.commands_suggested;
         self.cost_usd = round_cents(self.cost_usd + other.cost_usd);
+        self.cost_estimated |= other.cost_estimated;
         self.exited += other.exited;
         self.reviews += other.reviews;
         self.events += other.events;

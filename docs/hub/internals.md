@@ -29,7 +29,7 @@
 |---|---|
 | interactive shell (at most `-l`/`-i`) | same shell in its last cwd (Linux), else its folder |
 | claude with a transcript | `claude --resume <agent_session_id>`, fresh hooks |
-| codex with a rollout for its thread id | `codex -c notify=[...] resume <thread-id>` |
+| codex with a rollout for its thread id | `codex <hooks> resume <thread-id>` |
 | else, or agents under `--no-agent-resume` | a fresh shell (never re-runs the command) |
 | folder gone | stays `stopped` with `restore_error`, retried each start |
 | found `running` (crash) | not restored; `fw hub relaunch` |
@@ -49,18 +49,19 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 
 | Status | Meaning | Claude Code | Codex |
 |---|---|---|---|
-| `working` | busy | `UserPromptSubmit`, `PreToolUse`, `PostToolUse[Failure]` (not a subagent's after `Stop`) | screen: `Working (12s • esc to interrupt)` |
-| `blocked` | waits on a person | `PermissionRequest`; `Notification` permission / elicitation / `agent_needs_input`; screen: a known dialog 3 s unhooked | screen: approvals, `request_user_input`, folder trust |
-| `done` | finished a turn **this client** has not viewed | `Stop`, `StopFailure` | `notify` `agent-turn-complete` |
-| `idle` | seen, or waiting for a first prompt | `SessionStart`; viewed `done`; `idle_prompt` while working | viewed `done`; screen: the composer (`›`) |
-| `unknown` | no signal, or agent ended | `SessionEnd`, exit | exit; status line frozen 5 s; no rule matches 3 s |
+| `working` | busy | `UserPromptSubmit`, `PreToolUse`, `PostToolUse[Failure]` (not a subagent's after `Stop`) | `UserPromptSubmit`, `PreToolUse`, `PostToolUse`; screen: `Working (12s • esc to interrupt)` |
+| `blocked` | waits on a person | `PermissionRequest`; `Notification` permission / elicitation / `agent_needs_input`; screen: a known dialog 3 s unhooked | `PermissionRequest` once its dialog shows; screen: approvals, MCP forms, folder trust, hooks review |
+| `done` | finished a turn **this client** has not viewed | `Stop`, `StopFailure` | `Stop`, `Interrupt`; rollout: a failed turn |
+| `idle` | seen, or waiting for a first prompt | `SessionStart`; viewed `done`; `idle_prompt` while working | `SessionStart`; viewed `done`; screen: the composer (`›`) |
+| `unknown` | no signal, or agent ended | `SessionEnd`, exit | `SessionEnd`, exit; no rule matches 3 s |
 
 - **Shown** (`state`, the UI): adds `asking`, `compacting`, `failed`, `background` (subagents or background commands outlive the turn; a command lost for 2h is dropped).
 - **Idle is not authorization**: an unknown prompt is idle or unknown.
 - Hook / `notify` reports win; screen rules fill gaps. Esc fires no Claude hook: a seen turn at the prompt 3 s is `idle`, a dialog closing onto a running turn `working`.
 - Seen is per client id (REST: anyone): a visible, focused page used in 5 min; a turn watched from start, to 30 min.
 - Rollup: a workspace's most urgent shown session, blocked > working > done > idle. Fan-out candidates roll up `idle` until a pick; an unseen grading is one `done`.
-- Claude: `--session-id <uuid>` (`agent_session_id`), hooks via `--settings` (merged with yours) POST to the hub or run `<this binary> hub report`. Codex: `-c notify=[<this binary> hub report --source codex --event notify]`; `thread-id` is `agent_session_id`.
+- Claude: `--session-id <uuid>` (`agent_session_id`), hooks via `--settings` (merged with yours) POST to the hub or run `<this binary> hub report`.
+- Codex 0.156+: 12 hooks by `-c hooks.*`, trusted by the hashes `codex app-server` lists for exactly those commands (cached per login and version in `codex-hooks.json`; never "trust all"), in one `hooks.state` with the trust a login carries over, `--no-daemon`. Older, or no hashes: `notify` and the screen only (`fw hub explain`, doctor say so). The rollout adds tokens, quota, failed turns.
 
 ## Detection manifests
 
@@ -136,5 +137,5 @@ ntfy-compatible POST when an agent becomes **blocked** or **done**. Config: [hub
 
 `fw hub doctor`: `ok | info | warn | FAIL` per finding, each with a `fix:`; read-only.
 
-Checks: `fw` / `flywheel` on PATH (a script or other program: FAIL; another build: warn), the running `hub`'s version, `claude` / `codex` and `claude hooks` (missing, no `--version`, `--settings` rejects the hooks),
+Checks: `fw` / `flywheel` on PATH (a script or other program: FAIL; another build: warn), the running `hub`'s version, `claude` / `codex` and `claude hooks` / `codex hooks` (missing, no `--version`, too old, hooks refused), `codex login`, each per login,
 state dir and secrets (owner, 0700 / 0600), config files (`fw hub config check`), `recordings` (90%: info, past `dir_cap`: warn), `port`, `tailscale`, `browser`, `systemd` (linger, WSL, unit `Type`), `clock`, `disk` (< 2 GiB warn, < 512 MiB FAIL).

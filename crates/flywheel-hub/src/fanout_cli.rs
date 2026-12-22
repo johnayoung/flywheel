@@ -105,6 +105,11 @@ struct NewArgs {
     /// Codex agents: --sandbox.
     #[arg(long, value_name = "POLICY")]
     sandbox: Option<String>,
+    /// The account an agent's candidates run under (`fw hub account ls`),
+    /// e.g. `codex=work`; repeat it for another agent. Default: each CLI's
+    /// own login.
+    #[arg(long = "account", value_name = "KIND=NAME")]
+    accounts: Vec<String>,
     /// Do not append the instruction to commit the work when done.
     #[arg(long)]
     no_commit_instruction: bool,
@@ -355,6 +360,20 @@ fn agent_spec(raw: &str, args: &NewArgs) -> Result<Value, String> {
     if let Some(model) = model {
         spec["model"] = json!(model);
     }
+    for given in &args.accounts {
+        let (kind, name) = given
+            .split_once('=')
+            .filter(|(kind, name)| agent::is_agent_name(kind) && !name.trim().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "--account {given:?}: KIND=NAME, KIND {}",
+                    agent::agents_or()
+                )
+            })?;
+        if kind == agent.as_str() {
+            spec["account"] = json!(name.trim());
+        }
+    }
     Ok(spec)
 }
 
@@ -562,7 +581,13 @@ fn render(view: &Value, verbose: bool, out: &mut dyn Write) -> std::io::Result<(
             })
             .unwrap_or_else(|| "-".to_owned());
         let cost = match c.get("cost_usd").and_then(Value::as_f64) {
-            Some(usd) => crate::util::dollars(usd),
+            Some(usd) => crate::util::dollars_or_estimate(
+                usd,
+                c["kind"]
+                    .as_str()
+                    .and_then(crate::agent::SessionKind::parse)
+                    .is_some_and(|kind| kind.traits().cost_from_prices),
+            ),
             None if c.get("tokens").and_then(Value::as_u64).unwrap_or(0) > 0 => {
                 "unpriced".to_owned()
             }

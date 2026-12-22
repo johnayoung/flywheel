@@ -29,6 +29,7 @@ use crate::workflow::{
     python_path_str, store_config_for,
 };
 use chrono::Utc;
+use flywheel_core::agents_invoke::AgentCredential;
 use flywheel_core::audit::StopFlag;
 use flywheel_core::deadline_config::DeadlineConfig;
 use flywheel_core::faults::{FaultClass, classify_error};
@@ -45,12 +46,14 @@ pub const LOG_PREFIX: &str = "[autopilot]";
 pub const USAGE: &str = "usage: flywheel autopilot [-h] [--tasks-dir TASKS_DIR] [--model MODEL]
                           [--target-depth TARGET_DEPTH] [--interval INTERVAL]
                           [--once] [--dry-run] [--activity-file ACTIVITY_FILE]
-                          [--pause] [--resume] [--agent AGENT]";
+                          [--pause] [--resume] [--agent AGENT]
+                          [--account ACCOUNT]";
 
 const HELP: &str = "usage: flywheel autopilot [-h] [--tasks-dir TASKS_DIR] [--model MODEL]
                           [--target-depth TARGET_DEPTH] [--interval INTERVAL]
                           [--once] [--dry-run] [--activity-file ACTIVITY_FILE]
                           [--pause] [--resume] [--agent AGENT]
+                          [--account ACCOUNT]
 
 Keep the work queue full with verifiable, tier-prioritized tasks. Runs as a
 neverending daemon by default; --once runs a single refill pass and exits.
@@ -74,9 +77,12 @@ options:
                         <activity file>.paused) and exit.
   --resume              Let a paused daemon run cycles again and exit.
   --agent AGENT         The agent adapter discovery and authoring run on
-                        (claude-code default, or codex).";
+                        (claude-code default, or codex).
+  --account ACCOUNT     Run under this account of the --agent (fw hub
+                        account ls). Discovery always runs on Claude Code:
+                        with --agent codex it keeps the CLI's own login.";
 
-const LONG_OPTIONS: [&str; 11] = [
+const LONG_OPTIONS: [&str; 12] = [
     "--help",
     "--tasks-dir",
     "--model",
@@ -88,6 +94,7 @@ const LONG_OPTIONS: [&str; 11] = [
     "--pause",
     "--resume",
     "--agent",
+    "--account",
 ];
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -102,6 +109,7 @@ pub struct AutopilotArgs {
     pub resume: bool,
     pub dry_run: bool,
     pub agent: Option<String>,
+    pub account: Option<String>,
     pub help: bool,
 }
 
@@ -242,6 +250,7 @@ pub fn parse_args(argv: &[String]) -> Result<AutopilotArgs, String> {
             "--tasks-dir" => args.tasks_dir = Some(take_value(option, inline, &mut iter)?),
             "--model" => args.model = Some(take_value(option, inline, &mut iter)?),
             "--agent" => args.agent = Some(take_value(option, inline, &mut iter)?),
+            "--account" => args.account = Some(take_value(option, inline, &mut iter)?),
             "--dry-run" => {
                 reject_inline(option, inline)?;
                 args.dry_run = true;
@@ -465,6 +474,7 @@ pub struct SinglePassSpec {
     pub deadlines: Option<DeadlineConfig>,
     pub agent_id: Option<String>,
     pub agent_transport: Option<String>,
+    pub credential: Option<AgentCredential>,
     pub authoring_concurrency: usize,
     pub discovery_cache: Option<PathBuf>,
     pub discovery_cache_ttl_seconds: f64,
@@ -482,6 +492,7 @@ impl SinglePassSpec {
             deadlines: None,
             agent_id: None,
             agent_transport: None,
+            credential: None,
             authoring_concurrency: usize::try_from(DEFAULT_AUTOPILOT_AUTHORING_CONCURRENCY)
                 .unwrap_or(1),
             discovery_cache: None,
@@ -503,6 +514,7 @@ pub async fn run_single_pass(
     options.deadlines = spec.deadlines.clone();
     options.agent_id = spec.agent_id.clone();
     options.agent_transport = spec.agent_transport.clone();
+    options.credential = spec.credential.clone();
     options.authoring_concurrency = spec.authoring_concurrency.max(1);
     options.discovery_cache = spec.discovery_cache.clone();
     options.discovery_cache_ttl_seconds = spec.discovery_cache_ttl_seconds;
@@ -1184,6 +1196,20 @@ pub fn run_main(argv: &[String], host: &dyn AutopilotHost) -> i32 {
     ) {
         policy.agent_id = Some(agent.to_owned());
     }
+    if let Some(account) = &args.account {
+        let bound = policy
+            .as_mut()
+            .ok_or_else(|| "--account needs a project policy".to_owned())
+            .and_then(|policy| {
+                policy.account = Some(account.clone());
+                let home = crate::home::Home::from_env().map_err(|e| e.to_string())?;
+                policy.bind_account(&home).map_err(|e| e.to_string())
+            });
+        if let Err(why) = bound {
+            stderr(&format!("flywheel autopilot: {why}"));
+            return 2;
+        }
+    }
     let policy = policy.as_ref();
     let log_dir = autopilot_log_dir(policy, &repo_root);
     let activity_path = match args.activity_file.as_deref().filter(|p| !p.is_empty()) {
@@ -1250,6 +1276,7 @@ pub fn run_main(argv: &[String], host: &dyn AutopilotHost) -> i32 {
         deadlines: policy.map(|p| p.deadlines.clone()),
         agent_id: policy.and_then(|p| p.agent_id.clone()),
         agent_transport: None,
+        credential: policy.and_then(|p| p.agent_credential.clone()),
         authoring_concurrency: policy
             .map_or(DEFAULT_AUTOPILOT_AUTHORING_CONCURRENCY, |p| {
                 p.autopilot_authoring_concurrency
@@ -1518,6 +1545,8 @@ mod tests {
             "a.json",
             "--agent",
             "codex",
+            "--account",
+            "work",
         ]))
         .unwrap();
         assert_eq!(
@@ -1533,6 +1562,7 @@ mod tests {
                 resume: false,
                 dry_run: false,
                 agent: Some("codex".into()),
+                account: Some("work".into()),
                 help: false,
             }
         );

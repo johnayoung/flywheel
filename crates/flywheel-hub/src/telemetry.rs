@@ -257,6 +257,11 @@ impl Telemetry {
         out
     }
 
+    pub fn hooked(&self, session: &str) -> bool {
+        let key = (self.inner.host.clone(), session.to_owned());
+        lock(&self.inner.live).get(&key).is_some_and(|s| s.hooked)
+    }
+
     pub fn snapshot(&self, session: &str) -> Option<Snapshot> {
         let key = (self.inner.host.clone(), session.to_owned());
         lock(&self.inner.live).get(&key).map(SessionState::snapshot)

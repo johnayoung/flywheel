@@ -11,6 +11,8 @@ pub(super) struct Capture {
     url: RwLock<Option<String>>,
     pub(super) status_lines: Mutex<HashSet<String>>,
     pub(super) claude_version: Mutex<Option<(u32, u32, u32)>>,
+    pub(super) codex_hooks: Mutex<super::agents::codex::KnownHooks>,
+    limits: Mutex<std::collections::HashMap<String, String>>,
     ended_by: Mutex<std::collections::HashMap<String, String>>,
     pub(super) token: Mutex<Option<String>>,
 }
@@ -91,9 +93,24 @@ impl Hub {
             .into_iter()
             .partition(|d| matches!(d.what, What::BackgroundFinished { .. }));
         self.telemetry.record(&record.id, ends);
+        let hooked = self.telemetry.hooked(&record.id);
+        if hooked {
+            let now = self.telemetry.snapshot(&record.id);
+            drafts = crate::telemetry::codex::beside_hooks(
+                drafts,
+                now.as_ref().and_then(|snap| snap.turn_started),
+                now.as_ref().map_or(0, |snap| snap.last_ts),
+            );
+        }
         if drafts.is_empty() {
             return;
         }
+        let failed = drafts
+            .iter()
+            .any(|d| matches!(d.what, What::TurnFailed { .. }));
+        let limited = drafts
+            .iter()
+            .any(|d| failed && matches!(d.what, What::RateLimited { .. }));
         name_session(&mut drafts, record.kind, record);
         if let Some(title) = drafts.iter().find_map(|d| match &d.what {
             What::TurnStarted { title, .. } => Some(title.clone()),
@@ -118,6 +135,33 @@ impl Hub {
             }
         }
         self.telemetry.record_log(&record.id, drafts);
+        if hooked && limited {
+            self.arm_rate_limit_resume(&record.id);
+        }
+        if hooked && failed {
+            self.turn_failed(&record.id, record.kind);
+        }
+    }
+
+    pub(super) fn note_limits(&self, session: &str, limits: Option<String>) {
+        let mut known = self
+            .capture
+            .limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match limits {
+            Some(limits) => known.insert(session.to_owned(), limits),
+            None => known.remove(session),
+        };
+    }
+
+    pub(super) fn limits_of(&self, session: &str) -> Option<String> {
+        self.capture
+            .limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(session)
+            .cloned()
     }
 
     pub(super) fn note_ending(&self, id: &str, by: &crate::state::Actor) {
@@ -142,6 +186,7 @@ impl Hub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
+        self.note_limits(id, None);
         if self.telemetry.snapshot(id).is_some() {
             self.telemetry.record(
                 id,

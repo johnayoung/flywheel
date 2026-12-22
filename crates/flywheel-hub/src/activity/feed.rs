@@ -19,6 +19,7 @@ const COMMANDS_FRESH: chrono::Duration = chrono::Duration::minutes(15);
 struct Pending {
     about: Value,
     cost_usd: f64,
+    estimated: bool,
     tokens: u64,
     first: Instant,
     last: Instant,
@@ -215,7 +216,9 @@ impl Activity {
         }
     }
 
-    fn note_usage(&self, id: &str, about: Value, cost: f64, tokens: u64) {
+    fn note_usage(&self, id: &str, about: Value, cost: &crate::usage::Cost) {
+        let (estimated, tokens) = (cost.cost_estimated, cost.total_tokens);
+        let cost = cost.cost_usd;
         let mut spend = lock(&self.spend);
         let (was_cost, was_tokens) = spend.seen.get(id).copied().unwrap_or((0.0, 0));
         spend.seen.insert(id.to_owned(), (cost, tokens));
@@ -228,6 +231,7 @@ impl Activity {
         let pending = spend.pending.entry(id.to_owned()).or_insert(Pending {
             about,
             cost_usd: 0.0,
+            estimated,
             tokens: 0,
             first: now,
             last: now,
@@ -257,11 +261,12 @@ impl Activity {
                     format!(
                         "used {} tokens, {}",
                         short_count(p.tokens),
-                        crate::util::dollars(p.cost_usd)
+                        crate::util::dollars_or_estimate(p.cost_usd, p.estimated)
                     ),
                 )
                 .about(&p.about)
                 .with("cost_usd", cost)
+                .with("cost_estimated", p.estimated)
                 .with("tokens", p.tokens)
             })
             .collect()
@@ -278,11 +283,12 @@ impl Activity {
                 format!(
                     "used {} tokens, {}",
                     short_count(p.tokens),
-                    crate::util::dollars(p.cost_usd)
+                    crate::util::dollars_or_estimate(p.cost_usd, p.estimated)
                 ),
             )
             .about(&p.about)
             .with("cost_usd", cost)
+            .with("cost_estimated", p.estimated)
             .with("tokens", p.tokens),
         )
     }
@@ -458,12 +464,7 @@ impl Hub {
                 let Some(about) = self.event_session(&session_id) else {
                     return;
                 };
-                self.activity().note_usage(
-                    &session_id,
-                    about,
-                    usage.total.cost_usd,
-                    usage.total.total_tokens,
-                );
+                self.activity().note_usage(&session_id, about, &usage.total);
             }
             HubEvent::PluginRan {
                 plugin,

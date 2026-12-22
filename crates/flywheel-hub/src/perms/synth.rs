@@ -46,6 +46,14 @@ impl Request {
         }
     }
 
+    pub fn hook_tool(&self) -> &str {
+        match (self.agent, self.tool.as_str()) {
+            (SessionKind::Codex, "exec") => "Bash",
+            (SessionKind::Codex, "patch") => "apply_patch",
+            (_, tool) => tool,
+        }
+    }
+
     pub fn summary(&self) -> String {
         let what = match &self.target {
             Target::Command { command } => command.lines().next().unwrap_or("").to_owned(),
@@ -54,6 +62,14 @@ impl Request {
             Target::Tool { name } => name.clone(),
         };
         format!("{}: {what}", self.tool)
+    }
+}
+
+pub fn from_hook(kind: SessionKind, payload: &serde_json::Value, cwd: &Path) -> Option<Request> {
+    match kind {
+        SessionKind::Claude => claude::from_hook(payload, cwd),
+        SessionKind::Codex => codex::from_hook(payload, cwd),
+        SessionKind::Shell => None,
     }
 }
 

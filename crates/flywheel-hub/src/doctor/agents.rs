@@ -1,4 +1,5 @@
 use super::{Check, Level, PROBE_TIMEOUT};
+use crate::accounts::codex;
 use crate::agent::{self, SessionKind};
 use crate::review::runner::{self, Spec};
 use std::ffi::OsStr;
@@ -150,6 +151,119 @@ pub(crate) fn hooks_check(claude: Option<&Path>, exe: Option<&Path>) -> Check {
     }
 }
 
+pub(crate) fn codex_checks(program: &Path, exe: Option<&Path>, state_dir: &Path) -> Vec<Check> {
+    let shared = codex::shared_home_from_env().filter(|h| h.is_dir());
+    let inside_a_login = std::env::var_os(codex::HOME_ENV)
+        .is_some_and(|home| codex::is_login_home(Path::new(&home)));
+    let default = match shared.as_deref().filter(|_| inside_a_login) {
+        Some(home) => sign_in_check(None, codex::sign_in_at(program, home), "codex login"),
+        None => codex_login_check(bounded(program, &["login", "status"]).as_ref()),
+    };
+    let mut checks = vec![default, codex_hooks_check(program, shared.as_deref(), exe)];
+    for login in codex::list(state_dir) {
+        let home = codex::home(state_dir, &login.name);
+        let fix = codex::login_command(state_dir, &login.name);
+        checks.push(sign_in_check(
+            Some(&login.name),
+            codex::sign_in_at(program, &home),
+            &fix,
+        ));
+        let mut hooks = codex_hooks_check(program, Some(&home), exe);
+        hooks.summary = format!("login {}: {}", login.name, hooks.summary);
+        checks.push(hooks);
+    }
+    checks
+}
+
+fn sign_in_check(login: Option<&str>, state: codex::SignIn, fix: &str) -> Check {
+    let id = "codex login";
+    let who = login.map_or_else(|| "Codex".to_owned(), |name| format!("login {name}"));
+    match state {
+        codex::SignIn::In => Check::new(id, Level::Ok, format!("{who}: signed in")),
+        codex::SignIn::Out => Check::new(
+            id,
+            Level::Warn,
+            format!("{who}: not signed in, its sessions stop at a login screen"),
+        )
+        .fix(format!("run `{fix}`")),
+        codex::SignIn::Unknown => Check::new(
+            id,
+            Level::Warn,
+            format!("{who}: `codex login status` gave no answer"),
+        )
+        .fix("run it by hand: a first run may wait on a prompt"),
+    }
+}
+
+pub(crate) fn codex_login_check(out: Option<&runner::Output>) -> Check {
+    let id = "codex login";
+    match out {
+        Some(out) if out.success() => {
+            let said = [out.stdout_text(), out.error_text()]
+                .iter()
+                .map(|t| first_line(t))
+                .find(|l| !l.is_empty())
+                .unwrap_or_else(|| "logged in".to_owned());
+            Check::new(id, Level::Ok, said)
+        }
+        Some(_) => Check::new(
+            id,
+            Level::Warn,
+            "Codex is not logged in: its sessions stop at a login screen",
+        )
+        .fix("run `codex login`"),
+        None => Check::new(
+            id,
+            Level::Warn,
+            "`codex login status` did not answer in time",
+        )
+        .fix("run it by hand: a first run may wait on a prompt"),
+    }
+}
+
+fn codex_hooks_check(program: &Path, home: Option<&Path>, exe: Option<&Path>) -> Check {
+    use agent::codex::hooks;
+    let id = "codex hooks";
+    let Some(exe) = exe else {
+        return Check::new(id, Level::Warn, "cannot locate this program for the hooks");
+    };
+    let Some(version) = hooks::installed_version(program) else {
+        return Check::new(
+            id,
+            Level::Warn,
+            format!(
+                "cannot tell the version of {}: Codex sessions are read from the screen only",
+                program.display()
+            ),
+        )
+        .fix("install Codex from npm (`npm install -g @openai/codex`)");
+    };
+    if let Some(old) = hooks::too_old(version) {
+        return Check::new(id, Level::Warn, old).fix("run `codex update`");
+    }
+    let report = vec![exe.to_string_lossy().into_owned(), "hub".to_owned()];
+    match hooks::look_up(program, home.map(Path::as_os_str), version, &report) {
+        Ok(trust) => Check::new(
+            id,
+            Level::Ok,
+            format!(
+                "Codex {} accepts the hub's {} hooks",
+                hooks::version_text(version),
+                trust.len()
+            ),
+        ),
+        Err(e) => Check::new(
+            id,
+            Level::Warn,
+            format!("{e}: Codex sessions are read from the screen only"),
+        )
+        .fix(
+            "check that `codex features list` shows hooks on and that no managed config turns them \
+             off, then start a new session",
+        ),
+    }
+}
+
 pub fn hooks_shape(settings: &serde_json::Value) -> Result<(), String> {
     let hooks = settings["hooks"]
         .as_object()
@@ -195,4 +309,31 @@ pub fn hooks_shape(settings: &serde_json::Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(code: i32, stdout: &str, stderr: &str) -> runner::Output {
+        runner::Output {
+            code: Some(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.to_owned(),
+            truncated: false,
+            timed_out: false,
+        }
+    }
+
+    #[test]
+    fn a_codex_login_is_read_from_its_exit_code_and_a_failure_says_what_to_run() {
+        let ok = codex_login_check(Some(&said(0, "", "Logged in using ChatGPT\n")));
+        assert_eq!(ok.level, Level::Ok);
+        assert!(ok.summary.contains("Logged in using ChatGPT"));
+        for out in [Some(said(1, "", "Not logged in\n")), None] {
+            let failed = codex_login_check(out.as_ref());
+            assert_eq!(failed.level, Level::Warn);
+            assert!(failed.fix.is_some());
+        }
+    }
 }

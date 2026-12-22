@@ -24,13 +24,17 @@ pub struct Traits {
     pub label: &'static str,
     pub launch_fields: &'static [&'static str],
     pub env_markers: &'static [&'static str],
-    pub conversation_key: Option<&'static str>,
+    pub conversation_keys: &'static [&'static str],
     pub preassigned_conversation: bool,
     pub takes_account: bool,
     pub takes_hub_models: bool,
     pub hooks_cover_turns: bool,
     pub hooks_ask_permission: bool,
+    pub hooks_precede_dialogs: bool,
+    pub no_ends_turn: bool,
     pub hides_hub_calls: bool,
+    pub cost_from_prices: bool,
+    pub defers_tools: bool,
     pub ctrl_j_newline: bool,
     pub screen_file: &'static str,
     pub screen_rules: &'static str,
@@ -44,13 +48,17 @@ const SHELL: Traits = Traits {
     label: "shell",
     launch_fields: &[],
     env_markers: &[],
-    conversation_key: None,
+    conversation_keys: &[],
     preassigned_conversation: false,
     takes_account: false,
     takes_hub_models: false,
     hooks_cover_turns: false,
     hooks_ask_permission: false,
+    hooks_precede_dialogs: false,
+    no_ends_turn: false,
     hides_hub_calls: false,
+    cost_from_prices: false,
+    defers_tools: false,
     ctrl_j_newline: false,
     screen_file: "shell.toml",
     screen_rules: include_str!("../detect/shell.toml"),
@@ -244,6 +252,17 @@ pub fn sh_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
 
+pub fn with_session_dirs(text: &str, artifacts: Option<&Path>) -> String {
+    match artifacts {
+        Some(dir) => format!(
+            "{text} Your artifacts dir is {}; your scratch dir is {}.",
+            dir.display(),
+            crate::artifacts::scratch_dir(dir).display()
+        ),
+        None => text.to_owned(),
+    }
+}
+
 pub fn with_lead_instructions(text: String, lead: Option<&str>) -> String {
     match lead.map(str::trim).filter(|l| !l.is_empty()) {
         Some(lead) => format!("{text}\n\n{lead}"),
@@ -422,8 +441,10 @@ pub fn read_report(
 }
 
 pub fn reported_conversation(kind: SessionKind, payload: &serde_json::Value) -> Option<String> {
-    payload
-        .get(kind.traits().conversation_key?)
+    kind.traits()
+        .conversation_keys
+        .iter()
+        .find_map(|key| payload.get(key))
         .and_then(|v| v.as_str())
         .filter(|id| is_conversation_id(id))
         .map(str::to_owned)

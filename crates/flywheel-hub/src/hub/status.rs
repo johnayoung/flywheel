@@ -165,6 +165,9 @@ impl Hub {
                     let manifest = hub.detection.manifest(kind);
                     let verdict = manifest.evaluate(&screen.lines);
                     let file = manifest.source_file();
+                    let hooked = hub.telemetry.hooked(&id);
+                    let dialog_due = kind.traits().hooks_precede_dialogs
+                        && hub.perms().pending_for(&id).is_some();
                     let decision = tracker.observe(Look {
                         status,
                         reported,
@@ -173,6 +176,8 @@ impl Hub {
                         file: &file,
                         now,
                         last_output,
+                        hooked,
+                        dialog_due,
                     });
                     if let Some(decision) = decision
                         && hub.apply_screen(&id, generation, spell, decision)
@@ -244,6 +249,7 @@ impl Hub {
             explanation.status = board.status(id, Audience::Anyone, refine);
             explanation.source = board.source(id).cloned();
             explanation.source_label = explanation.source.as_ref().map(StatusSource::label);
+            explanation.limits = self.limits_of(id);
         }
         Ok(explanation)
     }
@@ -281,6 +287,7 @@ impl Hub {
             && transition.after.view.as_ref().map(|v| v.status) == Some(AgentStatus::Blocked)
         {
             self.perms_note_blocked(id);
+            self.note_confirmed_wait(id);
         }
         if !matches!(before, Some(AgentStatus::Blocked | AgentStatus::Working))
             && self
@@ -296,6 +303,42 @@ impl Hub {
         self.emit(HubEvent::Status {
             session_id: id.to_owned(),
         });
+    }
+
+    fn note_confirmed_wait(&self, id: &str) {
+        let precedes = self
+            .store()
+            .session(id)
+            .is_ok_and(|r| r.kind.traits().hooks_precede_dialogs);
+        if let Some(request) = self.perms().pending_for(id).filter(|_| precedes) {
+            self.telemetry.record(
+                id,
+                vec![crate::telemetry::Draft::new(
+                    crate::telemetry::now_ms(),
+                    crate::telemetry::What::WaitStarted {
+                        reason: crate::telemetry::event::WaitReason::Permission,
+                        tool: Some(request.hook_tool().to_owned()),
+                    },
+                )],
+            );
+        }
+    }
+
+    pub(super) fn turn_failed(&self, id: &str, agent: SessionKind) {
+        let Some(generation) = self.board().generation(id) else {
+            return;
+        };
+        self.perms().clear_pending(id);
+        self.apply_signal(
+            id,
+            generation,
+            Signal::Done,
+            None,
+            StatusSource::Hook {
+                agent: agent.as_str().to_owned(),
+                event: "failed turn".to_owned(),
+            },
+        );
     }
 
     pub fn handle_report(&self, report: Report) -> Result<(), String> {
@@ -341,11 +384,17 @@ impl Hub {
         if let Some(reported) = agent::reported_conversation(kind, &payload)
             && conversation.as_deref() != Some(reported.as_str())
         {
-            match self
+            let set = self
                 .store()
-                .set_agent_session_id(&report.session, &reported)
-            {
-                Ok(true) => self.emit(HubEvent::Sessions),
+                .set_agent_session_id(&report.session, &reported);
+            match set {
+                Ok(true) => {
+                    let record = self.store().session(&report.session).cloned();
+                    if let Ok(record) = record {
+                        self.note_conversation_login(&record, &reported);
+                    }
+                    self.emit(HubEvent::Sessions);
+                }
                 Ok(false) => {}
                 Err(e) => saved = Err(e.to_string()),
             }

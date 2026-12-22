@@ -351,7 +351,7 @@ pub fn tokens_label(n: u64) -> String {
 pub fn cost_label(cost: &Value) -> String {
     let usd = cost.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
     let priced = cost.get("priced").and_then(Value::as_bool) != Some(false);
-    let amount = crate::util::dollars(usd);
+    let amount = crate::util::dollars_or_estimate(usd, cost["cost_estimated"] == true);
     if priced {
         amount
     } else if usd == 0.0 {
@@ -751,8 +751,8 @@ pub(crate) struct NewArgs {
     /// folder's current branch).
     #[arg(long, requires = "worktree", value_name = "REF")]
     base: Option<String>,
-    /// Claude: launch under this account (`fw hub account ls`) instead of
-    /// the CLI's own login.
+    /// Agents: launch under this account of the agent (`fw hub account ls`)
+    /// instead of the CLI's own login.
     #[arg(long, value_name = "NAME")]
     account: Option<String>,
     /// Agents: resume the folder's conversation ID (`fw hub conversations`
@@ -950,8 +950,10 @@ fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
         }
     }
     let view = conn.blocking_call("POST", "/api/sessions", Some(&body))?;
-    if args.account.is_some() {
-        let _ = writeln!(err, "fw hub: {}", crate::accounts::CONNECTOR_NOTE);
+    if args.account.is_some()
+        && let Some(store) = SessionKind::parse(&kind).and_then(crate::accounts::store_of)
+    {
+        let _ = writeln!(err, "fw hub: {}", store.note());
     }
     if let Some(worktree) = view.get("worktree") {
         let _ = writeln!(
@@ -1456,8 +1458,10 @@ pub(crate) struct RelaunchArgs {
     /// a time: to pick up a new agent CLI, MCP config, or hooks.
     #[arg(long, conflicts_with_all = ["never", "auto"])]
     all: bool,
-    /// Update Claude Code first (`claude update` on the hub's machine); a
-    /// failed update relaunches nothing.
+    /// Update the agents' CLIs first (`claude update`, and `codex update`
+    /// when a Codex session relaunches, on the hub's machine). A failed
+    /// update keeps that agent's sessions running and exits 1; the others
+    /// relaunch.
     #[arg(long, conflicts_with_all = ["never", "auto"])]
     update: bool,
     /// With --all: only sessions of this kind (claude, codex; repeatable).
@@ -1549,7 +1553,7 @@ fn relaunch_running(
     err: &mut dyn Write,
 ) -> i32 {
     if args.update {
-        let _ = writeln!(out, "updating Claude Code (claude update) ...");
+        let _ = writeln!(out, "updating the agent CLIs ...");
     }
     let body = json!({ "update": args.update, "kinds": args.kinds, "ids": ids, "now": args.now });
     let done = match conn.blocking_call("POST", "/api/sessions/relaunch-all", Some(&body)) {
@@ -1566,17 +1570,24 @@ fn relaunch_running(
             );
         }
     }
-    if done["relaunched"] != json!(true) {
-        for update in done["updates"].as_array().into_iter().flatten() {
-            let tail = str_field(update, "output");
-            if !tail.is_empty() {
-                let _ = writeln!(err, "{}", crate::search_cli::plain(tail));
-            }
+    let failed: Vec<&Value> = done["updates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|u| u["ok"] == json!(false))
+        .collect();
+    for update in &failed {
+        let tail = str_field(update, "output");
+        if !tail.is_empty() {
+            let _ = writeln!(err, "{}", crate::search_cli::plain(tail));
         }
+    }
+    let code = i32::from(!failed.is_empty());
+    if done["relaunched"] != json!(true) {
         return 1;
     }
     if !args.wait {
-        return 0;
+        return code;
     }
     let mut last = None;
     loop {
@@ -1590,8 +1601,13 @@ fn relaunch_running(
             .filter(|s| ids.is_empty() || ids.iter().any(|id| s["id"] == id.as_str()))
             .collect();
         if pending.is_empty() {
-            let _ = writeln!(out, "every session was relaunched");
-            return 0;
+            let which = if failed.is_empty() {
+                "every"
+            } else {
+                "every other"
+            };
+            let _ = writeln!(out, "{which} session was relaunched");
+            return code;
         }
         let line = format!(
             "{} to relaunch: {}",
@@ -1632,6 +1648,10 @@ pub(crate) struct ContinueArgs {
     /// session's numbered on (`docs` -> `docs 2`).
     #[arg(long)]
     name: Option<String>,
+    /// The account the new session runs under (`fw hub account ls`;
+    /// `default`: the CLI's own login). Default: the old session's.
+    #[arg(long, value_name = "NAME")]
+    account: Option<String>,
     /// Start it although an earlier successor of the session still runs
     /// (refused otherwise).
     #[arg(long)]
@@ -1666,6 +1686,7 @@ pub(crate) fn continue_session(
                 "prompt": prompt,
                 "handoff": args.handoff,
                 "name": args.name,
+                "account": args.account,
                 "another": args.another,
             })),
         )

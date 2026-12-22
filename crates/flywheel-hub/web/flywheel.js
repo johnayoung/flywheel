@@ -574,8 +574,8 @@ window.FwHubFlywheel = function (ctx) {
     }
     try {
       const request = { folder, workspace_id: workspace.id, another };
-      const account = where ? "" : chosenAccount(folder);
-      if (account) request.account = account;
+      const account = where ? null : chosenAccount(folder);
+      if (account) Object.assign(request, account);
       if (scoped) {
         request.tasks = [taskId];
         request.with_prereqs = withPrereqs;
@@ -940,42 +940,64 @@ window.FwHubFlywheel = function (ctx) {
     }
   }
 
+  const workerAccountKey = (workspaceId) => `fw-hub.worker-account.${workspaceId}`;
+
   async function loadAccounts(key) {
     const workspace = (ui.workspaceId && workspaceById(ui.workspaceId)) || workspaceFor(key);
     const workspaceId = workspace ? workspace.id : null;
-    const list = (await window.FwHubAccounts.list(api, `${via(key)}/api/claude-accounts`)) || [];
+    const shared = window.FwHubAccounts;
+    const agents = (await shared.agents(api, via(key))).filter((a) => a.supported);
     if (ui.folder !== key) return;
-    const remembered = workspaceId ? window.FwHubAccounts.remembered(workspaceId) : "";
-    const pick = list.some((a) => a.name === remembered) ? remembered : "";
-    ui.accounts = { folder: key, workspaceId, list, pick };
+    const remembered = workspaceId ? shared.read(workerAccountKey(workspaceId)) ?? `claude/${shared.remembered(workspaceId)}` : "";
+    ui.accounts = { folder: key, workspaceId, agents, pick: "" };
+    const picked = accountOf(ui.accounts, remembered);
+    if (picked && shared.ready(picked.account)) ui.accounts.pick = remembered;
     renderDrawer();
+  }
+
+  function accountOf(a, value) {
+    const [kind, name] = String(value || "").split("/");
+    const agent = a.agents.find((x) => x.kind === kind);
+    const account = agent && agent.accounts.find((x) => x.name === name);
+    return account ? { agent, account } : null;
   }
 
   function chosenAccount(key) {
     const a = ui.accounts;
-    return a && a.folder === key ? a.pick : "";
+    const picked = a && a.folder === key ? accountOf(a, a.pick) : null;
+    return picked ? { agent: picked.agent.kind, account: picked.account.name } : null;
   }
 
   function accountSelect(key, disabled) {
-    const a = ui.accounts && ui.accounts.folder === key ? ui.accounts : { list: [], pick: "", workspaceId: null };
-    const select = el("select", {
-      className: "fw-account",
-      disabled,
-      title: "Claude account the worker's agents run under (fw worker --account); CLI login uses the CLI's own",
-      "aria-label": "Worker account",
-    });
+    const shared = window.FwHubAccounts;
+    const a = ui.accounts && ui.accounts.folder === key ? ui.accounts : { agents: [], pick: "", workspaceId: null };
+    const base = "Account the worker's agents run under (fw worker --account); a Codex login runs them on Codex. CLI login is Claude's own";
+    const select = el(
+      "select",
+      { className: "fw-account", disabled, "aria-label": "Worker account" },
+      el("option", { value: "", textContent: "CLI login" }),
+      ...a.agents.filter((agent) => agent.accounts.length).map((agent) => el(
+        "optgroup",
+        { label: agent.label },
+        ...agent.accounts.map((account) => el("option", {
+          value: `${agent.kind}/${account.name}`,
+          textContent: shared.ready(account) ? account.name : `${account.name} (signed out)`,
+          disabled: !shared.ready(account),
+        })),
+      )),
+    );
     select.setAttribute("data-fw-worker-account", "");
-    window.FwHubAccounts.fill(select, el, a.list, a.workspaceId, a.pick);
+    select.value = a.pick;
+    const sync = () => {
+      const picked = accountOf(a, select.value);
+      select.title = picked && picked.agent.note ? `${base}. ${picked.agent.note}` : base;
+      select.classList.toggle("fw-account-token", !!picked);
+    };
     select.addEventListener("change", () => {
       a.pick = select.value;
-      if (a.workspaceId) window.FwHubAccounts.remember(a.workspaceId, select.value);
+      if (a.workspaceId) shared.write(workerAccountKey(a.workspaceId), select.value);
+      sync();
     });
-    const base = select.title;
-    const sync = () => {
-      select.title = select.value && window.FwHubAccounts.note ? `${base}. ${window.FwHubAccounts.note}` : base;
-      select.classList.toggle("fw-account-token", !!select.value);
-    };
-    select.addEventListener("change", sync);
     sync();
     return select;
   }

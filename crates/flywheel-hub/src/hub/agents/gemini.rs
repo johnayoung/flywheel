@@ -4,20 +4,26 @@ use crate::agent::{self, SessionKind, gemini as cli};
 use crate::conversations::{self, Conversation};
 use crate::daemon::wait_until;
 use crate::hub::loops::UNTRUSTED;
+use crate::perms::{same_request, synth};
 use crate::pty::PtySession;
-use crate::queue::input_line::unsent_on_screen;
+use crate::queue::input_line::{gemini_text, unsent_on_screen};
 use crate::report::Report;
 use crate::state::SessionRecord;
 use crate::telemetry::gemini::{self, Step, Track};
 use crate::telemetry::{Draft, What, claude, now_ms};
+use crate::util::Canonical;
 use crate::vt::TextSource;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 const LOOK_EVERY: Duration = Duration::from_millis(200);
 const KEY_GAP: Duration = Duration::from_millis(300);
+const ECHO_WAIT: Duration = Duration::from_secs(5);
+const DIALOG_WAIT: Duration = Duration::from_secs(1);
+const TOOLS_COMMAND: &str = "/mcp";
 const SCREEN_WAIT: Duration = Duration::from_secs(10);
 const TRUSTED_FILE: &str = "gemini/trusted";
 
@@ -42,7 +48,17 @@ impl Hub {
         env: &mut Vec<(String, String)>,
     ) -> bool {
         env.push((cli::NO_AUTO_UPDATE_ENV.to_owned(), "true".to_owned()));
-        self.with_track(&record.id, |track| *track = Track::default());
+        let resume = record.agent_session_id.as_deref().filter(|_| wiring.resume);
+        let track = match resume {
+            Some(conversation) => {
+                let transcript = self
+                    .gemini_home()
+                    .and_then(|home| cli::transcript(home, conversation));
+                Track::resuming(transcript.as_deref())
+            }
+            None => Track::default(),
+        };
+        self.with_track(&record.id, |known| *known = track);
         let options = options_of(record);
         let theirs = cli::user_settings(self.gemini_home());
         let cwd = record.cwd.to_string_lossy();
@@ -58,7 +74,6 @@ impl Hub {
             trust: trusted.then_some(&*cwd),
             theirs: theirs.as_ref(),
         });
-        let resume = record.agent_session_id.as_deref().filter(|_| wiring.resume);
         self.note_limits(
             &record.id,
             written.as_ref().err().map(|e| {
@@ -147,19 +162,51 @@ impl Hub {
             let payload = gemini::without_account(payload);
             self.telemetry
                 .record(session, gemini::status_line(&payload, now_ms()));
-            self.with_track(session, |track| track.status(&payload))
+            let cut = gemini::is_idle(&payload) && self.gemini_interrupted(session);
+            let several = self.with_track(session, |track| track.asks_one_of_several(&payload));
+            let dialog = several.then(|| self.gemini_dialog(session)).flatten();
+            let asks = |tool: &str, input: &Value| {
+                dialog.as_ref().is_some_and(|(shown, cwd)| {
+                    let call = json!({ "tool_name": tool, "tool_input": input });
+                    synth::from_hook(SessionKind::Gemini, &call, cwd)
+                        .is_some_and(|request| same_request(shown, &request))
+                })
+            };
+            let screen = gemini::Screen { cut, asks: &asks };
+            self.with_track(session, |track| track.status(&payload, screen))
         } else {
-            let steps = self.with_track(session, |track| track.hook(&report.event, &payload));
-            if steps.iter().any(|s| s.event == "UserPromptSubmit") {
-                self.note_gemini_model(session, &payload);
+            let (steps, resumed) = self.with_track(session, |track| {
+                (track.hook(&report.event, &payload), track.take_resume())
+            });
+            if resumed || steps.iter().any(|s| s.event == "UserPromptSubmit") {
+                self.note_gemini_model(session, &payload, resumed);
             }
             steps
         };
         self.gemini_reports(report, steps)
     }
 
+    fn gemini_dialog(&self, session: &str) -> Option<(synth::Request, PathBuf)> {
+        let cwd = self.store().session(session).ok()?.cwd.clone();
+        let cwd = cwd.canonical().unwrap_or(cwd);
+        let pty = Arc::downgrade(&self.live_session(session)?);
+        let mut shown = None;
+        wait_until(DIALOG_WAIT, || {
+            shown =
+                rows_of(&pty).and_then(|rows| synth::from_screen(SessionKind::Gemini, &rows, &cwd));
+            shown.is_some()
+        });
+        shown.map(|shown| (shown, cwd))
+    }
+
+    fn gemini_interrupted(&self, session: &str) -> bool {
+        self.live_session(session)
+            .is_some_and(|pty| cli::interrupted(&pty.screen_text(TextSource::Visible).lines))
+    }
+
     pub(super) fn gemini_lost_end(&self, record: &SessionRecord) -> Vec<Report> {
-        let steps = self.with_track(&record.id, |track| track.lost_end(Instant::now()));
+        let cut = self.gemini_interrupted(&record.id);
+        let steps = self.with_track(&record.id, |track| track.lost_end(Instant::now(), cut));
         let blank = Report {
             session: record.id.clone(),
             secret: String::new(),
@@ -203,11 +250,11 @@ impl Hub {
     }
 
     pub(super) fn record_gemini_report(&self, session: &str, event: &str, payload: &Value) {
-        let drafts = claude::hook_of(SessionKind::Gemini.as_str(), event, payload, now_ms());
+        let drafts = gemini::drafts(event, payload, now_ms());
         self.record_hook(session, SessionKind::Gemini, event, payload, drafts);
     }
 
-    fn note_gemini_model(&self, session: &str, payload: &Value) {
+    fn note_gemini_model(&self, session: &str, payload: &Value, resumed: bool) {
         let Some(root) = payload["rootConversationId"].as_str() else {
             return;
         };
@@ -223,7 +270,7 @@ impl Hub {
                 label: None,
                 dir: None,
                 links: None,
-                source: None,
+                source: resumed.then(|| "resume".to_owned()),
             },
         )];
         let record = self.store().session(session).ok().cloned();
@@ -283,8 +330,18 @@ impl Hub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);
-        if let Err(e) = cli::RuntimeDir::new(self.state_dir(), id).remove() {
-            eprintln!("fw hub: session {id}: its agy runtime dir is left: {e}");
+        let used: HashSet<String> = self
+            .store()
+            .sessions()
+            .iter()
+            .filter(|s| s.kind == SessionKind::Gemini && s.id != id)
+            .flat_map(|s| [Some(s.id.clone()), s.agent_session_id.clone()])
+            .flatten()
+            .collect();
+        for dir in cli::RuntimeDir::unused(self.state_dir(), id, &|name| used.contains(name)) {
+            if let Err(e) = dir.remove() {
+                eprintln!("fw hub: session {id}: its agy runtime dir is left: {e}");
+            }
         }
     }
 
@@ -368,15 +425,35 @@ fn connect(hub: &Weak<Hub>, pty: &Weak<PtySession>, id: &str) -> Option<()> {
             p.write(keys.to_vec());
         })
     };
-    press(b"/mcp")?;
+    let says = |rows: &[String]| gemini_text(rows).is_some_and(|text| text == TOOLS_COMMAND);
+    press(TOOLS_COMMAND.as_bytes())?;
+    let typed = wait_for(pty, ECHO_WAIT, says)?;
     std::thread::sleep(KEY_GAP);
+    if !typed || !says(&rows_of(pty)?) {
+        let after_theirs = gemini_text(&rows_of(pty)?)
+            .is_some_and(|text| text.len() > TOOLS_COMMAND.len() && text.ends_with(TOOLS_COMMAND));
+        if after_theirs {
+            press(&[0x7f; TOOLS_COMMAND.len()])?;
+        }
+        eprintln!("fw hub: session {id}: someone is typing: agy connects the hub's tools later");
+        return Some(());
+    }
     press(b"\r")?;
     if !wait_for(pty, SCREEN_WAIT, cli::tools_screen)? {
         eprintln!("fw hub: session {id}: agy's /mcp screen did not open");
-        press(b"\x15")?;
+        if says(&rows_of(pty)?) {
+            press(b"\x15")?;
+        }
         return Some(());
     }
-    if !wait_for(pty, cli::tools_wait(), cli::tools_connected)? {
+    wait_for(pty, cli::tools_wait(), |rows| {
+        cli::tools_connected(rows) || !cli::tools_screen(rows)
+    })?;
+    let rows = rows_of(pty)?;
+    if !cli::tools_screen(&rows) {
+        return Some(());
+    }
+    if !cli::tools_connected(&rows) {
         eprintln!("fw hub: session {id}: agy did not connect the hub's tools");
     }
     press(b"\x1b")?;

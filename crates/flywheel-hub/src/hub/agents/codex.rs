@@ -151,6 +151,7 @@ impl Hub {
         record: &SessionRecord,
         read: &[Draft],
         open: bool,
+        at_once: bool,
     ) -> Vec<Report> {
         let mut ends = self
             .capture
@@ -172,7 +173,7 @@ impl Hub {
             .snapshot(&record.id)
             .and_then(|snap| snap.turn_started);
         let still_open = open && turn.is_some_and(|started| started <= end.ts);
-        if still_open && now_ms() - end.ts < LOST_AFTER.as_millis() as i64 {
+        if still_open && !at_once && now_ms() - end.ts < LOST_AFTER.as_millis() as i64 {
             return Vec::new();
         }
         let Some(end) = ends.remove(&record.id).filter(|_| still_open) else {

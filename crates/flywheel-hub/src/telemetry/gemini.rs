@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub const RESUMED: &str = "TurnResumed";
+pub const INTERRUPT: &str = "Interrupt";
 pub const BACKGROUND: &str = "BackgroundStarted";
 pub const BACKGROUND_END: &str = "BackgroundFinished";
 
@@ -38,6 +39,20 @@ struct Open {
     agent: Option<String>,
     name: String,
     input: Value,
+    passed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Screen<'a> {
+    pub cut: bool,
+    pub asks: &'a dyn Fn(&str, &Value) -> bool,
+}
+
+impl Screen<'_> {
+    pub const BLANK: Self = Self {
+        cut: false,
+        asks: &|_, _| false,
+    };
 }
 
 #[derive(Debug, Clone, Default)]
@@ -54,6 +69,9 @@ pub struct Track {
     background: Vec<String>,
     compaction: Option<(PathBuf, u64)>,
     idle_since: Option<Instant>,
+    ended: Option<&'static str>,
+    declined: bool,
+    continues: bool,
 }
 
 fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -164,6 +182,21 @@ fn spawned(result: &str) -> Option<String> {
 }
 
 impl Track {
+    pub fn resuming(transcript: Option<&Path>) -> Self {
+        let mut track = Self {
+            continues: true,
+            ..Self::default()
+        };
+        if let Some(path) = transcript {
+            track.compacted(path);
+        }
+        track
+    }
+
+    pub fn take_resume(&mut self) -> bool {
+        self.root.is_some() && std::mem::take(&mut self.continues)
+    }
+
     pub fn root(&self) -> Option<&str> {
         self.root.as_deref()
     }
@@ -204,23 +237,34 @@ impl Track {
         Some(self.step("SubagentStart", Some(id), json!({ "agent_type": kind })))
     }
 
-    pub fn lost_end(&mut self, now: Instant) -> Vec<Step> {
+    pub fn lost_end(&mut self, now: Instant, cut: bool) -> Vec<Step> {
         let lost = self
             .idle_since
             .is_some_and(|since| now.saturating_duration_since(since) >= LOST_AFTER);
         if !lost {
             return Vec::new();
         }
-        self.idle_since = None;
-        self.running = false;
-        self.open.retain(|o| o.agent.is_some());
-        vec![self.end_turn(json!({}))]
+        vec![self.end_root(if cut { INTERRUPT } else { "Stop" })]
     }
 
-    fn end_turn(&mut self, extra: Value) -> Step {
+    fn end_root(&mut self, event: &'static str) -> Step {
+        self.running = false;
+        self.open.retain(|o| o.agent.is_some());
+        self.end_turn(event, json!({}))
+    }
+
+    fn end_turn(&mut self, event: &'static str, extra: Value) -> Step {
         self.turn = false;
         self.waiting = false;
-        self.step("Stop", None, extra)
+        self.declined = false;
+        self.idle_since = None;
+        self.ended = Some(event);
+        self.step(event, None, extra)
+    }
+
+    fn open_turn(&mut self) {
+        self.turn = true;
+        self.ended = None;
     }
 
     pub fn hook(&mut self, event: &str, payload: &Value) -> Vec<Step> {
@@ -231,17 +275,19 @@ impl Track {
         if self.root.as_deref() != Some(root) {
             *self = Self {
                 root: Some(root.to_owned()),
+                compaction: self.compaction.take(),
+                continues: self.continues,
                 ..Self::default()
             };
         }
-        self.idle_since = None;
+        let settled = self.idle_since.take().is_some();
         let agent = (conversation != root).then_some(conversation.as_str());
         match event {
             "SessionStart" => match agent {
                 Some(id) => self.child(id, true, None).into_iter().collect(),
                 None => vec![self.step("SessionStart", None, json!({ "source": "startup" }))],
             },
-            "PreInvocation" => self.invocation(agent, payload),
+            "PreInvocation" => self.invocation(agent, payload, settled),
             "PreToolUse" => self.tool_started(agent, payload),
             "PostToolUse" => self.tool_finished(agent, payload),
             "Stop" => self.stopped(agent, payload),
@@ -249,7 +295,10 @@ impl Track {
         }
     }
 
-    fn invocation(&mut self, agent: Option<&str>, payload: &Value) -> Vec<Step> {
+    fn invocation(&mut self, agent: Option<&str>, payload: &Value, settled: bool) -> Vec<Step> {
+        for open in &mut self.open {
+            open.passed |= open.agent.as_deref() == agent;
+        }
         if let Some(id) = agent {
             return self.child(id, true, None).into_iter().collect();
         }
@@ -257,16 +306,22 @@ impl Track {
         let prompt = str_of(payload, "lastUserInput").unwrap_or_default();
         let same = self.prompt.as_deref() == Some(prompt);
         let woken = first && same && std::mem::take(&mut self.may_wake);
+        let mut steps = Vec::new();
+        if first && !woken && settled && self.turn {
+            steps.push(self.end_root("Stop"));
+        }
         self.worked = self.worked && self.running && !first;
         self.running = true;
+        self.declined = false;
         if (first && !woken) || !same {
             self.prompt = Some(prompt.to_owned());
-            self.turn = true;
+            self.open_turn();
             self.may_wake = false;
-            return vec![self.step("UserPromptSubmit", None, json!({ "prompt": prompt }))];
+            steps.push(self.step("UserPromptSubmit", None, json!({ "prompt": prompt })));
+            return steps;
         }
         if woken || !self.turn {
-            self.turn = true;
+            self.open_turn();
             return vec![self.step(RESUMED, None, json!({}))];
         }
         Vec::new()
@@ -284,6 +339,7 @@ impl Track {
             agent: agent.map(str::to_owned),
             name: name.clone(),
             input: input.clone(),
+            passed: false,
         });
         let body = json!({ "tool_name": name, "tool_use_id": id, "tool_input": input });
         let mut steps = vec![self.step("PreToolUse", agent, body.clone())];
@@ -316,6 +372,7 @@ impl Track {
         let mut body = json!({ "tool_name": name, "tool_use_id": id, "tool_input": input });
         let event = match error.map(str::to_owned).or(failed) {
             Some(why) if why.contains("denied permission") || why.contains("User declined") => {
+                self.declined |= agent.is_none();
                 body["reason"] = json!(why);
                 "PermissionDenied"
             }
@@ -338,7 +395,9 @@ impl Track {
                 json!({ "task": id, "status": status }),
             ));
         }
-        steps.push(self.step(event, agent, body));
+        if agent.is_some() || self.ended.is_none() {
+            steps.push(self.step(event, agent, body));
+        }
         steps
     }
 
@@ -363,7 +422,7 @@ impl Track {
             let mut steps: Vec<Step> = self.child(id, false, None).into_iter().collect();
             steps.push(self.step("SubagentStop", Some(id), json!({})));
             if self.turn && !self.running && !self.child_running() {
-                steps.push(self.end_turn(json!({})));
+                steps.push(self.end_turn("Stop", json!({})));
             }
             return steps;
         }
@@ -373,7 +432,6 @@ impl Track {
         self.may_wake = self.child_running() || !self.background.is_empty();
         let reason = str_of(payload, "terminationReason").unwrap_or_default();
         if let Some(error) = str_of(payload, "error").or((reason == "ERROR").then_some("error")) {
-            self.turn = false;
             let limited = ["RESOURCE_EXHAUSTED", "429", "quota"]
                 .iter()
                 .any(|word| error.contains(word));
@@ -381,16 +439,16 @@ impl Track {
                 "error": if limited { "rate_limit" } else { "error" },
                 "error_details": error,
             });
-            steps.push(self.step("StopFailure", None, body));
+            steps.push(self.end_turn("StopFailure", body));
             return steps;
         }
-        if !self.child_running() {
-            steps.push(self.end_turn(json!({})));
+        if !self.child_running() && self.ended != Some("Stop") {
+            steps.push(self.end_turn("Stop", json!({})));
         }
         steps
     }
 
-    pub fn status(&mut self, payload: &Value) -> Vec<Step> {
+    pub fn status(&mut self, payload: &Value, screen: Screen<'_>) -> Vec<Step> {
         let state = str_of(payload, "agent_state").unwrap_or_default();
         let conversation = str_of(payload, "conversation_id");
         if conversation.is_none() || conversation != self.root.as_deref() {
@@ -399,16 +457,12 @@ impl Track {
         if matches!(state, "working" | "tool_use") && self.running {
             self.worked = true;
         }
-        let pending = payload
-            .get("tool_confirmation_pending")
-            .and_then(Value::as_bool)
-            == Some(true);
-        if pending {
+        if is_pending(payload) {
             self.idle_since = None;
             if std::mem::replace(&mut self.waiting, true) {
                 return Vec::new();
             }
-            return vec![self.asks(state)];
+            return vec![self.asks(state, screen)];
         }
         let resting = payload
             .get("subagents")
@@ -420,13 +474,13 @@ impl Track {
         if state == "idle" && resting {
             self.children.iter_mut().for_each(|c| c.running = false);
         }
-        let interrupted = state == "idle" && self.running && (self.worked || self.waiting);
-        if interrupted {
-            self.running = false;
-            self.open.retain(|o| o.agent.is_some());
+        let refused = self.waiting || self.declined;
+        if state == "idle" && self.turn && self.running && (refused || (self.worked && screen.cut))
+        {
+            return vec![self.end_root(INTERRUPT)];
         }
         if state == "idle" && self.turn && !self.running && !self.child_running() {
-            return vec![self.end_turn(json!({}))];
+            return vec![self.end_turn("Stop", json!({}))];
         }
         let settling = state == "idle" && self.turn && !self.child_running();
         self.idle_since = settling.then(|| self.idle_since.unwrap_or_else(Instant::now));
@@ -436,31 +490,48 @@ impl Track {
         Vec::new()
     }
 
-    fn asks(&self, state: &str) -> Step {
-        let own_first = state == "tool_use";
+    pub fn asks_one_of_several(&self, payload: &Value) -> bool {
+        !self.waiting && is_pending(payload) && self.askable().count() > 1
+    }
+
+    fn askable(&self) -> impl Iterator<Item = &Open> {
         let ours = format!("mcp__{}__", super::mcp::SERVER_NAME);
-        let mut calls: Vec<&Open> = self
-            .open
+        self.open
             .iter()
-            .filter(|o| o.name != "AskUserQuestion" && !o.name.starts_with(&ours))
-            .collect();
-        calls.sort_by_key(|o| o.agent.is_none() != own_first);
-        match calls.first() {
-            Some(open) => self.step(
-                "PermissionRequest",
-                open.agent.as_deref(),
-                json!({
-                    "tool_name": open.name,
-                    "tool_use_id": open.id,
-                    "tool_input": open.input,
-                }),
-            ),
-            None => self.step(
+            .filter(move |o| o.name != "AskUserQuestion" && !o.name.starts_with(&ours))
+    }
+
+    fn asks(&mut self, state: &str, screen: Screen<'_>) -> Step {
+        let own_first = state == "tool_use";
+        let asked = self
+            .askable()
+            .min_by_key(|o| {
+                (
+                    !(screen.asks)(&o.name, &o.input),
+                    o.passed,
+                    o.agent.is_none() != own_first,
+                )
+            })
+            .cloned();
+        let Some(asked) = asked else {
+            return self.step(
                 "PermissionRequest",
                 None,
                 json!({ "tool_name": "tool", "tool_input": {} }),
-            ),
+            );
+        };
+        for open in &mut self.open {
+            open.passed |= open.id == asked.id;
         }
+        self.step(
+            "PermissionRequest",
+            asked.agent.as_deref(),
+            json!({
+                "tool_name": asked.name,
+                "tool_use_id": asked.id,
+                "tool_input": asked.input,
+            }),
+        )
     }
 
     pub fn compacted(&mut self, transcript: &Path) -> bool {
@@ -520,6 +591,30 @@ fn call_id(payload: &Value, tool: &Value, name: &str) -> String {
     )
 }
 
+pub fn drafts(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
+    if event == INTERRUPT {
+        return vec![Draft::new(
+            ts,
+            What::TurnFinished {
+                ending: None,
+                quiet_for: None,
+            },
+        )];
+    }
+    super::claude::hook_of("gemini", event, payload, ts)
+}
+
+fn is_pending(payload: &Value) -> bool {
+    payload
+        .get("tool_confirmation_pending")
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+pub fn is_idle(payload: &Value) -> bool {
+    str_of(payload, "agent_state") == Some("idle")
+}
+
 pub fn background(step: &Step) -> Option<Draft> {
     let text = |key: &str| str_of(&step.payload, key).map(str::to_owned);
     let task = text("task")?;
@@ -555,6 +650,14 @@ fn window_name(bucket: &str) -> String {
     }
 }
 
+pub fn spends(model: &str, window: &str) -> bool {
+    let third_party = !model.is_empty()
+        && !model.starts_with("Gemini")
+        && !model.starts_with("gemini")
+        && !model.starts_with("Orchestrator");
+    window.starts_with("3p-") == third_party
+}
+
 pub fn status_line(payload: &Value, ts: i64) -> Vec<Draft> {
     let num = |value: &Value, key: &str| {
         value
@@ -581,13 +684,9 @@ pub fn status_line(payload: &Value, ts: i64) -> Vec<Draft> {
         .get("model")
         .and_then(|m| str_of(m, "id"))
         .unwrap_or_default();
-    let third_party = !model.is_empty()
-        && !model.starts_with("Gemini")
-        && !model.starts_with("gemini")
-        && !model.starts_with("Orchestrator");
     if let Some(Value::Object(quota)) = payload.get("quota") {
         for (bucket, reading) in quota {
-            if bucket.starts_with("3p-") != third_party {
+            if !spends(model, bucket) {
                 continue;
             }
             let Some(left) = num(reading, "remaining_fraction") else {

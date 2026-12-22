@@ -3,7 +3,7 @@ use super::{chars, is_rule};
 const MODE_HINT: [&str; 3] = ["(shift+tab", "to", "cycle)"];
 const DIALOG_FOOTER: &str = "↑/↓ Navigate";
 
-pub(super) fn unsent(rows: &[&str]) -> Option<usize> {
+fn typed<'a>(rows: &[&'a str]) -> Option<Vec<&'a str>> {
     let mut foot = rows.iter().rev().filter(|r| !r.trim().is_empty()).take(4);
     if foot.any(|r| r.contains(DIALOG_FOOTER)) {
         return None;
@@ -20,8 +20,18 @@ pub(super) fn unsent(rows: &[&str]) -> Option<usize> {
                     && rows[*top].chars().count() == rows[*bottom].chars().count()
             })?;
     let first = rows[top + 1].strip_prefix('>')?;
-    let typed = || std::iter::once(first).chain(rows[top + 2..bottom].iter().copied());
-    let words: Vec<&str> = typed().flat_map(str::split_whitespace).collect();
+    let typed: Vec<&str> = std::iter::once(first)
+        .chain(rows[top + 2..bottom].iter().copied())
+        .collect();
+    let words: Vec<&str> = typed.iter().flat_map(|r| r.split_whitespace()).collect();
     let hint = words.get(1) == Some(&"mode:") && words.ends_with(&MODE_HINT);
-    Some(if hint { 0 } else { chars(typed()) })
+    Some(if hint { Vec::new() } else { typed })
+}
+
+pub(super) fn unsent(rows: &[&str]) -> Option<usize> {
+    typed(rows).map(chars)
+}
+
+pub(super) fn text(rows: &[&str]) -> Option<String> {
+    typed(rows).map(|typed| typed.concat().trim().to_owned())
 }

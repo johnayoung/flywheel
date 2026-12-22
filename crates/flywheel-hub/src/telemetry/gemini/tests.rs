@@ -15,7 +15,7 @@ fn rows(name: &str) -> Vec<Value> {
 fn feed(track: &mut Track, row: &Value) -> Vec<Step> {
     let event = row["event"].as_str().unwrap();
     if event == "statusLine" {
-        track.status(&row["payload"])
+        track.status(&row["payload"], Screen::BLANK)
     } else {
         track.hook(event, &row["payload"])
     }
@@ -112,15 +112,99 @@ fn a_turn_without_the_tui_gives_the_tools_under_the_names_the_hub_knows() {
     assert_eq!(names(&steps).last(), Some(&"Stop"));
 }
 
+fn cut(track: &mut Track) -> Vec<Step> {
+    let screen = Screen {
+        cut: true,
+        ..Screen::BLANK
+    };
+    track.status(&status("idle", false)["payload"], screen)
+}
+
 #[test]
-fn esc_ends_the_turn_only_once_the_status_line_said_it_worked() {
+fn esc_interrupts_the_turn_once_the_status_line_said_it_worked() {
     let mut track = Track::default();
     prompted(&mut track, "go");
-    assert!(feed(&mut track, &status("idle", false)).is_empty());
+    assert!(cut(&mut track).is_empty(), "a line from before the prompt");
     assert!(feed(&mut track, &status("working", false)).is_empty());
-    assert_eq!(names(&feed(&mut track, &status("idle", false))), ["Stop"]);
-    assert!(feed(&mut track, &status("idle", false)).is_empty());
+    let steps = cut(&mut track);
+    assert_eq!(names(&steps), [INTERRUPT]);
+    let drafts = drafts(steps[0].event, &steps[0].payload, 1);
+    assert!(matches!(
+        drafts[..],
+        [Draft {
+            what: What::TurnFinished { ending: None, .. },
+            ..
+        }]
+    ));
+    assert!(cut(&mut track).is_empty(), "once");
     assert_eq!(names(&prompted(&mut track, "go")), ["UserPromptSubmit"]);
+}
+
+#[test]
+fn a_no_that_ends_the_turn_is_an_interrupt() {
+    let mut track = Track::default();
+    prompted(&mut track, "go");
+    let call = json!({ "id": "c1", "name": "write_file", "args": { "Path": "/r/a" } });
+    feed(
+        &mut track,
+        &hook("PreToolUse", ROOT, json!({ "toolCall": call })),
+    );
+    feed(&mut track, &status("tool_use", true));
+    let mut dismissed = track.clone();
+    assert_eq!(
+        names(&feed(&mut dismissed, &status("idle", false))),
+        [INTERRUPT]
+    );
+    let declined = json!({ "toolCall": call, "error": "User declined the tool call" });
+    feed(&mut track, &hook("PostToolUse", ROOT, declined));
+    assert_eq!(
+        names(&feed(&mut track, &status("idle", false))),
+        [INTERRUPT]
+    );
+}
+
+#[test]
+fn a_worked_turn_whose_stop_was_lost_is_finished_and_not_interrupted() {
+    let mut track = Track::default();
+    prompted(&mut track, "go");
+    feed(&mut track, &status("working", false));
+    assert!(feed(&mut track, &status("idle", false)).is_empty());
+    let late = Instant::now() + LOST_AFTER;
+    assert_eq!(
+        names(&track.clone().lost_end(late, true)),
+        [INTERRUPT],
+        "the screen drew it late"
+    );
+    let mut next = track.clone();
+    assert_eq!(
+        names(&prompted(&mut next, "more")),
+        ["Stop", "UserPromptSubmit"]
+    );
+    assert_eq!(names(&track.lost_end(late, false)), ["Stop"]);
+    let stop = hook("Stop", ROOT, json!({}));
+    assert!(feed(&mut track, &stop).is_empty(), "a late report");
+}
+
+#[test]
+fn a_resumed_conversation_says_so_once_and_sees_its_first_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("transcript_full.jsonl");
+    let before = "{\"type\":\"USER_INPUT\"}\n";
+    std::fs::write(&path, before).unwrap();
+    let mut track = Track::resuming(Some(&path));
+    assert!(!track.take_resume(), "no hook has spoken");
+    std::fs::write(&path, format!("{before}{{\"type\":\"CHECKPOINT\"}}\n")).unwrap();
+    assert!(track.compacted(&path));
+    assert!(!track.compacted(&path));
+    prompted(&mut track, "go");
+    assert!(track.take_resume());
+    assert!(!track.take_resume());
+    std::fs::write(
+        &path,
+        format!("{before}{{\"type\":\"CHECKPOINT\"}}\n{{\"type\":\"CHECKPOINT\"}}\n"),
+    )
+    .unwrap();
+    assert!(track.compacted(&path), "the first hook keeps the place");
 }
 
 #[test]
@@ -142,6 +226,43 @@ fn an_approval_is_asked_once_and_its_answer_resumes_the_turn() {
         names(&feed(&mut track, &status("working", false))),
         [RESUMED]
     );
+}
+
+#[test]
+fn an_approval_names_the_call_that_waits_and_not_one_already_running() {
+    let start = |track: &mut Track, id: &str, command: &str| {
+        let call = json!({ "id": id, "name": "run_command", "args": { "CommandLine": command } });
+        feed(
+            track,
+            &hook("PreToolUse", ROOT, json!({ "toolCall": call })),
+        );
+    };
+    let asked = |steps: &[Step]| steps[0].payload["tool_input"]["command"].clone();
+    let mut track = Track::default();
+    prompted(&mut track, "go");
+    start(&mut track, "c1", "npm run dev");
+    let mut together = track.clone();
+    let next = json!({ "invocationNum": 1, "lastUserInput": "go" });
+    feed(&mut track, &hook("PreInvocation", ROOT, next));
+    start(&mut track, "c2", "rm -rf build");
+    let pending = status("tool_use", true);
+    assert_eq!(asked(&feed(&mut track, &pending)), "rm -rf build");
+
+    start(&mut together, "c2", "rm -rf build");
+    assert!(together.asks_one_of_several(&pending["payload"]));
+    let mut in_turn = together.clone();
+    let shown = |_: &str, input: &Value| input["command"] == "rm -rf build";
+    let screen = Screen {
+        asks: &shown,
+        ..Screen::BLANK
+    };
+    let steps = together.status(&pending["payload"], screen);
+    assert_eq!(asked(&steps), "rm -rf build", "the dialog names it");
+
+    assert_eq!(asked(&feed(&mut in_turn, &pending)), "npm run dev");
+    feed(&mut in_turn, &status("tool_use", false));
+    let steps = feed(&mut in_turn, &pending);
+    assert_eq!(asked(&steps), "rm -rf build", "the first was answered");
 }
 
 #[test]
@@ -278,7 +399,7 @@ fn a_command_still_running_at_the_stop_is_background_work_until_it_ends() {
     );
     let done = json!({ "toolCall": call, "result": "Command exited with code 0." });
     let steps = feed(&mut track, &hook("PostToolUse", ROOT, done));
-    assert_eq!(names(&steps), [BACKGROUND_END, "PostToolUse"]);
+    assert_eq!(names(&steps), [BACKGROUND_END], "the turn is over");
     assert_eq!(names(&prompted(&mut track, "go")), [RESUMED]);
 }
 
@@ -321,19 +442,19 @@ fn an_idle_line_no_stop_follows_ends_the_turn_and_newer_work_does_not() {
     prompted(&mut track, "fix it");
     assert!(feed(&mut track, &status("idle", false)).is_empty());
     let late = Instant::now() + LOST_AFTER;
-    assert!(track.clone().lost_end(Instant::now()).is_empty());
-    assert_eq!(names(&track.clone().lost_end(late)), ["Stop"]);
+    assert!(track.clone().lost_end(Instant::now(), false).is_empty());
+    assert_eq!(names(&track.clone().lost_end(late, false)), ["Stop"]);
 
     let mut working = track.clone();
     feed(&mut working, &status("working", false));
-    assert!(working.lost_end(late).is_empty());
+    assert!(working.lost_end(late, false).is_empty());
     let mut asking = track.clone();
     feed(&mut asking, &status("idle", true));
-    assert!(asking.lost_end(late).is_empty());
+    assert!(asking.lost_end(late, false).is_empty());
     let mut stopped = track.clone();
     feed(&mut stopped, &hook("Stop", ROOT, json!({})));
-    assert!(stopped.lost_end(late).is_empty());
+    assert!(stopped.lost_end(late, false).is_empty());
 
-    assert_eq!(names(&track.lost_end(late)), ["Stop"]);
-    assert!(track.lost_end(late).is_empty(), "once");
+    assert_eq!(names(&track.lost_end(late, false)), ["Stop"]);
+    assert!(track.lost_end(late, false).is_empty(), "once");
 }

@@ -483,6 +483,10 @@ impl SessionCommands {
     fn drain(&mut self, mut tail: Tail, added: &mut Refreshed) -> Tail {
         let source = source_of(tail.format);
         let conversation = tail.conversation.clone();
+        let log_of = match tail.format {
+            Format::Gemini => agentlog::gemini::conversation_of(&tail.path),
+            Format::Claude | Format::Codex => None,
+        };
         let mut telemetry = Vec::new();
         tail.read_with(
             &mut |item| match item {
@@ -491,7 +495,10 @@ impl SessionCommands {
                     push_bounded(&mut added.commands, more);
                     self.add_reply(&reply, conversation.as_deref(), source, added);
                 }
-                Item::Usage(turn) => {
+                Item::Usage(mut turn) => {
+                    if let (Some(id), Some(of)) = (&mut turn.id, &log_of) {
+                        *id = format!("{of}-{id}");
+                    }
                     let changed = self.usage().observe(&turn);
                     self.usage_changed |= changed;
                 }
@@ -2010,6 +2017,36 @@ mod tests {
         })
         .to_string()
             + "\n"
+    }
+
+    #[test]
+    fn a_gemini_subagents_calls_are_counted_beside_its_parents_of_the_same_step() {
+        const PARENT: &str = "3e7043a5-65fe-47b0-beeb-e65c36376721";
+        const CHILD: &str = "4e7043a5-65fe-47b0-beeb-e65c36376722";
+        let (dir, _, mut record, _) = claude_setup("c1");
+        record.kind = SessionKind::Gemini;
+        record.agent_session_id = Some(PARENT.to_owned());
+        let home = dir.path().join("gemini-home");
+        let line = json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": chrono::Utc::now().to_rfc3339(),
+            "model": "gemini-4-hydrogen-low", "input_tokens": 1000, "cache_read_tokens": 0,
+            "output_tokens": 10, "content": "ok"});
+        let mut log = SessionCommands::default();
+        let mut added = Refreshed::default();
+        for of in [PARENT, CHILD, CHILD] {
+            let path = home.join(format!(
+                "brain/{of}/.system_generated/logs/transcript_full.jsonl"
+            ));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+            log.drain(
+                Tail::new(path, Format::Gemini, Some(PARENT.to_owned())),
+                &mut added,
+            );
+        }
+        let usage = log.usage().view(chrono::Local::now().date_naive());
+        assert_eq!(usage.turns, 2);
+        assert_eq!(usage.total.tokens.input, 2000);
     }
 
     #[test]

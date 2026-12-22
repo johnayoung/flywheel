@@ -40,6 +40,8 @@ const QUESTION_TOOL: &str = "request_user_input_async";
 
 const MAX_QUESTIONS: usize = 8;
 
+const COMPACTED_WITHIN_MS: i64 = 60_000;
+
 const MAX_CHOICES: usize = 6;
 
 pub fn from_subagent(payload: &Value) -> bool {
@@ -168,6 +170,7 @@ pub fn beside_hooks(drafts: Vec<Draft>, turn_since: Option<i64>, last_ts: i64) -
     for mut draft in drafts {
         let same = |have: &Draft| match (&have.what, &draft.what) {
             (What::RateLimit { window: a, .. }, What::RateLimit { window: b, .. }) => a == b,
+            (What::Compact { .. }, _) => false,
             (a, b) => a.kind() == b.kind(),
         };
         let reading = matches!(
@@ -182,7 +185,9 @@ pub fn beside_hooks(drafts: Vec<Draft>, turn_since: Option<i64>, last_ts: i64) -
             draft.what,
             What::RateLimited { .. } | What::TurnFailed { .. }
         ) && turn_since.is_some_and(|since| draft.ts >= since);
-        if !reading && !failure {
+        let compaction = matches!(draft.what, What::Compact { .. })
+            && super::now_ms() - draft.ts < COMPACTED_WITHIN_MS;
+        if !reading && !failure && !compaction {
             continue;
         }
         kept.retain(|have| !same(have));

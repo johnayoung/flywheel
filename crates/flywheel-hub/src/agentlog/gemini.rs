@@ -100,6 +100,11 @@ fn planner(value: &Value, step: u64, content: &str, events: &mut Vec<Event>) {
     }
 }
 
+pub(crate) fn conversation_of(transcript: &std::path::Path) -> Option<String> {
+    let brain = transcript.ancestors().nth(3)?;
+    Some(brain.file_name()?.to_str()?.to_owned())
+}
+
 pub(crate) fn has_reply(bytes: &[u8]) -> bool {
     contains(bytes, b"\"PLANNER_RESPONSE\"") && contains(bytes, b"\"content\"")
 }

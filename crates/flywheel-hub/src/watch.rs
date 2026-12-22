@@ -1,3 +1,4 @@
+use crate::agent::SessionKind;
 use crate::eventlog::Filter;
 use crate::hub::{Hub, HubError};
 use crate::state::{StateError, new_id};
@@ -432,6 +433,18 @@ struct Scan {
     idle_swept: Option<Instant>,
 }
 
+fn limit_reset(snap: &crate::telemetry::Snapshot, now: i64) -> Option<i64> {
+    let gemini = snap.harness.as_deref() == Some(SessionKind::Gemini.as_str());
+    let model = snap.model.as_deref().unwrap_or_default();
+    snap.rate
+        .iter()
+        .filter(|w| w.used_pct >= 95.0)
+        .filter(|w| !gemini || crate::telemetry::gemini::spends(model, &w.window))
+        .filter_map(|w| w.resets_at)
+        .filter(|at| *at > now)
+        .min()
+}
+
 impl Hub {
     fn idle_close_due(&self) -> bool {
         let Some(after) = self.tunables().agent_starts.close_idle_after else {
@@ -663,14 +676,7 @@ impl Hub {
         let reset = self
             .telemetry()
             .snapshot(session)
-            .and_then(|snap| {
-                snap.rate
-                    .iter()
-                    .filter(|w| w.used_pct >= 95.0)
-                    .filter_map(|w| w.resets_at)
-                    .filter(|at| *at > now)
-                    .min()
-            })
+            .and_then(|snap| limit_reset(&snap, now))
             .map_or(now + RESUME_FALLBACK_SECS, |at| at + 60);
         self.drop_rate_limit_resume(session);
         let Some(at) = DateTime::from_timestamp(reset, 0) else {
@@ -1459,6 +1465,27 @@ mod line_tests {
 #[cfg(test)]
 mod time_tests {
     use super::*;
+
+    #[test]
+    fn a_gemini_session_resumes_when_the_limit_its_own_model_spends_resets() {
+        let snap = |harness: &str, model: &str| -> crate::telemetry::Snapshot {
+            let mut snap = crate::telemetry::SessionState::new("h", "s").snapshot();
+            snap.harness = Some(harness.to_owned());
+            snap.model = Some(model.to_owned());
+            snap.rate = serde_json::from_value(serde_json::json!([
+                { "window": "3p-5h", "used_pct": 100.0, "resets_at": 200, "at": 0 },
+                { "window": "gemini-5h", "used_pct": 100.0, "resets_at": 900, "at": 0 },
+            ]))
+            .unwrap();
+            snap
+        };
+        assert_eq!(
+            limit_reset(&snap("gemini", "gemini-4-neon"), 100),
+            Some(900)
+        );
+        assert_eq!(limit_reset(&snap("gemini", "claude-opus"), 100), Some(200));
+        assert_eq!(limit_reset(&snap("codex", "gpt-5"), 100), Some(200));
+    }
 
     fn at(secs: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap()

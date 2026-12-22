@@ -1,6 +1,6 @@
 mod claude;
 mod codex;
-mod gemini;
+pub(crate) mod gemini;
 mod tail;
 
 pub use tail::{JsonlTail, Read};

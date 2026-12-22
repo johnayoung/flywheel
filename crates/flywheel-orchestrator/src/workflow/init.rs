@@ -1,6 +1,13 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use flywheel_agents::{
+    AdapterRegistry, AgentAdapter, ProbeEnvironment, SetupReport, check_setup, default_registry,
+    find_executable,
+};
+use flywheel_core::harness::DEFAULT_AGENT_ID;
+use std::sync::Arc;
+
 use crate::config::{
     Access, ConfigFlags, Interaction, REPO_CONFIG_FILENAME, StoreSetting, load_config,
     read_repo_file,
@@ -187,6 +194,94 @@ pub fn user_skills_dir(environ: &Environ) -> Option<PathBuf> {
     non_empty("HOME").map(|home| Path::new(home).join(".claude").join("skills"))
 }
 
+fn shared_skills_dir(
+    environ: &Environ,
+    registry: &AdapterRegistry,
+    selected: &str,
+) -> Option<PathBuf> {
+    let path = environ.get("PATH").map(String::as_str);
+    let read = registry
+        .ids()
+        .iter()
+        .filter_map(|id| registry.get(id).ok())
+        .filter(|adapter| adapter.setup_guide().reads_shared_skills)
+        .any(|adapter| {
+            let descriptor = adapter.descriptor();
+            descriptor.id == selected
+                || descriptor
+                    .executable_names
+                    .iter()
+                    .any(|name| find_executable(name, path).is_some())
+        });
+    environ
+        .get("HOME")
+        .filter(|home| read && !home.is_empty())
+        .map(|home| Path::new(home).join(".agents").join("skills"))
+}
+
+fn setup_of(adapter: &dyn AgentAdapter, environ: &Environ) -> std::io::Result<SetupReport> {
+    let env = ProbeEnvironment {
+        path: environ.get("PATH").cloned(),
+        home: environ.get("HOME").map(PathBuf::from),
+        vars: environ.clone().into_iter().collect(),
+    };
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(check_setup(adapter, &env)))
+}
+
+fn report_agent_setup(
+    adapter: &dyn AgentAdapter,
+    environ: &Environ,
+    out: &mut dyn Write,
+) -> std::io::Result<()> {
+    let descriptor = adapter.descriptor();
+    let guide = adapter.setup_guide();
+    let name = &descriptor.display_name;
+    let setup = setup_of(adapter, environ)?;
+    if !setup.installed {
+        writeln!(
+            out,
+            "warning: {name} is not installed (no `{}` on PATH); install it: {}",
+            descriptor.executable_names.join("` or `"),
+            guide.install
+        )?;
+    } else {
+        let version = setup.version.as_deref().unwrap_or("version unknown");
+        writeln!(out, "agent:   {name} is installed ({version})")?;
+    }
+    if let Some(minimum) = descriptor
+        .compatibility
+        .minimum_version
+        .as_ref()
+        .filter(|_| setup.outdated)
+    {
+        writeln!(
+            out,
+            "warning: flywheel needs {name} {minimum} or later; update it: {}",
+            guide.update
+        )?;
+    }
+    if guide.sign_in_check.is_empty() {
+        return report_agent_auth(environ, out);
+    }
+    match setup.signed_in {
+        Some(true) => writeln!(out, "agent auth: {name} is signed in"),
+        Some(false) => writeln!(
+            out,
+            "warning: {name} is not signed in; before the first worker run: {}",
+            guide.sign_in
+        ),
+        None if setup.installed && !setup.outdated => writeln!(
+            out,
+            "warning: could not tell whether {name} is signed in; if it is not: {}",
+            guide.sign_in
+        ),
+        None => Ok(()),
+    }
+}
+
 fn install_user_skills(dest: &Path, out: &mut dyn Write) -> Result<(), WorkflowError> {
     let report = install_skills(dest, &settings_from_policy(None), &SKILL_NAMES)
         .map_err(|err| WorkflowError::Message(err.to_string()))?;
@@ -232,31 +327,54 @@ pub fn report_agent_auth(environ: &Environ, out: &mut dyn Write) -> std::io::Res
     )
 }
 
-pub fn print_init_next_steps(out: &mut dyn Write, skills_installed: bool) -> std::io::Result<()> {
+pub fn print_init_next_steps(
+    out: &mut dyn Write,
+    skills_installed: bool,
+    agent: &dyn AgentAdapter,
+) -> std::io::Result<()> {
+    let name = &agent.descriptor().display_name;
+    let id = &agent.descriptor().id;
+    let claude = id == DEFAULT_AGENT_ID;
     writeln!(out, "Next steps:")?;
     writeln!(
         out,
         "  1. Drop one JSON file per task into $(fw project path --tasks)/active/<phase>/ \
          ('goal' and 'graders' are the only required fields)."
     )?;
-    if skills_installed {
+    if skills_installed && claude {
         writeln!(
             out,
             "     Or, in Claude Code: /fw-spec to spec a feature, /fw-plan to queue tasks."
         )?;
+    } else if skills_installed {
+        writeln!(
+            out,
+            "     Or ask {name} to use the fw-spec skill to spec a feature, fw-plan to queue tasks."
+        )?;
     }
-    writeln!(
-        out,
-        "  2. Authenticate the agent: set ANTHROPIC_API_KEY (or run `claude login`) before the \
-         first worker run."
-    )?;
-    writeln!(out, "  3. Run: fw worker")?;
+    if claude {
+        writeln!(
+            out,
+            "  2. Authenticate the agent: set ANTHROPIC_API_KEY (or run `claude login`) before \
+             the first worker run."
+        )?;
+        writeln!(out, "  3. Run: fw worker")?;
+    } else {
+        writeln!(
+            out,
+            "  2. Sign {name} in before the first worker run: {}",
+            agent.setup_guide().sign_in
+        )?;
+        writeln!(out, "  3. Run: fw worker --agent {id}")?;
+    }
     writeln!(out, "  4. Watch: fw status / fw live")?;
     writeln!(out)?;
     writeln!(
         out,
-        "To help future Claude Code sessions discover flywheel, paste this line into your \
-         CLAUDE.md (init never edits it for you):"
+        "To help future {} sessions discover flywheel, paste this line into your \
+         {} (init never edits it for you):",
+        if claude { "Claude Code" } else { name },
+        if claude { "CLAUDE.md" } else { "AGENTS.md" }
     )?;
     writeln!(out, "  {INIT_CLAUDEMD_POINTER}")
 }
@@ -267,6 +385,15 @@ pub fn cmd_init(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<i32, WorkflowError> {
+    let registry = default_registry();
+    let agent: Arc<dyn AgentAdapter> =
+        match registry.get(args.agent.as_deref().unwrap_or(DEFAULT_AGENT_ID)) {
+            Ok(agent) => agent,
+            Err(failure) => {
+                writeln!(err, "error: {failure}")?;
+                return Ok(2);
+            }
+        };
     let cwd = host.root();
     let home = match host.home() {
         Ok(home) => home,
@@ -357,6 +484,10 @@ pub fn cmd_init(
         match user_skills_dir(&environ) {
             Some(dest) => {
                 install_user_skills(&dest, out)?;
+                let shared = shared_skills_dir(&environ, &registry, &agent.descriptor().id);
+                if let Some(shared) = shared.filter(|shared| *shared != dest) {
+                    install_user_skills(&shared, out)?;
+                }
                 true
             }
             None => {
@@ -368,7 +499,7 @@ pub fn cmd_init(
             }
         }
     };
-    report_agent_auth(&environ, out)?;
+    report_agent_setup(agent.as_ref(), &environ, out)?;
 
     writeln!(out)?;
     match read_repo_file(&repo_root) {
@@ -407,7 +538,7 @@ pub fn cmd_init(
         Err(failure) => writeln!(err, "warning: {failure}")?,
     }
     writeln!(out)?;
-    print_init_next_steps(out, skills_installed)?;
+    print_init_next_steps(out, skills_installed, agent.as_ref())?;
     Ok(0)
 }
 
@@ -583,6 +714,101 @@ mod tests {
         assert_eq!(code, 0);
         assert!(!out.contains("skills:"));
         assert!(!tmp.path().join("user/.claude").exists());
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn init_for(agent: &str, bin: &Path, host: &mut ScriptedHost) -> String {
+        host.environ
+            .insert("PATH".into(), bin.display().to_string());
+        let args = InitArgs {
+            agent: Some(agent.into()),
+            ..InitArgs::default()
+        };
+        let (code, out, err) = run(args, host);
+        assert_eq!(code, 0, "{err}");
+        out
+    }
+
+    #[test]
+    fn init_says_whether_the_selected_agent_can_run_and_what_to_do() {
+        let (tmp, mut host) = setup();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let out = init_for("codex", &bin, &mut host);
+        assert!(out.contains("Codex is not installed"), "{out}");
+        assert!(out.contains("npm install -g @openai/codex"), "{out}");
+        assert!(!out.contains("signed in"), "{out}");
+
+        script(&bin, "codex", "echo codex-cli 0.90.0");
+        let out = init_for("codex", &bin, &mut host);
+        assert!(out.contains("needs Codex 0.151.0 or later"), "{out}");
+
+        let codex = |status: &str| {
+            format!(
+                "[ \"$1\" = --version ] && {{ echo codex-cli 0.179.0; exit 0; }}\n[ \"$1 $2\" = 'login status' ] && {status}"
+            )
+        };
+        script(&bin, "codex", &codex("exit 1"));
+        let out = init_for("codex", &bin, &mut host);
+        assert!(out.contains("Codex is not signed in"), "{out}");
+        assert!(out.contains("Run: fw worker --agent codex"), "{out}");
+
+        script(&bin, "codex", &codex("exit 0"));
+        let out = init_for("codex", &bin, &mut host);
+        assert!(
+            out.contains("Codex is installed (codex-cli 0.179.0)"),
+            "{out}"
+        );
+        assert!(out.contains("agent auth: Codex is signed in"), "{out}");
+        assert!(!out.contains("warning:"), "{out}");
+    }
+
+    #[test]
+    fn the_account_a_status_command_prints_is_never_shown() {
+        let (tmp, mut host) = setup();
+        let bin = tmp.path().join("bin");
+        script(
+            &bin,
+            "agy",
+            "[ \"$1\" = --version ] && { echo 1.6.2; exit 0; }\necho someone@flywheel.invalid; echo someone@flywheel.invalid >&2",
+        );
+        let out = init_for("gemini", &bin, &mut host);
+        assert!(out.contains("is signed in"), "{out}");
+        assert!(!out.contains("someone@"), "{out}");
+    }
+
+    #[test]
+    fn shared_skills_follow_the_agents_that_read_them_and_the_same_consent() {
+        let (tmp, mut host) = setup();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let shared = tmp.path().join("user/.agents/skills");
+        init_for(DEFAULT_AGENT_ID, &bin, &mut host);
+        assert!(!shared.exists());
+
+        let own = shared.join("fw-plan/SKILL.md");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "mine").unwrap();
+        let out = init_for("gemini", &bin, &mut host);
+        assert!(shared.join("fw-spec/SKILL.md").is_file());
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "mine");
+        assert!(out.contains("(user-owned, left untouched)"), "{out}");
+
+        let (tmp, mut host) = setup();
+        let args = InitArgs {
+            agent: Some("codex".into()),
+            no_skills: true,
+            ..InitArgs::default()
+        };
+        run(args, &mut host);
+        assert!(!tmp.path().join("user/.agents").exists());
     }
 
     #[test]

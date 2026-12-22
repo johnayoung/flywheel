@@ -6,6 +6,7 @@ use crate::hosts::ExecutionHost;
 use crate::models::{
     AgentDescriptor, AgentExit, AgentFault, AgentProbeResult, FaultEvidence, RunRequest,
 };
+use crate::setup::SetupGuide;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -162,6 +163,10 @@ pub trait AgentAdapter: Send + Sync {
 
     fn worker_instructions(&self) -> Option<&'static str> {
         None
+    }
+
+    fn setup_guide(&self) -> SetupGuide {
+        SetupGuide::default()
     }
 
     fn classify_fault(&self, _evidence: &FaultEvidence) -> Option<AgentFault> {

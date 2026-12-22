@@ -419,13 +419,13 @@ An unknown verb leaves the typed line populated for editing rather than erroring
 
 ## `init`
 
-`fw init [--no-skills] [--provision] [--allow-unverified]` (`cmd_init`, `crates/flywheel-orchestrator/src/workflow/init.rs`). **Writes nothing into the repo tree** (beyond the `.git/config` project id). Outside a git repo: exit 2.
+`fw init [--agent AGENT] [--no-skills] [--provision] [--allow-unverified]` (`cmd_init`, `crates/flywheel-orchestrator/src/workflow/init.rs`). **Writes nothing into the repo tree** (beyond the `.git/config` project id). Outside a git repo: exit 2.
 
 1. Resolves the project and prints `project: <id> (<dir>)`.
 2. Creates `$FLYWHEEL_HOME/config.toml` (every key commented) when missing.
 3. Postgres `store`: runs the preflight; a blocking issue exits 2 unless `--allow-unverified`; `--provision` creates the tables now.
-4. Installs the fw-* skills under `$CLAUDE_CONFIG_DIR/skills` (default `~/.claude/skills`) unless `--no-skills`.
-5. Reports agent auth (`ANTHROPIC_API_KEY` or `~/.claude/.credentials.json`; non-blocking).
+4. Installs the fw-* skills under `$CLAUDE_CONFIG_DIR/skills` (default `~/.claude/skills`), and under `~/.agents/skills` (read by Codex and agy) when either is installed or selected. `--no-skills` skips both; files you own are left untouched.
+5. Reports whether the `--agent` CLI (default claude-code) is installed, recent enough and signed in, and what to do (`check_setup`, `crates/flywheel-agents/src/setup.rs`; non-blocking). Codex and agy are asked with `codex login status` / `agy login --status`; only the exit code is read. Codex ignores `OPENAI_API_KEY` until `codex login --with-api-key`.
 6. Without a `.flywheel.toml`: detects a verify command and prints a suggested file to commit, then `fw trust`:
 
 ```toml

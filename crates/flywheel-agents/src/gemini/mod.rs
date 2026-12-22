@@ -22,6 +22,7 @@ use crate::hosts::LocalHost;
 use crate::models::{
     AdapterCompatibility, AgentDescriptor, AgentFault, AgentProbeResult, FaultEvidence, RunRequest,
 };
+use crate::setup::SetupGuide;
 
 pub const AGENT_ID: &str = "gemini";
 
@@ -49,6 +50,8 @@ fn capabilities() -> AgentCapabilities {
     }
 }
 
+const MINIMUM_VERSION: &str = "1.5.28";
+
 #[derive(Debug, Clone)]
 pub struct GeminiAdapter {
     descriptor: AgentDescriptor,
@@ -71,7 +74,10 @@ impl GeminiAdapter {
                 vendor: Some("Google".into()),
                 executable_names: vec![probe::EXECUTABLE.into()],
                 capabilities: capabilities(),
-                compatibility: AdapterCompatibility::default(),
+                compatibility: AdapterCompatibility {
+                    minimum_version: Some(MINIMUM_VERSION.into()),
+                    ..AdapterCompatibility::default()
+                },
             },
             command: vec![probe::EXECUTABLE.into()],
         }
@@ -113,6 +119,16 @@ impl AgentAdapter for GeminiAdapter {
 
     fn worker_instructions(&self) -> Option<&'static str> {
         Some(COMMIT_INSTRUCTIONS)
+    }
+
+    fn setup_guide(&self) -> SetupGuide {
+        SetupGuide {
+            install: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+            update: "agy update",
+            sign_in: "agy login",
+            sign_in_check: &["login", "--status"],
+            reads_shared_skills: true,
+        }
     }
 
     fn classify_fault(&self, evidence: &FaultEvidence) -> Option<AgentFault> {

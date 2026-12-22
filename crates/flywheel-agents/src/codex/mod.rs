@@ -24,6 +24,7 @@ use crate::hosts::LocalHost;
 use crate::models::{
     AdapterCompatibility, AgentDescriptor, AgentFault, AgentProbeResult, FaultEvidence, RunRequest,
 };
+use crate::setup::SetupGuide;
 
 pub const AGENT_ID: &str = "codex";
 
@@ -52,6 +53,8 @@ fn capabilities() -> AgentCapabilities {
     }
 }
 
+const MINIMUM_VERSION: &str = "0.151.0";
+
 #[derive(Debug, Clone)]
 pub struct CodexAdapter {
     descriptor: AgentDescriptor,
@@ -74,7 +77,10 @@ impl CodexAdapter {
                 vendor: Some("OpenAI".into()),
                 executable_names: vec![probe::EXECUTABLE.into()],
                 capabilities: capabilities(),
-                compatibility: AdapterCompatibility::default(),
+                compatibility: AdapterCompatibility {
+                    minimum_version: Some(MINIMUM_VERSION.into()),
+                    ..AdapterCompatibility::default()
+                },
             },
             command: vec![probe::EXECUTABLE.into()],
         }
@@ -121,6 +127,16 @@ impl AgentAdapter for CodexAdapter {
 
     fn worker_instructions(&self) -> Option<&'static str> {
         Some(COMMIT_INSTRUCTIONS)
+    }
+
+    fn setup_guide(&self) -> SetupGuide {
+        SetupGuide {
+            install: "npm install -g @openai/codex",
+            update: "npm install -g @openai/codex@latest",
+            sign_in: "codex login, or for an API key: printenv OPENAI_API_KEY | codex login --with-api-key",
+            sign_in_check: &["login", "status"],
+            reads_shared_skills: true,
+        }
     }
 
     fn classify_fault(&self, evidence: &FaultEvidence) -> Option<AgentFault> {

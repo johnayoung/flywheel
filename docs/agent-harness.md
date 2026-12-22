@@ -416,7 +416,7 @@ pub struct AgentProbeResult {
 }
 ```
 
-Never claim subscription billing is guaranteed when it cannot be verified. Shipped probes: claude-code, codex, and gemini (which checks only that agy's login file exists; a login kept in the system keyring shows as `installation-only`). `flywheel init`'s auth report (`report_agent_auth`, `crates/flywheel-orchestrator/src/workflow/init.rs`) is separate; routing it through `probe()` is future work (§ 16 Later).
+Never claim subscription billing is guaranteed when it cannot be verified. Shipped probes: claude-code, codex, and gemini (which checks only that agy's login file exists; a login kept in the system keyring shows as `installation-only`). `fw init --agent` uses `check_setup` instead: each adapter's `SetupGuide` names its install, update and sign-in commands and its sign-in check, and `minimum_version` is codex 0.151.0 (mid-turn model change) and agy 1.5.28 (`login --status`, isolated resume).
 
 ### 13.2 Auth material propagation
 
@@ -506,7 +506,7 @@ The in-loop verification gate (`docs/loop.md`) applies to every phase that touch
 5. **Second agent — SHIPPED (codex).** App-server JSON-RPC by default, `codex exec --json` as the fallback, under any execution host: resume, fork, steer, interrupt, model change, approvals, plan mode, MCP, model discovery, rate limits, and fault classification. The § 18 agent-swap acceptance test passes. Checked live with codex-cli 0.179.0 on `LocalHost` (2026-12-22, `tests/it/live_codex.rs`); the app server has not been run live under `DockerExecHost`.
 6. **Third agent — SHIPPED (gemini).** Google's unmodified `agy` over ACP: resume, fork, steer, interrupt, model change, approvals, MCP, model discovery, turn limit, and fault classification. agy sends no rate-limit events, so when a turn fails on a quota error, or for no stated reason, the adapter runs `agy usage --json` (no model call) and takes the reset time from the empty bucket of the model's group; without one it reports the limit with no reset. Checked live with agy 1.6.2 on `LocalHost` (2026-12-22, `tests/it/live_gemini.rs`, and one `fw worker` task). **Never seen live:** a real quota error (its wording and status come from agy's documentation and changelog), `AGY_ERROR` lines, ACP `plan` updates, and a run under `DockerExecHost`.
 
-Later (consolidated backlog): the `loop.md` detection-table rewrite and session-limit regex consolidation (§ 15.5); persisting `native_session_id` onto `lifecycles.session_id` (§ 15.5); auth-policy wiring into `init` (§ 13.1, § 13.2); constructed-environment hardening (§ 13.3); the canonical MCP schema (§ 13.4); managed-executable (`npx`) fallback and compatibility-range warnings (§ 10, § 14); option discovery surfaces; additional agents (Qwen via ACP); a service layer via the interactivity program.
+Later (consolidated backlog): the `loop.md` detection-table rewrite and session-limit regex consolidation (§ 15.5); persisting `native_session_id` onto `lifecycles.session_id` (§ 15.5); constructed-environment hardening (§ 13.3); the canonical MCP schema (§ 13.4); managed-executable (`npx`) fallback and compatibility-range warnings (§ 10, § 14); option discovery surfaces; additional agents (Qwen via ACP); a service layer via the interactivity program.
 
 ## 17. Testing strategy
 

@@ -13,6 +13,7 @@ pub mod errors;
 pub mod events;
 pub mod faults;
 pub mod fold;
+pub mod gemini;
 pub mod hosts;
 pub mod jsonl;
 pub mod jsonrpc;

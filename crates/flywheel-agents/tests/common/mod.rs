@@ -538,6 +538,203 @@ esac
 while :; do next; done
 "#;
 
+pub const FAKE_AGY: &str = r#"#!/bin/sh
+SCENARIO="${FAKE_AGY_SCENARIO:-happy}"
+SESSION=agy-1
+LEFT="${FAKE_AGY_LEFT:-0.9}"
+emit() { printf '%s\n' "$1"; }
+case "$1" in
+models)
+  [ "$SCENARIO" = signed_out ] && { echo "Authentication required" >&2; exit 1; }
+  emit 'Fetching available models...'
+  printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\ngemini-4-hydrogen-low\tGemini Hydrogen (Low)\ngemini-pro-orchestrator\tOrchestrator (Carbon)\n'
+  exit ;;
+usage)
+  echo usage >> usage.txt
+  [ "$SCENARIO" = quota_unread ] && exit 1
+  emit '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.8,"reset_time":"2099-01-07T00:00:00Z"},{"id":"gemini-5h","name":"5-hour","window":"5h","remaining_fraction":'"$LEFT"',"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'
+  exit ;;
+acp) printf '%s\n' "$@" > argv.txt ;;
+*) echo "fake_agy: unknown verb $1" >&2; exit 64 ;;
+esac
+
+next() {
+  IFS= read -r LINE || exit 0
+  printf '%s\n' "$LINE" >> received.jsonl
+  ID=$(printf '%s' "$LINE" | sed -n 's/^{"id":\([^,]*\),.*/\1/p')
+  METHOD=$(printf '%s' "$LINE" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+}
+field() { printf '%s' "$LINE" | sed -n 's/.*"'"$1"'":"\([^"]*\)".*/\1/p'; }
+ok() { emit '{"jsonrpc":"2.0","result":'"$1"',"id":'"$ID"'}'; }
+refuse() { emit '{"jsonrpc":"2.0","error":{"code":'"$1"',"message":"'"$2"'"},"id":'"$ID"'}'; }
+update() { emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'"$SESSION"'","update":{"sessionUpdate":'"$1"'}}}'; }
+say() { update '"agent_message_chunk","content":{"type":"text","text":"'"$2"'"},"messageId":"step-'"$1"'"'; }
+notice() { update '"agent_message_chunk","content":{"type":"text","text":"\n\u26a0 '"$1"'\n"},"messageId":"step-9"'; }
+counts() { echo '{"inputTokens":'"$1"',"outputTokens":'"$2"',"cachedReadTokens":'"$3"',"cachedWriteTokens":0,"thoughtTokens":0,"totalTokens":'"$(($1 + $2 + $3))"'}'; }
+used() { update '"usage_update","used":'"$(($1 + $2 + $3))"',"size":1000,"_meta":{"antigravity":{"turnUsage":'"$(counts "$1" "$2" "$3")"'}}'; }
+run_command() { update '"'"$1"'","toolCallId":"'"$2"'","name":"run_command","title":"run_command","kind":"execute","args":{"CommandLine":"echo hi","toolSummary":"Say hi"},"rawInput":{"CommandLine":"echo hi","toolSummary":"Say hi"},'"$3"; }
+ended() {
+  WAS=$ID; ID=${PROMPT_ID}
+  if [ -n "$2" ]; then ok '{"stopReason":"'"$1"'","usage":'"$2"'}'; else ok '{"stopReason":"'"$1"'"}'; fi
+  ID=$WAS
+}
+done_with() { say 1 "$1"; used 7 3 4; ended end_turn "$(counts 7 3 4)"; }
+ask() { emit '{"jsonrpc":"2.0","method":"session/request_permission","id":"perm-1","params":{"sessionId":"agy-1","toolCall":{"toolCallId":"cmd-1","name":"run_command","title":"run_command","kind":"execute","status":"pending","args":{"CommandLine":"git push"},"rawInput":{"CommandLine":"git push"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}'; }
+
+MODE=default
+[ "$SCENARIO" = plan_default ] && MODE=plan
+MODELS='"models":{"availableModels":[{"modelId":"gemini-4-hydrogen-low","name":"Gemini Hydrogen (Low)"},{"modelId":"gemini-4-hydrogen-high","name":"Gemini Hydrogen (High)"}],"currentModelId":"gemini-4-hydrogen-high"},'
+[ "$SCENARIO" = no_models ] && MODELS=
+CAPS='"_meta":{"antigravity":{"systemPrompt":{"append":true},"turnUsage":true}},"mcpCapabilities":{"http":true},"sessionCapabilities":{"resume":{},"fork":{},"additionalDirectories":{}}'
+[ "$SCENARIO" = old_agy ] && CAPS='"sessionCapabilities":{}'
+
+while :; do
+  next
+  case "$METHOD" in
+  initialize) ok '{"protocolVersion":1,"agentCapabilities":{'"$CAPS"'}}' ;;
+  session/new | session/resume | session/fork)
+    [ "$SCENARIO" = signed_out ] && { refuse -32000 "Authentication required"; continue; }
+    [ "$SCENARIO" = unknown_session ] && { refuse -32603 "Failed to read session gone; retry, or load it with session/load"; continue; }
+    [ "$METHOD" = session/fork ] && SESSION=agy-fork
+    ok '{"sessionId":"'"$SESSION"'",'"$MODELS"'"modes":{"currentModeId":"'"$MODE"'"},"configOptions":[{"id":"model","currentValue":"gemini-4-hydrogen","options":[{"value":"gemini-4-hydrogen","name":"Gemini Hydrogen"}]},{"id":"thought_level","currentValue":"high","options":[]}]}'
+    ;;
+  session/set_model)
+    case "$LINE" in *no-such-model*) refuse -32602 "Unknown model ID: no-such-model"; continue ;; esac
+    ok '{}' ;;
+  session/set_config_option | session/set_mode) ok '{}' ;;
+  session/prompt) PROMPT_ID=$ID; break ;;
+  *) refuse -32601 "unexpected $METHOD" ;;
+  esac
+done
+update '"usage_update","used":0,"size":1000'
+
+case "$SCENARIO" in
+happy)
+  update '"agent_thought_chunk","content":{"type":"text","text":"hm"},"messageId":"step-1"'
+  say 1 "Hello from "; say 1 "gemini. "
+  used 10 2 0
+  run_command tool_call cmd-1 '"status":"in_progress"'
+  run_command tool_call_update cmd-1 '"status":"completed","rawOutput":{"output":"hi\n","exit_code":0}'
+  used 20 4 5
+  update '"tool_call","toolCallId":"edit-1","name":"edit_file","title":"edit_file","kind":"edit","status":"in_progress","args":{"TargetFile":"src/app.py"}'
+  update '"tool_call_update","toolCallId":"edit-1","name":"edit_file","title":"edit_file","kind":"edit","status":"completed","args":{"TargetFile":"src/app.py"},"rawOutput":{},"content":[{"type":"diff","path":"src/app.py","oldText":"a","newText":"b"}]'
+  update '"tool_call","toolCallId":"mcp-1","name":"call_mcp_tool","title":"call_mcp_tool","kind":"other","status":"in_progress","args":{"ServerName":"srv","ToolName":"look","Arguments":{"q":1}}'
+  update '"tool_call_update","toolCallId":"mcp-1","name":"call_mcp_tool","title":"call_mcp_tool","kind":"other","status":"completed","args":{"ServerName":"srv","ToolName":"look","Arguments":{"q":1}},"rawOutput":"found"'
+  say 3 "All done."
+  used 30 6 9
+  ended end_turn "$(counts 30 6 9)"
+  ;;
+tool_error)
+  run_command tool_call cmd-err '"status":"in_progress"'
+  run_command tool_call_update cmd-err '"status":"completed","rawOutput":{"output":"boom","exit_code":2}'
+  done_with "it failed"
+  ;;
+resumed | plan_default | no_models | argv) done_with "ran" ;;
+cwd) done_with "$(pwd)" ;;
+env) done_with "marker=${TEST_MARKER:-}; api_key=${GEMINI_API_KEY-unset}; update=${AGY_CLI_DISABLE_AUTO_UPDATE:-}" ;;
+envelope) done_with 'Work is committed and ready for grading.\n<!-- LOOP_STATUS -->\n{\"intent\": \"verify\", \"reason\": \"implementation complete\"}\n<!-- /LOOP_STATUS -->' ;;
+malformed)
+  say 1 "before garbage "
+  emit 'this line is not json'
+  emit '{not json'
+  emit '[1,2,3]'
+  emit '{"jsonrpc":"2.0","id":99,"result":{}}'
+  emit '{"jsonrpc":"2.0","method":"mystery","params":{"x":1}}'
+  update '"quantum_flux","x":1'
+  say 1 "after garbage"
+  ended end_turn
+  ;;
+crash)
+  say 1 "partial"
+  echo "fake-agy: fatal explosion" >&2
+  exit 3
+  ;;
+crash_limit)
+  echo 'AGY_ERROR: {"short_error":"x","status":"RESOURCE_EXHAUSTED","error_code":429,"retryable":false}' >&2
+  exit 3
+  ;;
+grandchild)
+  (trap '' TERM; exec sleep 300) &
+  echo $! > grandchild.pid
+  sleep 300
+  ;;
+network) notice "There was a network issue connecting to the server, please try again."; ended end_turn ;;
+retried) notice "Retrying."; done_with "recovered" ;;
+warns_in_text) notice "Mind the gap."; used 7 3 4; ended end_turn "$(counts 7 3 4)" ;;
+quota | quota_unread) notice "Model quota reached (RESOURCE_EXHAUSTED)"; ended end_turn ;;
+unclear) notice "Something went wrong."; ended end_turn ;;
+prompt_error) ID=$PROMPT_ID; refuse -32603 "rpc error: UNAVAILABLE" ;;
+empty) used 7 3 4; ended end_turn "$(counts 7 3 4)" ;;
+question)
+  update '"agent_message_chunk","content":{"type":"text","text":"Which one?"}'
+  update '"tool_call","toolCallId":"ask-1","name":"ask_question","title":"ask_question","kind":"other","status":"pending","args":{}'
+  ended end_turn
+  ;;
+interrupt)
+  say 1 "working"; used 7 3 4
+  run_command tool_call cmd-1 '"status":"in_progress"'
+  next
+  [ "$METHOD" = session/cancel ] || exit 9
+  run_command tool_call_update cmd-1 '"status":"failed"'
+  ended cancelled "$(counts 7 3 4)"
+  ;;
+steer)
+  say 1 "working"; used 7 3 4
+  next
+  [ "$METHOD" = session/prompt ] || exit 9
+  ended end_turn "$(counts 7 3 4)"
+  PROMPT_ID=$ID
+  say 2 " steered:$(field text)"; used 10 1 0
+  ended end_turn "$(counts 10 1 0)"
+  ;;
+model)
+  say 1 "working"; used 7 3 4
+  next; ok '{}'
+  say 2 " $METHOD:$(field modelId)$(field value)"
+  case "$METHOD" in *config_option) next; ok '{}'; say 2 " $(field configId)=$(field value)" ;; esac
+  ended end_turn
+  ;;
+model_refused)
+  say 1 "working"; used 7 3 4
+  next; refuse -32602 "Unknown model ID: nope"
+  ended end_turn
+  ;;
+approval)
+  say 1 "Pushing. "; used 7 3 4
+  ask; next
+  case "$LINE" in
+  *'"optionId":"allow"'*) say 2 "pushed"; ended end_turn ;;
+  *)
+    update '"tool_call_update","toolCallId":"cmd-1","name":"run_command","kind":"execute","status":"failed","args":{"CommandLine":"git push"}'
+    ended end_turn "$(counts 7 3 4)" ;;
+  esac
+  ;;
+denied_then_spoke)
+  ask; next
+  say 2 "carried on"; ended end_turn
+  ;;
+unsupported)
+  emit '{"jsonrpc":"2.0","id":7,"method":"fs/read_text_file","params":{}}'
+  next
+  case "$LINE" in *'"code":-32601'*) done_with "refused" ;; esac
+  ;;
+max_turns)
+  for N in 1 2; do
+    say $N "r$N "; used $((N * 10)) $N 0
+    run_command tool_call "cmd-$N" '"status":"in_progress"'
+    run_command tool_call_update "cmd-$N" '"status":"completed","rawOutput":{"output":"","exit_code":0}'
+  done
+  say 3 "r3"
+  next
+  [ "$METHOD" = session/cancel ] || exit 9
+  ended cancelled "$(counts 20 2 0)"
+  ;;
+linger) done_with "done"; exec sleep 300 ;;
+*) echo "fake_agy: unknown scenario $SCENARIO" >&2; exit 64 ;;
+esac
+while :; do next; done
+"#;
+
 pub fn fake_claude(dir: &Path) -> PathBuf {
     write_script(dir, "fake_claude.sh", FAKE_CLAUDE)
 }
@@ -545,6 +742,10 @@ pub fn fake_claude(dir: &Path) -> PathBuf {
 pub fn fake_codex(dir: &Path) -> PathBuf {
     write_script(dir, "fake_codex_app_server.sh", FAKE_CODEX_APP_SERVER);
     write_script(dir, "fake_codex.sh", FAKE_CODEX)
+}
+
+pub fn fake_agy(dir: &Path) -> PathBuf {
+    write_script(dir, "fake_agy.sh", FAKE_AGY)
 }
 
 pub struct ScenarioBuilder {
@@ -577,6 +778,16 @@ impl ScenarioBuilder {
             "codex",
             script,
             "FAKE_CODEX_SCENARIO",
+            scenario,
+            working_directory,
+        )
+    }
+
+    pub fn gemini(script: PathBuf, scenario: &str, working_directory: PathBuf) -> Self {
+        Self::new(
+            "gemini",
+            script,
+            "FAKE_AGY_SCENARIO",
             scenario,
             working_directory,
         )

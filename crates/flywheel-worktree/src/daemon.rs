@@ -1456,11 +1456,12 @@ options:
                         bind-mounted worktree).
   --image IMAGE         The container backend's image (required with
                         --sandbox container).
-  --agent AGENT         The agent adapter: claude-code (default) or codex.
+  --agent AGENT         The agent adapter: claude-code (default), codex
+                        or gemini.
   --account ACCOUNT     Run every Claude agent under this Claude account (its
                         token file under $FLYWHEEL_HOME/hub/claude-accounts/,
                         read at each agent spawn). Not with --sandbox
-                        container or --agent codex.
+                        container or another --agent.
   --base BASE           Cut every task's worktree from this local branch and
                         land onto it, instead of the checked-out branch. A
                         branch made at a past commit (git branch NAME SHA)

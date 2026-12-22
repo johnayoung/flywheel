@@ -74,7 +74,7 @@ options:
                         <activity file>.paused) and exit.
   --resume              Let a paused daemon run cycles again and exit.
   --agent AGENT         The agent adapter discovery and authoring run on
-                        (claude-code default, or codex).";
+                        (claude-code default, codex, or gemini).";
 
 const LONG_OPTIONS: [&str; 11] = [
     "--help",

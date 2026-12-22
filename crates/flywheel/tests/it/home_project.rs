@@ -670,6 +670,96 @@ fn spec_export_reproduces_the_central_specs_byte_for_byte() {
     assert_eq!(tree(&repo), before, "the repo tree changed");
 }
 
+type TrustedHooks = std::collections::BTreeMap<String, (String, Option<bool>)>;
+
+fn trusted_by(cli_args: &[String]) -> Option<TrustedHooks> {
+    let [flag, setting] = cli_args else {
+        assert!(cli_args.is_empty(), "{cli_args:?}");
+        return Some(TrustedHooks::new());
+    };
+    assert_eq!(flag, "-c");
+    let doc: toml::Table = setting.parse().ok()?;
+    let state = doc["hooks"]["state"].as_table()?;
+    state
+        .iter()
+        .map(|(key, entry)| {
+            let hash = entry["trusted_hash"].as_str()?.to_owned();
+            let enabled = entry.get("enabled").and_then(toml::Value::as_bool);
+            Some((key.clone(), (hash, enabled)))
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_codex_login_is_probed_and_trusted_the_same_by_the_hub_and_the_worker() {
+    use flywheel_hub::accounts::codex;
+    use flywheel_orchestrator::{account, home::Home};
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = Home::at(&root);
+    assert_eq!(account::CODEX_HOME_ENV, codex::HOME_ENV);
+    assert_eq!(account::CODEX_OUTRANKING_ENV, codex::OUTRANKING_ENV);
+    let login = home.codex_login_home("work");
+    assert_eq!(login, codex::home(&home.hub_dir(), "work"));
+
+    let real = root.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let shared = root.join("shared");
+    symlink(&real, &shared).unwrap();
+    codex::add(&home.hub_dir(), "work", Some(&shared)).unwrap();
+
+    let program = root.join("codex");
+    let here = format!("[ \"$CODEX_HOME\" = '{}' ]", login.display());
+    for (status, signed_out) in [
+        ("exit 0", false),
+        ("echo 'Not logged in' >&2; exit 1", true),
+        ("exit 2", false),
+        ("kill -9 $$", false),
+        (here.as_str(), false),
+    ] {
+        crate::script::write_script(&program, &format!("#!/bin/sh\n{status}\n"));
+        let hub = codex::sign_in_at(&program, &login) == codex::SignIn::Out;
+        let worker = account::resolve_codex_login(&home, "work", &program);
+        assert_eq!(hub, signed_out, "{status}");
+        assert_eq!(worker.is_err(), signed_out, "{status}: {worker:?}");
+    }
+
+    crate::script::write_script(&program, "#!/bin/sh\nexit 0\n");
+    let (real, link) = (real.display(), shared.display());
+    for (trusted, config) in [
+        (0, String::new()),
+        (0, "model = [broken".to_owned()),
+        (0, "[hooks]\nstate = 3\n".to_owned()),
+        (0, "[hooks.state]\n".to_owned()),
+        (
+            3,
+            format!(
+                "[hooks.state.\"{link}/hooks.json:stop:0:0\"]\ntrusted_hash = \"sha256:aa\"\n\
+                 [hooks.state.\"{real}/config.toml:stop:0:1\"]\ntrusted_hash = 'b\"b'\n\
+                 enabled = false\n\
+                 [hooks.state.\"{real}/hooks.json:stop:0:2\"]\ntrusted_hash = \"cc\"\n\
+                 enabled = true\n\
+                 [hooks.state.\"{real}/hooks.json:stop:0:3\"]\nenabled = true\n\
+                 [hooks.state.\"{real}/hooks.json.bak:stop:0:4\"]\ntrusted_hash = \"dd\"\n\
+                 [hooks.state.\"/repo/.codex/hooks.json:stop:0:5\"]\ntrusted_hash = \"ee\"\n"
+            ),
+        ),
+    ] {
+        std::fs::write(shared.join("config.toml"), &config).unwrap();
+        let worker = account::resolve_codex_login(&home, "work", &program).unwrap();
+        let hub = codex::launch(&home.hub_dir(), "work", Some(&shared)).unwrap();
+        assert_eq!(
+            trusted_by(&worker.cli_args).as_ref(),
+            Some(&hub.trusted_hooks),
+            "{config}"
+        );
+        assert_eq!(hub.trusted_hooks.len(), trusted, "{config}");
+    }
+}
+
 #[test]
 fn account_token_path_is_the_hub_accounts_file() {
     use flywheel_hub::accounts;

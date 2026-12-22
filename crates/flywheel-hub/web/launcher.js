@@ -414,9 +414,7 @@ window.FwHubLauncher = function (ctx) {
     setKind(template.kind);
     promptInput.value = template.prompt || "";
     modelInput.value = template.model || "";
-    modeSelect.value = template.permission_mode || "";
-    approvalSelect.value = template.approval || "";
-    sandboxSelect.value = template.sandbox || "";
+    for (const o of optionFields) o.select.value = (o.kind === kind && template[o.key]) || "";
     if (template.worktree && !ctx.worktrees.use(true, taskFrom(template.name))) {
       tplError.textContent = "This template runs in a worktree; pick a git folder.";
     } else {

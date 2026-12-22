@@ -995,7 +995,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     select.replaceChildren();
     if (start || session.machine) return;
     const shared = window.FwHubAccounts;
-    const agent = (await shared.agents(ctx.api)).find((a) => a.kind === session.kind);
+    const agent = (await shared.agents(ctx.api, "", session.kind)).find((a) => a.kind === session.kind);
     if (seq !== successorSeq || !agent || !agent.accounts.length) return;
     shared.fill(select, el, agent.accounts, session.account || "");
     select.options[0].value = "default";

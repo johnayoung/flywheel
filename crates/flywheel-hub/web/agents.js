@@ -6,6 +6,7 @@ window.FwHubAgents = (() => {
     label: "Claude",
     product: "Claude Code",
     icon: "claude",
+    reviews: true,
     models: ["opus", "sonnet", "haiku", "fable", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"],
     update: "claude update",
     options: [
@@ -70,6 +71,7 @@ window.FwHubAgents = (() => {
     label: "Codex",
     product: "Codex",
     icon: "codex",
+    reviews: true,
     models: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
     update: "codex update",
     estimatesCost: true,

@@ -81,7 +81,7 @@ A branch with a PR: a badge on its row (`#7`, checks), a PR section in Review, `
 
 - **Send to agent** (`fw hub handoff FROM TO`, `handoff.send`): a selection, message, block, or diff to another agent (any workspace or machine), one editable prompt.
 - **Shell output to agent** (`Alt O`, a shell's header **to <agent>**, pane menu, `fw hub handoff SHELL AGENT --output`): the last command's output, else the last 200 lines; a companion shell: its own agent.
-- **Ask for a review** (`fw hub ask-review`, Review drawer, `review.ask`): a read-only reviewer of the other kind (`review.reviewer`; Claude `plan`, Codex `-a never -s read-only`) in the author's worktree, given `git diff <base>...HEAD`; one per author. Model: `--model` > author's > `agents.<kind>.model`.
+- **Ask for a review** (`fw hub ask-review`, Review drawer, `review.ask`): a read-only reviewer of the other kind (`review.reviewer`; Claude `plan`, Codex `-a never -s read-only`; never Gemini, whose `plan` can write) in the author's worktree, given `git diff <base>...HEAD`; one per author. Model: `--model` > author's > `agents.<kind>.model`.
 - **Send findings to <author>** pastes the reviewer's latest reply back; closing the author closes its reviewers.
 
 ## Verified fan-out

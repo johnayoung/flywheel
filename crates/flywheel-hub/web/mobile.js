@@ -93,10 +93,11 @@ window.FwHubPrompt = (function () {
     /\benter (?:select|confirm)\b/i,
     /\bto submit\b.*\besc to cancel\s*$/i,
   ];
+  const GEMINI_STATUS = /· ctx \d+%\s*$/;
   function asksPermission(detail, lines) {
     if (NOT_PERMISSION_DETAIL.test((detail || "").trim())) return false;
     for (let i = lines.length - 1; i >= 0; i--) {
-      if (!lines[i].trim()) continue;
+      if (!lines[i].trim() || GEMINI_STATUS.test(lines[i])) continue;
       return !NOT_PERMISSION_FOOTER.some((re) => re.test(lines[i]));
     }
     return true;
@@ -120,7 +121,17 @@ window.FwHubPrompt = (function () {
     }) || null;
   }
 
-  const LASTING = /settings\.json/i;
+  const GEMINI_FOOTER = /↑\/↓|\besc\s+skip\b/i;
+  const geminiLasts = (text) => {
+    const said = text.replace(/'.*'|'.*$/, "");
+    if (/settings\.json|\bpersist/i.test(text)) return true;
+    return /\balways\b|^(?:yes|no), and\b|(?:…|\.\.\.)$/i.test(said.trim()) && !/\bin this conversation\b/i.test(said);
+  };
+  const lastRow = (lines, option) => {
+    let end = option.index + 1;
+    while (end < lines.length && lines[end].trim() && !GEMINI_FOOTER.test(lines[end])) end += 1;
+    return end;
+  };
   const BANNER = /^\s*┃\s*ctrl\+k approve\b/;
   function bannerPrompt(lines) {
     const from = Math.max(0, lines.length - 20);
@@ -133,7 +144,7 @@ window.FwHubPrompt = (function () {
     };
   }
 
-  function parse(lines, questions) {
+  function parse(lines, questions, kind) {
     const banner = bannerPrompt(lines);
     if (banner) return banner;
     const run = numberedRun(lines);
@@ -167,9 +178,10 @@ window.FwHubPrompt = (function () {
     run.forEach((option, i) => {
       const next = run[i + 1];
       option.detail = "";
-      if (!next) return;
+      if (!next && kind !== "gemini") return;
+      const until = next ? next.index : lastRow(lines, option);
       let above = lines[option.index].trimEnd().length;
-      for (let j = option.index + 1; j < next.index; j++) {
+      for (let j = option.index + 1; j < until; j++) {
         if (!bare(lines[j])) continue;
         const more = lines[j].replace(/[│┃|]/g, "").trim();
         if (!more) continue;
@@ -188,9 +200,17 @@ window.FwHubPrompt = (function () {
       });
       question = asked.question;
     }
+    const permission = kind === "gemini" && !asked
+      && !lines.slice(Math.max(0, run[0].index - 12), run[0].index).some((text) => /^\s*Question \d+\/\d+:/.test(text));
+    if (permission) {
+      for (const option of run) {
+        option.text = `${option.text} ${option.detail}`.trim();
+        option.detail = "";
+      }
+    }
     return {
       question,
-      options: run.filter(({ text, detail }) => !LASTING.test(`${text} ${detail}`)).map(({ n, text, detail }) => {
+      options: run.filter(({ text }) => !permission || !geminiLasts(text)).map(({ n, text, detail }) => {
         const hotkey = HOTKEY.exec(text);
         const label = text.replace(HOTKEY, "").replace(HINT, "").trim();
         return { label: `${n}  ${label}`, detail, seq: hotkey ? hotkey[1].toLowerCase() : String(n) };
@@ -525,7 +545,7 @@ window.FwHubMobile = function (ctx) {
       }
       return;
     }
-    const prompt = window.FwHubPrompt.parse(lines, agent.questions);
+    const prompt = window.FwHubPrompt.parse(lines, agent.questions, session.kind);
     const asksLeave = window.FwHubPrompt.asksPermission(agent.detail, lines);
     const endsTurn = asksLeave && window.FwHubAgents.noEndsTurn(session.kind);
     const options = (prompt ? prompt.options : []).map((o) => (endsTurn && /^(\d+\s+)?no\b/i.test(o.label) ? { ...o, detail: "ends the turn" } : o));

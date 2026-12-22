@@ -33,11 +33,22 @@ pub const BYPASS_MODE: &str = "dangerously-skip-permissions";
 
 pub const PERMISSION_MODES: &[&str] = &[ASK_MODE, "accept-edits", "auto", "plan", BYPASS_MODE];
 
+pub(super) const NO_READ_ONLY: &str = "gemini cannot review: agy's plan mode only asks the model \
+     not to change anything, so its reviewer would not be read-only";
+
 pub const NO_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
 pub const TESTED_SINCE: (u32, u32, u32) = (1, 6, 2);
 
 pub const TOOLS_SCREEN: &str = "MCP Servers";
+
+const INTERRUPTED: &str = "Interrupted ·";
+
+const INTERRUPTED_ROWS: usize = 4;
+
+const TOOLS_FOOTER: &str = "esc exit";
+
+const TOOLS_FOOTER_ROWS: usize = 4;
 
 const HOOK_TIMEOUT_SECS: u32 = 30;
 
@@ -212,6 +223,24 @@ impl RuntimeDir {
             .find(|dir| dir.conversations().iter().any(|c| c == conversation))
     }
 
+    pub fn unused(state_dir: &Path, session: &str, used: &dyn Fn(&str) -> bool) -> Vec<Self> {
+        let mut dirs: Vec<Self> = std::fs::read_dir(state_dir.join("gemini"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| Self { root: entry.path() })
+            .filter(|dir| {
+                let name = dir.root.file_name().and_then(OsStr::to_str);
+                let known = dir.conversations();
+                (name == Some(session) || !known.is_empty())
+                    && !name.is_some_and(|name| name != session && used(name))
+                    && !known.iter().any(|conversation| used(conversation))
+            })
+            .collect();
+        dirs.sort_by(|a, b| a.root.cmp(&b.root));
+        dirs
+    }
+
     pub fn added(&self) -> PathBuf {
         self.root.join("hub")
     }
@@ -310,6 +339,28 @@ pub fn launch_args(
     args
 }
 
+pub fn interrupted(rows: &[String]) -> bool {
+    let rule = |row: &&String| {
+        let row = row.trim();
+        row.chars().count() >= 10 && row.chars().all(|c| c == '─')
+    };
+    let above: Vec<&String> = rows
+        .iter()
+        .rev()
+        .skip_while(|row| !rule(row))
+        .skip(1)
+        .skip_while(|row| !rule(row))
+        .skip(1)
+        .take_while(|row| !rule(row))
+        .filter(|row| !row.trim().is_empty())
+        .take(INTERRUPTED_ROWS)
+        .collect();
+    above.iter().any(|row| {
+        let row = row.trim_start().trim_start_matches('⎿').trim_start();
+        row.starts_with(INTERRUPTED)
+    })
+}
+
 pub fn tools_wait() -> std::time::Duration {
     std::time::Duration::from_secs(TOOLS_WAIT_SECS)
 }
@@ -325,7 +376,16 @@ pub fn tools_connected(rows: &[String]) -> bool {
 }
 
 pub fn tools_screen(rows: &[String]) -> bool {
-    rows.iter().any(|row| row.trim() == TOOLS_SCREEN)
+    let mut foot: Vec<&str> = rows
+        .iter()
+        .rev()
+        .map(|row| row.trim())
+        .filter(|row| !row.is_empty())
+        .take(TOOLS_FOOTER_ROWS)
+        .collect();
+    foot.reverse();
+    foot.join(" ").to_lowercase().contains(TOOLS_FOOTER)
+        && rows.iter().any(|row| row.trim() == TOOLS_SCREEN)
 }
 
 pub(super) fn check_launch(launch: &AgentLaunch) -> Result<(), String> {
@@ -356,13 +416,6 @@ pub(super) fn bypasses(launch: &AgentLaunch) -> bool {
     launch.permission_mode.as_deref() == Some(BYPASS_MODE)
 }
 
-pub(super) fn read_only_launch() -> AgentLaunch {
-    AgentLaunch {
-        permission_mode: Some("plan".into()),
-        ..AgentLaunch::default()
-    }
-}
-
 pub(super) fn read_report(event: &str, payload: &Value) -> Reading {
     let from_subagent = payload["agent_id"].is_string();
     let signal = match event {
@@ -374,6 +427,7 @@ pub(super) fn read_report(event: &str, payload: &Value) -> Reading {
         | "PermissionDenied"
         | crate::telemetry::gemini::RESUMED => Some(Signal::Working),
         "PermissionRequest" => Some(Signal::Blocked),
+        crate::telemetry::gemini::INTERRUPT => Some(Signal::Ready),
         "Stop" | "StopFailure" => Some(Signal::Done),
         _ => None,
     };
@@ -498,6 +552,17 @@ mod tests {
         let args = launch_args(&dir, None, Some("c1"));
         assert_eq!(args[0], "--no-server");
         assert_eq!(args[args.len() - 2..], ["--conversation", "c1"]);
+        std::fs::write(state.path().join("gemini/trusted"), "/repo\n").unwrap();
+        let unused = |session: &str, used: &[&str]| {
+            RuntimeDir::unused(state.path(), session, &|id| used.contains(&id))
+        };
+        assert!(
+            unused("s1", &["s2", "c2"]).is_empty(),
+            "s2 resumed s1's conversation and runs from its dir"
+        );
+        assert!(unused("s2", &["s1"]).is_empty(), "s1 is still there");
+        assert_eq!(unused("s2", &["s3"]), std::slice::from_ref(&dir));
+        assert_eq!(unused("s1", &[]), std::slice::from_ref(&dir));
         dir.remove().unwrap();
         dir.remove().unwrap();
         assert_eq!(RuntimeDir::of_conversation(state.path(), "c1"), None);
@@ -533,11 +598,40 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupt_is_the_last_thing_above_the_input_line() {
+        let screen = |name: &str| -> Vec<String> {
+            let path = format!(
+                "{}/detect/fixtures/gemini-{name}.txt",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut rows = screen("interrupted");
+        assert!(interrupted(&rows));
+        assert!(!interrupted(&screen("idle")) && !interrupted(&screen("working")));
+        let at = rows.iter().position(|r| r.contains("Interrupted")).unwrap();
+        let after = [&"─".repeat(60), "> go on", "", "  Done."].map(str::to_owned);
+        rows.splice(at + 1..at + 1, after);
+        assert!(!interrupted(&rows), "a later turn finished");
+    }
+
+    #[test]
     fn the_tools_are_connected_once_the_mcp_screen_ticks_the_server() {
         let rows = |line: &str| vec!["MCP Servers".to_owned(), line.to_owned()];
         assert!(tools_connected(&rows(">  ✓ flywheel  Tools: watch")));
         assert!(!tools_connected(&rows(">  ⣯ flywheel  connecting")));
         assert!(!tools_connected(&rows(">  ✓ other  Tools: flywheel")));
-        assert!(tools_screen(&rows("")) && !tools_screen(&["MCP Servers: 2".to_owned()]));
+        let screen = |foot: &str| {
+            let mut rows = rows("");
+            rows.extend(foot.lines().map(str::to_owned));
+            rows
+        };
+        assert!(tools_screen(&screen("Keyboard: enter Actions  esc Exit")));
+        assert!(tools_screen(&screen("Keyboard: enter Actions  esc\nExit")));
+        assert!(!tools_screen(&screen(">")), "closed, its title scrolled up");
     }
 }

@@ -98,7 +98,7 @@ impl Hub {
         self.telemetry.record(&record.id, ends);
         let hooked = self.telemetry.hooked(&record.id);
         if hooked {
-            self.recover_lost_end(record, &drafts);
+            self.recover_lost_end(record, &drafts, false);
             let now = self.telemetry.snapshot(&record.id);
             drafts = crate::telemetry::codex::beside_hooks(
                 drafts,

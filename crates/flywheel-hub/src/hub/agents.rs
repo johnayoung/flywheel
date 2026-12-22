@@ -7,7 +7,7 @@ use super::telemetry::{mark_relayed, name_session};
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::conversations::Conversation;
 use crate::pty::PtySession;
-use crate::report::{LOST_AFTER, Report};
+use crate::report::Report;
 use crate::state::SessionRecord;
 use crate::status::AgentStatus;
 use crate::telemetry::{Draft, What};
@@ -190,18 +190,35 @@ impl Hub {
         }
     }
 
-    pub(super) fn recover_lost_end(&self, record: &SessionRecord, read: &[Draft]) {
+    pub(super) fn close_turn_before(&self, kind: SessionKind, report: &Report) {
+        if kind != SessionKind::Codex || report.event != "UserPromptSubmit" {
+            return;
+        }
+        let record = self.store().session(&report.session).cloned();
+        if let Ok(record) = record {
+            self.recover_lost_end(&record, &[], self.settled_by_screen(&record.id));
+        }
+    }
+
+    fn settled_by_screen(&self, id: &str) -> bool {
+        let board = self.board();
+        board
+            .generation(id)
+            .and_then(|generation| board.raw_status(id, generation))
+            .is_some_and(|(status, _, reported)| status == AgentStatus::Idle && !reported)
+    }
+
+    pub(super) fn recover_lost_end(&self, record: &SessionRecord, read: &[Draft], at_once: bool) {
         let generation = self.board().generation(&record.id);
         let status =
             generation.and_then(|generation| self.board().raw_status(&record.id, generation));
         let open = generation.filter(|_| {
-            matches!(
-                status,
-                Some((AgentStatus::Working | AgentStatus::Blocked, ..))
-            )
+            status.is_some_and(|(status, _, reported)| {
+                !reported || matches!(status, AgentStatus::Working | AgentStatus::Blocked)
+            })
         });
         let lost = match record.kind {
-            SessionKind::Codex => self.codex_lost_end(record, read, open.is_some()),
+            SessionKind::Codex => self.codex_lost_end(record, read, open.is_some(), at_once),
             SessionKind::Gemini if open.is_some() => self.gemini_lost_end(record),
             SessionKind::Gemini | SessionKind::Claude | SessionKind::Shell => Vec::new(),
         };
@@ -210,11 +227,9 @@ impl Hub {
         };
         for report in lost {
             eprintln!(
-                "fw hub: session {}: its turn ended and no hook said so in {} s: taking it as a \
-                 lost {} report",
-                record.id,
-                LOST_AFTER.as_secs(),
-                report.event
+                "fw hub: session {}: its turn ended and no hook said so: taking it as a lost {} \
+                 report",
+                record.id, report.event
             );
             if let Err(e) = self.take_report(record.kind, generation, &report) {
                 eprintln!("fw hub: session {}: lost report not taken: {e}", record.id);

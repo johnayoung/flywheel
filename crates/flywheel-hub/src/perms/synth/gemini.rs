@@ -123,7 +123,8 @@ pub(crate) fn yes_key(options: &[String]) -> Option<&'static str> {
 pub(crate) fn no_key(options: &[String]) -> Option<String> {
     options.iter().rev().find_map(|o| {
         let (digit, label) = o.trim_start_matches(['>', ' ']).split_once(". ")?;
-        let once = label.starts_with("No") && !label.contains("always");
+        let once =
+            label.starts_with("No") && !label.starts_with("No, and") && !label.contains("always");
         (once && digit.len() == 1 && digit.bytes().all(|b| b.is_ascii_digit()))
             .then(|| digit.to_owned())
     })
@@ -181,6 +182,17 @@ mod tests {
         ] {
             assert_eq!(no_key(&rows(name)).as_deref(), key, "{name}");
         }
+        let wrapped = [
+            "1. Yes, allow",
+            "2. No, deny tool",
+            "3. No, and",
+            "always deny",
+        ];
+        assert_eq!(
+            no_key(&wrapped.map(str::to_owned)).as_deref(),
+            Some("2"),
+            "a wrapped option"
+        );
     }
 
     #[test]

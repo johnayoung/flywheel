@@ -355,11 +355,7 @@ async fn loops_and_reviews_take_the_login_of_their_own_agent() {
     super::git(&tree, &["add", "."]);
     super::git(&tree, &["commit", "-q", "-m", "change"]);
     let id = author["id"].as_str().unwrap();
-    for (kind, account) in [
-        ("codex", json!("work")),
-        ("claude", Value::Null),
-        ("gemini", Value::Null),
-    ] {
+    for (kind, account) in [("codex", json!("work")), ("claude", Value::Null)] {
         let launched = hub
             .ok(
                 Method::POST,

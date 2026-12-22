@@ -60,11 +60,11 @@ window.FwHubLauncher = function (ctx) {
     lines.push("  at API list prices (a subscription plan bills differently)");
     if (usage.today && usage.today.total_tokens !== usage.total_tokens) lines.push(costTitle("today", usage.today));
     for (const m of usage.models || []) {
-      lines.push(`${m.label}: ${tokens(totalOf(m.tokens))} tok${m.cost_usd == null ? " (no price)" : `, ${dollars(m.cost_usd)}`}`);
+      lines.push(`${m.label}: ${tokens(totalOf(m.tokens))} tok${m.cost_usd == null ? " (no price)" : `, ${dollars(m.cost_usd, usage.cost_estimated)}`}`);
     }
     if (usage.last_turn) {
       const last = usage.last_turn;
-      lines.push(`last call: ${last.model}, ${tokens(totalOf(last.tokens))} tok${last.cost_usd == null ? "" : `, ${dollars(last.cost_usd)}`}`);
+      lines.push(`last call: ${last.model}, ${tokens(totalOf(last.tokens))} tok${last.cost_usd == null ? "" : `, ${dollars(last.cost_usd, usage.cost_estimated)}`}`);
     }
     return lines.join("\n");
   }
@@ -236,6 +236,7 @@ window.FwHubLauncher = function (ctx) {
 
   const accountNote = $("#agent-account-note");
   let accountsOf = null;
+  let accountsLoading = false;
   let accountsSeq = 0;
   async function loadAccounts() {
     const seq = ++accountsSeq;
@@ -243,9 +244,11 @@ window.FwHubLauncher = function (ctx) {
     window.FwHubAccounts.fill(accountSelect, el, [], "");
     accountBox.hidden = true;
     accountChanged();
-    if (!Agents.is(kind) || !workspaceId) return;
-    const agents = await window.FwHubAccounts.agents(api);
+    accountsLoading = Agents.is(kind) && !!workspaceId;
+    if (!accountsLoading) return;
+    const agents = await window.FwHubAccounts.agents(api, "", kind);
     if (seq !== accountsSeq) return;
+    accountsLoading = false;
     accountsOf = agents.find((a) => a.kind === kind) || null;
     if (accountsOf && accountsOf.accounts.length) {
       window.FwHubAccounts.fill(accountSelect, el, accountsOf.accounts, window.FwHubAccounts.remembered(workspaceId, kind));
@@ -368,7 +371,9 @@ window.FwHubLauncher = function (ctx) {
     const model = modelInput.value.trim();
     if (model) body.model = model;
     for (const [key, value] of Object.entries(chosen())) if (value) body[key] = value;
-    if (!accountBox.hidden && accountSelect.value) body.account = accountSelect.value;
+    const remembered = accountsLoading && kind !== "claude" ? window.FwHubAccounts.remembered(workspaceId, kind) : "";
+    const account = accountBox.hidden ? remembered : accountSelect.value;
+    if (account) body.account = account;
     return body;
   }
 
@@ -450,6 +455,11 @@ window.FwHubLauncher = function (ctx) {
     } else {
       tplError.textContent = "";
       if (!template.worktree) ctx.worktrees.use(false);
+    }
+    const gone = optionFields.filter((o) => o.kind === kind && template[o.key] && o.select.value !== template[o.key]);
+    if (gone.length) {
+      for (const o of gone) o.select.value = "";
+      note(`${gone.map((o) => `${o.key} ${template[o.key]}`).join(" and ")} is no longer offered for ${kind}: CLI default instead. Save the template again to keep that.`);
     }
     updateWarning();
   }
@@ -619,16 +629,20 @@ window.FwHubLauncher = function (ctx) {
 
 window.FwHubAccounts = {
   key: (workspaceId, kind = "claude") => (kind === "claude" ? `fw-hub.claude-account.${workspaceId}` : `fw-hub.account.${kind}.${workspaceId}`),
-  async agents(api, base = "") {
+  async agents(api, base = "", kind = "") {
+    if (kind === "claude") return this.claude(api, base);
     try {
       return (await api("GET", `${base}/api/accounts`)).agents || [];
     } catch (_) {
-      try {
-        const listed = await api("GET", `${base}/api/claude-accounts`);
-        return [{ kind: "claude", label: "Claude", supported: true, note: listed.note || "", accounts: listed.accounts || [] }];
-      } catch (_) {
-        return [];
-      }
+      return this.claude(api, base);
+    }
+  },
+  async claude(api, base = "") {
+    try {
+      const listed = await api("GET", `${base}/api/claude-accounts`);
+      return [{ kind: "claude", label: "Claude", supported: true, note: listed.note || "", accounts: listed.accounts || [] }];
+    } catch (_) {
+      return [];
     }
   },
   ready: (account) => account.signed_in !== false,

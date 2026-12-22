@@ -338,6 +338,34 @@ fn agent_label(c: &Value) -> String {
     }
 }
 
+fn accounts(args: &NewArgs) -> Result<Vec<(SessionKind, &str)>, String> {
+    args.accounts
+        .iter()
+        .map(|given| {
+            given
+                .split_once('=')
+                .and_then(|(kind, name)| Some((SessionKind::parse(kind)?, name.trim())))
+                .filter(|(kind, name)| kind.is_agent() && !name.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "--account {given:?}: KIND=NAME, KIND {}",
+                        agent::agents_or()
+                    )
+                })
+        })
+        .collect()
+}
+
+fn unused_account(args: &NewArgs, candidates: &[Value]) -> Result<Option<String>, String> {
+    let unused = accounts(args)?
+        .into_iter()
+        .find(|(kind, _)| !candidates.iter().any(|c| c["kind"] == kind.as_str()));
+    Ok(unused.map(|(kind, name)| {
+        let kind = kind.as_str();
+        format!("--account {kind}={name}: no --agent here is {kind}")
+    }))
+}
+
 fn agent_spec(raw: &str, args: &NewArgs) -> Result<Value, String> {
     let (kind, model) = match raw.split_once(':') {
         Some((kind, model)) => (kind.trim(), Some(model.trim()).filter(|m| !m.is_empty())),
@@ -370,18 +398,9 @@ fn agent_spec(raw: &str, args: &NewArgs) -> Result<Value, String> {
     if let Some(model) = model {
         spec["model"] = json!(model);
     }
-    for given in &args.accounts {
-        let (kind, name) = given
-            .split_once('=')
-            .filter(|(kind, name)| agent::is_agent_name(kind) && !name.trim().is_empty())
-            .ok_or_else(|| {
-                format!(
-                    "--account {given:?}: KIND=NAME, KIND {}",
-                    agent::agents_or()
-                )
-            })?;
-        if kind == agent.as_str() {
-            spec["account"] = json!(name.trim());
+    for (kind, name) in accounts(args)? {
+        if kind == agent {
+            spec["account"] = json!(name);
         }
     }
     Ok(spec)
@@ -426,6 +445,9 @@ fn new(args: &NewArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, 
         .iter()
         .map(|a| agent_spec(a, args))
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some(unused) = unused_account(args, &candidates)? {
+        return Err(unused);
+    }
     let body = json!({
         "workspace_id": str_field(workspace, "id"),
         "folder": folder,
@@ -1202,6 +1224,34 @@ fn rm(args: &FanoutRef, out: &mut dyn Write) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Given {
+        #[command(flatten)]
+        new: NewArgs,
+    }
+
+    #[test]
+    fn an_account_of_an_agent_that_does_not_run_is_refused() {
+        let unused = |agents: &[&str]| {
+            let mut args = vec!["new", "w", "--prompt", "p", "--grader", "true"];
+            args.extend(agents.iter().flat_map(|a| ["--agent", a]));
+            args.extend(["--account", "codex=work"]);
+            let new = Given::try_parse_from(args).unwrap().new;
+            let candidates: Vec<Value> = new
+                .agents
+                .iter()
+                .map(|a| agent_spec(a, &new).unwrap())
+                .collect();
+            unused_account(&new, &candidates).unwrap()
+        };
+        assert_eq!(
+            unused(&["claude", "gemini"]).as_deref(),
+            Some("--account codex=work: no --agent here is codex")
+        );
+        assert_eq!(unused(&["claude", "codex"]), None);
+    }
 
     #[test]
     fn graders_take_an_optional_name() {

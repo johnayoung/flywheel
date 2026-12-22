@@ -203,3 +203,24 @@ fn beside_hooks_the_rollout_adds_readings_and_never_moves_the_turn() {
         "{kinds:?}"
     );
 }
+
+#[test]
+fn beside_hooks_a_fresh_compaction_of_the_rollout_is_counted_and_an_old_one_is_not() {
+    let now = crate::telemetry::now_ms();
+    let compact = |ts: i64| {
+        let phase = "end".to_owned();
+        Draft::new(
+            ts,
+            What::Compact {
+                phase,
+                trigger: None,
+            },
+        )
+    };
+    let kept = beside_hooks(
+        vec![compact(now - 600_000), compact(now - 1000), compact(now)],
+        Some(0),
+        7,
+    );
+    assert_eq!(kept.len(), 2, "{kept:?}");
+}

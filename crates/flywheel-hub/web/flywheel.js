@@ -48,7 +48,7 @@ window.FwHubFlywheel = function (ctx) {
     const date = new Date(iso);
     return Number.isNaN(date.getTime()) ? "" : date.toLocaleTimeString([], { hour12: false });
   }
-  const { tokens, dollars } = window.FwHubFmt;
+  const { tokens, dollars, pauseLabel } = window.FwHubFmt;
 
   async function reloadMachine(machine) {
     try {
@@ -1006,10 +1006,6 @@ window.FwHubFlywheel = function (ctx) {
     const live = new Set(pauses.map((p) => String(p.id)));
     for (const id of ui.pauseReasons.keys()) if (!live.has(id)) ui.pauseReasons.delete(id);
     return section("Session pauses", pauses.length, el("ul", { className: "fw-list fw-pauses" }, pauses.map((p) => pauseRow(folder, p))));
-  }
-
-  function pauseLabel(account) {
-    return account === null || account === undefined ? "all accounts" : account === "" ? "cli login" : `@${account}`;
   }
 
   function pauseRow(folder, pause) {

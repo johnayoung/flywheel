@@ -361,6 +361,7 @@ impl Hub {
                 report.session
             ));
         };
+        self.close_turn_before(kind, &report);
         let mut taken = Ok(());
         for report in self.translated(kind, report) {
             taken = taken.and(self.take_report(kind, generation, &report));

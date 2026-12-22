@@ -1792,3 +1792,90 @@ fn a_codex_permission_report_is_the_request_its_dialog_shows() {
         assert_eq!(hub_side::trust_keys(&rows), None, "{never}");
     }
 }
+
+#[test]
+fn a_patch_of_several_files_names_them_all_and_matches_any_of_them_on_screen() {
+    let cwd = Path::new(REPO);
+    let hook = |patch: &str| {
+        synth::codex::from_hook(
+            &serde_json::json!({"tool_name": "apply_patch", "tool_input": {"command": patch}}),
+            cwd,
+        )
+        .unwrap()
+    };
+    let one = hook("*** Begin Patch\n*** Update File: src/lib.rs\n*** End Patch");
+    let several = hook(
+        "*** Begin Patch\n*** Update File: src/lib.rs\n+x\n*** Update File: src/parser.rs\n\
+         *** Move to: src/parse.rs\n+y\n*** Delete File: .github/ci.yml\n*** End Patch",
+    );
+    let summary = several.summary();
+    for file in [
+        "src/lib.rs",
+        "src/parser.rs",
+        "src/parse.rs",
+        ".github/ci.yml",
+    ] {
+        assert!(summary.contains(&format!("{REPO}/{file}")), "{summary}");
+    }
+    assert_ne!(one.key, several.key, "a wider patch is another request");
+    let screen = synth::codex::from_screen(&fixture("codex-approval-patch"), cwd).unwrap();
+    assert!(same_request(&screen, &several));
+    assert!(!same_request(&screen, &one));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_no_reaches_only_the_request_it_was_given_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("repo");
+    std::fs::create_dir_all(&folder).unwrap();
+    let codex = dir.path().join("codex");
+    let typed = dir.path().join("typed");
+    crate::test_support::write_script(
+        &codex,
+        &format!(
+            "#!/bin/sh\ncat '{}/detect/fixtures/codex-approval-exec.txt'\nstty raw -echo\n\
+             exec cat > '{}'\n",
+            env!("CARGO_MANIFEST_DIR"),
+            typed.display()
+        ),
+    );
+    let mut options = crate::HubOptions::new(dir.path().join("state"));
+    options.agents.codex = codex.to_string_lossy().into_owned();
+    options.claude_config_dir = Some(dir.path().join("claude-config"));
+    options.codex_home = Some(dir.path().join("codex-home"));
+    options.gemini_home = Some(dir.path().join("gemini-home"));
+    let hub = crate::Hub::open(options).unwrap();
+    let made = |value| serde_json::from_value(value).unwrap();
+    let workspace = hub
+        .create_workspace(
+            serde_json::from_value(serde_json::json!({ "name": "w", "folders": [folder] }))
+                .unwrap(),
+        )
+        .unwrap();
+    let session = hub
+        .create_session(made(serde_json::json!({
+            "workspace_id": workspace.id, "kind": "codex", "cols": 140, "rows": 40,
+        })))
+        .unwrap();
+    let record = hub.store().session(&session.record.id).unwrap().clone();
+    let folder = Folder::resolve(&record.cwd).unwrap();
+    let mut asked = None;
+    assert!(
+        crate::daemon::wait_until(std::time::Duration::from_secs(60), || {
+            asked = hub.perms_request(&record, &folder);
+            asked.is_some()
+        }),
+        "the approval never showed"
+    );
+    let (answered, why) = hub.perms_refuse(&record, &folder, "another-request");
+    assert!(!answered && why.contains("asks something else"), "{why}");
+    let (answered, why) = hub.perms_refuse(&record, &folder, &asked.unwrap().key);
+    assert!(answered, "{why}");
+    assert!(crate::daemon::wait_until(
+        std::time::Duration::from_secs(30),
+        || std::fs::read(&typed).is_ok_and(|keys| !keys.is_empty())
+    ));
+    hub.shutdown(std::time::Duration::from_secs(5));
+    assert_eq!(std::fs::read(&typed).unwrap(), b"\x1b", "one no, once");
+}

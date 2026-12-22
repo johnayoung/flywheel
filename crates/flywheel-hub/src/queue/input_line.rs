@@ -35,6 +35,11 @@ pub(crate) fn unsent_on_screen(kind: SessionKind, rows: &[String]) -> Option<usi
     }
 }
 
+pub(crate) fn gemini_text(rows: &[String]) -> Option<String> {
+    let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
+    gemini::text(&rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +129,14 @@ mod tests {
             Some(0)
         );
         assert_eq!(typed("fix it"), Some(6));
+        assert_eq!(gemini_text(&screen("/mcp")).as_deref(), Some("/mcp"));
+        assert_eq!(gemini_text(&screen("")).as_deref(), Some(""));
+        assert_eq!(gemini_text(&fixture("gemini-mcp-screen")), None);
+        assert_eq!(gemini_text(&fixture("gemini-approval-command")), None);
+        assert_eq!(unsent("gemini-completion"), Some(4));
+        assert_eq!(
+            gemini_text(&fixture("gemini-completion")).as_deref(),
+            Some("/mcp")
+        );
     }
 }

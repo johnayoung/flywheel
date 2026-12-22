@@ -413,7 +413,7 @@ window.FwHubHandoff = function (ctx) {
       "select",
       { className: "ho-kind", "aria-label": "Reviewer kind", title: "Which agent reviews (default: the other kind)" },
       el("option", { value: "", textContent: "other kind" }),
-      window.FwHubAgents.list.map(({ kind }) => el("option", { value: kind, textContent: kind })),
+      window.FwHubAgents.list.filter((agent) => agent.reviews).map(({ kind }) => el("option", { value: kind, textContent: kind })),
     );
     kindPick.value = panel.kind || (reviewer ? reviewer.kind : "");
     kindPick.addEventListener("change", () => {

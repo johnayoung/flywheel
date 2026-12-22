@@ -1,0 +1,10 @@
+ ┃ Auto is now the default agent mode
+ ┃ Press Shift+Tab to switch agent modes, or change Agent Mode in /config.
+ ┃ esc to dismiss
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /mcp
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /mcp  Manage MCP servers
+
+  ↑/↓ Navigate · enter Select · tab Complete
+Gemini Hydrogen (Low) · ctx 2%

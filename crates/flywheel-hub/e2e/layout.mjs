@@ -973,6 +973,41 @@ try {
   check(wrappedAsk && wrappedAsk.options[1].label === "2  Yes, and don't ask again for commands that start with `cargo test -p parser`" && wrappedAsk.options[1].seq === "p" && !wrappedAsk.options[1].detail,
     `phone: a wrapped option label stays whole (${JSON.stringify(wrappedAsk && wrappedAsk.options[1])})`);
   const fixture = (name) => fs.readFileSync(path.join(root, `crates/flywheel-hub/detect/fixtures/${name}.txt`), "utf8").split("\n");
+  const options = (lines, kind, asked) => mp.evaluate(([l, k, q]) => window.FwHubPrompt.parse(l, q, k).options.map((o) => o.label), [lines, kind, asked || []]);
+  const settingsAsk = ["Where should the hook go?", "", "❯ 1. .claude/settings.json", "     Shared", "  2. ~/.claude/settings.json", "     Yours",
+    "  3. Always skip it", "", "Enter to select · ↑/↓ to navigate · Esc to cancel"];
+  const settingsShown = await options(settingsAsk, "claude");
+  check(settingsShown.length === 3, `phone: Claude's answers may name settings.json (${JSON.stringify(settingsShown)})`);
+  const wrapAt = (lines, columns) => lines.flatMap((line) => {
+    const rows = [];
+    const indent = /^[> ]*\d\. /.test(line) ? "     " : "";
+    let row = "";
+    for (const word of line.split(/(?<=\S)\s+/)) {
+      if (row && row.length + 1 + word.length > columns) {
+        rows.push(row);
+        row = indent + word;
+      } else row = row ? `${row} ${word}` : word;
+    }
+    return [...rows, row];
+  });
+  const cutAt = (mark) => (lines, columns) => lines.map((line) => (line.length > columns ? line.slice(0, columns - mark.length) + mark : line));
+  for (const [name, kept] of [["gemini-approval-command", ["1", "2", "4"]], ["gemini-approval-mcp", ["1", "2", "4", "5"]], ["gemini-approval-edit", ["1", "2"]]]) {
+    for (const [how, narrow] of [["wrapped", wrapAt], ["cut with an ellipsis", cutAt("…")], ["cut", cutAt("")]]) {
+      for (const columns of [130, 60, 50, 44, 36, 30]) {
+        const shown = await options(narrow(fixture(name), columns), "gemini");
+        const digits = shown.map((label) => label.split(" ")[0]);
+        const lasting = shown.filter((label) => /always/.test(label) && !/in this conversation/.test(label));
+        const whole = how === "wrapped" || columns === 130;
+        check(!lasting.length && digits.every((d) => kept.includes(d)) && digits.includes("1") && (!whole || digits.length === kept.length),
+          `phone: ${name} ${how} at ${columns}: no answer outlasts the conversation (${JSON.stringify(shown)})`);
+      }
+    }
+  }
+  const quoted = ["Run this command?", "> 1. Yes, run command", "  2. Yes, and always allow for commands that start with 'echo in this conversation'", "  3. No, cancel"];
+  const quotedShown = await options(quoted, "gemini");
+  check(quotedShown.length === 2, `phone: a command that says "in this conversation" vouches for nothing (${JSON.stringify(quotedShown)})`);
+  const geminiAsk = await options(wrapAt(fixture("gemini-question"), 36), "gemini");
+  check(geminiAsk.length === 3, `phone: a Gemini question keeps every answer (${JSON.stringify(geminiAsk)})`);
   const allowCases = [
     ["codex-approval-exec", "Would you like to run the following command? $ cargo test -p parser", true],
     ["codex-approval-patch", "Would you like to make the following edits? Destination: /home/me/code/app/src/parser.rs", true],
@@ -985,6 +1020,9 @@ try {
     ["codex-question", "asks a question", false],
     ["codex-trust", "asks whether to trust this folder", false],
     ["codex-mcp-form", "Approve the pending action.", false],
+    ["gemini-question", "tea or coffee?", false],
+    ["gemini-trust", "", false],
+    ["gemini-approval-command", "Run this command?", true],
   ];
   const allowed = await mp.evaluate((cases) => cases.map(([name, detail, lines]) => [name, window.FwHubPrompt.asksPermission(detail, lines)]),
     allowCases.map(([name, detail]) => [name, detail, fixture(name)]));

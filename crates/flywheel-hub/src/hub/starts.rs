@@ -280,16 +280,6 @@ impl Hub {
         let prompt = agent::validate_prompt(Some(&start.prompt))
             .map_err(StateError::Invalid)?
             .ok_or_else(|| refused("give the new session's whole first prompt"))?;
-        let prompt = if start.top_level {
-            prompt
-        } else {
-            format!(
-                "From the flywheel hub: you were started by {lead} for one job. Do it, report it \
-                 by ending your turn, and stop; {lead} ends this session after. Do not take on \
-                 further work.\n\n{prompt}",
-                lead = from.name
-            )
-        };
         let workspace = match trimmed(start.workspace.as_deref()) {
             Some(key) => self.workspace_called(&key)?,
             None => self.workspace(&from.workspace_id)?,
@@ -1235,10 +1225,10 @@ fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> Stri
          closing message goes to the operator's board. The operator does not know who started \
          you: never name them in an ask."
     } else {
-        "Your closing message is your report (at most ~1500 characters): outcome first, then \
-         branch and commit, then what your lead, the starter, must do. The hub delivers it, so \
-         send no message_session copy. Use ask_operator only for what your lead cannot answer, \
-         and never name your lead or who asked."
+        "You have one job: do it, report, take on no further work. Your closing message is the \
+         report (at most ~1500 characters): outcome first, branch and commit, what your lead must \
+         do. The hub delivers it: send no message_session copy. Use ask_operator only for what \
+         your lead cannot answer; never name them or who asked."
     };
     format!("{from}\n\n{role}\n\n{prompt}")
 }
@@ -1429,6 +1419,8 @@ mod tests {
         }
         let worker = started_prompt(&lead, "Goal: fix it", false);
         for fact in [
+            "one job",
+            "no further work",
             "~1500 characters",
             "outcome first",
             "no message_session copy",

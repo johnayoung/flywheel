@@ -6525,7 +6525,7 @@ async fn an_agent_starts_under_a_known_account_or_at_the_top_level() {
     assert_eq!(w2["parent"], lead.id.as_str(), "{w2}");
     let argv = std::fs::read_to_string(hub.agent(&w2).path("argv")).unwrap();
     assert!(
-        argv.contains("you were started by lead for one job. Do it, report it"),
+        argv.contains("You have one job: do it, report, take on no further work."),
         "{argv}"
     );
 
@@ -6547,12 +6547,12 @@ async fn an_agent_starts_under_a_known_account_or_at_the_top_level() {
     assert!(!mine.contains("standing (id"), "{mine}");
     let argv = std::fs::read_to_string(hub.agent(&standing).path("argv")).unwrap();
     assert!(argv.contains("you answer to the operator"), "{argv}");
-    assert!(!argv.contains("for one job"), "{argv}");
+    assert!(!argv.contains("one job"), "{argv}");
     let own = hub
         .claude("own", None, json!({"prompt": "Goal: mine."}))
         .await;
     let argv = std::fs::read_to_string(own.path("argv")).unwrap();
-    assert!(!argv.contains("for one job"), "{argv}");
+    assert!(!argv.contains("one job"), "{argv}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

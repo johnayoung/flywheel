@@ -133,13 +133,14 @@ fn questions(args: &Value) -> Value {
                 .get("options")
                 .and_then(Value::as_array)?
                 .iter()
-                .filter_map(|o| match o {
-                    Value::String(label) => Some(json!({ "label": label })),
-                    Value::Object(_) => Some(json!({
+                .filter_map(|o| {
+                    if let Some(label) = o.as_str() {
+                        return Some(json!({ "label": label }));
+                    }
+                    Some(json!({
                         "label": str_of(o, "label").or_else(|| str_of(o, "text"))?,
                         "description": str_of(o, "description").unwrap_or_default(),
-                    })),
-                    _ => None,
+                    }))
                 })
                 .collect();
             Some(json!({ "question": str_of(q, "question")?, "options": options }))

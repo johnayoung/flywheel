@@ -1,12 +1,13 @@
 use super::{Account, AccountError, Launch, validate_name};
 use crate::agent::codex::hooks::TrustedHooks;
+use crate::daemon::wait_until;
 use crate::util::{FileMode, shell_path, write_atomic};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const DIR: &str = "codex-accounts";
 pub const HOME_ENV: &str = "CODEX_HOME";
@@ -182,20 +183,12 @@ fn run(program: &Path, home: &Path, args: &[&str]) -> Option<i32> {
         command.env_remove(name);
     }
     let mut child = command.spawn().ok()?;
-    let deadline = Instant::now() + CLI_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.code(),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    wait_until(CLI_TIMEOUT, || !matches!(child.try_wait(), Ok(None)));
+    if let Ok(Some(status)) = child.try_wait() {
+        return status.code();
     }
+    child.kill().and_then(|()| child.wait()).ok();
+    None
 }
 
 pub fn sign_in(state_dir: &Path, name: &str, program: &str) -> SignIn {
@@ -310,10 +303,7 @@ pub fn trusted_hooks(shared: &Path, home: &Path) -> TrustedHooks {
     let state = std::fs::read_to_string(shared.join("config.toml"))
         .ok()
         .and_then(|text| text.parse::<toml::Table>().ok())
-        .and_then(|mut doc| match doc.remove("hooks")? {
-            toml::Value::Table(mut hooks) => hooks.remove("state"),
-            _ => None,
-        });
+        .and_then(|mut doc| doc.get_mut("hooks")?.as_table_mut()?.remove("state"));
     let Some(toml::Value::Table(state)) = state else {
         return TrustedHooks::new();
     };
@@ -381,25 +371,25 @@ mod tests {
         shared: PathBuf,
     }
 
-    fn rig() -> Rig {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+    fn rig() -> std::io::Result<Rig> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
         let shared = root.join("codex");
-        std::fs::create_dir_all(shared.join("skills/mine")).unwrap();
-        std::fs::write(shared.join("skills/mine/SKILL.md"), "keep").unwrap();
-        std::fs::write(shared.join("config.toml"), "model = \"m\"\n").unwrap();
-        std::fs::write(shared.join("auth.json"), "never linked").unwrap();
-        Rig {
+        std::fs::create_dir_all(shared.join("skills/mine"))?;
+        std::fs::write(shared.join("skills/mine/SKILL.md"), "keep")?;
+        std::fs::write(shared.join("config.toml"), "model = \"m\"\n")?;
+        std::fs::write(shared.join("auth.json"), "never linked")?;
+        Ok(Rig {
             state: root.join("state"),
             shared,
             _tmp: tmp,
-        }
+        })
     }
 
     #[test]
     fn a_login_is_a_private_home_sharing_settings_but_never_the_sign_in() {
         use std::os::unix::fs::PermissionsExt;
-        let r = rig();
+        let r = rig().unwrap();
         add(&r.state, "work", Some(&r.shared)).unwrap();
         let home = home(&r.state, "work");
         for private in [&home, &dir(&r.state)] {
@@ -433,7 +423,7 @@ mod tests {
 
     #[test]
     fn removing_a_login_leaves_everything_it_links_to() {
-        let r = rig();
+        let r = rig().unwrap();
         add(&r.state, "work", Some(&r.shared)).unwrap();
         let home = home(&r.state, "work");
         std::fs::write(home.join("history.jsonl"), "own").unwrap();
@@ -465,7 +455,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_login_in_use_is_not_removed() {
-        let r = rig();
+        let r = rig().unwrap();
         add(&r.state, "work", Some(&r.shared)).unwrap();
         let home = home(&r.state, "work");
         let mut user = Command::new("sleep")
@@ -473,10 +463,7 @@ mod tests {
             .env(HOME_ENV, &home)
             .spawn()
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while users_of(&home).is_empty() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until(Duration::from_secs(10), || !users_of(&home).is_empty());
         let refused = remove(&r.state, "work", PROGRAM).unwrap_err();
         user.kill().unwrap();
         user.wait().unwrap();
@@ -486,7 +473,7 @@ mod tests {
 
     #[test]
     fn only_hooks_already_trusted_are_trusted_under_the_logins_path() {
-        let r = rig();
+        let r = rig().unwrap();
         let shared = r.shared.display();
         std::fs::write(
             r.shared.join("config.toml"),
@@ -524,7 +511,7 @@ mod tests {
 
     #[test]
     fn a_conversation_remembers_its_login() {
-        let r = rig();
+        let r = rig().unwrap();
         add(&r.state, "work", Some(&r.shared)).unwrap();
         assert_eq!(login_of_conversation(&r.state, "t-1"), None);
         note_conversation(&r.state, "t-1", "work").unwrap();

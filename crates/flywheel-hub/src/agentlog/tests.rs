@@ -352,11 +352,11 @@ fn a_gemini_transcript_gives_the_prompt_replies_and_paired_tools() {
     let texts = |wanted: Role| -> Vec<String> {
         events
             .iter()
-            .filter_map(|e| match e {
-                Event::Text { role, parts, .. } if *role == wanted => {
-                    Some(parts.iter().map(|p| p.text.as_str()).collect())
-                }
-                _ => None,
+            .filter_map(|e| {
+                let Event::Text { role, parts, .. } = e else {
+                    return None;
+                };
+                (*role == wanted).then(|| parts.iter().map(|p| p.text.as_str()).collect())
             })
             .collect()
     };
@@ -369,16 +369,20 @@ fn a_gemini_transcript_gives_the_prompt_replies_and_paired_tools() {
     assert!(asked.iter().all(|t| !t.contains("ADDITIONAL_METADATA")));
     let calls: Vec<_> = events
         .iter()
-        .filter_map(|e| match e {
-            Event::ToolCall { name, call, .. } => Some((name.as_str(), call.clone().unwrap())),
-            _ => None,
+        .filter_map(|e| {
+            let Event::ToolCall { name, call, .. } = e else {
+                return None;
+            };
+            Some((name.as_str(), call.clone().unwrap()))
         })
         .collect();
     let results: Vec<_> = events
         .iter()
-        .filter_map(|e| match e {
-            Event::ToolResult { call, .. } => Some(call.clone()),
-            _ => None,
+        .filter_map(|e| {
+            let Event::ToolResult { call, .. } = e else {
+                return None;
+            };
+            Some(call.clone())
         })
         .collect();
     assert_eq!(calls.len(), 3);
@@ -393,9 +397,11 @@ fn a_gemini_transcript_gives_the_prompt_replies_and_paired_tools() {
 fn a_failed_gemini_tool_keeps_its_error() {
     let errors: Vec<bool> = gemini_events("tool-error.full.jsonl")
         .iter()
-        .filter_map(|e| match e {
-            Event::ToolResult { error, .. } => Some(*error),
-            _ => None,
+        .filter_map(|e| {
+            let Event::ToolResult { error, .. } = e else {
+                return None;
+            };
+            Some(*error)
         })
         .collect();
     assert_eq!(errors, [true, true]);

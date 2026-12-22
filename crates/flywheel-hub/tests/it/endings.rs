@@ -4163,7 +4163,8 @@ async fn relaunch_all_relaunches_every_agent_at_its_next_safe_point() {
 
 fn fail_updates(program: &Path) {
     let real = program.with_extension("real");
-    std::fs::rename(program, &real).unwrap();
+    let moved = std::fs::rename(program, &real);
+    assert!(moved.is_ok(), "{}: {moved:?}", program.display());
     support::write_script(
         program,
         &format!(
@@ -4184,7 +4185,7 @@ async fn started_as(hub: &TestHub, kind: &str, name: &str) -> Agent {
         .await;
     Agent {
         name: name.into(),
-        id: view["id"].as_str().unwrap().to_owned(),
+        id: support::text(&view, "id").to_owned(),
         log: hub.root.join("log"),
         transcript: hub.root.join("log/none.jsonl"),
         hub: format!("http://{}", hub.addr),
@@ -4192,37 +4193,19 @@ async fn started_as(hub: &TestHub, kind: &str, name: &str) -> Agent {
     }
 }
 
-async fn reported(agent: &Agent, source: &str, event: &str, payload: Value) {
-    let env = agent.env(None).await;
-    report::send(
-        Path::new(&env[report::SOCKET_ENV]),
-        &report::Report {
-            session: agent.id.clone(),
-            secret: env[report::SECRET_ENV].clone(),
-            source: source.into(),
-            event: event.into(),
-            detail: None,
-            payload: Some(payload),
-        },
-    )
-    .unwrap();
-}
-
 async fn resumable_codex(hub: &TestHub, name: &str) -> Agent {
     let thread = "01a07c85-9201-7123-8801-041350ceed6a";
     let day = hub.root.join("codex-home/sessions/2026/11/02");
-    std::fs::create_dir_all(&day).unwrap();
     let meta = json!({"timestamp": "2026-11-02T10:00:00Z", "type": "session_meta",
         "payload": {"id": thread, "timestamp": "2026-11-02T10:00:00Z"}});
-    std::fs::write(
-        day.join(format!("rollout-2026-11-02T10-00-00-{thread}.jsonl")),
-        format!("{meta}\n"),
-    )
-    .unwrap();
+    support::write(
+        &day.join(format!("rollout-2026-11-02T10-00-00-{thread}.jsonl")),
+        &format!("{meta}\n"),
+    );
     let agent = started_as(hub, "codex", name).await;
     let done = json!({"type": "agent-turn-complete", "thread-id": thread, "turn-id": "t1",
                       "last-assistant-message": "done"});
-    reported(&agent, "codex", "notify", done).await;
+    support::report(&agent.env(None).await, "codex", "notify", done).await;
     agent
 }
 
@@ -4231,13 +4214,12 @@ async fn resumable_gemini(hub: &TestHub, name: &str) -> Agent {
     let logs = hub.root.join(format!(
         "gemini-home/brain/{conversation}/.system_generated/logs"
     ));
-    std::fs::create_dir_all(&logs).unwrap();
-    std::fs::write(logs.join("transcript_full.jsonl"), "").unwrap();
+    support::write(&logs.join("transcript_full.jsonl"), "");
     let agent = started_as(hub, "gemini", name).await;
     let of = json!({"conversationId": conversation, "rootConversationId": conversation,
                     "invocationNum": 0, "lastUserInput": "hi"});
     for event in ["SessionStart", "PreInvocation", "Stop"] {
-        reported(&agent, "gemini", event, of.clone()).await;
+        support::report(&agent.env(None).await, "gemini", event, of.clone()).await;
     }
     agent
 }

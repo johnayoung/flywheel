@@ -70,7 +70,17 @@ async fn cli(hub: &TestHub, args: &[&str]) -> (i32, String, String) {
     .unwrap()
 }
 
+async fn answer(request: reqwest::RequestBuilder) -> (StatusCode, Value) {
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
 impl TestHub {
+    async fn start_new() -> Self {
+        Self::start(tempfile::tempdir().unwrap(), "exec sleep 600").await
+    }
+
     async fn start(dir: tempfile::TempDir, claude: &str) -> Self {
         Self::start_agents(dir, claude, "exec sleep 600").await
     }
@@ -79,9 +89,8 @@ impl TestHub {
         flywheel_hub::install_crypto_provider();
         let repo = dir.path().join("repo");
         if !repo.exists() {
-            std::fs::create_dir_all(&repo).unwrap();
+            support::write(&repo.join("README"), "hi\n");
             git(&repo, &["init", "-q", "-b", "main"]);
-            std::fs::write(repo.join("README"), "hi\n").unwrap();
             git(&repo, &["add", "README"]);
             git(&repo, &["commit", "-q", "-m", "init"]);
         }
@@ -158,9 +167,7 @@ impl TestHub {
         if let Some(body) = body {
             request = request.json(&body);
         }
-        let response = request.send().await.unwrap();
-        let status = response.status();
-        (status, response.json().await.unwrap_or(Value::Null))
+        answer(request).await
     }
 
     async fn ok(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> Value {
@@ -177,46 +184,41 @@ impl TestHub {
                 Some(json!({ "name": "w", "folders": [self.repo()] })),
             )
             .await;
-        created["id"].as_str().unwrap().to_owned()
+        support::text(&created, "id").to_owned()
     }
 
     async fn launched(&self, name: &str) -> Vec<String> {
         let path = self.dir.path().join(format!("{name}.args"));
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if let Ok(raw) = std::fs::read(&path) {
-                let _ = std::fs::remove_file(&path);
-                let text = String::from_utf8(raw).unwrap();
-                return text
-                    .strip_suffix('\0')
-                    .unwrap_or(&text)
-                    .split('\0')
-                    .map(str::to_owned)
-                    .collect();
-            }
-            assert!(Instant::now() < deadline, "{name} never launched");
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
+        let what = format!("{name} to launch");
+        let text = support::eventually_async(&what, support::WAIT, async || {
+            std::fs::read_to_string(&path).ok()
+        })
+        .await;
+        let _ = std::fs::remove_file(&path);
+        text.strip_suffix('\0')
+            .unwrap_or(&text)
+            .split('\0')
+            .map(str::to_owned)
+            .collect()
     }
 
     async fn wait_exited(&self, id: &str) {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let session = self
-                .ok(reqwest::Method::GET, &format!("/api/sessions/{id}"), None)
-                .await;
+        let path = format!("/api/sessions/{id}");
+        support::eventually_async("the exit", support::WAIT, async || {
+            let session = self.ok(reqwest::Method::GET, &path, None).await;
             if session["state"] == "exited" {
-                return;
+                Ok(())
+            } else {
+                Err(session)
             }
-            assert!(Instant::now() < deadline, "{id} never exited: {session}");
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
+        })
+        .await;
     }
 }
 
 #[tokio::test]
 async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
-    let hub = TestHub::start(tempfile::tempdir().unwrap(), "exec sleep 600").await;
+    let hub = TestHub::start_new().await;
     let wid = hub.workspace().await;
     let prompt = "-p is not a flag here\nfix the flaky test\n";
     let created = hub
@@ -343,7 +345,7 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
 
 #[tokio::test]
 async fn templates_are_saved_listed_replaced_and_removed_and_survive_a_restart() {
-    let hub = TestHub::start(tempfile::tempdir().unwrap(), "exec sleep 600").await;
+    let hub = TestHub::start_new().await;
     let wid = hub.workspace().await;
     let path = format!("/api/workspaces/{wid}/templates");
     let saved = hub
@@ -586,7 +588,7 @@ async fn usage_from_the_transcript_reaches_the_session_the_events_socket_and_rol
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_templates_and_new_from_a_template() {
-    let hub = TestHub::start(tempfile::tempdir().unwrap(), "exec sleep 600").await;
+    let hub = TestHub::start_new().await;
     hub.workspace().await;
     let (code, out, err) = cli(
         &hub,

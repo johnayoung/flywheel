@@ -25,12 +25,13 @@ pub mod probe;
 pub mod process_groups;
 pub mod registry;
 pub mod runtime;
+pub mod setup;
 pub mod usage;
 
 pub use adapter::{
     AdapterServices, AgentAdapter, AgentControl, AgentModeOption, AgentOptions, ApprovalDecision,
-    ApprovalRequest, ApprovalResolver, DiscoveryContext, ModelOption, PluginLoadFailure,
-    ReasoningOption, RunningAgent, deny_all_resolver,
+    ApprovalRequest, ApprovalResolver, COMMIT_INSTRUCTIONS, DiscoveryContext, ModelOption,
+    PluginLoadFailure, ReasoningOption, RunningAgent, deny_all_resolver,
 };
 pub use capabilities::AgentCapabilities;
 pub use config::{AdapterOptions, AgentConfiguration, AuthenticationPolicy, PermissionPolicy};
@@ -47,7 +48,8 @@ pub use models::{
     AuthenticationKind, CompletedRun, FaultEvidence, PermissionDenial, RateLimitInfo, RunFailure,
     RunRequest, StopInfo, StopReason, ToolInteraction, ToolResult, Usage,
 };
-pub use probe::ProbeEnvironment;
+pub use probe::{ProbeEnvironment, find_executable};
 pub use process_groups::GroupRegistration;
 pub use registry::{AdapterRegistry, default_registry};
 pub use runtime::{ActiveRun, AgentRuntime, CancelHandle, RunOptions};
+pub use setup::{SetupGuide, SetupReport, check_setup};

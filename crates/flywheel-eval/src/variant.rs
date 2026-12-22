@@ -99,6 +99,8 @@ pub struct VariantFile {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
     pub fw: Option<String>,
     #[serde(default)]
     pub permission_mode: Option<String>,
@@ -137,6 +139,8 @@ pub struct ResolvedVariant {
     pub name: String,
     pub agent: String,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub fw_path: PathBuf,
     pub fw_sha256: String,
     pub fw_version: String,
@@ -171,6 +175,8 @@ pub struct ResolveEnv {
     pub claude_dir: PathBuf,
     pub claude_json: PathBuf,
     pub codex_home: PathBuf,
+    pub gemini_home: PathBuf,
+    pub shared_skills: PathBuf,
     pub current_fw: PathBuf,
     pub blobs: PathBuf,
 }
@@ -195,6 +201,8 @@ impl ResolveEnv {
             codex_home: std::env::var_os("CODEX_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".codex")),
+            gemini_home: home.join(".gemini"),
+            shared_skills: home.join(".agents/skills"),
             current_fw: std::env::current_exe().map_err(|e| e.to_string())?,
             blobs: blobs.to_owned(),
         })
@@ -281,25 +289,39 @@ pub fn resolve(
             env.base_dir.join(p)
         }
     };
-    let agent = match file.agent.as_str() {
-        "claude" | "claude-code" => "claude-code",
-        "codex" => "codex",
-        other => return invalid(format!("agent {other:?}: claude or codex")),
+    let (agent, program) = match file.agent.as_str() {
+        "claude" | "claude-code" => ("claude-code", "claude"),
+        "codex" => ("codex", "codex"),
+        "gemini" => ("gemini", "agy"),
+        other => return invalid(format!("agent {other:?}: claude, codex, or gemini")),
     };
     let claude = agent == "claude-code";
     if !claude {
-        let user_level = file.setting_sources.is_some()
-            || file.rules.is_some()
-            || file.settings.is_some()
-            || file.user != UserSpec::default()
-            || file.permission_mode.is_some();
-        if user_level {
-            return invalid(
-                "a codex variant takes model, env, and repo overlays only: Codex \
-                 cannot leave out user-level layers, so a variant cannot pin them",
-            );
+        let refused = [
+            (file.setting_sources.is_some(), "setting_sources"),
+            (file.settings.is_some(), "settings"),
+            (file.permission_mode.is_some(), "permission_mode"),
+            (file.user.claude_md != Layer::None, "user.claude_md"),
+            (
+                file.user.skills == SkillsSpec::Inherit,
+                "user.skills = \"inherit\"",
+            ),
+            (!file.user.mcp_servers.is_empty(), "user.mcp_servers"),
+        ];
+        if let Some((_, key)) = refused.iter().find(|(set, _)| *set) {
+            return invalid(format!(
+                "a {agent} variant cannot set {key}: {program} always loads its own user-level \
+                 instructions, skills, and MCP servers and reads no repo .mcp.json. It takes \
+                 model, effort, env, rules, named or DIR skills, and repo overlays"
+            ));
         }
     }
+    let effort = file
+        .effort
+        .as_deref()
+        .map(flywheel_orchestrator::policy::parse_effort)
+        .transpose()
+        .map_err(SetError::Invalid)?;
     let setting_sources = file
         .setting_sources
         .clone()
@@ -347,7 +369,7 @@ pub fn resolve(
     let fw_version = command_version(&fw_path, "--version");
     let cli = agent_cli
         .map(Path::to_owned)
-        .unwrap_or_else(|| PathBuf::from(if claude { "claude" } else { "codex" }));
+        .unwrap_or_else(|| PathBuf::from(program));
     let agent_cli_version = command_version(&cli, "--version");
 
     let settings_blob = match &file.settings {
@@ -492,29 +514,40 @@ pub fn resolve(
     };
 
     let mut unisolated = BTreeMap::new();
-    if !claude {
-        for rel in ["AGENTS.md", "config.toml"] {
-            let path = env.codex_home.join(rel);
-            if path.is_file() {
-                let digest = hex::encode(Sha256::digest(std::fs::read(&path).map_err(io(&path))?));
-                unisolated.insert(format!("codex:{rel}"), digest);
-            }
+    let (home, files, skill_dirs): (&Path, &[&str], &[&str]) = match agent {
+        "codex" => (
+            &env.codex_home,
+            &["AGENTS.md", "AGENTS.override.md", "config.toml"],
+            &["skills"],
+        ),
+        "gemini" => (
+            &env.gemini_home,
+            &["GEMINI.md", "config/mcp_config.json", "config/skills.json"],
+            &["config/skills", "skills", "antigravity-cli/skills"],
+        ),
+        _ => (&env.claude_dir, &[], &[]),
+    };
+    for rel in files {
+        let path = home.join(rel);
+        if path.is_file() {
+            let digest = hex::encode(Sha256::digest(std::fs::read(&path).map_err(io(&path))?));
+            unisolated.insert(format!("{agent}:{rel}"), digest);
         }
-        let skills_dir = env.codex_home.join("skills");
-        if skills_dir.is_dir() {
-            let mut h = Sha256::new();
-            for rel in files_under(&skills_dir)? {
-                h.update(rel.display().to_string());
-                h.update(std::fs::read(skills_dir.join(&rel)).map_err(io(&skills_dir))?);
-            }
-            unisolated.insert("codex:skills".into(), hex::encode(h.finalize()));
+    }
+    for rel in skill_dirs {
+        if let Some(digest) = dir_digest(&home.join(rel))? {
+            unisolated.insert(format!("{agent}:{rel}"), digest);
         }
+    }
+    if !claude && let Some(digest) = dir_digest(&env.shared_skills)? {
+        unisolated.insert("shared:.agents/skills".into(), digest);
     }
 
     let mut resolved = ResolvedVariant {
         name: name.to_owned(),
         agent: agent.to_owned(),
         model: file.model.clone(),
+        effort,
         fw_path,
         fw_sha256,
         fw_version,
@@ -533,6 +566,18 @@ pub fn resolve(
     };
     resolved.hash = variant_hash(&resolved);
     Ok(resolved)
+}
+
+fn dir_digest(dir: &Path) -> Result<Option<String>, SetError> {
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let mut h = Sha256::new();
+    for rel in files_under(dir)? {
+        h.update(rel.display().to_string());
+        h.update(std::fs::read(dir.join(&rel)).map_err(io(dir))?);
+    }
+    Ok(Some(hex::encode(h.finalize())))
 }
 
 pub fn variant_hash(v: &ResolvedVariant) -> String {
@@ -685,8 +730,13 @@ pub fn apply_overlay(
     if let Some(blob) = &variant.claude_md_blob {
         write_file(&repo.join(CLAUDE_LOCAL_MD), &get_blob(blobs, blob)?)?;
     }
+    let skills = if variant.is_claude() {
+        ".claude/skills"
+    } else {
+        ".agents/skills"
+    };
     for (name, files) in &variant.skills {
-        let dir = repo.join(".claude/skills").join(name);
+        let dir = repo.join(skills).join(name);
         if dir.exists() {
             std::fs::remove_dir_all(&dir).map_err(io(&dir))?;
         }

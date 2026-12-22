@@ -207,6 +207,7 @@ pub(super) async fn drive_under_lease(
     });
     let mut config = ctx.base_config.clone();
     config.landability_gate = landability_gate;
+    config.park_on_limit = ctx.session_pause_ceiling_seconds > 0.0;
     config.checkpoint_progress_probe = ctx
         .progress_probe_factory
         .as_ref()
@@ -333,8 +334,12 @@ pub(super) async fn drive_under_lease(
             Ok(Some(until)) => emit(
                 ctx.log.as_ref(),
                 format!(
-                    "[orchestrate] {task_id}: session limit reached (reset {}); pausing pool-wide claiming until {} ({})",
-                    reset_at.to_rfc3339(),
+                    "[orchestrate] {task_id}: session limit reached ({}); pausing pool-wide claiming until {} ({})",
+                    if outcome.session_limit_assumed {
+                        "the agent gave no reset time, so this wait is a guess".to_owned()
+                    } else {
+                        format!("reset {}", reset_at.to_rfc3339())
+                    },
                     until.to_rfc3339(),
                     crate::workflow::pause_label(Some(&ctx.pause_account))
                 ),

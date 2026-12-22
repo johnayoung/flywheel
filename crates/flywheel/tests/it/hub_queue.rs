@@ -262,7 +262,7 @@ fn queued_prompts_are_typed_exactly_once_across_upgrade_and_restart() {
     let shell = env.fw(&["queue", "add", "sh", "hi"]);
     assert!(!shell.status.success());
     assert!(
-        String::from_utf8_lossy(&shell.stderr).contains("Claude Code and Codex"),
+        String::from_utf8_lossy(&shell.stderr).contains("Claude Code, Codex and Gemini"),
         "{shell:?}"
     );
 }

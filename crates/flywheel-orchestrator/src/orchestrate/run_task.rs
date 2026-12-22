@@ -55,6 +55,7 @@ pub struct AgentPrimitives {
     pub grader_env: Option<BTreeMap<String, String>>,
     pub credential: Option<flywheel_core::agents_invoke::AgentCredential>,
     pub append_system_prompt: Option<String>,
+    pub effort: Option<String>,
     pub harness: Option<String>,
 }
 

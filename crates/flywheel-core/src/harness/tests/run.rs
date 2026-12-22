@@ -2376,3 +2376,103 @@ async fn one_failing_command_grader_fails_the_attempt() {
     assert_eq!(outcome.attempts[0].outcome, Some(Outcome::ValidationFailed));
     assert_eq!(outcome.attempts[0].error, "command grader \"b\" failed");
 }
+
+fn continuing(agent_id: &str) -> HarnessConfig {
+    HarnessConfig {
+        agent_id: agent_id.into(),
+        agent_context: [("agent_id".to_owned(), agent_id.to_owned())].into(),
+        continue_conversation: true,
+        park_on_limit: true,
+        ..HarnessConfig::default()
+    }
+}
+
+fn session_started(id: &str) -> Value {
+    json!({"type": "session.started", "payload": {"session_id": id}})
+}
+
+fn limited_in(session: &str) -> IterationResult {
+    let mut result = iteration(EnvelopeResult::Missing, vec![session_started(session)]);
+    result.signals = InvocationSignals {
+        usage_limited: true,
+        ..signals()
+    };
+    result
+}
+
+async fn parked(h: &Harness, run_id: &str, config: &HarnessConfig) -> crate::lifecycle::Lifecycle {
+    let mut lc = lifecycle(run_id);
+    let (invoke, _) = scripted_invoker(vec![limited_in("talk-1")]);
+    let options = h.options().with_now(fixed_clock(session_now()));
+    let outcome = h
+        .run_with(&passing_task(), &mut lc, config, invoke, options)
+        .await
+        .unwrap();
+    assert_eq!(outcome.lifecycle.status, Status::Interrupted);
+    assert_eq!(outcome.lifecycle.session_id, "talk-1");
+    assert!(outcome.session_limit_assumed);
+    assert_eq!(
+        outcome.session_limit_reset,
+        Some(session_now() + chrono::TimeDelta::seconds(crate::faults::ASSUMED_LIMIT_WAIT_SECONDS))
+    );
+    lc
+}
+
+#[tokio::test]
+async fn a_conversation_the_agent_lost_starts_fresh_within_the_same_attempt() {
+    let h = Harness::new();
+    let mut lc = parked(&h, "run-lost", &continuing("codex")).await;
+    let mut lost = iteration(EnvelopeResult::Missing, vec![]);
+    lost.failure = Some(failure("agent_startup", "no rollout found for thread id"));
+    lost.signals.session_id = None;
+    let (invoke, calls) = scripted_invoker(vec![lost, verify_iteration()]);
+    let outcome = h
+        .run(&passing_task(), &mut lc, &continuing("codex"), invoke)
+        .await;
+    assert_eq!(outcome.lifecycle.status, Status::Done);
+    assert_eq!(outcome.attempts.len(), 2);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls[0].resume_session_id.as_deref(), Some("talk-1"));
+    assert_eq!(calls[1].resume_session_id, None);
+    assert!(calls[0].prompt.ends_with(&calls[1].prompt));
+    assert_ne!(calls[0].prompt, calls[1].prompt);
+    assert_eq!(
+        h.sink
+            .of_kind("run-lost", "harness.conversation_lost")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn another_agent_never_continues_a_conversation_that_is_not_its_own() {
+    let h = Harness::new();
+    let mut lc = parked(&h, "run-switched", &continuing("codex")).await;
+    let config = continuing("gemini");
+    let (invoke, calls) = scripted_invoker(vec![verify_iteration()]);
+    let outcome = h.run(&passing_task(), &mut lc, &config, invoke).await;
+    assert_eq!(outcome.lifecycle.status, Status::Done);
+    assert_eq!(calls.lock().unwrap()[0].resume_session_id, None);
+}
+
+#[tokio::test]
+async fn an_agent_that_does_not_continue_conversations_keeps_its_limit_and_restart_behaviour() {
+    let h = Harness::new();
+    let mut lc = lifecycle("run-as-before");
+    let mut limited = limited_in("talk-1");
+    limited.signals.rate_limit_events = vec![rejected_event(future_reset().timestamp())];
+    let (invoke, _) = scripted_invoker(vec![limited]);
+    let config = HarnessConfig {
+        continue_conversation: false,
+        ..continuing("codex")
+    };
+    let options = h.options().with_now(fixed_clock(session_now()));
+    let outcome = h
+        .run_with(&passing_task(), &mut lc, &config, invoke, options)
+        .await
+        .unwrap();
+    assert_eq!(outcome.lifecycle.status, Status::Failed);
+    assert_eq!(outcome.lifecycle.session_id, "");
+    assert_eq!(outcome.session_limit_reset, Some(future_reset()));
+    assert!(!outcome.session_limit_assumed);
+}

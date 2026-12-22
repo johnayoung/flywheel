@@ -445,7 +445,7 @@ async fn bad_broadcasts_are_refused_whole() {
     );
     assert!(
         done.to_string()
-            .contains("has no Claude Code or Codex session"),
+            .contains("has no Claude Code, Codex or Gemini session"),
         "{done}"
     );
 }

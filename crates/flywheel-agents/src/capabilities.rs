@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub struct AgentCapabilities {
     pub native_resume: bool,
     pub native_fork: bool,
+    pub continues_conversations: bool,
 
     pub cancellation: bool,
     pub mid_turn_interrupt: bool,
@@ -37,6 +38,7 @@ impl Default for AgentCapabilities {
         Self {
             native_resume: false,
             native_fork: false,
+            continues_conversations: false,
             cancellation: true,
             mid_turn_interrupt: false,
             mid_turn_model_change: false,

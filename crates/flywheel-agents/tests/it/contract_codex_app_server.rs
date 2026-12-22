@@ -365,6 +365,29 @@ async fn rate_limits_are_reported_from_the_read_and_the_push() {
 }
 
 #[tokio::test]
+async fn a_limit_without_a_reset_time_asks_codex_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, resets_at) in [
+        ("limit_reread", Some(1_751_990_400.0)),
+        ("limit_undated", None),
+    ] {
+        let (done, _) = run(scenario(dir.path(), name)).await;
+        assert_eq!(done.fault.unwrap().kind, "session_limit", "{name}");
+        let rejected: Vec<_> = done
+            .rate_limit_events
+            .iter()
+            .filter(|event| event.status.as_deref() == Some("rejected"))
+            .collect();
+        assert!(!rejected.is_empty(), "{name}");
+        assert_eq!(
+            rejected.last().unwrap().resets_at_epoch,
+            resets_at,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_unauthorized_turn_is_an_authentication_fault() {
     let dir = tempfile::tempdir().unwrap();
     let (done, _) = run(scenario(dir.path(), "unauthorized")).await;

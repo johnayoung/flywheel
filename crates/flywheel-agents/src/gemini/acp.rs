@@ -120,7 +120,6 @@ fn text_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
 #[derive(Debug, Default)]
 struct Live {
     session_id: Option<String>,
-    models: Models,
     model: Option<String>,
     context: Option<Value>,
     prompts: HashSet<u64>,
@@ -130,7 +129,6 @@ struct Live {
 pub struct GeminiControl {
     rpc: Arc<RpcChannel>,
     live: Arc<Mutex<Live>>,
-    effort: Option<String>,
 }
 
 fn locked(live: &Mutex<Live>) -> MutexGuard<'_, Live> {
@@ -156,25 +154,13 @@ impl AgentControl for GeminiControl {
         })
     }
 
-    fn set_model(&self, model: Option<String>) -> BoxFuture<'_, Result<(), AgentError>> {
+    fn set_model(&self, _model: Option<String>) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async move {
-            let (session, models) = {
-                let live = locked(&self.live);
-                (live.running_session()?, live.models.clone())
-            };
-            let Some(model) = model.or_else(|| models.default.clone()) else {
-                return Err(AgentError::ControlRequest(
-                    "agy did not report the conversation's default model".into(),
-                ));
-            };
-            let (method, params) = models.select(&session, &model);
-            self.rpc.request(method, params).await?;
-            if let Some(effort) = self.effort.as_ref().filter(|_| models.is_family(&model)) {
-                let (method, params) = select_effort(&session, effort);
-                self.rpc.request(method, params).await?;
-            }
-            locked(&self.live).model = Some(model);
-            Ok(())
+            Err(AgentError::UnsupportedCapability(
+                "agy finishes a running turn on the model it started with; choose the model when \
+                 the run starts"
+                    .into(),
+            ))
         })
     }
 
@@ -280,7 +266,6 @@ pub async fn start_acp_agent(
         control: Arc::new(GeminiControl {
             rpc: rpc.clone(),
             live: live.clone(),
-            effort: options.effort.clone(),
         }),
         rpc,
         live,
@@ -485,7 +470,6 @@ impl AcpAgent {
         ));
         let mut live = locked(&self.live);
         live.session_id = Some(session);
-        live.models = models;
         live.model = model;
         drop(live);
         self.configure()

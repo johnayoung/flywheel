@@ -437,6 +437,13 @@ turn_failed)
 usage_limit)
   ended failed '{"message":"You'"'"'ve hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes.","codexErrorInfo":"usageLimitExceeded"}'
   ;;
+limit_reread | limit_undated)
+  ended failed '{"message":"You have hit your usage limit.","codexErrorInfo":"usageLimitExceeded"}'
+  next
+  [ "$METHOD" = account/rateLimits/read ] || exit 9
+  note thread/name/updated '"name":"arrived first"'
+  if [ "$SCENARIO" = limit_reread ]; then ok "$(limits 100)"; else refuse "no login"; fi
+  ;;
 unauthorized)
   ended failed '{"message":"unexpected status 401 Unauthorized","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}}}'
   ;;
@@ -643,6 +650,15 @@ happy)
   used 30 6 9
   ended end_turn "$(counts 30 6 9)"
   ;;
+backgrounded)
+  run_command tool_call cmd-1 '"status":"in_progress"'
+  say 1 "Waiting for it."
+  used 10 2 0
+  run_command tool_call_update cmd-1 '"status":"completed","rawOutput":{"output":"hi","exit_code":0}'
+  say 2 "All done."
+  used 20 4 5
+  ended end_turn "$(counts 20 4 5)"
+  ;;
 tool_error)
   run_command tool_call cmd-err '"status":"in_progress"'
   run_command tool_call_update cmd-err '"status":"completed","rawOutput":{"output":"boom","exit_code":2}'
@@ -712,18 +728,6 @@ steer)
   PROMPT_ID=$ID
   say 2 " steered:$(field text)"; used 10 1 0
   ended end_turn "$(counts 10 1 0)"
-  ;;
-model)
-  say 1 "working"; used 7 3 4
-  next; ok '{}'
-  say 2 " $METHOD:$(field modelId)$(field value)"
-  case "$METHOD" in *config_option) next; ok '{}'; say 2 " $(field configId)=$(field value)" ;; esac
-  ended end_turn
-  ;;
-model_refused)
-  say 1 "working"; used 7 3 4
-  next; refuse -32602 "Unknown model ID: nope"
-  ended end_turn
   ;;
 approval)
   say 1 "Pushing. "; used 7 3 4

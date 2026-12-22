@@ -4,12 +4,31 @@ use std::fmt;
 
 pub const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 pub const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+pub const OPENAI_API_KEY_ENV: &str = "OPENAI_API_KEY";
+pub const CODEX_API_KEY_ENV: &str = "CODEX_API_KEY";
+pub const CODEX_LOGIN_DIR_ENV: &str = "FLYWHEEL_CONTAINER_CODEX_HOME";
+pub const GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";
+pub const GEMINI_ADC_ENV: &str = "AGY_ADC_AUTH";
+pub const GOOGLE_CREDENTIALS_ENV: &str = "GOOGLE_APPLICATION_CREDENTIALS";
+
+const ADC_FILE: &str = "/run/flywheel/google-adc.json";
+
+const CODEX_KEY_PROVIDER: [&str; 4] = [
+    "-c",
+    r#"model_provider="openai-key""#,
+    "-c",
+    r#"model_providers.openai-key={name="OpenAI",base_url="https://api.openai.com/v1",env_key="OPENAI_API_KEY",wire_api="responses"}"#,
+];
+
+const AGY_WITH_KEY: &str = r#"F="$HOME/.gemini/antigravity-cli/settings.json"
+[ -e "$F" ] || { mkdir -p "${F%/*}" && printf '{"modelProvider":"gemini"}\n' > "$F"; } || exit 1
+exec agy "$@""#;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AuthError {
-    #[error("ClaudeAuth::oauth_token requires a non-empty token")]
+    #[error("ContainerAuth::oauth_token requires a non-empty token")]
     EmptyToken,
-    #[error("ClaudeAuth::api_key requires a non-empty key")]
+    #[error("ContainerAuth::api_key requires a non-empty key")]
     EmptyKey,
     #[error(
         "{API_KEY_ENV} is set in the container env alongside a subscription auth; the CLI \
@@ -20,15 +39,22 @@ pub enum AuthError {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub struct ClaudeAuth {
+pub struct ContainerAuth {
     env: BTreeMap<String, String>,
     mounts: Vec<VolumeMount>,
     subscription: bool,
+    launch: Launch,
 }
 
-impl fmt::Debug for ClaudeAuth {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Launch {
+    pub command: Option<Vec<String>>,
+    pub extra_cli_args: Vec<String>,
+}
+
+impl fmt::Debug for ContainerAuth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClaudeAuth")
+        f.debug_struct("ContainerAuth")
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("mounts", &self.mounts)
             .field("subscription", &self.subscription)
@@ -49,7 +75,7 @@ fn expand_user(path: &str) -> String {
     }
 }
 
-impl ClaudeAuth {
+impl ContainerAuth {
     pub fn oauth_token(token: impl Into<String>) -> Result<Self, AuthError> {
         let token = token.into();
         if token.is_empty() {
@@ -59,6 +85,7 @@ impl ClaudeAuth {
             env: BTreeMap::from([(OAUTH_TOKEN_ENV.to_owned(), token)]),
             mounts: Vec::new(),
             subscription: true,
+            launch: Launch::default(),
         })
     }
 
@@ -69,19 +96,74 @@ impl ClaudeAuth {
             env: BTreeMap::from([("HOME".to_owned(), DEFAULT_AGENT_HOME.to_owned())]),
             mounts: vec![VolumeMount::new(host, sandbox)],
             subscription: true,
+            launch: Launch::default(),
         }
     }
 
     pub fn api_key(key: impl Into<String>) -> Result<Self, AuthError> {
-        let key = key.into();
+        Self::key_in(API_KEY_ENV, key.into())
+    }
+
+    pub fn codex_login(dir: &str) -> Self {
+        let sandbox = format!("{DEFAULT_AGENT_HOME}/.codex");
+        Self {
+            env: BTreeMap::from([("CODEX_HOME".to_owned(), sandbox.clone())]),
+            mounts: vec![VolumeMount::new(dir, sandbox)],
+            subscription: false,
+            launch: Launch::default(),
+        }
+    }
+
+    pub fn codex_key(key: impl Into<String>) -> Result<Self, AuthError> {
+        Ok(Self {
+            launch: Launch {
+                command: None,
+                extra_cli_args: CODEX_KEY_PROVIDER.map(str::to_owned).to_vec(),
+            },
+            ..Self::key_in(OPENAI_API_KEY_ENV, key.into())?
+        })
+    }
+
+    pub fn gemini_key(key: impl Into<String>) -> Result<Self, AuthError> {
+        Ok(Self {
+            launch: Launch {
+                command: Some(
+                    ["sh", "-c", AGY_WITH_KEY, "agy"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                ),
+                extra_cli_args: Vec::new(),
+            },
+            ..Self::key_in(GEMINI_API_KEY_ENV, key.into())?
+        })
+    }
+
+    pub fn gemini_adc(credentials: &str, project: BTreeMap<String, String>) -> Self {
+        let mut env = project;
+        env.insert(GEMINI_ADC_ENV.to_owned(), "true".to_owned());
+        env.insert(GOOGLE_CREDENTIALS_ENV.to_owned(), ADC_FILE.to_owned());
+        Self {
+            env,
+            mounts: vec![VolumeMount::new(credentials, ADC_FILE).readonly()],
+            subscription: false,
+            launch: Launch::default(),
+        }
+    }
+
+    fn key_in(name: &str, key: String) -> Result<Self, AuthError> {
         if key.is_empty() {
             return Err(AuthError::EmptyKey);
         }
         Ok(Self {
-            env: BTreeMap::from([(API_KEY_ENV.to_owned(), key)]),
+            env: BTreeMap::from([(name.to_owned(), key)]),
             mounts: Vec::new(),
             subscription: false,
+            launch: Launch::default(),
         })
+    }
+
+    pub fn launch(&self) -> &Launch {
+        &self.launch
     }
 
     pub fn is_subscription(&self) -> bool {
@@ -112,7 +194,7 @@ mod tests {
 
     #[test]
     fn oauth_token_sets_env_no_mounts() {
-        let (resolved, mounts) = ClaudeAuth::oauth_token("tok-123")
+        let (resolved, mounts) = ContainerAuth::oauth_token("tok-123")
             .unwrap()
             .resolve(&BTreeMap::new())
             .unwrap();
@@ -122,7 +204,9 @@ mod tests {
 
     #[test]
     fn session_mounts_credentials_and_sets_home() {
-        let (resolved, mounts) = ClaudeAuth::session(None).resolve(&BTreeMap::new()).unwrap();
+        let (resolved, mounts) = ContainerAuth::session(None)
+            .resolve(&BTreeMap::new())
+            .unwrap();
         assert_eq!(resolved, env(&[("HOME", DEFAULT_AGENT_HOME)]));
         assert_eq!(mounts.len(), 1);
         assert_eq!(mounts[0].host_path, expand_user("~/.claude"));
@@ -137,7 +221,7 @@ mod tests {
 
     #[test]
     fn session_honors_custom_claude_dir() {
-        let (_, mounts) = ClaudeAuth::session(Some("/tmp/creds"))
+        let (_, mounts) = ContainerAuth::session(Some("/tmp/creds"))
             .resolve(&BTreeMap::new())
             .unwrap();
         assert_eq!(mounts[0].host_path, "/tmp/creds");
@@ -152,7 +236,7 @@ mod tests {
 
     #[test]
     fn api_key_sets_env() {
-        let (resolved, mounts) = ClaudeAuth::api_key("sk-ant-x")
+        let (resolved, mounts) = ContainerAuth::api_key("sk-ant-x")
             .unwrap()
             .resolve(&BTreeMap::new())
             .unwrap();
@@ -163,24 +247,24 @@ mod tests {
     #[test]
     fn empty_token_or_key_rejected() {
         assert_eq!(
-            ClaudeAuth::oauth_token("").unwrap_err(),
+            ContainerAuth::oauth_token("").unwrap_err(),
             AuthError::EmptyToken
         );
-        assert_eq!(ClaudeAuth::api_key("").unwrap_err(), AuthError::EmptyKey);
+        assert_eq!(ContainerAuth::api_key("").unwrap_err(), AuthError::EmptyKey);
     }
 
     #[test]
     fn subscription_rejects_api_key_in_env() {
         let base = env(&[(API_KEY_ENV, "sk-ant-x")]);
         assert_eq!(
-            ClaudeAuth::oauth_token("tok")
+            ContainerAuth::oauth_token("tok")
                 .unwrap()
                 .resolve(&base)
                 .unwrap_err(),
             AuthError::ApiKeyConflict
         );
         assert_eq!(
-            ClaudeAuth::session(None).resolve(&base).unwrap_err(),
+            ContainerAuth::session(None).resolve(&base).unwrap_err(),
             AuthError::ApiKeyConflict
         );
         assert!(AuthError::ApiKeyConflict.to_string().contains(API_KEY_ENV));
@@ -189,7 +273,7 @@ mod tests {
     #[test]
     fn api_key_mode_coexists_with_api_key_env() {
         let base = env(&[(API_KEY_ENV, "sk-ant-x")]);
-        let (resolved, _) = ClaudeAuth::api_key("sk-ant-x")
+        let (resolved, _) = ContainerAuth::api_key("sk-ant-x")
             .unwrap()
             .resolve(&base)
             .unwrap();
@@ -198,7 +282,7 @@ mod tests {
 
     #[test]
     fn debug_redacts_secret_values() {
-        let rendered = format!("{:?}", ClaudeAuth::oauth_token("super-secret").unwrap());
+        let rendered = format!("{:?}", ContainerAuth::oauth_token("super-secret").unwrap());
         assert!(rendered.contains(OAUTH_TOKEN_ENV));
         assert!(!rendered.contains("super-secret"));
     }

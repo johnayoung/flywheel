@@ -432,16 +432,11 @@ fn with_harness(
 ) -> Option<Arc<WorkPolicy>> {
     let policy = policy?;
     let agent = policy.agent_id.as_deref().unwrap_or(DEFAULT_AGENT_ID);
-    let unsupported = if agent != DEFAULT_AGENT_ID {
-        Some(format!("agent {agent}"))
-    } else if policy.sandbox.backend == "container" {
-        Some("the container backend".to_owned())
-    } else {
-        None
-    };
+    let unsupported =
+        (policy.sandbox.backend == "container").then(|| "the container backend".to_owned());
     let (active, warning) = match &unsupported {
         Some(_) => (None, None),
-        None => flywheel_orchestrator::harness::load_active(project_dir),
+        None => flywheel_orchestrator::harness::load_active(project_dir, agent),
     };
     let label = active
         .as_ref()
@@ -584,6 +579,7 @@ pub fn run_task_options_for(
             command_override: None,
             credential: agent.credential.clone(),
             append_system_prompt: agent.append_system_prompt.clone(),
+            effort: agent.effort.clone(),
             harness: agent.harness.clone(),
         },
         max_retries: Some(config.max_retries),
@@ -606,6 +602,7 @@ pub fn run_task_options_for(
         landability_gate: config.landability_gate.clone(),
         checkpoint_nudge_seconds: Some(config.checkpoint_nudge_seconds),
         checkpoint_progress_probe: config.checkpoint_progress_probe.clone(),
+        park_on_limit: config.park_on_limit,
         shutdown: request.shutdown.clone(),
     }
 }
@@ -669,6 +666,14 @@ impl RunTask for CoreRunTask {
 pub fn container_agent_configuration(spec: &ContainerInvokeSpec) -> AgentConfiguration {
     let mut configuration = AgentConfiguration::new(&spec.agent_id);
     configuration.model_id = Some(spec.model.clone());
+    configuration.reasoning_id = spec.effort.clone();
+    configuration.command_override = spec.launch.command.clone();
+    if !spec.launch.extra_cli_args.is_empty() {
+        configuration.adapter_options.insert(
+            "extra_cli_args".into(),
+            serde_json::json!(spec.launch.extra_cli_args),
+        );
+    }
     configuration.permission_policy = match spec.permission_policy.as_str() {
         "auto" => PermissionPolicy::Auto,
         "plan" => PermissionPolicy::Plan,
@@ -949,7 +954,15 @@ pub fn run_once(request: RunOnceRequest) -> Result<OrchestratorReport, RunOnceEr
     if let Some(project) = policy.as_deref().and_then(|p| p.project.as_ref())
         && policy.as_deref().is_some_and(|p| p.harness.is_some())
     {
-        match flywheel_orchestrator::harness::guard_and_fall_back(&*stores.core, &project.dir) {
+        let agent = policy
+            .as_deref()
+            .and_then(|p| p.agent_id.as_deref())
+            .unwrap_or(DEFAULT_AGENT_ID);
+        match flywheel_orchestrator::harness::guard_and_fall_back(
+            &*stores.core,
+            &project.dir,
+            agent,
+        ) {
             Ok(Some(why)) => log(&format!(
                 "harness: rolled back automatically ({why}); `fw harness log` shows it"
             )),
@@ -1375,9 +1388,9 @@ pub const USAGE: &str = "usage: flywheel worker [-h] [--tasks-dir TASKS_DIR] [--
                        [--task TASK] [--with-prereqs] [--source SOURCE]
                        [--repo OWNER/NAME] [--label LABEL]
                        [--require-triage-receipt] [--sandbox SANDBOX]
-                       [--image IMAGE] [--agent AGENT] [--account ACCOUNT]
-                       [--base BASE] [--setting-sources LIST]
-                       [--permission-mode MODE]
+                       [--image IMAGE] [--agent AGENT] [--effort EFFORT]
+                       [--account ACCOUNT] [--base BASE]
+                       [--setting-sources LIST] [--permission-mode MODE]
 ";
 
 pub const HELP: &str = "usage: flywheel worker [-h] [--tasks-dir TASKS_DIR] [--db DB]
@@ -1392,9 +1405,9 @@ pub const HELP: &str = "usage: flywheel worker [-h] [--tasks-dir TASKS_DIR] [--d
                        [--task TASK] [--with-prereqs] [--source SOURCE]
                        [--repo OWNER/NAME] [--label LABEL]
                        [--require-triage-receipt] [--sandbox SANDBOX]
-                       [--image IMAGE] [--agent AGENT] [--account ACCOUNT]
-                       [--base BASE] [--setting-sources LIST]
-                       [--permission-mode MODE]
+                       [--image IMAGE] [--agent AGENT] [--effort EFFORT]
+                       [--account ACCOUNT] [--base BASE]
+                       [--setting-sources LIST] [--permission-mode MODE]
 
 Git-worktree worker: drive the project's tasks (under $FLYWHEEL_HOME/projects/
 <id>/tasks/active/), each in its own worktree, landing on done and parking on
@@ -1458,6 +1471,9 @@ options:
                         --sandbox container).
   --agent AGENT         The agent adapter: claude-code (default), codex
                         or gemini.
+  --effort EFFORT       The task agent's reasoning effort, as the agent names it
+                        (default: the agent's own; low, medium and high work
+                        for every adapter).
   --account ACCOUNT     Run every agent under this account of the --agent
                         (fw hub account ls): a Claude token file under
                         $FLYWHEEL_HOME/hub/claude-accounts/, read at each
@@ -1487,7 +1503,7 @@ enum Arity {
     One,
 }
 
-const OPTIONS: [(&str, Arity); 32] = [
+const OPTIONS: [(&str, Arity); 33] = [
     ("-h", Arity::Flag),
     ("--help", Arity::Flag),
     ("--tasks-dir", Arity::One),
@@ -1514,6 +1530,7 @@ const OPTIONS: [(&str, Arity); 32] = [
     ("--sandbox", Arity::One),
     ("--image", Arity::One),
     ("--agent", Arity::One),
+    ("--effort", Arity::One),
     ("--account", Arity::One),
     ("--base", Arity::One),
     ("--setting-sources", Arity::One),
@@ -1653,6 +1670,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, ArgError> {
             "--sandbox" => args.run.sandbox = Some(v),
             "--image" => args.run.image = Some(v),
             "--agent" => args.run.agent = Some(v),
+            "--effort" => args.run.effort = Some(v),
             "--account" => args.run.account = Some(v),
             "--base" => args.run.base = Some(v),
             "--setting-sources" => {
@@ -2219,7 +2237,7 @@ mod tests {
     }
 
     #[test]
-    fn a_harness_binds_only_for_claude_code_on_the_local_backend() {
+    fn each_agent_binds_its_own_harness_on_the_local_backend() {
         let dir = tempfile::tempdir().unwrap();
         flywheel_orchestrator::harness::Manifest::single(
             flywheel_orchestrator::harness::Setup {
@@ -2246,19 +2264,37 @@ mod tests {
         });
         let mut last = None;
         let bound = with_harness(Some(&codex), dir.path(), &mut last, &log).unwrap();
-        assert!(bound.harness.is_none());
+        assert!(
+            bound.harness.is_none(),
+            "claude-code's harness is not codex's"
+        );
+        flywheel_orchestrator::harness::Manifest::single(
+            flywheel_orchestrator::harness::Setup {
+                rules: Some("Commit early.".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .save(&flywheel_orchestrator::harness::path_for(
+            dir.path(),
+            "codex",
+        ))
+        .unwrap();
+        let bound = with_harness(Some(&codex), dir.path(), &mut last, &log).unwrap();
+        assert_eq!(
+            bound.harness.as_ref().unwrap().setup.rules.as_deref(),
+            Some("Commit early.")
+        );
         let mut container = policy();
         container.sandbox.backend = "container".into();
         let mut last = None;
         let bound = with_harness(Some(&Arc::new(container)), dir.path(), &mut last, &log).unwrap();
         assert!(bound.harness.is_none());
         let lines = lines.lock().unwrap();
+        assert!(lines[1].contains("the repo's own setup"), "{lines:?}");
         assert!(
-            lines[1].contains("not applied under agent codex"),
-            "{lines:?}"
-        );
-        assert!(
-            lines[2].contains("not applied under the container backend"),
+            lines[3].contains("not applied under the container backend"),
             "{lines:?}"
         );
     }
@@ -2632,6 +2668,7 @@ mod tests {
             sandbox: PathBuf::from("/sb"),
             agent: AgentPrimitives {
                 agent_id: Some("codex".into()),
+                effort: Some("low".into()),
                 agent_transport: Some("cli".into()),
                 permission_mode: "default".into(),
                 skills: PolicySkills::List(vec!["fw-spec".into()]),
@@ -2774,8 +2811,12 @@ mod tests {
             model: "claude-c".into(),
             permission_policy: "auto".into(),
             timeout_seconds: Some(5.0),
+            effort: Some("low".into()),
+            launch: Default::default(),
         };
         let configuration = container_agent_configuration(&spec);
+        assert_eq!(configuration.reasoning_id.as_deref(), Some("low"));
+        assert!(configuration.adapter_options.is_empty());
         assert_eq!(configuration.agent_id, "claude-code");
         assert_eq!(configuration.model_id.as_deref(), Some("claude-c"));
         assert_eq!(configuration.permission_policy, PermissionPolicy::Auto);
@@ -3777,6 +3818,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             "--image=img".to_owned(),
             "--agent".to_owned(),
             "codex".to_owned(),
+            "--effort=low".to_owned(),
         ])
         .unwrap() else {
             panic!("help");
@@ -3791,6 +3833,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
                 sandbox: Some("container".into()),
                 image: Some("img".into()),
                 agent: Some("codex".into()),
+                effort: Some("low".into()),
                 account: None,
                 base: None,
                 setting_sources: None,

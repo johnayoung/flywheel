@@ -71,6 +71,9 @@ impl EventFolder {
                 if let Some(text) = payload.get("text").and_then(Value::as_str) {
                     self.texts.push(text.to_string());
                 }
+                if payload.get("interim").and_then(Value::as_bool) == Some(true) {
+                    self.segment_starts.push(self.texts.len());
+                }
                 let usage = usage_from(payload, "usage");
                 if !usage.is_empty() {
                     self.assistant_usage = usage;
@@ -455,6 +458,22 @@ mod tests {
         let mut bare = EventFolder::new();
         bare.feed(&finished(json!({"result_text": "only"})));
         assert_eq!(bare.completed(exit(), None, None).last_segment_text, "only");
+    }
+
+    #[test]
+    fn a_reply_given_while_a_command_runs_is_not_the_answer() {
+        let mut folder = EventFolder::new();
+        folder.feed(&event(
+            EventType::AssistantMessage,
+            json!({"text": "waiting ", "interim": true}),
+        ));
+        let waiting = folder.completed(exit(), None, None);
+        assert_eq!(waiting.last_segment_text, "waiting ");
+        folder.feed(&event(EventType::AssistantMessage, json!({"text": "done"})));
+        folder.feed(&finished(json!({})));
+        let run = folder.completed(exit(), None, None);
+        assert_eq!(run.final_text, "waiting done");
+        assert_eq!(run.last_segment_text, "done");
     }
 
     #[test]

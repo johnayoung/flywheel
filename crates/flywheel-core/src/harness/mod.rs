@@ -100,6 +100,8 @@ pub struct HarnessConfig {
     pub checkpoint_nudge_seconds: f64,
     pub checkpoint_progress_probe: Option<ProgressProbe>,
     pub agent_id: String,
+    pub continue_conversation: bool,
+    pub park_on_limit: bool,
     pub recovery_summarizer_max_turns: u32,
 }
 
@@ -132,6 +134,8 @@ impl Default for HarnessConfig {
             checkpoint_nudge_seconds: 300.0,
             checkpoint_progress_probe: None,
             agent_id: DEFAULT_AGENT_ID.to_owned(),
+            continue_conversation: false,
+            park_on_limit: false,
             recovery_summarizer_max_turns: DEFAULT_SUMMARIZER_MAX_TURNS,
         }
     }
@@ -176,6 +180,8 @@ impl fmt::Debug for HarnessConfig {
                 &self.checkpoint_progress_probe.is_some(),
             )
             .field("agent_id", &self.agent_id)
+            .field("continue_conversation", &self.continue_conversation)
+            .field("park_on_limit", &self.park_on_limit)
             .finish_non_exhaustive()
     }
 }
@@ -208,6 +214,7 @@ pub struct HarnessOutcome {
     pub lifecycle: Lifecycle,
     pub attempts: Vec<Attempt>,
     pub session_limit_reset: Option<DateTime<Utc>>,
+    pub session_limit_assumed: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -294,6 +301,7 @@ pub(crate) fn default_monotonic() -> MonotonicClock {
 pub(crate) struct RecoveryState {
     pub recoveries_used: Arc<AtomicU32>,
     pub pending_handoff: Option<RecoveryHandoff>,
+    pub resume_session: Option<String>,
 }
 
 impl RecoveryState {
@@ -301,6 +309,7 @@ impl RecoveryState {
         Self {
             recoveries_used: Arc::new(AtomicU32::new(0)),
             pending_handoff: None,
+            resume_session: None,
         }
     }
 }
@@ -308,6 +317,7 @@ impl RecoveryState {
 #[derive(Default)]
 pub(crate) struct SessionLimitState {
     pub reset_at: Option<DateTime<Utc>>,
+    pub assumed: bool,
 }
 
 pub async fn run_task(
@@ -359,13 +369,13 @@ pub async fn run_task(
 
     let outcome = match result {
         Ok(session_state) => match store.list_attempts(&run.run_id) {
-            Ok(attempts) => Ok((attempts, session_state.reset_at)),
+            Ok(attempts) => Ok((attempts, session_state)),
             Err(err) => Err(HarnessError::Store(err)),
         },
         Err(err) => Err(err),
     };
     let outcome = match outcome {
-        Ok((attempts, session_limit_reset)) => Ok((attempts, session_limit_reset)),
+        Ok(done) => Ok(done),
         Err(HarnessError::Interrupted) => Err(HarnessError::Interrupted),
         Err(err) => match record_entry_crash(&run, &err) {
             Ok(()) => Err(err),
@@ -374,10 +384,11 @@ pub async fn run_task(
     };
 
     *lifecycle = run.snapshot();
-    outcome.map(|(attempts, session_limit_reset)| HarnessOutcome {
+    outcome.map(|(attempts, session_state)| HarnessOutcome {
         lifecycle: lifecycle.clone(),
         attempts,
-        session_limit_reset,
+        session_limit_reset: session_state.reset_at,
+        session_limit_assumed: session_state.assumed,
     })
 }
 
@@ -410,6 +421,14 @@ async fn drive(
     let mut recovery_state = RecoveryState::new();
     let mut session_state = SessionLimitState::default();
 
+    if config.continue_conversation && run.status() == Status::Interrupted {
+        recovery_state.resume_session = run.with_lifecycle(|lc| {
+            let same_agent = lc.attempts.last().is_some_and(|attempt| {
+                attempt.agent_context.get("agent_id") == Some(&config.agent_id)
+            });
+            (same_agent && !lc.session_id.is_empty()).then(|| lc.session_id.clone())
+        });
+    }
     match run.status() {
         Status::Pending | Status::Interrupted => run.transition(Status::Ready, "")?,
         _ => {}

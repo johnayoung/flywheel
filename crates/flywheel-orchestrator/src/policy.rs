@@ -261,6 +261,7 @@ pub struct WorkPolicy {
     pub sandbox_root: Option<PathBuf>,
     pub model: Option<String>,
     pub agent_id: Option<String>,
+    pub effort: Option<String>,
     pub account: Option<String>,
     pub agent_credential: Option<flywheel_core::agents_invoke::AgentCredential>,
     pub store_backend: String,
@@ -378,6 +379,7 @@ impl Default for WorkPolicy {
             sandbox_root: None,
             model: None,
             agent_id: None,
+            effort: None,
             account: None,
             agent_credential: None,
             store_backend: "sqlite".to_string(),
@@ -424,6 +426,7 @@ pub struct RunFlags {
     pub sandbox: Option<String>,
     pub image: Option<String>,
     pub agent: Option<String>,
+    pub effort: Option<String>,
     pub account: Option<String>,
     pub base: Option<String>,
     pub setting_sources: Option<Vec<String>>,
@@ -432,6 +435,20 @@ pub struct RunFlags {
 
 pub const SETTING_SOURCES: [&str; 3] = ["user", "project", "local"];
 pub const PERMISSION_MODES: [&str; 3] = ["bypassPermissions", "plan", "default"];
+
+pub fn parse_effort(raw: &str) -> Result<String, String> {
+    let effort = raw.trim();
+    if effort.is_empty()
+        || !effort
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "--effort must be a level the agent offers (such as low, medium, or high), got {raw:?}"
+        ));
+    }
+    Ok(effort.to_owned())
+}
 
 fn valid_repo(repo: &str) -> bool {
     let mut parts = repo.split('/');
@@ -517,6 +534,9 @@ impl RunFlags {
         if let Some(agent) = self.agent.as_deref().filter(|a| !a.is_empty()) {
             policy.agent_id = Some(agent.to_owned());
         }
+        if let Some(effort) = &self.effort {
+            policy.effort = Some(parse_effort(effort).map_err(PolicyError::Invalid)?);
+        }
         policy.account.clone_from(&self.account);
         if let Some(base) = &self.base {
             if base.trim().is_empty() || base.starts_with('-') || base.contains(char::is_whitespace)
@@ -564,6 +584,7 @@ impl RunFlags {
         one("--sandbox", &self.sandbox);
         one("--image", &self.image);
         one("--agent", &self.agent);
+        one("--effort", &self.effort);
         one("--account", &self.account);
         one("--base", &self.base);
         one(
@@ -949,6 +970,7 @@ mod tests {
             sandbox: Some("container".into()),
             image: Some("img".into()),
             agent: Some("codex".into()),
+            effort: Some("low".into()),
             account: None,
             base: None,
             setting_sources: None,
@@ -963,6 +985,7 @@ mod tests {
                 "--sandbox=container",
                 "--image=img",
                 "--agent=codex",
+                "--effort=low",
                 "--require-triage-receipt"
             ]
         );

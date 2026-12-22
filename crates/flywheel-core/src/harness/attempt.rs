@@ -11,6 +11,7 @@ use super::{
 };
 use crate::envelope::{EnvelopeResult, Intent};
 use crate::events::{AttemptStarted, Blocked, DomainEventPayload};
+use crate::faults::ResetSource;
 use crate::grader_transcript::first_breach;
 use crate::grader_transcript::run_transcript_graders;
 use crate::lifecycle::{Attempt, Lifecycle, Outcome, Status, StopReason};
@@ -152,7 +153,7 @@ async fn run_attempt_body(
         loop_guard_verdict,
         recovery_trigger,
         transient_exhausted,
-        session_limit_reset,
+        session_limit,
     } = drive_iterations(
         run,
         task,
@@ -190,16 +191,30 @@ async fn run_attempt_body(
     run.with_lifecycle(|lc| lc.agent_output = result.transcript.clone());
 
     if transient_exhausted {
-        let (stop_reason, error) = match session_limit_reset {
-            Some(reset) => {
-                session_state.reset_at = Some(reset);
-                (
-                    StopReason::ProviderRateLimited,
+        let (stop_reason, error) = match session_limit {
+            Some(limit) => {
+                session_state.reset_at = Some(limit.reset_at);
+                session_state.assumed = limit.source == ResetSource::AssumedWait;
+                let at = crate::event_serde::format_timestamp(&limit.reset_at);
+                let error = if session_state.assumed {
                     format!(
-                        "session-limit refusal; reset at {}",
-                        crate::event_serde::format_timestamp(&reset)
-                    ),
-                )
+                        "session-limit refusal; the agent gave no reset time, trying again at {at}"
+                    )
+                } else {
+                    format!("session-limit refusal; reset at {at}")
+                };
+                if config.continue_conversation && config.park_on_limit {
+                    run.finalize_attempt(
+                        attempt,
+                        Outcome::InternalError,
+                        StopReason::ProviderRateLimited,
+                        &error,
+                        &result.transcript,
+                    )?;
+                    run.transition(Status::Interrupted, "")?;
+                    return Ok(());
+                }
+                (StopReason::ProviderRateLimited, error)
             }
             None => (
                 StopReason::TransientExhausted,

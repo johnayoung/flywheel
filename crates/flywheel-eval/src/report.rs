@@ -200,7 +200,7 @@ pub fn build(
             success: mean(cells.iter().map(|c| c.success).collect()).unwrap_or(0.0),
             pass_at_k: mean(cells.iter().filter_map(|c| c.pass_at_k).collect()),
             pass_hat_k: mean(cells.iter().filter_map(|c| c.pass_hat_k).collect()),
-            cost_per_success: (passes > 0).then(|| cost_total / passes as f64),
+            cost_per_success: (passes > 0 && cost_total > 0.0).then(|| cost_total / passes as f64),
             turns_per_success: (passes > 0).then(|| turns_total / passes as f64),
             cost_total: cost_total + abstain.iter().map(|o| o.cost).sum::<f64>(),
             abstain_accuracy: (!abstain.is_empty())

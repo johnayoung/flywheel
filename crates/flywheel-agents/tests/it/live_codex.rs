@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
+const MODEL: &str = "gpt-5.6-luna";
+
 fn throwaway_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let init = std::process::Command::new("git")
@@ -22,6 +24,7 @@ fn request(repo: &Path, prompt: &str, options: &[(&str, Value)]) -> RunRequest {
     let mut configuration = AgentConfiguration::new("codex");
     configuration.permission_policy = PermissionPolicy::Auto;
     configuration.max_turns = Some(10);
+    configuration.model_id = Some(MODEL.into());
     configuration
         .adapter_options
         .insert("effort".into(), json!("low"));
@@ -66,7 +69,8 @@ fn report(name: &str, run: &CompletedRun, sink: &MemorySink) {
         .map(|event| json!(event.payload.get("message")))
         .collect();
     eprintln!(
-        "{name}: stop={:?} native={:?} turns={:?} exit={:?} usage={:?} text={:?} failure={:?} warnings={warnings:?}",
+        "{name}: session={:?} stop={:?} native={:?} turns={:?} exit={:?} usage={:?} text={:?} failure={:?} warnings={warnings:?}",
+        run.native_session_id,
         run.stop.reason,
         run.stop.native,
         run.num_turns,
@@ -123,7 +127,7 @@ async fn steer_and_model_change_reach_a_running_turn() {
         .inject_message("Change: reply with only the word bravo instead.".into())
         .await
         .unwrap();
-    control.set_model(None).await.unwrap();
+    control.set_model(Some("gpt-6-luna".into())).await.unwrap();
     eprintln!("context: {:?}", control.context_usage().await);
     let run = active.finish().await;
     report("steer", &run, &sink);

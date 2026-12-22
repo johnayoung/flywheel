@@ -11,6 +11,7 @@ use crate::invoker_client::{
 };
 use crate::task::TranscriptGrader;
 use flywheel_agents::events::EventSink;
+use flywheel_agents::faults::SESSION_LIMIT;
 use flywheel_agents::runtime::ActiveRun;
 use flywheel_agents::{
     AgentConfiguration, AgentError, AgentEvent, AgentRuntime, CompletedRun, EventType,
@@ -232,6 +233,10 @@ pub fn completed_run_to_iteration_result(
             .iter()
             .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
             .collect(),
+        usage_limited: completed
+            .fault
+            .as_ref()
+            .is_some_and(|fault| fault.kind == SESSION_LIMIT),
         tool_interactions: interactions,
         tool_result_blocks: blocks,
         hook_events: Vec::new(),
@@ -343,6 +348,16 @@ impl AgentCredential {
         }
         Ok(())
     }
+}
+
+fn append_instructions(configuration: &mut AgentConfiguration, instructions: &str) {
+    let text = match configuration.option_str("append_system_prompt") {
+        Some(own) if !own.is_empty() => format!("{instructions}\n\n{own}"),
+        _ => instructions.to_owned(),
+    };
+    configuration
+        .adapter_options
+        .insert("append_system_prompt".into(), json!(text));
 }
 
 pub fn startup_failure_result(err: &AgentError) -> IterationResult {
@@ -471,6 +486,14 @@ impl AgentsInvoker {
         let mut configuration = self.configuration.clone();
         if let Some(credential) = &self.credential {
             credential.apply(&mut configuration)?;
+        }
+        if matches!(
+            configuration.permission_policy,
+            PermissionPolicy::Auto | PermissionPolicy::Supervised
+        ) && let Ok(adapter) = self.runtime.adapter(&configuration.agent_id)
+            && let Some(instructions) = adapter.worker_instructions()
+        {
+            append_instructions(&mut configuration, instructions);
         }
         if let Some(session_id) = resume {
             configuration
@@ -1581,7 +1604,7 @@ OPENED='"sessionId":"agy-1","models":{"availableModels":[{"modelId":"m","name":"
 while IFS= read -r LINE; do
   ID=$(printf '%s' "$LINE" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
   case "$LINE" in
-  *'"method":"initialize"'*) emit '{"id":'"$ID"',"result":{"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}' ;;
+  *'"method":"initialize"'*) emit '{"id":'"$ID"',"result":{"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}},"sessionCapabilities":{"resume":{}}}}}' ;;
   *'"method":"session/new"'*) emit '{"id":'"$ID"',"result":{'"$OPENED"'}}' ;;
   *'"method":"session/resume"'*'"sessionId":"agy-1"'*)
     SAY='<!-- LOOP_STATUS -->\n{\"intent\": \"verify\", \"reason\": \"salvaged\"}\n<!-- /LOOP_STATUS -->'

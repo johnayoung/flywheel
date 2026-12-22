@@ -228,6 +228,7 @@ The blessed headless drain, delegated in-process to the worktree daemon (`main`,
 | `--source`, `--repo`, `--label`, `--require-triage-receipt` | GitHub work sources ([configuration.md](configuration.md#verb-flags)) |
 | `--sandbox container --image IMAGE` | the container backend ([container-backend.md](container-backend.md)) |
 | `--agent ID` | agent adapter (`claude-code` default, `codex`, `gemini`) |
+| `--effort LEVEL` | reasoning effort, as the agent names it (default: the agent's own) |
 | `--account NAME` | run every agent under that account of the `--agent` (`fw hub account add`). Claude: `$FLYWHEEL_HOME/hub/claude-accounts/NAME.token`, re-read at each agent spawn, as `CLAUDE_CODE_OAUTH_TOKEN` with `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` removed. Codex: `CODEX_HOME=$FLYWHEEL_HOME/hub/codex-accounts/NAME` with `OPENAI_API_KEY`/`CODEX_API_KEY`/`CODEX_ACCESS_TOKEN` removed. Exit 2 before any claim on an invalid name, an account the agent does not have (gemini has none), a signed-out login, or `--sandbox container`; pool members inherit it |
 | `--base BRANCH` | cut every worktree from local `BRANCH` and land onto it instead of the checked-out branch; `git branch NAME SHA` then `--base NAME` replays a task at a past commit off your branch. Exit 2 when `BRANCH` is missing or checked out; pool members inherit it |
 | `--setting-sources LIST` | Claude Code settings layers the task agent loads (`user,project,local`; default `user,project`). `project,local` drops every user-level layer: how `fw eval` pins agent setups |
@@ -257,8 +258,8 @@ Keeps the work queue full with verifiable, tier-prioritized tasks. Delegated to 
 | `--once` | one refill pass then exit |
 | `--tasks-dir`, `--model` | standard inputs |
 | `--dry-run` | with `--once`: measure the queue against the target and log the decision; no agent, nothing emitted |
-| `--agent ID` | agent adapter for discovery and authoring |
-| `--account NAME` | an account of `--agent`, as for `fw worker`; discovery always runs on claude-code, so a Codex login covers authoring only |
+| `--agent ID`, `--effort LEVEL` | agent adapter and reasoning effort for discovery and authoring |
+| `--account NAME` | an account of `--agent`, as for `fw worker`; it covers discovery and authoring |
 | `--target-depth N` | fill the queue to depth N (default 5) |
 | `--interval SECONDS` | daemon cycle interval (default 300.0) |
 | `--pause` / `--resume` | write / remove `<activity file>.paused` and exit: a running daemon holds between cycles (phase `paused`, still live) until resumed (not a session-limit pause; see `fw pauses`) |
@@ -420,13 +421,13 @@ An unknown verb leaves the typed line populated for editing rather than erroring
 
 ## `init`
 
-`fw init [--no-skills] [--provision] [--allow-unverified]` (`cmd_init`, `crates/flywheel-orchestrator/src/workflow/init.rs`). **Writes nothing into the repo tree** (beyond the `.git/config` project id). Outside a git repo: exit 2.
+`fw init [--agent AGENT] [--no-skills] [--provision] [--allow-unverified]` (`cmd_init`, `crates/flywheel-orchestrator/src/workflow/init.rs`). **Writes nothing into the repo tree** (beyond the `.git/config` project id). Outside a git repo: exit 2.
 
 1. Resolves the project and prints `project: <id> (<dir>)`.
 2. Creates `$FLYWHEEL_HOME/config.toml` (every key commented) when missing.
 3. Postgres `store`: runs the preflight; a blocking issue exits 2 unless `--allow-unverified`; `--provision` creates the tables now.
-4. Installs the fw-* skills under `$CLAUDE_CONFIG_DIR/skills` (default `~/.claude/skills`) unless `--no-skills`.
-5. Reports agent auth (`ANTHROPIC_API_KEY` or `~/.claude/.credentials.json`; non-blocking).
+4. Installs the fw-* skills under `$CLAUDE_CONFIG_DIR/skills` (default `~/.claude/skills`), and under `~/.agents/skills` (read by Codex and agy) when either is installed or selected. `--no-skills` skips both; files you own are left untouched.
+5. Reports whether the `--agent` CLI (default claude-code) is installed, recent enough and signed in, and what to do (`check_setup`, `crates/flywheel-agents/src/setup.rs`; non-blocking). Codex and agy are asked with `codex login status` / `agy login --status`; only the exit code is read. Codex ignores `OPENAI_API_KEY` until `codex login --with-api-key`.
 6. Without a `.flywheel.toml`: detects a verify command and prints a suggested file to commit, then `fw trust`:
 
 ```toml

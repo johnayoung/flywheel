@@ -16,6 +16,7 @@ use crate::errors::AgentError;
 use crate::models::{
     AdapterCompatibility, AgentDescriptor, AgentFault, AgentProbeResult, FaultEvidence, RunRequest,
 };
+use crate::setup::SetupGuide;
 
 pub const AGENT_ID: &str = "claude-code";
 
@@ -23,6 +24,7 @@ fn capabilities() -> AgentCapabilities {
     AgentCapabilities {
         native_resume: true,
         native_fork: true,
+        continues_conversations: false,
         cancellation: true,
         mid_turn_interrupt: true,
         mid_turn_model_change: true,
@@ -110,6 +112,16 @@ impl AgentAdapter for ClaudeCodeAdapter {
                 ))),
             }
         })
+    }
+
+    fn setup_guide(&self) -> SetupGuide {
+        SetupGuide {
+            install: "npm install -g @anthropic-ai/claude-code",
+            update: "claude update",
+            sign_in: "claude, then /login",
+            sign_in_check: &[],
+            reads_shared_skills: false,
+        }
     }
 
     fn classify_fault(&self, evidence: &FaultEvidence) -> Option<AgentFault> {

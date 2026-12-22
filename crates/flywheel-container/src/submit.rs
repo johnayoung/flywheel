@@ -1,4 +1,4 @@
-use crate::auth::{AuthError, ClaudeAuth};
+use crate::auth::{AuthError, ContainerAuth, Launch};
 use crate::docker::{
     CleanupRegistry, DEFAULT_AGENT_HOME, DEFAULT_START_TIMEOUT, DEFAULT_WORKDIR, Docker,
     DockerError, RunSpec, VolumeMount, default_management_timeout,
@@ -7,6 +7,7 @@ use crate::gitdir::git_metadata_mounts;
 use crate::jobserver::Jobserver;
 use crate::network::{DEFAULT_INTERNAL_NETWORK, resolve_network};
 use flywheel_agents::hosts::{DockerExecHost, ExecutionHost};
+use flywheel_core::harness::DEFAULT_AGENT_ID;
 use flywheel_orchestrator::strategy::{
     InvokeFn, InvokeWrapper, LandabilityVerdict, PrepareError, SandboxHandle, SandboxRequest,
     SubmitOutcome, SubmitRequest, SubmitStrategy, Teardown,
@@ -29,12 +30,16 @@ pub struct ContainerInvokeSpec {
     pub model: String,
     pub permission_policy: String,
     pub timeout_seconds: Option<f64>,
+    pub effort: Option<String>,
+    pub launch: Launch,
 }
 
 #[derive(Debug, Clone)]
 pub struct ContainerConfig {
     pub image: String,
+    pub agent_id: String,
     pub model: String,
+    pub effort: Option<String>,
     pub dangerously_skip_permissions: bool,
     pub container_uid: Option<u32>,
     pub container_gid: Option<u32>,
@@ -45,7 +50,7 @@ pub struct ContainerConfig {
     pub internal_network: String,
     pub mounts: Vec<VolumeMount>,
     pub env: BTreeMap<String, String>,
-    pub auth: Option<ClaudeAuth>,
+    pub auth: Option<ContainerAuth>,
     pub cpus: Option<f64>,
     pub workdir: String,
     pub exec_timeout: Option<f64>,
@@ -58,7 +63,9 @@ impl ContainerConfig {
     pub fn new(image: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             image: image.into(),
+            agent_id: DEFAULT_AGENT_ID.to_owned(),
             model: model.into(),
+            effort: None,
             dangerously_skip_permissions: true,
             container_uid: None,
             container_gid: None,
@@ -120,7 +127,10 @@ fn host_gid() -> u32 {
 pub struct ContainerSubmitStrategy {
     inner: Arc<dyn SubmitStrategy>,
     image: String,
+    agent_id: String,
     model: String,
+    effort: Option<String>,
+    launch: Launch,
     dangerously_skip_permissions: bool,
     uid: u32,
     gid: u32,
@@ -169,7 +179,9 @@ impl ContainerSubmitStrategy {
         env.entry("HOME".to_owned())
             .or_insert_with(|| DEFAULT_AGENT_HOME.to_owned());
         let mut mounts = config.mounts;
+        let mut launch = Launch::default();
         if let Some(auth) = &config.auth {
+            launch.clone_from(auth.launch());
             let (auth_env, auth_mounts) = auth.resolve(&env)?;
             env.extend(auth_env);
             mounts.extend(auth_mounts);
@@ -177,7 +189,10 @@ impl ContainerSubmitStrategy {
         Ok(Self {
             inner,
             image: config.image,
+            agent_id: config.agent_id,
             model: config.model,
+            effort: config.effort,
+            launch,
             dangerously_skip_permissions: config.dangerously_skip_permissions,
             uid: config.container_uid.unwrap_or_else(host_uid),
             gid: config.container_gid.unwrap_or_else(host_gid),
@@ -232,7 +247,7 @@ impl ContainerSubmitStrategy {
 
     pub fn invoke_spec(&self) -> ContainerInvokeSpec {
         ContainerInvokeSpec {
-            agent_id: "claude-code".to_owned(),
+            agent_id: self.agent_id.clone(),
             working_directory: PathBuf::from(&self.workdir),
             model: self.model.clone(),
             permission_policy: if self.dangerously_skip_permissions {
@@ -241,6 +256,8 @@ impl ContainerSubmitStrategy {
                 "supervised".to_owned()
             },
             timeout_seconds: self.exec_timeout,
+            effort: self.effort.clone(),
+            launch: self.launch.clone(),
         }
     }
 
@@ -837,6 +854,8 @@ mod tests {
                 model: "claude-opus-4-8".into(),
                 permission_policy: "auto".into(),
                 timeout_seconds: Some(900.0),
+                effort: None,
+                launch: Launch::default(),
             }
         );
     }
@@ -961,7 +980,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (inner, _) = plain(dir.path());
         let mut cfg = config();
-        cfg.auth = Some(ClaudeAuth::oauth_token("tok-xyz").unwrap());
+        cfg.auth = Some(ContainerAuth::oauth_token("tok-xyz").unwrap());
         let h = harness(dir.path(), inner, cfg, HAPPY_BODY);
         h.strategy.prepare_sandbox(&request("t")).unwrap();
         let env = env_of(&h.log);
@@ -980,7 +999,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (inner, _) = plain(dir.path());
         let mut cfg = config();
-        cfg.auth = Some(ClaudeAuth::session(Some("/host/creds")));
+        cfg.auth = Some(ContainerAuth::session(Some("/host/creds")));
         let h = harness(dir.path(), inner, cfg, HAPPY_BODY);
         h.strategy.prepare_sandbox(&request("t")).unwrap();
         let run = run_call(&h.log);
@@ -999,7 +1018,7 @@ mod tests {
         let (inner, _) = plain(dir.path());
         let mut cfg = config();
         cfg.env.insert(API_KEY_ENV.into(), "sk-ant-x".into());
-        cfg.auth = Some(ClaudeAuth::oauth_token("tok").unwrap());
+        cfg.auth = Some(ContainerAuth::oauth_token("tok").unwrap());
         let err = ContainerSubmitStrategy::new(inner, cfg, RecordingBuilder::new().as_builder())
             .err()
             .unwrap();

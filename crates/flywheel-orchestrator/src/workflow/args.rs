@@ -33,6 +33,7 @@ pub struct CommonArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InitArgs {
+    pub agent: Option<String>,
     pub no_skills: bool,
     pub provision: bool,
     pub allow_unverified: bool,
@@ -245,6 +246,7 @@ fn options_for(verb: &str) -> Vec<OptSpec> {
     let mut opts = vec![flag("-h"), flag("--help")];
     match verb {
         "init" => opts.extend([
+            one("--agent"),
             flag("--provision"),
             flag("--allow-unverified"),
             flag("--no-skills"),
@@ -509,6 +511,7 @@ fn collect(verb: &str, tokens: Vec<Token>) -> Result<Collected, ArgError> {
                     "-h" | "--help" => c.help = true,
                     "--tasks-dir" => c.common.tasks_dir = Some(v),
                     "--db" => c.common.db = Some(v),
+                    "--agent" => c.init.agent = Some(v),
                     "--provision" => c.init.provision = true,
                     "--allow-unverified" => c.init.allow_unverified = true,
                     "--no-skills" => c.init.no_skills = true,
@@ -813,21 +816,26 @@ options:
 ";
 
 const INIT_USAGE: &str =
-    "usage: flywheel init [-h] [--provision] [--allow-unverified] [--no-skills]\n";
+    "usage: flywheel init [-h] [--agent AGENT] [--provision] [--allow-unverified] [--no-skills]\n";
 
 const INIT_OPTIONS: &str = "
 options:
   -h, --help          show this help message and exit
+  --agent AGENT       The agent to check: claude-code (default), codex or
+                      gemini. Reports whether its CLI is installed, recent
+                      enough and signed in, and what to do.
   --provision         When the effective store is postgres: after the preflight
                       passes, create the tables now instead of on the first
                       worker run.
   --allow-unverified  Downgrade a blocking postgres preflight (unreachable DSN,
                       transaction-mode pooler, missing privileges, incompatible
                       schema version) to a warning.
-  --no-skills         Do not install the fw-* Claude Code skills (fw-spec,
+  --no-skills         Do not install the fw-* skills (fw-spec,
                       fw-plan, fw-verify, fw-retro, fw-improve, flywheel-ops,
                       fw-correct, fw-parallel-retrofit) under
-                      $CLAUDE_CONFIG_DIR/skills (default: ~/.claude/skills).
+                      $CLAUDE_CONFIG_DIR/skills (default: ~/.claude/skills)
+                      and, when Codex or agy is installed or selected,
+                      ~/.agents/skills.
 ";
 
 const COMMON_OPTIONS_WIDE: &str = "  --tasks-dir TASKS_DIR
@@ -1252,8 +1260,15 @@ mod tests {
             })
         );
         assert_eq!(
-            cmd(&["init", "--no-skills", "--prov", "--allow-unverified"]),
+            cmd(&[
+                "init",
+                "--no-skills",
+                "--prov",
+                "--allow-unverified",
+                "--agent=codex"
+            ]),
             Command::Init(InitArgs {
+                agent: Some("codex".into()),
                 no_skills: true,
                 provision: true,
                 allow_unverified: true,

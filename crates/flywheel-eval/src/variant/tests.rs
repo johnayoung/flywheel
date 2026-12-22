@@ -40,6 +40,8 @@ impl Env {
             claude_dir: root.join("claude"),
             claude_json: root.join("claude.json"),
             codex_home: root.join("codex"),
+            gemini_home: root.join("gemini"),
+            shared_skills: root.join("agents/skills"),
             current_fw: root.join("fw"),
             blobs: root.join("blobs"),
         }
@@ -110,7 +112,7 @@ fn unpinnable_setups_are_refused() {
         ),
         (
             "agent = \"codex\"\n[user]\nclaude_md = \"inherit\"",
-            "codex variant",
+            "a codex variant cannot set user.claude_md",
         ),
         ("[env]\nFLYWHEEL_HOME = \"/x\"", "the trial's own"),
         ("permission_mode = \"yolo\"", "permission_mode"),
@@ -124,8 +126,65 @@ fn unpinnable_setups_are_refused() {
         let err = env.resolve(text).unwrap_err().to_string();
         assert!(err.contains(why), "{text}: {err}");
     }
-    let codex = env.resolve("agent = \"codex\"\nmodel = \"gpt\"").unwrap();
-    assert!(codex.setting_sources.is_empty());
+    for (agent, key) in [
+        ("codex", "setting_sources = [\"project\"]"),
+        ("gemini", "settings = \"settings.json\""),
+        ("gemini", "permission_mode = \"plan\""),
+        ("codex", "[user]\nskills = \"inherit\""),
+        ("gemini", "[user]\nmcp_servers = [\"context7\"]"),
+    ] {
+        let err = env
+            .resolve(&format!("agent = \"{agent}\"\n{key}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("a {agent} variant cannot set")),
+            "{err}"
+        );
+    }
+    let err = env.resolve("agent = \"qwen\"").unwrap_err().to_string();
+    assert!(err.contains("claude, codex, or gemini"), "{err}");
+}
+
+#[test]
+fn codex_and_gemini_variants_pin_what_they_can_and_record_the_rest() {
+    let env = Env::new();
+    let root = env.dir.path();
+    std::fs::write(root.join("variants/x.rules.md"), "Commit early.\n").unwrap();
+    for (agent, own) in [("codex", "codex/AGENTS.md"), ("gemini", "gemini/GEMINI.md")] {
+        let text = format!(
+            "agent = \"{agent}\"\nmodel = \"small\"\neffort = \"low\"\nrules = \"x.rules.md\"\n\
+             [user]\nskills = [\"fw-plan\"]"
+        );
+        let plain = env.resolve(&text).unwrap();
+        assert_eq!(plain.agent, agent);
+        assert_eq!(plain.effort.as_deref(), Some("low"));
+        assert!(plain.rules_blob.is_some() && plain.setting_sources.is_empty());
+        assert!(plain.unisolated.is_empty(), "{:?}", plain.unisolated);
+
+        let own = root.join(own);
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "mine\n").unwrap();
+        let shared = root.join("agents/skills/mine");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("SKILL.md"), "mine\n").unwrap();
+        let recorded = env.resolve(&text).unwrap();
+        assert_eq!(recorded.unisolated.len(), 2, "{:?}", recorded.unisolated);
+        assert_ne!(recorded.hash, plain.hash);
+        std::fs::remove_file(shared.join("SKILL.md")).unwrap();
+        std::fs::remove_dir(&shared).unwrap();
+        std::fs::remove_dir(root.join("agents/skills")).unwrap();
+
+        let repo = TempRepo::new();
+        repo.commit("base", &[("README.md", "x\n")]);
+        apply_overlay(&plain, &env.env().blobs, repo.path(), None).unwrap();
+        assert!(
+            repo.path()
+                .join(".agents/skills/fw-plan/SKILL.md")
+                .is_file()
+        );
+        assert!(!repo.path().join(".claude").exists());
+    }
 }
 
 #[test]

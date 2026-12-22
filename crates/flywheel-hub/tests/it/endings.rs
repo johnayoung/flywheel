@@ -67,6 +67,8 @@ impl TestHub {
             .to_string_lossy()
             .into_owned();
         options.agents.codex = root.join("bin/no-codex").to_string_lossy().into_owned();
+        options.agents.gemini = root.join("bin/no-agy").to_string_lossy().into_owned();
+        options.gemini_home = Some(root.join("gemini-home"));
         options.report_command = Some(vec!["/opt/flywheel/bin/fw".into(), "hub".into()]);
         options.codex_home = Some(root.join("codex-home"));
         options.claude_config_dir = Some(root.join("claude-config"));
@@ -4172,6 +4174,40 @@ fn fail_updates(program: &Path) {
     );
 }
 
+async fn started_as(hub: &TestHub, kind: &str, name: &str) -> Agent {
+    let view = hub
+        .post(
+            "/api/sessions",
+            json!({"workspace_id": hub.workspace, "kind": kind, "name": name,
+                   "cols": 100, "rows": 30}),
+        )
+        .await;
+    Agent {
+        name: name.into(),
+        id: view["id"].as_str().unwrap().to_owned(),
+        log: hub.root.join("log"),
+        transcript: hub.root.join("log/none.jsonl"),
+        hub: format!("http://{}", hub.addr),
+        http: hub.http.clone(),
+    }
+}
+
+async fn reported(agent: &Agent, source: &str, event: &str, payload: Value) {
+    let env = agent.env(None).await;
+    report::send(
+        Path::new(&env[report::SOCKET_ENV]),
+        &report::Report {
+            session: agent.id.clone(),
+            secret: env[report::SECRET_ENV].clone(),
+            source: source.into(),
+            event: event.into(),
+            detail: None,
+            payload: Some(payload),
+        },
+    )
+    .unwrap();
+}
+
 async fn resumable_codex(hub: &TestHub, name: &str) -> Agent {
     let thread = "01a07c85-9201-7123-8801-041350ceed6a";
     let day = hub.root.join("codex-home/sessions/2026/11/02");
@@ -4183,66 +4219,74 @@ async fn resumable_codex(hub: &TestHub, name: &str) -> Agent {
         format!("{meta}\n"),
     )
     .unwrap();
-    let view = hub
-        .post(
-            "/api/sessions",
-            json!({"workspace_id": hub.workspace, "kind": "codex", "name": name,
-                   "cols": 100, "rows": 30}),
-        )
-        .await;
-    let agent = Agent {
-        name: name.into(),
-        id: view["id"].as_str().unwrap().to_owned(),
-        log: hub.root.join("log"),
-        transcript: hub.root.join("log/none.jsonl"),
-        hub: format!("http://{}", hub.addr),
-        http: hub.http.clone(),
-    };
-    let env = agent.env(None).await;
-    report::send(
-        Path::new(&env[report::SOCKET_ENV]),
-        &report::Report {
-            session: agent.id.clone(),
-            secret: env[report::SECRET_ENV].clone(),
-            source: "codex".into(),
-            event: "notify".into(),
-            detail: None,
-            payload: Some(json!({
-                "type": "agent-turn-complete", "thread-id": thread, "turn-id": "t1",
-                "last-assistant-message": "done",
-            })),
-        },
-    )
-    .unwrap();
+    let agent = started_as(hub, "codex", name).await;
+    let done = json!({"type": "agent-turn-complete", "thread-id": thread, "turn-id": "t1",
+                      "last-assistant-message": "done"});
+    reported(&agent, "codex", "notify", done).await;
+    agent
+}
+
+async fn resumable_gemini(hub: &TestHub, name: &str) -> Agent {
+    let conversation = "3e7043a5-65fe-47b0-beeb-e65c36376721";
+    let logs = hub.root.join(format!(
+        "gemini-home/brain/{conversation}/.system_generated/logs"
+    ));
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("transcript_full.jsonl"), "").unwrap();
+    let agent = started_as(hub, "gemini", name).await;
+    let of = json!({"conversationId": conversation, "rootConversationId": conversation,
+                    "invocationNum": 0, "lastUserInput": "hi"});
+    for event in ["SessionStart", "PreInvocation", "Stop"] {
+        reported(&agent, "gemini", event, of.clone()).await;
+    }
     agent
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_agent_update_holds_back_only_that_agents_sessions() {
-    for (fails, label) in [("codex", "Codex"), ("claude", "Claude Code")] {
+    for (fails, label, program) in [
+        ("codex", "Codex", "no-codex"),
+        ("claude", "Claude Code", "claude"),
+        ("gemini", "Gemini", "no-agy"),
+    ] {
         let mut hub = TestHub::start().await;
-        let codex_bin = hub.root.join("bin/no-codex");
-        std::fs::copy(hub.root.join("bin/claude"), &codex_bin).unwrap();
+        for other in ["no-codex", "no-agy"] {
+            std::fs::copy(
+                hub.root.join("bin/claude"),
+                hub.root.join("bin").join(other),
+            )
+            .unwrap();
+        }
         let claude = hub.claude("cl", None, json!({})).await;
         claude.turn().await;
         let codex = resumable_codex(&hub, "cx").await;
-        let (broken, kept, moved) = if fails == "codex" {
-            (codex_bin, &codex, &claude)
-        } else {
-            (hub.root.join("bin/claude"), &claude, &codex)
-        };
-        fail_updates(&broken);
+        let gemini = resumable_gemini(&hub, "gm").await;
+        let agents = [("claude", &claude), ("codex", &codex), ("gemini", &gemini)];
+        let (kept, moved): (Vec<_>, Vec<_>) =
+            agents.into_iter().partition(|(kind, _)| *kind == fails);
+        let kept = kept[0].1;
+        fail_updates(&hub.root.join("bin").join(program));
         let kept_before = kept.env(None).await[report::SECRET_ENV].clone();
-        let moved_before = moved.env(None).await[report::SECRET_ENV].clone();
+        let mut before = Vec::new();
+        for (_, agent) in &moved {
+            before.push(agent.env(None).await[report::SECRET_ENV].clone());
+        }
 
         let done = hub
             .post("/api/sessions/relaunch-all", json!({ "update": true }))
             .await;
         assert_eq!(done["relaunched"], true, "{done}");
-        let sessions = done["sessions"].as_array().unwrap();
-        assert_eq!(sessions.len(), 1, "{done}");
-        assert_eq!(sessions[0]["name"], moved.name.as_str(), "{done}");
-        for update in done["updates"].as_array().unwrap() {
+        let names: Vec<&str> = done["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["name"].as_str())
+            .collect();
+        assert_eq!(names.len(), 2, "{done}");
+        assert!(!names.contains(&kept.name.as_str()), "{done}");
+        let updates = done["updates"].as_array().unwrap();
+        assert_eq!(updates.len(), 3, "{done}");
+        for update in updates {
             assert_eq!(update["ok"], update["kind"] != fails, "{done}");
         }
         let message = done["message"].as_str().unwrap();
@@ -4250,11 +4294,13 @@ async fn a_failed_agent_update_holds_back_only_that_agents_sessions() {
             message.contains(&format!(
                 "{label} update failed: no network ({} keeps running as it is)",
                 kept.name
-            )) && message.contains(&format!("{} relaunches at its next safe point", moved.name)),
+            )) && message.contains("2 sessions relaunch at their next safe point"),
             "{message}"
         );
 
-        respawned(&hub, moved, &moved_before).await;
+        for ((_, agent), before) in moved.iter().zip(&before) {
+            respawned(&hub, agent, before).await;
+        }
         sleep(WOULD_HAVE).await;
         assert_eq!(kept.env(None).await[report::SECRET_ENV], kept_before);
         let view = hub.session(&kept.id).await;

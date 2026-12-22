@@ -199,6 +199,7 @@ const CONSOLE_LANGS: &[&str] = &["console", "shell-session", "shellsession", "sh
 const COMMAND_WORDS: &[&str] = &[
     "./gradlew",
     "[",
+    "agy",
     "alias",
     "apt",
     "apt-get",

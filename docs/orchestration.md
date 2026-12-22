@@ -122,7 +122,7 @@ Migrations are additive forward only — `CREATE TABLE IF NOT EXISTS` plus `ALTE
 | v8 | `orchestrator_session_pauses` |
 | v9 | `orchestrator_stop_events.attribution` |
 | v10 | `project_id` partition key on every table (re-key) |
-| v11 (current) | nullable `orchestrator_session_pauses.account` (pre-v11 rows `NULL` = every account; `""` = default login) + append-only `orchestrator_session_pause_clears` (`pause_id`, `cleared_at`, `via` `cli`/`hub`, `reason`); a clear never rewrites the pause row |
+| v11 (current) | nullable `orchestrator_session_pauses.account` (pre-v11 rows `NULL` = every account; `""` = Claude's default login, `AGENT:` = another agent's) + append-only `orchestrator_session_pause_clears` (`pause_id`, `cleared_at`, `via` `cli`/`hub`, `reason`); a clear never rewrites the pause row |
 
 ## The orchestrator ledgers
 

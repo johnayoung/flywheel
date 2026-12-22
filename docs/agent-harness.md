@@ -237,7 +237,7 @@ pub trait AgentAdapter: Send + Sync {
 
 `reports_every_turn_end` makes a stream that ends before the turn does an `agent_process_exited` failure, even on exit 0 (codex, gemini).
 
-`classify_fault` lets adapters own recognition of vendor-specific fault strings (e.g. `"Claude AI usage limit reached|<epoch>"`) and map them to a normalized taxonomy (`session_limit` with `resets_at_epoch`, `auth`, `quota`, `infra`).
+`classify_fault` lets adapters own recognition of vendor-specific fault strings (e.g. `"Claude AI usage limit reached|<epoch>"`) and map them to a normalized taxonomy (`session_limit` with `resets_at_epoch`, `auth`, `quota`, `infra`, `conversation_lost`).
 
 ### 6.1 Running agent
 
@@ -298,7 +298,7 @@ agy answers `end_turn` to turns that failed. The gemini adapter reports `end_tur
 | `permission_denied` | a denied request ended the turn with no further text |
 | `question_unanswered` | the model called `ask_question` |
 | `empty_response` | the turn produced no text |
-| `turn_failed` | the turn closed on agy's own warning line (network, quota, internal error), or the prompt was refused; subtype `usage_limit` for a limit |
+| `turn_failed` | the turn closed on agy's own warning line (network, quota, internal error), or the prompt was refused; subtype `usage_limit` for a limit, `rate_limited` for a 429 with quota left |
 
 `total_cost_usd` is `None` for codex and gemini: neither reports a cost. A subagent's tokens are missing from gemini usage: agy reports only the parent's.
 
@@ -506,7 +506,11 @@ What each adapter declares, so shared code names no vendor (`crates/flywheel-age
 | `worker_instructions`: told to commit its work | no | yes | yes |
 
 - A limited run ends its attempt as `ProviderRateLimited`, parks as `interrupted`, and pauses the pool until the reset. With no reset known it waits 30 minutes and says that is a guess.
-- A conversation the agent no longer has is reported as `harness.conversation_lost` and the attempt starts fresh once.
+- A reset that is past or seconds away still parks: 15 s, doubling with each refusal in a row that did no work, up to 30 minutes, which it reports. The conversation stays the same throughout.
+- agy's 429 is a limit only if `agy usage` shows an empty window for the model's group, or cannot be read. With quota left it is transient: retried in place, no pause.
+- A Codex limit takes its reset from the bucket named after the model, else the main `codex` bucket, never from another one.
+- A transient retry continues the same conversation.
+- Only a conversation the vendor says does not exist (Codex `no rollout found`; agy `Session not found`, asked through `session/load` because its resume error is ambiguous) is reported as `harness.conversation_lost`, and the attempt starts fresh once. Any other failure to reopen it keeps the id and is retried within the transient and attempt limits.
 - `codex exec` (the fallback transport) cannot ask for the reset. Codex limits caused by spent credits have no reset.
 
 ## 16. Delivery phases
@@ -518,7 +522,7 @@ The in-loop verification gate (`docs/loop.md`) applies to every phase that touch
 3. **Core bridge — SHIPPED.** Every invocation site routes through the runtime (§ 15.2); there is no legacy path.
 4. **Container rebase — SHIPPED.** `DockerExecHost` + the claude-code CLI transport; the hang watchdog and per-event telemetry are live in containers; exec timeout and nonzero exits fold to structured failures (`error_type = "timeout"` / `"agent_exit"`).
 5. **Second agent — SHIPPED (codex).** App-server JSON-RPC by default, `codex exec --json` as the fallback, under any execution host: resume, fork, steer, interrupt, model change, approvals, plan mode, MCP, model discovery, rate limits, and fault classification. The § 18 agent-swap acceptance test passes. Checked live with codex-cli 0.179.0 on `LocalHost` (2026-12-22, `tests/it/live_codex.rs`); the app server has not been run live under `DockerExecHost`.
-6. **Third agent — SHIPPED (gemini).** Google's unmodified `agy` over ACP: resume, fork, steer, interrupt, approvals, MCP, model discovery, turn limit, and fault classification. agy sends no rate-limit events, so when a turn fails on a quota error, or for no stated reason, the adapter runs `agy usage --json` (no model call) and takes the reset time from the empty bucket of the model's group; without one it reports the limit with no reset. Checked live with agy 1.6.2 on `LocalHost` (2026-12-22, `tests/it/live_gemini.rs`, and one `fw worker` task). **Never seen live:** a real quota error (its wording and status come from agy's documentation and changelog), `AGY_ERROR` lines, ACP `plan` updates, and a run under `DockerExecHost`.
+6. **Third agent — SHIPPED (gemini).** Google's unmodified `agy` over ACP: resume, fork, steer, interrupt, approvals, MCP, model discovery, turn limit, and fault classification. agy sends no rate-limit events, so when a turn fails on a quota error, or for no stated reason, the adapter runs `agy usage --json` (no model call) and takes the reset time from the empty bucket of the model's group; when usage cannot be read it reports the limit with no reset (§ 15.6). Checked live with agy 1.6.2 on `LocalHost` (2026-12-22, `tests/it/live_gemini.rs`, and one `fw worker` task). **Never seen live:** a real quota error (its wording and status come from agy's documentation and changelog), `AGY_ERROR` lines, ACP `plan` updates, and a run under `DockerExecHost`.
 
 Later (consolidated backlog): the `loop.md` detection-table rewrite and session-limit regex consolidation (§ 15.5); constructed-environment hardening (§ 13.3); the canonical MCP schema (§ 13.4); managed-executable (`npx`) fallback and compatibility-range warnings (§ 10, § 14); option discovery surfaces; additional agents (Qwen via ACP); a service layer via the interactivity program.
 

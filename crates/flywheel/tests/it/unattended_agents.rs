@@ -25,12 +25,18 @@ next() {
   METHOD=$(printf '%s' "$LINE" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
 }
 reset_at() {
-  [ -f "$CONTROL/reset" ] || echo $(($(date +%s) + 4)) > "$CONTROL/reset"
+  IN=4; [ "$(cat "$CONTROL/scenario")" = limit_past ] && IN=-5
+  [ -f "$CONTROL/reset" ] || echo $(($(date +%s) + IN)) > "$CONTROL/reset"
   cat "$CONTROL/reset"
 }
 WANTED=$(cat "$CONTROL/scenario")
 [ -f "$CONTROL/stopped" ] && WANTED=work
 stop_once() { : > "$CONTROL/stopped"; }
+unreachable() {
+  [ "$(cat "$CONTROL/scenario")" = unreachable ] && [ ! -f "$CONTROL/refused" ] || return 1
+  : > "$CONTROL/refused"
+  emit '{"jsonrpc":"2.0","id":'"$ID"',"error":{"code":-32603,"message":"error sending request (network unreachable)"}}'
+}
 work() {
   echo done > done.txt
   git add done.txt && git commit -qm "feat: add done"
@@ -41,7 +47,14 @@ SAY='<!-- LOOP_STATUS -->\n{\"intent\": \"verify\", \"reason\": \"done\"}\n<!-- 
 const CODEX: &str = r#"
 [ "$1" = --version ] && { echo 'codex-cli 0.999.0'; exit 0; }
 limits() {
-  if [ -f "$CONTROL/stopped" ] && [ "$(cat "$CONTROL/scenario")" = limit ] && [ "$(date +%s)" -lt "$(reset_at)" ]; then
+  LIMITED=
+  if [ -f "$CONTROL/stopped" ]; then
+    case "$(cat "$CONTROL/scenario")" in
+    limit) [ "$(date +%s)" -lt "$(reset_at)" ] && LIMITED=1 ;;
+    limit_past) LIMITED=1 ;;
+    esac
+  fi
+  if [ -n "$LIMITED" ]; then
     ok '{"rateLimits":{"limitId":"codex","primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":'"$(reset_at)"'},"secondary":null}}'
   else
     ok '{"rateLimits":{"limitId":"codex","primary":{"usedPercent":40,"windowDurationMins":300,"resetsAt":1},"secondary":null}}'
@@ -53,14 +66,15 @@ while :; do
   case "$METHOD" in
   initialize) ok '{}' ;;
   account/rateLimits/read) limits ;;
-  thread/start | thread/resume) ok '{"thread":{"id":"talk-1"},"model":"gpt-fake"}' ;;
+  thread/resume) unreachable || ok '{"thread":{"id":"talk-1"},"model":"gpt-fake"}' ;;
+  thread/start) ok '{"thread":{"id":"talk-1"},"model":"gpt-fake"}' ;;
   turn/start)
     ok '{"turn":{"id":"tu-1"}}'
     case "$WANTED" in
-    limit | limit_unknown)
+    limit | limit_past | limit_unknown)
       stop_once
       ended failed '{"message":"You have hit your usage limit.","codexErrorInfo":"usageLimitExceeded"}' ;;
-    hang) stop_once; exec sleep 300 ;;
+    hang | unreachable) stop_once; exec sleep 300 ;;
     work)
       work
       emit '{"method":"item/completed","params":{"threadId":"talk-1","turnId":"tu-1","item":{"type":"agentMessage","id":"m-1","text":"'"$SAY"'"}}}'
@@ -73,8 +87,9 @@ done
 const AGY: &str = r#"
 [ "$1" = --version ] && { echo '9.9.9'; exit 0; }
 if [ "$1" = usage ]; then
-  [ "$(cat "$CONTROL/scenario")" = limit ] || exit 1
-  emit '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0,"reset_time":"'"$(date -u -d "@$(reset_at)" +%Y-%m-%dT%H:%M:%SZ)"'"}]}]}}}'
+  LEFT=0
+  case "$(cat "$CONTROL/scenario")" in limit | limit_past) ;; busy) LEFT=0.9 ;; *) exit 1 ;; esac
+  emit '{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":'"$LEFT"',"reset_time":"'"$(date -u -d "@$(reset_at)" +%Y-%m-%dT%H:%M:%SZ)"'"}]}]}}}'
   exit 0
 fi
 OPENED='{"sessionId":"talk-1","models":{"availableModels":[{"modelId":"gemini-fake","name":"M"}],"currentModelId":"gemini-fake"}}'
@@ -83,11 +98,13 @@ while :; do
   next
   case "$METHOD" in
   initialize) ok '{"protocolVersion":1,"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}},"sessionCapabilities":{"resume":{}}}}' ;;
-  session/new | session/resume) ok "$OPENED" ;;
+  session/resume) unreachable || ok "$OPENED" ;;
+  session/load) emit '{"jsonrpc":"2.0","id":'"$ID"',"error":{"code":-32603,"message":"network unreachable"}}' ;;
+  session/new) ok "$OPENED" ;;
   session/prompt)
     case "$WANTED" in
-    limit | limit_unknown) stop_once; say '\n\u26a0 Model quota reached (RESOURCE_EXHAUSTED)\n' ;;
-    hang) stop_once; exec sleep 300 ;;
+    limit | limit_past | limit_unknown | busy) stop_once; say '\n\u26a0 Model quota reached (RESOURCE_EXHAUSTED)\n' ;;
+    hang | unreachable) stop_once; exec sleep 300 ;;
     work) work; say "$SAY" ;;
     esac
     ok '{"stopReason":"end_turn"}' ;;
@@ -240,11 +257,14 @@ impl Env {
             .collect()
     }
 
-    fn assert_continued_and_landed(&self) -> Lifecycle {
+    fn assert_continued_and_landed(&self, attempts: usize, resumes: usize) -> Lifecycle {
         let run = self.wait_status(Status::Done);
         assert_eq!(run.session_id, "talk-1");
-        assert_eq!(run.attempts.len(), 2, "{run:?}");
-        assert_eq!(run.attempts[1].stop_reason, Some(StopReason::Verified));
+        assert_eq!(run.attempts.len(), attempts, "{run:?}");
+        assert_eq!(
+            run.attempts[attempts - 1].stop_reason,
+            Some(StopReason::Verified)
+        );
         let opened = self.received(self.agent.open);
         assert_eq!(opened.len(), 1, "{}", self.log());
         assert!(
@@ -254,8 +274,10 @@ impl Env {
             "{opened:?}"
         );
         let resumed = self.received(self.agent.resume);
-        assert_eq!(resumed.len(), 1, "{}", self.log());
-        assert!(resumed[0]["params"].to_string().contains("talk-1"));
+        assert_eq!(resumed.len(), resumes, "{}", self.log());
+        for request in resumed {
+            assert!(request["params"].to_string().contains("talk-1"));
+        }
         wait_for("the work to land", WITHIN, || {
             git(&self.repo, &["ls-tree", "--name-only", "main"]).contains("done.txt")
         });
@@ -286,7 +308,7 @@ fn a_usage_limit_parks_until_the_reset_and_continues_the_same_conversation() {
     on_each_agent(|agent| {
         let mut env = Env::new(agent, "limit")?;
         env.start()?;
-        let run = env.assert_continued_and_landed();
+        let run = env.assert_continued_and_landed(2, 1);
         let reset: i64 = std::fs::read_to_string(env.home.join("control/reset"))?
             .trim()
             .parse()
@@ -322,9 +344,38 @@ fn a_limit_nobody_can_date_waits_a_bounded_time_and_says_so() {
         wait_for("the pause to be reported", WITHIN, || {
             env.log().contains("pausing pool-wide claiming until")
         });
+        let label = format!("({} cli login)", agent.id);
+        assert!(env.log().contains(&label), "{}", env.log());
         assert!(env.received(agent.resume).is_empty());
         Ok(())
     });
+}
+
+#[test]
+fn a_limit_whose_reset_is_past_waits_briefly_and_continues_the_same_conversation() {
+    on_each_agent(|agent| {
+        let mut env = Env::new(agent, "limit_past")?;
+        env.start()?;
+        let run = env.assert_continued_and_landed(2, 1);
+        assert_eq!(
+            run.attempts[0].stop_reason,
+            Some(StopReason::ProviderRateLimited)
+        );
+        let refused = run.attempts[0].ended_at.unwrap_or_default();
+        let waited = (run.attempts[1].started_at - refused).num_seconds();
+        assert!(waited >= 10, "{}: waited {waited}s", agent.id);
+        assert!(env.log().contains("so this wait is a short one"));
+        Ok(())
+    });
+}
+
+#[test]
+fn a_429_with_quota_left_is_retried_in_place_without_a_pause() -> std::io::Result<()> {
+    let mut env = Env::new(AGENTS[1], "busy")?;
+    env.start()?;
+    env.assert_continued_and_landed(1, 1);
+    assert!(!env.log().contains("pausing pool-wide"), "{}", env.log());
+    Ok(())
 }
 
 #[test]
@@ -338,7 +389,23 @@ fn a_killed_worker_continues_the_same_conversation_when_restarted() {
         });
         env.stop();
         env.start()?;
-        env.assert_continued_and_landed();
+        env.assert_continued_and_landed(2, 1);
+        Ok(())
+    });
+}
+
+#[test]
+fn a_conversation_that_cannot_be_reached_at_first_is_continued_not_replaced() {
+    on_each_agent(|agent| {
+        let mut env = Env::new(agent, "unreachable")?;
+        env.start()?;
+        wait_for("the agent to be working", WITHIN, || {
+            env.home.join("control/stopped").exists()
+                && env.run().is_some_and(|run| run.session_id == "talk-1")
+        });
+        env.stop();
+        env.start()?;
+        env.assert_continued_and_landed(2, 2);
         Ok(())
     });
 }

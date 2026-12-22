@@ -132,5 +132,11 @@ mod tests {
         assert_eq!(gemini_text(&screen("/mcp")).as_deref(), Some("/mcp"));
         assert_eq!(gemini_text(&screen("")).as_deref(), Some(""));
         assert_eq!(gemini_text(&fixture("gemini-mcp-screen")), None);
+        assert_eq!(gemini_text(&fixture("gemini-approval-command")), None);
+        assert_eq!(unsent("gemini-completion"), Some(4));
+        assert_eq!(
+            gemini_text(&fixture("gemini-completion")).as_deref(),
+            Some("/mcp")
+        );
     }
 }

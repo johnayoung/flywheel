@@ -2,10 +2,11 @@ use super::{chars, is_rule};
 
 const MODE_HINT: [&str; 3] = ["(shift+tab", "to", "cycle)"];
 const DIALOG_FOOTER: &str = "↑/↓ Navigate";
+const COMPLETION_FOOTER: &str = "tab Complete";
 
 fn typed<'a>(rows: &[&'a str]) -> Option<Vec<&'a str>> {
     let mut foot = rows.iter().rev().filter(|r| !r.trim().is_empty()).take(4);
-    if foot.any(|r| r.contains(DIALOG_FOOTER)) {
+    if foot.any(|r| r.contains(DIALOG_FOOTER) && !r.contains(COMPLETION_FOOTER)) {
         return None;
     }
     let rules: Vec<usize> = (0..rows.len()).filter(|&i| is_rule(rows[i])).collect();

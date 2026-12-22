@@ -68,7 +68,7 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 **Gemini** (`agy`, 1.6.2+): hooks, MCP and rules live in `<state-dir>/gemini/<session>/` (0700, reused by every resume of its conversation, removed with its last session), passed by `--add-dir` / `--settings`; nothing goes to the repo or `~/.gemini`.
 
 - Hooks and status line are translated to Claude's events. A turn is `done` once the root and every subagent stopped; Esc and approvals show only in the status line and on the screen (Esc: `idle`, not `done`); its account email is dropped unread. A command still running at the stop is `background`.
-- agy connects MCP after its first prompt, so the hub opens and closes `/mcp` first; the first prompt waits in the queue.
+- agy connects MCP after its first prompt, so the hub opens and closes `/mcp` first (not over your typing); the first prompt waits in the queue. Its server `flywheel` shadows a repo's own of that name.
 - Compaction has no hook: a `CHECKPOINT` transcript row counts, and the next hook reply restates saved state and rulings.
 - Not there: accounts, hub-written permission rules (agy keeps them in your `settings.json`; the hub never sends that option).
 

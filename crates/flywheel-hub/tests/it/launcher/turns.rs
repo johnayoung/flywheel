@@ -43,7 +43,14 @@ fn merged(mut into: Value, extra: &Value) -> Value {
 
 fn gemini_line(text: &str) -> String {
     let rule = "─".repeat(COLS);
-    format!("{rule}\n> {text}\n{rule}\nGemini Hydrogen (Low) · ctx 2%\n")
+    let menu = match text {
+        "/mcp" => "> /mcp  Manage MCP servers\n\n  ↑/↓ Navigate · enter Select · tab Complete\n",
+        text if text.starts_with('/') => {
+            "   No matches\n\n  ↑/↓ Navigate · enter Select · tab Complete\n"
+        }
+        _ => "",
+    };
+    format!("{rule}\n> {text}\n{rule}\n{menu}Gemini Hydrogen (Low) · ctx 2%\n")
 }
 
 impl Drawn {
@@ -371,6 +378,13 @@ async fn the_hub_takes_back_its_command_when_the_operator_is_typing() {
     drawn.draw(&gemini_line("fix the parser/mcp"));
     drawn.typed_is("/mcp\x7f\x7f\x7f\x7f").await;
     drawn.typed_stays("/mcp\x7f\x7f\x7f\x7f", SEEN).await;
+    drawn.hub.stop().await;
+
+    let (drawn, _agent) = connecting().await;
+    drawn.draw(&gemini_line("/mcpfix the parser"));
+    let erased = "/mcp\x01\x1b[3~\x1b[3~\x1b[3~\x1b[3~\x05";
+    drawn.typed_is(erased).await;
+    drawn.typed_stays(erased, SEEN).await;
     drawn.hub.stop().await;
 }
 

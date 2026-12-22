@@ -24,6 +24,8 @@ const KEY_GAP: Duration = Duration::from_millis(300);
 const ECHO_WAIT: Duration = Duration::from_secs(5);
 const DIALOG_WAIT: Duration = Duration::from_secs(1);
 const TOOLS_COMMAND: &str = "/mcp";
+const ERASE_BEFORE_CURSOR: &[u8] = &[0x7f; TOOLS_COMMAND.len()];
+const ERASE_AT_START: &[u8] = b"\x01\x1b[3~\x1b[3~\x1b[3~\x1b[3~\x05";
 const SCREEN_WAIT: Duration = Duration::from_secs(10);
 const TRUSTED_FILE: &str = "gemini/trusted";
 
@@ -427,13 +429,16 @@ fn connect(hub: &Weak<Hub>, pty: &Weak<PtySession>, id: &str) -> Option<()> {
     };
     let says = |rows: &[String]| gemini_text(rows).is_some_and(|text| text == TOOLS_COMMAND);
     press(TOOLS_COMMAND.as_bytes())?;
-    let typed = wait_for(pty, ECHO_WAIT, says)?;
+    wait_for(pty, ECHO_WAIT, |rows| {
+        gemini_text(rows).is_some_and(|text| text.contains(TOOLS_COMMAND))
+    })?;
     std::thread::sleep(KEY_GAP);
-    if !typed || !says(&rows_of(pty)?) {
-        let after_theirs = gemini_text(&rows_of(pty)?)
-            .is_some_and(|text| text.len() > TOOLS_COMMAND.len() && text.ends_with(TOOLS_COMMAND));
-        if after_theirs {
-            press(&[0x7f; TOOLS_COMMAND.len()])?;
+    let line = gemini_text(&rows_of(pty)?).unwrap_or_default();
+    if line != TOOLS_COMMAND {
+        if line.ends_with(TOOLS_COMMAND) {
+            press(ERASE_BEFORE_CURSOR)?;
+        } else if line.starts_with(TOOLS_COMMAND) {
+            press(ERASE_AT_START)?;
         }
         eprintln!("fw hub: session {id}: someone is typing: agy connects the hub's tools later");
         return Some(());

@@ -340,6 +340,16 @@ async fn loops_and_reviews_take_the_login_of_their_own_agent() {
     assert_eq!(made["account"], "work", "{made}");
     let said = refused(&hub, "/api/loops", looped("claude", "cc")).await;
     assert!(said.contains("no Claude account \"work\""), "{said}");
+    let said = refused(&hub, "/api/loops", looped("gemini", "gm")).await;
+    assert!(said.contains("Gemini has no accounts here"), "{said}");
+    let mut plain = looped("gemini", "gm");
+    plain.as_object_mut().unwrap().remove("account");
+    let made = hub.ok(Method::POST, "/api/loops", Some(plain)).await;
+    assert_eq!(
+        (&made["kind"], &made["account"]),
+        (&json!("gemini"), &Value::Null),
+        "{made}"
+    );
 
     let author = hub
         .ok(
@@ -357,7 +367,11 @@ async fn loops_and_reviews_take_the_login_of_their_own_agent() {
     super::git(&tree, &["add", "."]);
     super::git(&tree, &["commit", "-q", "-m", "change"]);
     let id = author["id"].as_str().unwrap();
-    for (kind, account) in [("codex", json!("work")), ("claude", Value::Null)] {
+    for (kind, account) in [
+        ("codex", json!("work")),
+        ("claude", Value::Null),
+        ("gemini", Value::Null),
+    ] {
         let launched = hub
             .ok(
                 Method::POST,

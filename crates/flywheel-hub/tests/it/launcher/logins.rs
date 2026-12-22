@@ -368,3 +368,47 @@ async fn loops_and_reviews_take_the_login_of_their_own_agent() {
     }
     hub.stop().await;
 }
+
+#[tokio::test]
+async fn each_login_shows_the_quota_its_own_sessions_read() {
+    let (hub, wid) = start().await;
+    add(&hub, "work", true).await;
+    add(&hub, "home", true).await;
+    let session = hub
+        .ok(
+            Method::POST,
+            "/api/sessions",
+            Some(
+                json!({"workspace_id": wid, "kind": "codex", "account": "work",
+                        "cols": 80, "rows": 24}),
+            ),
+        )
+        .await;
+    let launch = launch_of(&hub, &session).await;
+    write_rollout(&hub, THREAD);
+    let now = chrono::Utc::now();
+    let window = |used: f64, minutes: u64| json!({"used_percent": used, "window_minutes": minutes, "resets_at": now.timestamp() + 3600});
+    let count = json!({"timestamp": now.to_rfc3339(), "type": "event_msg", "payload": {
+        "type": "token_count",
+        "info": {"total_token_usage": {"input_tokens": 9, "cached_input_tokens": 0, "output_tokens": 1}},
+        "rate_limits": {"primary": window(61.0, 300), "secondary": window(12.0, 10080)},
+    }});
+    let rollout = hub.dir.path().join(format!(
+        "codex-home/sessions/2026/11/02/rollout-2026-11-02T10-00-00-{THREAD}.jsonl"
+    ));
+    let before = std::fs::read_to_string(&rollout).unwrap();
+    std::fs::write(&rollout, format!("{before}{count}\n")).unwrap();
+    hold_thread(&hub, &session, &launch, THREAD).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let work = hub.ok(Method::GET, "/api/accounts/codex/work", None).await;
+        if work["quota"][0]["used_pct"] == 61.0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{work}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let home = hub.ok(Method::GET, "/api/accounts/codex/home", None).await;
+    assert!(home.get("quota").is_none(), "{home}");
+    hub.stop().await;
+}

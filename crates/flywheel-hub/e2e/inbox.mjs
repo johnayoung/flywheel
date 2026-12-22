@@ -268,7 +268,36 @@ try {
   check(planner.kind === "claude" && planner.worktree && planner.request.permission_mode === "plan" && planner.request.model === "opus", `desktop: a template sets its permissions and worktree (${JSON.stringify(planner)})`);
   const sandboxed = await applied("sandboxed");
   check(sandboxed.kind === "codex" && !sandboxed.worktree && sandboxed.warned && sandboxed.request.approval === "never" && sandboxed.request.sandbox === "danger-full-access" && !("permission_mode" in sandboxed.request), `desktop: a template of the other agent sets only its own options (${JSON.stringify(sandboxed)})`);
+  await page.evaluate(() => [...document.querySelectorAll("#dlg-session option[value='danger-full-access']")].forEach((o) => o.remove()));
+  await page.selectOption("#tpl-select", "planner");
+  const outdated = await applied("sandboxed");
+  const why = await page.evaluate(() => document.querySelector("#tpl-note").textContent);
+  check(!("sandbox" in outdated.request) && outdated.request.approval === "never" && /sandbox danger-full-access is no longer offered for codex/.test(why), `desktop: a template says which of its options is gone (${JSON.stringify(outdated)})`);
   await page.keyboard.press("Escape");
+
+  await page.evaluate((id) => localStorage.setItem(FwHubAccounts.key(id, "codex"), "night"), ws.id);
+  let answerAccounts;
+  const held = new Promise((resolve) => { answerAccounts = resolve; });
+  await page.route("**/api/accounts", async (route) => { await held; await route.continue(); });
+  await page.reload();
+  await page.waitForFunction((id) => typeof launcher !== "undefined" && workspaceById(id), ws.id, { timeout: 20000 });
+  await page.evaluate((id) => openSessionDialog(id), ws.id);
+  await page.locator('#kind-picker input[value="claude"]').check({ force: true });
+  const quick = await page.waitForSelector("#ao-account:not([hidden])", { timeout: 5000 }).then(() => true, () => false);
+  check(quick, "desktop: Claude's accounts show while another agent's login check hangs");
+  await page.locator('#kind-picker input[value="codex"]').check({ force: true });
+  const early = await page.evaluate(() => launcher.request());
+  check(early.kind === "codex" && early.account === "night", `desktop: a Codex start before its accounts load keeps the remembered one (${JSON.stringify(early)})`);
+  answerAccounts();
+  await page.unroute("**/api/accounts");
+  await page.evaluate((id) => localStorage.removeItem(FwHubAccounts.key(id, "codex")), ws.id);
+  await page.keyboard.press("Escape");
+
+  const costs = await page.evaluate(() => {
+    const spent = { total_tokens: 1000, cost_usd: 1.5, priced: true, tokens: { input: 1000 } };
+    return launcher.rowChip({ usage: { ...spent, cost_estimated: true, models: [{ label: "gpt-5", ...spent }], last_turn: { model: "gpt-5", ...spent } } }).title;
+  });
+  check((costs.match(/~\$/g) || []).length === 3, `desktop: an estimated cost is marked on every line (${JSON.stringify(costs)})`);
 
   await api("PUT", `/api/sessions/${a.id}/start-policy`, { policy: "allowed" });
   const kid = (await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "a-kid", opened_by: a.id, cols: 100, rows: 30 }));

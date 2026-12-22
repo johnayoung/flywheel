@@ -11,17 +11,20 @@ pub mod codex;
 pub mod config;
 pub mod errors;
 pub mod events;
+pub mod faults;
 pub mod fold;
 pub mod hosts;
 pub mod jsonl;
 pub mod jsonrpc;
 pub mod mcp;
 pub mod models;
+mod options;
 mod patterns;
 pub mod probe;
 pub mod process_groups;
 pub mod registry;
 pub mod runtime;
+pub mod usage;
 
 pub use adapter::{
     AdapterServices, AgentAdapter, AgentControl, AgentModeOption, AgentOptions, ApprovalDecision,

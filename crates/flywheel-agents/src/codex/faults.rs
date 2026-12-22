@@ -1,15 +1,11 @@
 use crate::events::{AgentEvent, EventType};
+use crate::faults::{AUTH, INFRA, QUOTA, SESSION_LIMIT};
 use crate::models::{AgentFault, FaultEvidence};
 use crate::patterns::static_regex;
 use chrono::{DateTime, Days, Local, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
-
-pub const SESSION_LIMIT: &str = "session_limit";
-pub const QUOTA: &str = "quota";
-pub const AUTH: &str = "auth";
-pub const INFRA: &str = "infra";
 
 macro_rules! pattern {
     ($name:ident, $source:expr) => {

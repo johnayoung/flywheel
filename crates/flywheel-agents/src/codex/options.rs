@@ -1,8 +1,10 @@
+use super::AGENT_ID;
 use crate::config::{AgentConfiguration, AuthenticationPolicy, PermissionPolicy};
 use crate::errors::AgentError;
-use crate::events::{AgentEvent, EventType};
-use crate::mcp::{PROJECT_MCP_CONFIG, select_project_mcp_servers};
+use crate::events::AgentEvent;
+use crate::mcp::{PROJECT_MCP_CONFIG, declared_mcp_servers, has_placeholder};
 use crate::models::RunRequest;
+use crate::options::{is_unset, non_empty, warning_events};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
@@ -44,20 +46,6 @@ pub struct CodexOptions {
     pub warnings: Vec<String>,
 }
 
-fn is_unset(value: &Value) -> bool {
-    match value {
-        Value::Null | Value::Bool(false) => true,
-        Value::Bool(true) | Value::Number(_) => false,
-        Value::String(text) => text.is_empty(),
-        Value::Array(items) => items.is_empty(),
-        Value::Object(map) => map.is_empty(),
-    }
-}
-
-fn refuse(key: &str, why: &str) -> AgentError {
-    AgentError::UnsupportedCapability(format!("codex cannot honour {key}: {why}"))
-}
-
 fn refusal(key: &str) -> Option<&'static str> {
     Some(match key {
         "agents" => "the CLI accepts no inline subagent definitions",
@@ -73,10 +61,8 @@ fn refusal(key: &str) -> Option<&'static str> {
     })
 }
 
-fn non_empty(cfg: &AgentConfiguration, key: &str) -> Option<String> {
-    cfg.option_str(key)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
+fn refuse(key: &str, why: &str) -> AgentError {
+    crate::options::refuse(AGENT_ID, key, why)
 }
 
 impl CodexOptions {
@@ -151,18 +137,7 @@ impl CodexOptions {
     }
 
     fn load_mcp_servers(&mut self, value: &Value, cwd: &Path) -> Result<(), AgentError> {
-        let declared = match value {
-            _ if is_unset(value) => return Ok(()),
-            Value::Object(servers) => servers.clone(),
-            Value::Array(names) => select_project_mcp_servers(cwd, names)?,
-            Value::String(source) => read_mcp_config(source, cwd)?,
-            Value::Null | Value::Bool(_) | Value::Number(_) => {
-                return Err(refuse(
-                    "mcp_servers",
-                    &format!("expected names, an object or a config path, got {value}"),
-                ));
-            }
-        };
+        let declared = declared_mcp_servers(AGENT_ID, value, cwd)?;
         for (name, server) in &declared {
             let server = codex_mcp_server(name, server, &mut self.warnings)?;
             self.mcp_servers.insert(name.clone(), server);
@@ -171,16 +146,7 @@ impl CodexOptions {
     }
 
     pub fn warning_events(&self) -> Vec<AgentEvent> {
-        self.warnings
-            .iter()
-            .map(|message| {
-                AgentEvent::with_native(
-                    EventType::Warning,
-                    "adapter.options",
-                    json!({"message": message}),
-                )
-            })
-            .collect()
+        warning_events(&self.warnings)
     }
 }
 
@@ -213,38 +179,6 @@ fn option_warning(key: &str, value: &Value) -> Option<String> {
         _ => "the codex adapter does not recognise it",
     };
     Some(format!("adapter option {key} ignored: {why}"))
-}
-
-fn read_mcp_config(source: &str, cwd: &Path) -> Result<Map<String, Value>, AgentError> {
-    let trimmed = source.trim();
-    let text = if trimmed.starts_with('{') {
-        trimmed.to_string()
-    } else {
-        std::fs::read_to_string(cwd.join(trimmed))
-            .map_err(|err| refuse("mcp_servers", &format!("{trimmed} cannot be read: {err}")))?
-    };
-    let parsed: Value = serde_json::from_str(&text).map_err(|err| {
-        refuse(
-            "mcp_servers",
-            &format!("the config is not valid JSON: {err}"),
-        )
-    })?;
-    match parsed.get("mcpServers") {
-        Some(Value::Object(servers)) => Ok(servers.clone()),
-        _ => Err(refuse(
-            "mcp_servers",
-            "the config has no \"mcpServers\" object",
-        )),
-    }
-}
-
-fn has_placeholder(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.contains("${"),
-        Value::Array(items) => items.iter().any(has_placeholder),
-        Value::Object(map) => map.values().any(has_placeholder),
-        Value::Null | Value::Bool(_) | Value::Number(_) => false,
-    }
 }
 
 fn codex_mcp_server(

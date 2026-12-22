@@ -1,6 +1,6 @@
 use crate::adapter::{AdapterServices, RunningAgent};
 use crate::codex::faults::{status_in_message, text_only_rejection};
-use crate::codex::items::{ItemNormalizer, ItemPhase, TokenCounts};
+use crate::codex::items::{ItemNormalizer, ItemPhase};
 use crate::codex::options::{CodexOptions, Transport, command, denied_environment, toml_inline};
 use crate::config::PermissionPolicy;
 use crate::errors::AgentError;
@@ -11,6 +11,7 @@ use crate::jsonl::{
     raw_object_event,
 };
 use crate::models::{RunRequest, StopReason, Usage};
+use crate::usage::TokenCounts;
 use serde_json::{Map, Value, json};
 
 pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {

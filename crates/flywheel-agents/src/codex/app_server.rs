@@ -12,7 +12,7 @@ use crate::errors::AgentError;
 use crate::events::{AgentEvent, EventType, NullSink, RunRecorder};
 use crate::hosts::{DEFAULT_KILL_GRACE, ExecutionHost, ProcessPlan, RunningProcess, StdinPlan};
 use crate::jsonl::{parse_object_line, raw_line_event, raw_object_event};
-use crate::jsonrpc::{Incoming, METHOD_NOT_FOUND, PROTOCOL, RpcChannel, RpcError, parse_incoming};
+use crate::jsonrpc::{Incoming, RpcChannel, RpcError, RpcProcess, parse_incoming};
 use crate::models::{AgentExit, RunRequest};
 use serde_json::{Map, Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -283,8 +283,7 @@ enum Phase {
 }
 
 pub struct AppServerAgent {
-    process: Box<dyn RunningProcess>,
-    recorder: Arc<RunRecorder>,
+    wire: RpcProcess,
     rpc: Arc<RpcChannel>,
     control: Arc<CodexControl>,
     live: Arc<Mutex<LiveTurn>>,
@@ -298,10 +297,7 @@ pub struct AppServerAgent {
     failure: Option<AgentError>,
     approval_resolver: ApprovalResolver,
     approval_timeout: Duration,
-    exit_grace: Duration,
     limit_enforced: bool,
-    finished: bool,
-    eof: bool,
 }
 
 pub async fn start_app_server_agent(
@@ -322,9 +318,9 @@ pub async fn start_app_server_agent(
     ));
     let initialize = rpc.send("initialize", initialize_params(options.partial_messages))?;
     let live = Arc::new(Mutex::new(LiveTurn::default()));
+    let exit_grace = cfg.option_duration("exit_grace_seconds", DEFAULT_EXIT_GRACE);
     Ok(Box::new(AppServerAgent {
-        process,
-        recorder: services.recorder.clone(),
+        wire: RpcProcess::new(process, services.recorder.clone(), rpc.clone(), exit_grace),
         control: Arc::new(CodexControl {
             rpc: rpc.clone(),
             live: live.clone(),
@@ -339,12 +335,9 @@ pub async fn start_app_server_agent(
         failure: None,
         approval_resolver: services.approval_resolver.clone(),
         approval_timeout: cfg.option_duration("approval_timeout_seconds", DEFAULT_APPROVAL_TIMEOUT),
-        exit_grace: cfg.option_duration("exit_grace_seconds", DEFAULT_EXIT_GRACE),
         request: request.clone(),
         options,
         limit_enforced: false,
-        finished: false,
-        eof: false,
     }))
 }
 
@@ -369,64 +362,28 @@ impl AppServerAgent {
                 return Ok(Some(event));
             }
             if let Some(failure) = self.failure.take() {
-                self.eof = true;
+                self.wire.fail();
                 return Err(failure);
             }
-            if self.eof {
+            let Some(line) = self.wire.next_frame().await? else {
                 return Ok(None);
-            }
-            let read = if self.finished {
-                match tokio::time::timeout(self.exit_grace, self.process.next_line()).await {
-                    Ok(read) => read,
-                    Err(_) => {
-                        self.process.kill(DEFAULT_KILL_GRACE).await;
-                        Ok(None)
-                    }
-                }
-            } else {
-                self.process.next_line().await
             };
-            match read {
-                Ok(Some(line)) => {
-                    let line = line.trim();
-                    if !line.is_empty()
-                        && let Err(err) = self.feed_line(line).await
-                    {
-                        self.rpc.close("agent stream failed");
-                        self.failure = Some(err);
-                    }
-                }
-                Ok(None) => {
-                    self.eof = true;
-                    self.rpc.close("agent stdout closed");
-                }
-                Err(err) => {
-                    self.eof = true;
-                    self.rpc.close("agent stream failed");
-                    return Err(err);
-                }
+            if let Err(err) = self.feed_line(&line).await {
+                self.rpc.close("agent stream failed");
+                self.failure = Some(err);
             }
         }
     }
 
-    fn record(&self, line: &str, native_type: Option<&str>) {
-        self.recorder.emit_raw(
-            PROTOCOL,
-            "stdout",
-            Value::String(line.to_string()),
-            native_type,
-        );
-    }
-
     async fn feed_line(&mut self, line: &str) -> Result<(), AgentError> {
         let Ok(Some(obj)) = parse_object_line(line) else {
-            self.record(line, None);
+            self.wire.record(line, None);
             self.queue.push_back(raw_line_event(line));
             return Ok(());
         };
         let incoming = parse_incoming(&obj);
         let native_type = obj.get("method").and_then(Value::as_str);
-        self.record(line, native_type);
+        self.wire.record(line, native_type);
         match incoming {
             None => self.queue.push_back(raw_object_event(&obj, native_type)),
             Some(Incoming::Response { id, result }) => {
@@ -452,10 +409,9 @@ impl AppServerAgent {
             live.turn_id = self.normalizer.turn_id().map(str::to_string);
             live.context = self.normalizer.context().cloned();
         }
-        if outcome.finished && !self.finished {
-            self.finished = true;
-            self.rpc.close("the codex turn has finished");
-        } else if self.normalizer.over_limit() && !self.limit_enforced && !self.finished {
+        if outcome.finished && !self.wire.is_finished() {
+            self.wire.finish("the codex turn has finished");
+        } else if self.normalizer.over_limit() && !self.limit_enforced && !self.wire.is_finished() {
             self.limit_enforced = true;
             let interrupt = self.rpc.send(
                 "turn/interrupt",
@@ -487,7 +443,7 @@ impl AppServerAgent {
         match self.phase {
             Phase::Initializing(expected) if expected == id => {
                 result.map_err(|e| startup_error("initialize", &e))?;
-                self.rpc.notify("initialized")?;
+                self.rpc.notify("initialized", None)?;
                 self.rate_limits_id = Some(self.rpc.send("account/rateLimits/read", Value::Null)?);
                 if self.options.mcp_strict {
                     let params =
@@ -572,13 +528,7 @@ impl AppServerAgent {
             )
         } else {
             let message = format!("codex request {method} is not supported by this host");
-            (
-                Err(RpcError {
-                    code: METHOD_NOT_FOUND,
-                    message: message.clone(),
-                }),
-                message,
-            )
+            (Err(RpcError::method_not_found(message.clone())), message)
         };
         self.queue.push_back(AgentEvent::with_native(
             EventType::Warning,
@@ -638,16 +588,6 @@ impl AppServerAgent {
         }
         Ok(())
     }
-
-    async fn finish(&mut self) -> AgentExit {
-        if self.finished {
-            match tokio::time::timeout(self.exit_grace, self.process.wait()).await {
-                Ok(exit) => return exit,
-                Err(_) => self.process.kill(DEFAULT_KILL_GRACE).await,
-            }
-        }
-        self.process.wait().await
-    }
 }
 
 impl RunningAgent for AppServerAgent {
@@ -664,14 +604,11 @@ impl RunningAgent for AppServerAgent {
     }
 
     fn cancel(&mut self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            self.rpc.close("run cancelled");
-            self.process.kill(DEFAULT_KILL_GRACE).await;
-        })
+        Box::pin(self.wire.cancel())
     }
 
     fn wait(&mut self) -> BoxFuture<'_, AgentExit> {
-        Box::pin(self.finish())
+        Box::pin(self.wire.wait())
     }
 }
 
@@ -724,7 +661,7 @@ async fn list_models(
                 None => return Ok(models),
             }
         } else {
-            rpc.notify("initialized")?;
+            rpc.notify("initialized", None)?;
             initialized = true;
             None
         };

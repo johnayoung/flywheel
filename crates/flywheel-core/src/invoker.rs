@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::ops::Add;
 
 pub const END_TURN_STOP_REASON: &str = "end_turn";
+pub const TURN_COMPLETED_STOP_REASON: &str = "turn.completed";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -106,7 +107,10 @@ pub fn iteration_envelope_is_salvageable(result: &IterationResult) -> bool {
     if signals.pending_tool_use_at_stop {
         return false;
     }
-    signals.stop_reason.as_deref() == Some(END_TURN_STOP_REASON)
+    matches!(
+        signals.stop_reason.as_deref(),
+        Some(END_TURN_STOP_REASON | TURN_COMPLETED_STOP_REASON)
+    )
 }
 
 pub fn sum_optional<T: Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
@@ -210,6 +214,14 @@ mod tests {
         let result = build("did work, no envelope", Some("end_turn"));
         assert_eq!(result.envelope, EnvelopeResult::Missing);
         assert!(iteration_envelope_is_salvageable(&result));
+    }
+
+    #[test]
+    fn only_a_completed_codex_turn_is_salvageable() {
+        let ended = |stop| iteration_envelope_is_salvageable(&build("no envelope", Some(stop)));
+        assert!(ended("turn.completed"));
+        assert!(!ended("turn.interrupted"));
+        assert!(!ended("turn.failed"));
     }
 
     #[test]

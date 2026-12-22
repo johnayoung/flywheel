@@ -45,7 +45,7 @@ fn fake_claude(dir: &Path) -> PathBuf {
     path
 }
 
-fn question(id: &str, theme: &str) -> Value {
+pub(crate) fn question(id: &str, theme: &str) -> Value {
     json!({
         "id": id, "theme": theme, "text": format!("{theme}?"), "why": "the code cannot say",
         "stakes": "low",
@@ -57,7 +57,7 @@ fn question(id: &str, theme: &str) -> Value {
     })
 }
 
-fn draft() -> Value {
+pub(crate) fn draft() -> Value {
     json!({
         "name": "Dark mode", "outcome": "the hub has a dark mode",
         "scope_in": ["theme"], "scope_out": ["mobile"],
@@ -245,7 +245,7 @@ impl TestHub {
     }
 }
 
-fn spec_id(said: &str) -> String {
+pub(crate) fn spec_id(said: &str) -> String {
     let first: Value = serde_json::from_str(said.lines().next().unwrap()).unwrap();
     first["spec"].as_str().unwrap().to_owned()
 }
@@ -973,12 +973,12 @@ async fn specs_view_start_ignores_policy_off() {
 
 use flywheel_hub::hub::SpecWork;
 
-struct Work {
+pub(crate) struct Work {
     root: PathBuf,
 }
 
 impl Work {
-    fn new(root: &Path) -> Self {
+    pub(crate) fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
         }

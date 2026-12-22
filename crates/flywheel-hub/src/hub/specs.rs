@@ -1,5 +1,6 @@
 use super::starts::{Opened, running_agent};
 use super::{CreateSession, Hub, HubError, HubEvent, RemoveOptions, SessionView};
+use crate::accounts;
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::config::SpecRole;
 use crate::flywheel::FlywheelProvider;
@@ -540,11 +541,14 @@ impl Hub {
         let export = record.spec.export_path.clone().ok_or_else(|| {
             StateError::Invalid(format!("spec {} has no exported file", record.spec.name))
         })?;
-        let kind = record
+        let author = record
             .spec
             .session_id
             .as_deref()
-            .and_then(|s| self.store().session(s).ok().map(|r| r.kind))
+            .and_then(|s| self.store().session(s).ok().cloned());
+        let kind = author
+            .as_ref()
+            .map(|a| a.kind)
             .filter(|k| k.is_agent())
             .unwrap_or(SessionKind::DEFAULT_AGENT);
         let (workspace_id, folder) = self.spec_workspace(&record.spec.folder)?;
@@ -556,6 +560,7 @@ impl Hub {
             kind,
             prompt: Some(specs::build_prompt(&record.spec.name, &export)),
             launch: self.role_launch(kind, SpecRole::Build).unwrap_or_default(),
+            account: author.as_ref().and_then(|a| self.login_of_author(a)),
             top_level: true,
             ..CreateSession::default()
         })?;
@@ -720,10 +725,17 @@ impl Hub {
         .into())
     }
 
+    fn login_of_author(&self, author: &SessionRecord) -> Option<String> {
+        let login = author.account.as_deref()?;
+        let home = accounts::store_of(author.kind) == Some(accounts::Store::Home);
+        (home && accounts::codex::exists(self.state_dir(), login)).then(|| login.to_owned())
+    }
+
     fn spec_session(
         self: &Arc<Self>,
         folder: &Path,
         kind: SessionKind,
+        account: Option<String>,
         name: String,
         prompt: String,
         resumes: Option<&str>,
@@ -743,6 +755,7 @@ impl Hub {
             kind,
             prompt: Some(prompt),
             launch: self.role_launch(kind, SpecRole::Spec).unwrap_or_default(),
+            account,
             spec: true,
             resumes_spec: resumes.map(str::to_owned),
             ..CreateSession::default()
@@ -776,6 +789,7 @@ impl Hub {
         let session = self.spec_session(
             folder,
             kind.unwrap_or(SessionKind::DEFAULT_AGENT),
+            None,
             SPEC_SESSION_NAME.to_owned(),
             specs::start_prompt(request),
             None,
@@ -817,6 +831,7 @@ impl Hub {
         let session = self.spec_session(
             &record.spec.folder,
             kind,
+            old.as_ref().and_then(|o| self.login_of_author(o)),
             self.unique_session_name(&spec_session_name(&record.spec.name)),
             specs::resume_prompt(&record),
             Some(id),

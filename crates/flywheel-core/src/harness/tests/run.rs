@@ -1,6 +1,7 @@
 use super::support::*;
 use crate::envelope::{BlockedRequirement, EnvelopeResult, Intent, ValidEnvelope};
 use crate::events::{DomainEventKind, replay};
+use crate::faults::ResetSource;
 use crate::harness::state::Run;
 use crate::harness::telemetry::{MirroringStore, RunTelemetry};
 use crate::harness::{
@@ -2410,7 +2411,7 @@ async fn parked(h: &Harness, run_id: &str, config: &HarnessConfig) -> crate::lif
         .unwrap();
     assert_eq!(outcome.lifecycle.status, Status::Interrupted);
     assert_eq!(outcome.lifecycle.session_id, "talk-1");
-    assert!(outcome.session_limit_assumed);
+    assert_eq!(outcome.session_limit_source, Some(ResetSource::AssumedWait));
     assert_eq!(
         outcome.session_limit_reset,
         Some(session_now() + chrono::TimeDelta::seconds(crate::faults::ASSUMED_LIMIT_WAIT_SECONDS))
@@ -2425,6 +2426,7 @@ async fn a_conversation_the_agent_lost_starts_fresh_within_the_same_attempt() {
     let mut lost = iteration(EnvelopeResult::Missing, vec![]);
     lost.failure = Some(failure("agent_startup", "no rollout found for thread id"));
     lost.signals.session_id = None;
+    lost.signals.conversation_lost = true;
     let (invoke, calls) = scripted_invoker(vec![lost, verify_iteration()]);
     let outcome = h
         .run(&passing_task(), &mut lc, &continuing("codex"), invoke)
@@ -2474,5 +2476,149 @@ async fn an_agent_that_does_not_continue_conversations_keeps_its_limit_and_resta
     assert_eq!(outcome.lifecycle.status, Status::Failed);
     assert_eq!(outcome.lifecycle.session_id, "");
     assert_eq!(outcome.session_limit_reset, Some(future_reset()));
-    assert!(!outcome.session_limit_assumed);
+    assert_eq!(
+        outcome.session_limit_source,
+        Some(ResetSource::RateLimitEvent)
+    );
+}
+
+fn refused_at(session: &str, reset: chrono::DateTime<Utc>) -> IterationResult {
+    let mut result = limited_in(session);
+    result.signals.session_id = Some(session.to_owned());
+    result.signals.api_error_status = Some(429);
+    result.signals.rate_limit_events = vec![rejected_event(reset.timestamp())];
+    result
+}
+
+fn unreachable() -> IterationResult {
+    let mut result = iteration(EnvelopeResult::Missing, vec![]);
+    result.failure = Some(failure(
+        "agent_startup_failed",
+        "codex thread failed: error sending request",
+    ));
+    result.signals.session_id = None;
+    result
+}
+
+fn resumed(calls: &Calls) -> Vec<Option<String>> {
+    let calls = calls.lock().unwrap();
+    calls.iter().map(|c| c.resume_session_id.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_reset_already_past_waits_longer_each_time_and_keeps_the_conversation() {
+    let h = Harness::new();
+    let mut lc = lifecycle("run-past");
+    let mut now = session_now();
+    let mut waits = Vec::new();
+    for refusal in 0..9 {
+        let past = now - chrono::TimeDelta::seconds(5);
+        let (invoke, calls) = scripted_invoker(vec![refused_at("talk-1", past)]);
+        let options = h.options().with_now(fixed_clock(now));
+        let config = HarnessConfig {
+            max_retries: 1,
+            ..continuing("codex")
+        };
+        let outcome = h
+            .run_with(&passing_task(), &mut lc, &config, invoke, options)
+            .await
+            .unwrap();
+        assert_eq!(outcome.lifecycle.status, Status::Interrupted);
+        assert_eq!(outcome.attempts.len(), refusal + 1);
+        let expected = (refusal > 0).then(|| "talk-1".to_owned());
+        assert_eq!(resumed(&calls), [expected]);
+        let until = outcome.session_limit_reset.unwrap();
+        waits.push((until - now).num_seconds());
+        let bounded = refusal >= 7;
+        assert_eq!(
+            outcome.session_limit_source,
+            Some(if bounded {
+                ResetSource::RepeatedRefusal
+            } else {
+                ResetSource::ShortWait
+            })
+        );
+        let error = &outcome.attempts[refusal].error;
+        assert_eq!(error.contains("keeps refusing"), bounded, "{error}");
+        now = until;
+    }
+    assert_eq!(waits, [15, 30, 60, 120, 240, 480, 960, 1800, 1800]);
+}
+
+#[tokio::test]
+async fn a_past_reset_never_starts_a_second_conversation_when_runs_do_not_park() {
+    let h = Harness::new();
+    let mut lc = lifecycle("run-past-unparked");
+    let past = session_now() - chrono::TimeDelta::seconds(5);
+    let (invoke, calls) = scripted_invoker(vec![
+        refused_at("talk-1", past),
+        refused_at("talk-1", past),
+        verify_iteration(),
+    ]);
+    let config = HarnessConfig {
+        park_on_limit: false,
+        transient_sleep: Some(no_sleep()),
+        ..continuing("codex")
+    };
+    let options = h.options().with_now(fixed_clock(session_now()));
+    let outcome = h
+        .run_with(&passing_task(), &mut lc, &config, invoke, options)
+        .await
+        .unwrap();
+    assert_eq!(outcome.lifecycle.status, Status::Done);
+    let same = Some("talk-1".to_owned());
+    assert_eq!(resumed(&calls), [None, same.clone(), same]);
+}
+
+#[tokio::test]
+async fn an_agent_that_does_not_continue_conversations_retries_a_past_reset_afresh() {
+    let h = Harness::new();
+    let mut lc = lifecycle("run-past-fresh");
+    let past = session_now() - chrono::TimeDelta::seconds(5);
+    let (invoke, calls) = scripted_invoker(vec![refused_at("talk-1", past), verify_iteration()]);
+    let config = HarnessConfig {
+        continue_conversation: false,
+        transient_sleep: Some(no_sleep()),
+        ..continuing("claude-code")
+    };
+    let options = h.options().with_now(fixed_clock(session_now()));
+    let outcome = h
+        .run_with(&passing_task(), &mut lc, &config, invoke, options)
+        .await
+        .unwrap();
+    assert_eq!(outcome.lifecycle.status, Status::Done);
+    assert_eq!(resumed(&calls), [None, None]);
+    assert_eq!(prompt_of(&calls, 0), prompt_of(&calls, 1));
+}
+
+#[tokio::test]
+async fn a_conversation_that_cannot_be_opened_now_is_kept_and_retried() {
+    let h = Harness::new();
+    let mut lc = parked(&h, "run-unreachable", &continuing("codex")).await;
+    let (invoke, calls) = scripted_invoker(vec![
+        unreachable(),
+        unreachable(),
+        unreachable(),
+        verify_iteration(),
+    ]);
+    let config = HarnessConfig {
+        max_retries: 1,
+        max_transient_retries: 1,
+        transient_sleep: Some(no_sleep()),
+        ..continuing("codex")
+    };
+    let outcome = h.run(&passing_task(), &mut lc, &config, invoke).await;
+    assert_eq!(outcome.lifecycle.status, Status::Done);
+    assert_eq!(resumed(&calls), vec![Some("talk-1".to_owned()); 4]);
+    assert_eq!(outcome.attempts.len(), 3);
+    assert_eq!(
+        outcome.attempts[1].error,
+        "the agent's conversation could not be reopened in 2 invocations: codex thread failed: \
+         error sending request"
+    );
+    assert!(
+        h.sink
+            .of_kind("run-unreachable", "harness.conversation_lost")
+            .is_empty()
+    );
 }

@@ -238,6 +238,8 @@ pub enum ResetSource {
     RefusalPipeEpoch,
     RefusalClockTime,
     AssumedWait,
+    ShortWait,
+    RepeatedRefusal,
 }
 
 impl ResetSource {
@@ -247,6 +249,25 @@ impl ResetSource {
             ResetSource::RefusalPipeEpoch => "refusal_pipe_epoch",
             ResetSource::RefusalClockTime => "refusal_clock_time",
             ResetSource::AssumedWait => "assumed_wait",
+            ResetSource::ShortWait => "short_wait",
+            ResetSource::RepeatedRefusal => "repeated_refusal",
+        }
+    }
+
+    pub const fn chosen_wait(self) -> Option<&'static str> {
+        match self {
+            ResetSource::RateLimitEvent
+            | ResetSource::RefusalPipeEpoch
+            | ResetSource::RefusalClockTime => None,
+            ResetSource::AssumedWait => {
+                Some("the agent gave no reset time, so this wait is a guess")
+            }
+            ResetSource::ShortWait => {
+                Some("the agent's reset time is past or seconds away, so this wait is a short one")
+            }
+            ResetSource::RepeatedRefusal => Some(
+                "the agent keeps refusing after the reset time it gave, so short waits are over",
+            ),
         }
     }
 }
@@ -264,12 +285,36 @@ pub struct SessionLimitReset {
 }
 
 pub const ASSUMED_LIMIT_WAIT_SECONDS: i64 = 1800;
+pub const SHORT_LIMIT_WAIT_SECONDS: i64 = 15;
 
 impl SessionLimitReset {
     pub fn assumed(now: DateTime<Utc>) -> Self {
         Self {
             reset_at: now + TimeDelta::seconds(ASSUMED_LIMIT_WAIT_SECONDS),
             source: ResetSource::AssumedWait,
+        }
+    }
+
+    #[must_use]
+    pub fn at_least_a_short_wait(self, now: DateTime<Utc>, refusals_in_a_row: usize) -> Self {
+        let doublings = u32::try_from(refusals_in_a_row).unwrap_or(u32::MAX);
+        let wait = 2_i64
+            .checked_pow(doublings)
+            .and_then(|factor| factor.checked_mul(SHORT_LIMIT_WAIT_SECONDS))
+            .map_or(ASSUMED_LIMIT_WAIT_SECONDS, |wait| {
+                wait.min(ASSUMED_LIMIT_WAIT_SECONDS)
+            });
+        let earliest = now + TimeDelta::seconds(wait);
+        if self.reset_at >= earliest {
+            return self;
+        }
+        Self {
+            reset_at: earliest,
+            source: if wait == ASSUMED_LIMIT_WAIT_SECONDS {
+                ResetSource::RepeatedRefusal
+            } else {
+                ResetSource::ShortWait
+            },
         }
     }
 }

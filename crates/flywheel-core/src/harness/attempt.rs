@@ -11,7 +11,6 @@ use super::{
 };
 use crate::envelope::{EnvelopeResult, Intent};
 use crate::events::{AttemptStarted, Blocked, DomainEventPayload};
-use crate::faults::ResetSource;
 use crate::grader_transcript::first_breach;
 use crate::grader_transcript::run_transcript_graders;
 use crate::lifecycle::{Attempt, Lifecycle, Outcome, Status, StopReason};
@@ -154,6 +153,7 @@ async fn run_attempt_body(
         recovery_trigger,
         transient_exhausted,
         session_limit,
+        unopened,
     } = drive_iterations(
         run,
         task,
@@ -194,14 +194,11 @@ async fn run_attempt_body(
         let (stop_reason, error) = match session_limit {
             Some(limit) => {
                 session_state.reset_at = Some(limit.reset_at);
-                session_state.assumed = limit.source == ResetSource::AssumedWait;
+                session_state.source = Some(limit.source);
                 let at = crate::event_serde::format_timestamp(&limit.reset_at);
-                let error = if session_state.assumed {
-                    format!(
-                        "session-limit refusal; the agent gave no reset time, trying again at {at}"
-                    )
-                } else {
-                    format!("session-limit refusal; reset at {at}")
+                let error = match limit.source.chosen_wait() {
+                    Some(why) => format!("session-limit refusal; {why}; trying again at {at}"),
+                    None => format!("session-limit refusal; reset at {at}"),
                 };
                 if config.continue_conversation && config.park_on_limit {
                     run.finalize_attempt(
@@ -218,10 +215,16 @@ async fn run_attempt_body(
             }
             None => (
                 StopReason::TransientExhausted,
-                format!(
-                    "transient rate-limit retries exhausted after {} invocations",
-                    config.max_transient_retries + 1
-                ),
+                match &unopened {
+                    Some(why) => format!(
+                        "the agent's conversation could not be reopened in {} invocations: {why}",
+                        config.max_transient_retries + 1
+                    ),
+                    None => format!(
+                        "transient rate-limit retries exhausted after {} invocations",
+                        config.max_transient_retries + 1
+                    ),
+                },
             ),
         };
         return finalize_and_transition(

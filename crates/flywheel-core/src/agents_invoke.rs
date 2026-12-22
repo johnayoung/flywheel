@@ -11,7 +11,7 @@ use crate::invoker_client::{
 };
 use crate::task::TranscriptGrader;
 use flywheel_agents::events::EventSink;
-use flywheel_agents::faults::SESSION_LIMIT;
+use flywheel_agents::faults::{CONVERSATION_LOST, SESSION_LIMIT};
 use flywheel_agents::runtime::ActiveRun;
 use flywheel_agents::{
     AgentConfiguration, AgentError, AgentEvent, AgentRuntime, CompletedRun, EventType,
@@ -237,6 +237,10 @@ pub fn completed_run_to_iteration_result(
             .fault
             .as_ref()
             .is_some_and(|fault| fault.kind == SESSION_LIMIT),
+        conversation_lost: completed
+            .fault
+            .as_ref()
+            .is_some_and(|fault| fault.kind == CONVERSATION_LOST),
         tool_interactions: interactions,
         tool_result_blocks: blocks,
         hook_events: Vec::new(),

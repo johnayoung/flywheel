@@ -397,6 +397,18 @@ impl Lifecycle {
         self.status.is_retry_source() && self.retries < max_retries
     }
 
+    pub fn consecutive_limit_refusals(&self) -> usize {
+        self.attempts
+            .iter()
+            .rev()
+            .skip_while(|attempt| attempt.ended_at.is_none())
+            .take_while(|attempt| {
+                attempt.stop_reason == Some(StopReason::ProviderRateLimited)
+                    && attempt.output_tokens == 0
+            })
+            .count()
+    }
+
     pub fn consecutive_failed_runs(&self) -> usize {
         let Some(tail) = self.attempts.last() else {
             return 0;

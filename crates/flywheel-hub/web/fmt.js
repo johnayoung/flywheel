@@ -61,5 +61,11 @@ window.FwHubFmt = (() => {
     return [agents ? plural(agents, "agent") : "", shells ? plural(shells, "command") : ""].filter(Boolean).join(", ");
   }
 
-  return { tokens, dollars, plural, bytes, kindLabel, withKey, pathTail, placeUnder, stillRunning };
+  function pauseLabel(account) {
+    if (account === null || account === undefined) return "all accounts";
+    if (account === "") return "cli login";
+    return account.endsWith(":") ? `${account.slice(0, -1)} cli login` : `@${account}`;
+  }
+
+  return { pauseLabel, tokens, dollars, plural, bytes, kindLabel, withKey, pathTail, placeUnder, stillRunning };
 })();

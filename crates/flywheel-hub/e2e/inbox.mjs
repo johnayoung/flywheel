@@ -293,6 +293,9 @@ try {
   await page.evaluate((id) => localStorage.removeItem(FwHubAccounts.key(id, "codex")), ws.id);
   await page.keyboard.press("Escape");
 
+  const pauses = await page.evaluate(() => [null, "", "work", "codex:", "gemini:", "codex:work"].map(FwHubFmt.pauseLabel).join("|"));
+  check(pauses === "all accounts|cli login|@work|codex cli login|gemini cli login|@codex:work", `desktop: a pause names its login as the CLI does (${pauses})`);
+
   const costs = await page.evaluate(() => {
     const spent = { total_tokens: 1000, cost_usd: 1.5, priced: true, tokens: { input: 1000 } };
     return launcher.rowChip({ usage: { ...spent, cost_estimated: true, models: [{ label: "gpt-5", ...spent }], last_turn: { model: "gpt-5", ...spent } } }).title;

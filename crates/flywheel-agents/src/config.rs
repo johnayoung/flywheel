@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -111,6 +112,13 @@ impl AgentConfiguration {
 
     pub fn option_str(&self, key: &str) -> Option<&str> {
         self.option(key).and_then(serde_json::Value::as_str)
+    }
+
+    pub fn option_duration(&self, key: &str, default: Duration) -> Duration {
+        self.option(key)
+            .and_then(serde_json::Value::as_f64)
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .unwrap_or(default)
     }
 
     pub fn option_string_list(&self, key: &str) -> Option<Vec<String>> {

@@ -203,7 +203,7 @@ pub struct AgentFault {
     pub resets_at_epoch: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FaultEvidence {
     pub final_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,6 +214,12 @@ pub struct FaultEvidence {
     pub native_subtype: Option<String>,
     #[serde(default)]
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_error_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_resets_at_epoch: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

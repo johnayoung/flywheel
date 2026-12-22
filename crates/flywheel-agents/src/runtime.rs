@@ -343,6 +343,12 @@ async fn drive(
         native_stop: interim.stop.native.clone(),
         native_subtype: interim.stop.native_subtype.clone(),
         is_error: interim.stop.is_error,
+        error_message: folder
+            .error_message()
+            .map(str::to_string)
+            .or_else(|| interim.failure.as_ref().map(|f| f.message.clone())),
+        api_error_status: folder.api_error_status(),
+        rejected_resets_at_epoch: folder.rejected_resets_at_epoch(),
     });
     interim.fault = fault;
     interim
@@ -630,6 +636,7 @@ mod tests {
                 native_stop: Some("end_turn".into()),
                 native_subtype: Some("success".into()),
                 is_error: true,
+                ..FaultEvidence::default()
             }]
         );
     }

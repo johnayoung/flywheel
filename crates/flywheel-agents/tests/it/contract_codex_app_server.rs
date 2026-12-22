@@ -215,6 +215,9 @@ async fn approvals_go_through_the_resolver() {
         assert_eq!(sink.events_of(EventType::ApprovalResolved).len(), 1);
         let denied = usize::from(answer != "accept");
         assert_eq!(done.permission_denials.len(), denied);
+        for denial in &done.permission_denials {
+            assert_eq!(denial.detail["denial"]["tool_name"], "command_execution");
+        }
     }
 }
 

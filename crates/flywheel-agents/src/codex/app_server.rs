@@ -575,7 +575,11 @@ impl AppServerAgent {
                 method,
                 json!({
                     "tool_name": kind.tool_name(),
-                    "denial": {"tool_input": tool_input, "message": message},
+                    "denial": {
+                        "tool_name": kind.tool_name(),
+                        "tool_input": tool_input,
+                        "message": message,
+                    },
                 }),
             ));
             if *interrupt && kind == ApprovalKind::Permissions {

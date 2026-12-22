@@ -8,6 +8,7 @@ One file per user-facing hub feature; the shared vocabulary for hub UX verificat
 | Rail and sidebar | [sidebar.md](sidebar.md) | Workspace rail, Everything triage list, per-workspace list, filter |
 | Needs-you cards | [needs-you.md](needs-you.md) | Agent asks, approvals, holds: sidebar cards, Needs you sheet, session pane |
 | Fleet board and Velocity | [fleet-board.md](fleet-board.md) | Every agent session in Lanes/Work/Map/List/Insights; Velocity of a git folder |
+| New session | [new-session.md](new-session.md) | The launch form: agent, prompt, settings rows, templates, worktree |
 | Accounts | [accounts.md](accounts.md) | Logins per agent: Settings, launcher, resume, handoff, fan-out, worker |
 | Rulings | [rulings.md](rulings.md) | Operator rulings an agent records; event log only, no UI on main |
 

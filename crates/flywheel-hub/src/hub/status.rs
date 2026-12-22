@@ -1,5 +1,5 @@
 use super::{Hub, HubError, HubEvent, Monitor, SCREEN_LOOK, badge_key};
-use crate::agent::{self, SessionKind, claude_signal, codex_signal};
+use crate::agent::{self, SessionKind};
 use crate::detect::Detection;
 use crate::detect::tracker::{Look, ScreenTracker};
 use crate::pty::{PtySession, SessionEvent};
@@ -322,30 +322,19 @@ impl Hub {
         if self.record_report(&report.session, kind, &report.event, &payload) {
             return Ok(());
         }
-        let (signal, detail) = match kind {
-            SessionKind::Claude => (
-                claude_signal(&report.event, report.detail.as_deref()),
-                agent::claude_detail(&report.event, report.detail.as_deref(), &payload),
-            ),
-            SessionKind::Codex if report.event == "notify" => (codex_signal(&payload), None),
-            _ => (None, None),
-        };
-        let signal = match signal {
-            Some(Signal::Working)
-                if kind == SessionKind::Claude
-                    && agent::claude_subagent(&payload)
-                    && matches!(
-                        self.board()
-                            .raw_status(&report.session, generation)
-                            .map(|(status, ..)| status),
-                        Some(AgentStatus::Done | AgentStatus::Idle)
-                    ) =>
-            {
-                None
-            }
-            other => other,
-        };
-        if kind == SessionKind::Claude {
+        let reading = agent::read_report(kind, &report.event, report.detail.as_deref(), &payload);
+        let detail = reading.detail;
+        let after_turn = reading.from_subagent
+            && reading.signal == Some(Signal::Working)
+            && matches!(
+                self.board()
+                    .raw_status(&report.session, generation)
+                    .map(|(status, ..)| status),
+                Some(AgentStatus::Done | AgentStatus::Idle)
+            );
+        let signal = reading.signal.filter(|_| !after_turn);
+        let asks_permission = kind.traits().hooks_ask_permission;
+        if asks_permission {
             self.perms_note_report(&report.session, &report.event, signal, &payload);
         }
         let mut saved = Ok(());
@@ -371,7 +360,7 @@ impl Hub {
                 self.announce_refreshed(&record, added);
             }
         }
-        if kind == SessionKind::Claude && report.event == "PermissionRequest" {
+        if asks_permission && report.event == "PermissionRequest" {
             let questions = payload
                 .get("tool_input")
                 .map(crate::status::questions_of)

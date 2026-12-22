@@ -1216,7 +1216,7 @@ mod tests {
 
     #[test]
     fn both_tries_fit_inside_the_claude_hook_timeout() {
-        let hook = Duration::from_secs(crate::agent::CLAUDE_HOOK_TIMEOUT_SECS);
+        let hook = Duration::from_secs(crate::agent::claude::HOOK_TIMEOUT_SECS);
         assert!(IO_TIMEOUT * 2 < hook, "{IO_TIMEOUT:?} x2 vs {hook:?}");
         assert!(KEEP_ANSWERED >= IO_TIMEOUT * 2);
         assert!(REPLY_MARGIN < IO_TIMEOUT);

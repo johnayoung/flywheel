@@ -252,7 +252,7 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
         .dir
         .path()
         .join("claude-config/projects")
-        .join(flywheel_hub::agent::claude_project_dir_name(&hub.repo()));
+        .join(flywheel_hub::agent::claude::project_dir_name(&hub.repo()));
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join(format!("{conversation}.jsonl")), "{}\n").unwrap();
     hub.ok(

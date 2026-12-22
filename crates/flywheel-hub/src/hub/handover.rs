@@ -265,14 +265,12 @@ impl Hub {
     }
 
     pub(crate) fn restores_on(&self, report: &crate::report::Report) -> Option<String> {
-        let compacted = report.source == crate::agent::SessionKind::Claude.as_str()
-            && report.event == "SessionStart"
-            && report
-                .payload
-                .as_ref()
-                .and_then(|p| p.get("source"))
-                .and_then(serde_json::Value::as_str)
-                == Some("compact");
+        let compacted = match crate::agent::SessionKind::parse(&report.source)? {
+            crate::agent::SessionKind::Claude => {
+                crate::agent::claude::compacted(&report.event, report.payload.as_ref())
+            }
+            crate::agent::SessionKind::Codex | crate::agent::SessionKind::Shell => false,
+        };
         compacted.then(|| report.session.clone())
     }
 

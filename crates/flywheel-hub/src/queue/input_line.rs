@@ -1,9 +1,7 @@
-use crate::agent::SessionKind;
+mod claude;
+mod codex;
 
-fn is_rule(row: &str) -> bool {
-    let row = row.trim();
-    row.chars().count() >= 20 && row.chars().all(|c| c == '─')
-}
+use crate::agent::SessionKind;
 
 fn dialog_up(rows: &[&str]) -> bool {
     rows.iter()
@@ -18,34 +16,15 @@ fn chars<'a>(rows: impl IntoIterator<Item = &'a str>) -> usize {
     words.join(" ").chars().count()
 }
 
-fn claude(rows: &[&str]) -> Option<usize> {
-    let bottom = rows.iter().rposition(|r| is_rule(r))?;
-    let top = rows[..bottom].iter().rposition(|r| is_rule(r))?;
-    let body = &rows[top + 1..bottom];
-    let first = body.first()?.strip_prefix('❯')?;
-    Some(chars(
-        std::iter::once(first).chain(body[1..].iter().copied()),
-    ))
-}
-
-fn codex(rows: &[&str]) -> Option<usize> {
-    let text = rows.iter().rev().find_map(|r| r.strip_prefix('›'))?.trim();
-    let digits = text.chars().take_while(char::is_ascii_digit).count();
-    if digits > 0 && text[digits..].starts_with(". ") {
-        return None;
-    }
-    Some(chars([text]))
-}
-
 pub(crate) fn unsent_on_screen(kind: SessionKind, rows: &[String]) -> Option<usize> {
     let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
     if dialog_up(&rows) {
         return None;
     }
     match kind {
-        SessionKind::Claude => claude(&rows),
-        SessionKind::Codex => codex(&rows),
-        _ => None,
+        SessionKind::Claude => claude::unsent(&rows),
+        SessionKind::Codex => codex::unsent(&rows),
+        SessionKind::Shell => None,
     }
 }
 

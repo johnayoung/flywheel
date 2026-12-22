@@ -31,18 +31,12 @@ pub(crate) fn agent_check(
     hub_path: Option<&OsStr>,
 ) -> Check {
     let name = kind.as_str();
-    let (id, install) = match kind {
-        SessionKind::Codex => ("codex", "npm install -g @openai/codex"),
-        _ => (
-            "claude",
-            "install Claude Code (https://docs.claude.com/en/docs/claude-code)",
-        ),
-    };
+    let (id, install) = (name, kind.traits().install);
     let Some(program) = agent::resolve_program(name, path) else {
-        let level = if kind == SessionKind::Codex {
-            Level::Info
-        } else {
+        let level = if kind.traits().expected {
             Level::Warn
+        } else {
+            Level::Info
         };
         return Check::new(
             id,
@@ -115,9 +109,9 @@ pub(crate) fn hooks_check(claude: Option<&Path>, exe: Option<&Path>) -> Check {
     let Some(claude) = claude else {
         return Check::new(id, Level::Info, "skipped (no claude)");
     };
-    let value = agent::claude_settings(&agent::ClaudeWiring {
+    let value = agent::claude::hub_settings(&agent::claude::Wiring {
         report: Some(&report),
-        ..agent::ClaudeWiring::default()
+        ..agent::claude::Wiring::default()
     });
     if let Err(problem) = hooks_shape(&value) {
         return Check::new(

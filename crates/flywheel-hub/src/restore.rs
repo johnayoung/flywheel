@@ -42,20 +42,18 @@ pub fn plan(record: &SessionRecord, default_shell: &[String], resume: Resumable)
             command: record.command.clone(),
             how: RestoreHow::Relaunch,
         },
-        SessionKind::Claude | SessionKind::Codex
-            if resume.enabled
-                && resume.conversation_exists
-                && record.agent_session_id.is_some()
-                && !record.command.is_empty() =>
+        kind if kind.is_agent()
+            && resume.enabled
+            && resume.conversation_exists
+            && record.agent_session_id.is_some()
+            && !record.command.is_empty() =>
         {
             RestorePlan {
                 command: record.command.clone(),
                 how: RestoreHow::Resume,
             }
         }
-        SessionKind::Shell | SessionKind::Claude | SessionKind::Codex => {
-            shell_fallback(default_shell)
-        }
+        _ => shell_fallback(default_shell),
     }
 }
 

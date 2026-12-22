@@ -1,6 +1,6 @@
 use crate::support;
 
-use flywheel_hub::agent::claude_project_dir_name;
+use flywheel_hub::agent::claude::project_dir_name;
 use flywheel_hub::report::{self, Report};
 use flywheel_hub::{Hub, HubEvent, HubOptions, ServerOptions, serve};
 use futures_util::SinkExt;
@@ -210,7 +210,7 @@ impl TestHub {
         let project = self
             .root
             .join("claude-config/projects")
-            .join(claude_project_dir_name(&self.root.join("repo")));
+            .join(project_dir_name(&self.root.join("repo")));
         std::fs::create_dir_all(&project).unwrap();
         let transcript = project.join(format!("{conversation}.jsonl"));
         std::fs::write(&transcript, "").unwrap();

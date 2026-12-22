@@ -57,10 +57,8 @@ fn request_of(query: &SearchQuery) -> Result<SearchRequest, String> {
     request.workspace = query.ws.clone().filter(|w| !w.is_empty());
     request.session = query.session.clone().filter(|s| !s.is_empty());
     request.kinds = list(query.kind.as_deref(), |k| {
-        SessionKind::ALL
-            .into_iter()
-            .find(|kind| kind.as_str() == k)
-            .ok_or_else(|| format!("unknown kind {k:?} (shell, claude, codex)"))
+        SessionKind::parse(k)
+            .ok_or_else(|| format!("unknown kind {k:?} ({})", crate::agent::kind_names(", ")))
     })?;
     let sources = list(query.source.as_deref(), |s| {
         Source::parse(s)

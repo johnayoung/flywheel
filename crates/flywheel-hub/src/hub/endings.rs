@@ -1,5 +1,6 @@
 use super::starts::{refused, running_agent, span, trimmed};
 use super::{Hub, HubError, HubEvent, SessionView};
+use crate::agent::{self, SessionKind};
 use crate::git;
 use crate::queue::{ItemState, QueueItem, SETTLE, SessionQueue, When};
 use crate::state::{
@@ -182,19 +183,10 @@ fn command_of(pid: u32) -> String {
 
 const ANCESTRY_MAX: usize = 64;
 
-fn tool_shell(command: &str, codex: bool) -> bool {
-    command.contains("/shell-snapshots/")
-        || (codex
-            && command
-                .split_whitespace()
-                .nth(1)
-                .is_some_and(|a| a == "-lc"))
-}
-
 fn is_helper(
     pid: u32,
     leader: u32,
-    codex: bool,
+    kind: SessionKind,
     parent: &dyn Fn(u32) -> Option<u32>,
     command: &dyn Fn(u32) -> String,
 ) -> bool {
@@ -203,7 +195,7 @@ fn is_helper(
         if at == leader {
             return true;
         }
-        if tool_shell(&command(at), codex) {
+        if agent::is_tool_shell(kind, &command(at)) {
             return false;
         }
         match parent(at) {
@@ -565,7 +557,6 @@ impl Hub {
         self.live_session(&record.id)
             .map(|pty| {
                 let leader = pty.pid();
-                let codex = record.kind == crate::agent::SessionKind::Codex;
                 let full = |pid: u32| {
                     std::fs::read(format!("/proc/{pid}/cmdline"))
                         .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " "))
@@ -582,7 +573,8 @@ impl Hub {
                     .map(|pid| ProcessNote {
                         pid,
                         command: command_of(pid),
-                        helper: leader.is_some_and(|l| is_helper(pid, l, codex, &parent_of, &full)),
+                        helper: leader
+                            .is_some_and(|l| is_helper(pid, l, record.kind, &parent_of, &full)),
                     })
                     .collect()
             })
@@ -2879,18 +2871,21 @@ mod tests {
                 .find(|t| t.0 == pid)
                 .map_or(String::new(), |t| t.2.to_owned())
         };
-        let helper = |pid, codex| is_helper(pid, 10, codex, &parent, &command);
-        assert!(helper(11, false));
-        assert!(helper(12, false));
+        let helper = |pid, kind| is_helper(pid, 10, kind, &parent, &command);
+        assert!(helper(11, SessionKind::Claude));
+        assert!(helper(12, SessionKind::Claude));
         assert!(
-            helper(13, false),
+            helper(13, SessionKind::Claude),
             "a shell an MCP config runs is not the Bash tool's"
         );
-        assert!(!helper(20, false));
-        assert!(!helper(21, false), "started through the Bash tool");
-        assert!(!helper(30, false), "left the agent: work");
-        assert!(helper(41, false));
-        assert!(!helper(41, true), "Codex's shell tool");
+        assert!(!helper(20, SessionKind::Claude));
+        assert!(
+            !helper(21, SessionKind::Claude),
+            "started through the Bash tool"
+        );
+        assert!(!helper(30, SessionKind::Claude), "left the agent: work");
+        assert!(helper(41, SessionKind::Claude));
+        assert!(!helper(41, SessionKind::Codex), "Codex's shell tool");
     }
 
     #[test]

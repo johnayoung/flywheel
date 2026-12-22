@@ -1,3 +1,4 @@
+use crate::account::AccountStore;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -327,24 +328,35 @@ pub const CLAUDE_CODE_AGENT: &str = "claude-code";
 impl WorkPolicy {
     pub fn bind_account(&mut self, home: &crate::home::Home) -> Result<(), PolicyError> {
         self.agent_credential = match &self.account {
-            Some(name) => {
-                Some(crate::account::resolve_credential(home, name).map_err(PolicyError::Invalid)?)
-            }
+            Some(name) => Some(
+                AccountStore::of_agent(self.agent())
+                    .and_then(|store| store.resolve(home, name))
+                    .map_err(PolicyError::Invalid)?,
+            ),
             None => None,
         };
         Ok(())
     }
 
-    pub fn pause_account(&self) -> &str {
-        self.account
+    pub fn agent(&self) -> &str {
+        self.agent_id
             .as_deref()
-            .unwrap_or(crate::claims::DEFAULT_PAUSE_ACCOUNT)
+            .filter(|a| !a.is_empty())
+            .unwrap_or(CLAUDE_CODE_AGENT)
+    }
+
+    pub fn pause_account(&self) -> String {
+        match (&self.account, AccountStore::of_agent(self.agent())) {
+            (Some(name), Ok(store)) => store.pause_key(name),
+            (Some(name), Err(_)) => name.clone(),
+            (None, _) => crate::claims::DEFAULT_PAUSE_ACCOUNT.to_owned(),
+        }
     }
 }
 
-pub fn pause_account_of(policy: Option<&WorkPolicy>) -> &str {
-    policy.map_or(
-        crate::claims::DEFAULT_PAUSE_ACCOUNT,
+pub fn pause_account_of(policy: Option<&WorkPolicy>) -> String {
+    policy.map_or_else(
+        || crate::claims::DEFAULT_PAUSE_ACCOUNT.to_owned(),
         WorkPolicy::pause_account,
     )
 }
@@ -488,14 +500,8 @@ impl RunFlags {
                 .agent
                 .as_deref()
                 .filter(|a| !a.is_empty())
-                .or(policy.agent_id.as_deref())
-                .unwrap_or(CLAUDE_CODE_AGENT);
-            if agent != CLAUDE_CODE_AGENT {
-                return invalid(format!(
-                    "--account is a Claude account and needs the claude-code agent, not \
-                     --agent {agent}"
-                ));
-            }
+                .unwrap_or_else(|| policy.agent());
+            AccountStore::of_agent(agent).map_err(PolicyError::Invalid)?;
             crate::account::validate_name(account).map_err(PolicyError::Invalid)?;
         }
         if backend != "container" && self.image.is_some() {
@@ -664,6 +670,7 @@ fn resolve_nonstrict(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flywheel_core::agents_invoke::CredentialSource;
 
     fn environ(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -993,8 +1000,13 @@ mod tests {
             ..RunFlags::default()
         });
         assert!(err.contains("--account"), "{err}");
-        let err = refusal(flags("work", None, Some("codex")));
-        assert!(err.contains("--agent codex"), "{err}");
+        let err = refusal(flags("work", None, Some("gemini")));
+        assert!(err.contains("gemini has no way to choose one"), "{err}");
+        assert_eq!(policy.pause_account(), "work");
+        let codex = flags("work", None, Some("codex"));
+        codex.apply(&mut policy).unwrap();
+        assert_eq!(policy.pause_account(), "codex:work");
+        assert_eq!(codex.to_argv(), ["--agent=codex", "--account=work"]);
 
         let mut policy = WorkPolicy::default();
         RunFlags::default().apply(&mut policy).unwrap();
@@ -1023,7 +1035,7 @@ mod tests {
         std::fs::write(&file, "sk-ant-oat01-x\n").unwrap();
         policy.bind_account(&home).unwrap();
         let credential = policy.agent_credential.as_ref().unwrap();
-        assert_eq!(credential.token_file, file);
+        assert_eq!(credential.source, CredentialSource::TokenFile(file));
         assert_eq!(credential.env, "CLAUDE_CODE_OAUTH_TOKEN");
     }
 

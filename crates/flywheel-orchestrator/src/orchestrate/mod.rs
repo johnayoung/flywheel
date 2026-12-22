@@ -309,7 +309,7 @@ pub async fn orchestrate(
         .unwrap_or_else(|| format!("worker-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
     let log = request.log.clone();
     let policy = request.policy.as_ref();
-    let pause_account = crate::policy::pause_account_of(policy).to_owned();
+    let pause_account = crate::policy::pause_account_of(policy);
     let worker_capabilities: BTreeSet<String> = policy
         .map(|p| p.execution_capabilities.clone())
         .unwrap_or_default();

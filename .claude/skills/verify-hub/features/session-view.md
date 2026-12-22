@@ -43,3 +43,4 @@ Phone (`fw hub drive viewport phone`):
 - Phone touches on the terminal never raise the keyboard (`inputmode=none`); only `kbd` / Compose do. Gboard typing and native selection handles are not provable headless.
 - Phone-only UI (Text sheet, key bar) depends on `pointer: coarse`; `fw hub drive doctor` must show the `viewport holder` alive, else it closes between verbs.
 - Agent replies arrive as bracketed paste (`ESC[200~...ESC[201~`); grep the text, not the whole line.
+- Gemini blanks its screen for a second or two after a resize: wait for the dialog before clicking an answer. Its header shows the account email: mask that row before a screenshot. A first run in a folder asks for trust, and yes is saved to `~/.gemini`.

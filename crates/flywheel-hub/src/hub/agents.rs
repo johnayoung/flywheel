@@ -38,7 +38,7 @@ impl Hub {
         env: &mut Vec<(String, String)>,
     ) -> Result<bool, HubError> {
         match record.kind {
-            SessionKind::Claude => Ok(self.wire_claude(record, wiring, argv, env)),
+            SessionKind::Claude => self.wire_claude(record, wiring, argv, env),
             SessionKind::Codex => Ok(self.wire_codex(record, wiring, argv)),
             SessionKind::Gemini => self.wire_gemini(record, wiring, argv, env),
             SessionKind::Shell => Ok(wiring.resume),

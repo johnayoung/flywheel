@@ -123,7 +123,7 @@ fw hub fanout new demo --from-task fix-retry --agent claude:opus --agent claude:
 Repos flywheel knows (project id) get the verified loop, read-only (`--no-flywheel`: off); state: `$FLYWHEEL_HOME/projects/<id>/`. Untrusted `.flywheel.toml`: shows `fw trust`. **Postgres DSN:** `store`, else hub env.
 
 - Phases, tasks, `plans` (verified/total, spend), live runs, 12 newest runs + receipts, worker and autopilot liveness, claims, alerts (**Needs you** until **Mark seen**). Open: chip badge, `Alt F`, palette.
-- **Start worker here**: `fw worker` in a split; a task's **run**: `fw worker --task <id>` (offers unmet prereqs); pick its agent, login, model (`fw hub worker FOLDER --agent --model --account`; default: the project's); `queued in <session>`: a scoped worker runs it. **Output**: `fw show`, redacted.
+- **Start worker here**: `fw worker` in a split; a task's **run**: `fw worker --task <id>` (offers unmet prereqs); pick its agent, login, model, effort (`fw hub worker FOLDER --agent --model --effort --account`; default: project's); `queued in <session>`: a scoped worker runs it. **Output**: `fw show`, redacted.
 - **Autopilot** (`fw hub autopilot`): **Start** (confirmed: lands unattended; same picks) = `fw autopilot` in a session; stop = Ctrl-C; pause/resume = `--pause|--resume`.
 - Shown: tier verdicts, newest deciding cycle (emitted, dropped + why), 20 newest decisions, parked gates. **Approve** / **Deny** = `fw approve` / `fw reject` pinned to the gate (one per gate; deny takes feedback), each an audit row.
 - **Evals** (`fw eval`): runs, progress, spend; **open**: each variant vs baseline (interval, MDE, verdict), the task x variant grid, a trial (verdict, trace, diff, oracle log).
@@ -204,7 +204,7 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
   | auto: `auto`; `danger-full-access`; `auto` | `auto` | `on-request`, `workspace-write` | `auto` |
   | unchecked: `bypassPermissions`; `never`+`danger-full-access`; `dangerously-skip-permissions` | same | same | same |
 
-  A reviewer of another agent is always read-only and records its verdict without a report file.
+  A reviewer of another agent is always read-only and records its verdict without a report file: Claude (`read-only`: no edit tools, never asks) and Gemini by the hook, Codex by its sandbox.
 - **Agent ends**: `end_session` (`graceful`: `final_prompt` at turn end; `at_rest`; `to` itself: `at_rest` after its turn; caller told only of surprises); `replace_session` (successor first; `agent`, `model` may change; itself: no `final_prompt`, successor takes owner/children/watches/rulings/state). Never mid-flight or over another's `ask_operator`; past `wait_minutes` (20, max 120): off.
 - **Close** (`end_session` `dry_run`/`close`, `fw hub close`, Close dialog) checklist (merged?, dirty, untracked, `target/` present, sharers): `remove` if clean and unshared (branch kept unless merged); `clean` own `target/`, `report` kept; `session` remove (default unless work at risk, a refused step, an open ask, a failed exit, or a kill; agent ends also dropped at hub start); rechecked.
 - **Specs** (tools `spec_start` `spec_ask` `spec_draft`, Specs view): `spec_start` `{request, folder?}` (Agent starts rules) shows its poster. `spec_ask`: one question per ambiguity (none: straight to `spec_draft`), each with a recommended and a simplest option; answers and discussion come as prompts. **Scrap** (before Approve) ends its session and deletes it; "start over" refills the request.

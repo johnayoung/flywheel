@@ -348,6 +348,13 @@ impl AgentLaunch {
         }
     }
 
+    pub fn reviewer(kind: SessionKind) -> Self {
+        match kind {
+            SessionKind::Claude => claude::reviewer_launch(),
+            SessionKind::Codex | SessionKind::Gemini | SessionKind::Shell => Self::read_only(kind),
+        }
+    }
+
     pub fn bypasses_permissions(&self) -> bool {
         SessionKind::all().iter().any(|kind| match kind {
             SessionKind::Claude => claude::bypasses(self),

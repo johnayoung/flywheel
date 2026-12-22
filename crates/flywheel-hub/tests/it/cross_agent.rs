@@ -331,8 +331,8 @@ async fn a_reviewer_of_another_agent_is_read_only_and_one_of_the_same_is_as_befo
         (
             &codex,
             CLAUDE,
-            json!({"permission_mode": "plan"}),
-            "plan mode",
+            json!({"permission_mode": "read-only"}),
+            "no edit tools",
         ),
     ];
     for (asker, to, launch, held) in cases {
@@ -352,6 +352,12 @@ async fn a_reviewer_of_another_agent_is_read_only_and_one_of_the_same_is_as_befo
         assert_eq!(view["launch"], launch);
         let prompt = first_prompt(&hub, &view).await;
         assert!(prompt.contains("your session is read-only"), "{prompt}");
+        if to == CLAUDE {
+            let argv = argv(&hub, &view).await;
+            assert!(argv.iter().any(|a| a == "dontAsk"), "{argv:?}");
+            let settings = argv.iter().find(|a| a.contains("PreToolUse")).unwrap();
+            assert!(settings.contains("--read-only"), "{settings}");
+        }
         if to == GEMINI {
             let hooks = std::fs::read_to_string(
                 hub.root

@@ -497,7 +497,7 @@ impl Hub {
             None => String::new(),
         };
         let held = if read_only {
-            format!(" {}", crossing::read_only_words(reviewer))
+            format!(" {}", crossing::reviewer_words(reviewer))
         } else {
             String::new()
         };

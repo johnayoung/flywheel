@@ -51,18 +51,59 @@ impl Verdict {
             Self::Deny(reason) => Some(json!({ "decision": "deny", "reason": reason }).to_string()),
         }
     }
+
+    pub fn claude_decision(&self) -> Option<String> {
+        let (decision, reason) = match self {
+            Self::Approve => ("allow", "it only reads"),
+            Self::Ask => return None,
+            Self::Deny(reason) => ("deny", reason.as_str()),
+        };
+        let output = json!({ "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": decision,
+            "permissionDecisionReason": reason,
+        } });
+        Some(output.to_string())
+    }
+
+    pub fn refusal(&self) -> Option<&str> {
+        match self {
+            Self::Deny(reason) => Some(reason),
+            Self::Approve | Self::Ask => None,
+        }
+    }
 }
 
 fn deny(what: &str) -> Verdict {
     Verdict::Deny(format!("{what}: {RULE}"))
 }
 
-pub fn answer(payload: Option<&[u8]>, cwd: &Path, artifacts: Option<&Path>) -> Option<String> {
+pub fn verdict(payload: Option<&[u8]>, cwd: &Path, artifacts: Option<&Path>) -> Verdict {
     let payload = payload.and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
     match payload {
-        Some(payload) => judge(&payload, cwd, artifacts).decision(),
-        None => deny("a call the hub cannot read").decision(),
+        Some(payload) if payload.get("tool_name").is_some() => {
+            judge_claude(&payload, cwd, artifacts)
+        }
+        Some(payload) => judge(&payload, cwd, artifacts),
+        None => deny("a call the hub cannot read"),
     }
+}
+
+pub fn refused_report(payload: &[u8], reason: &str) -> Option<Vec<u8>> {
+    let mut payload: Value = serde_json::from_slice(payload).ok()?;
+    payload["error"] = json!(format!("the hub denied permission: {reason}"));
+    serde_json::to_vec(&payload).ok()
+}
+
+fn judge_claude(payload: &Value, cwd: &Path, artifacts: Option<&Path>) -> Verdict {
+    let at = payload["cwd"].as_str().map_or(cwd, Path::new);
+    judge_call(
+        payload["tool_name"].as_str().unwrap_or_default(),
+        &payload["tool_input"],
+        at,
+        cwd,
+        artifacts,
+    )
 }
 
 pub fn judge(payload: &Value, cwd: &Path, artifacts: Option<&Path>) -> Verdict {
@@ -72,19 +113,29 @@ pub fn judge(payload: &Value, cwd: &Path, artifacts: Option<&Path>) -> Verdict {
     };
     let args = &tool["args"];
     let (name, input) = call(raw, args);
-    match name.as_str() {
+    let at = args["Cwd"]
+        .as_str()
+        .map_or_else(|| cwd.to_path_buf(), |dir| cwd.join(dir));
+    judge_call(&name, &input, &at, cwd, artifacts)
+}
+
+fn judge_call(
+    name: &str,
+    input: &Value,
+    at: &Path,
+    cwd: &Path,
+    artifacts: Option<&Path>,
+) -> Verdict {
+    match name {
         "Bash" => {
             let Some(command) = input["command"].as_str() else {
                 return deny("a command the hub cannot read");
             };
-            let at = args["Cwd"]
-                .as_str()
-                .map_or_else(|| cwd.to_path_buf(), |dir| cwd.join(dir));
             match command_reads(command) {
                 Err(why) => deny(&why),
                 Ok(parts) => {
                     let roots: Vec<&Path> = std::iter::once(cwd).chain(artifacts).collect();
-                    if inside(&at, &roots) && parts.iter().all(|p| stays(p, &at, &roots)) {
+                    if inside(at, &roots) && parts.iter().all(|p| stays(p, at, &roots)) {
                         Verdict::Approve
                     } else {
                         Verdict::Ask
@@ -100,7 +151,8 @@ pub fn judge(payload: &Value, cwd: &Path, artifacts: Option<&Path>) -> Verdict {
             }
         }
         "Read" | "LS" | "Grep" | "WebFetch" | "WebSearch" | "AskUserQuestion" | "Agent"
-        | "find_by_name" | "codebase_search" | "command_status" => Verdict::Ask,
+        | "find_by_name" | "codebase_search" | "command_status" | "Glob" | "ToolSearch"
+        | "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" => Verdict::Ask,
         name if name.starts_with(&format!("mcp__{SERVER_NAME}__")) => Verdict::Ask,
         name => deny(&format!("the tool {name}")),
     }
@@ -403,8 +455,53 @@ mod tests {
         let denied = deny("x").decision().unwrap();
         assert!(denied.contains("\"deny\"") && denied.contains("read-only session"));
         for unread in [None, Some(&b"{"[..])] {
-            let said = answer(unread, Path::new("/repo"), None).unwrap();
+            let said = verdict(unread, Path::new("/repo"), None)
+                .decision()
+                .unwrap();
             assert!(said.contains("\"deny\""), "{said}");
         }
+    }
+
+    #[test]
+    fn claude_calls_are_judged_alike_and_answered_in_its_own_words() {
+        let answer = |tool: &str, input: Value| {
+            let payload = json!({ "tool_name": tool, "tool_input": input, "cwd": "/repo" });
+            verdict(
+                Some(payload.to_string().as_bytes()),
+                Path::new("/repo"),
+                None,
+            )
+            .claude_decision()
+            .map(|said| serde_json::from_str::<Value>(&said).unwrap()["hookSpecificOutput"].clone())
+        };
+        for (tool, input) in [
+            ("Bash", json!({ "command": "touch x" })),
+            ("Write", json!({ "file_path": "/repo/x", "content": "x" })),
+            ("NotebookEdit", json!({ "notebook_path": "/repo/x.ipynb" })),
+            ("ExitPlanMode", json!({})),
+            ("", json!({})),
+        ] {
+            let said = answer(tool, input).unwrap();
+            assert_eq!(said["hookEventName"], "PreToolUse");
+            assert_eq!(said["permissionDecision"], "deny", "{tool}");
+        }
+        let read = answer("Bash", json!({ "command": "git log --oneline" })).unwrap();
+        assert_eq!(read["permissionDecision"], "allow");
+        for tool in ["Read", "ToolSearch", "mcp__flywheel__record_review"] {
+            assert!(answer(tool, json!({})).is_none(), "{tool}");
+        }
+    }
+
+    #[test]
+    fn a_refused_call_is_reported_as_denied() {
+        let body = refused_report(br#"{"toolCall":{"id":"c1"}}"#, "touch may change").unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["toolCall"]["id"], "c1");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("denied permission")
+        );
     }
 }

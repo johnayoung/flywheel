@@ -384,7 +384,7 @@ struct TokenArgs {
     state: StateDirArg,
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 struct ReportArgs {
     /// The agent sending it.
     #[arg(long, value_parser = crate::agent::agent_parser())]
@@ -402,8 +402,9 @@ struct ReportArgs {
     /// run with the same input for the line that is shown.
     #[arg(long, value_name = "COMMAND")]
     chain: Option<String>,
-    /// With agy's `PreToolUse`: answer the call as a read-only session
-    /// working in this folder would (reads pass, writes are refused).
+    /// With Claude Code's or agy's `PreToolUse`: answer the call as a
+    /// read-only session working in this folder would (reads pass, writes
+    /// are refused).
     #[arg(long, value_name = "DIR")]
     read_only: Option<std::path::PathBuf>,
     /// The event's JSON payload (Codex passes it as the last argument).
@@ -1047,6 +1048,11 @@ fn report_main(
     let source = cli.args.source.clone();
     let read_only = cli.args.read_only.clone();
     let mut input = None;
+    let refused = ReportArgs {
+        event: "PostToolUse".to_owned(),
+        stdin: true,
+        ..cli.args.clone()
+    };
     let sent = send_report(cli.args, stdin, env, &mut input);
     if status_line {
         let _ = out.write_all(&status_line_text(chain.as_deref(), input.as_deref()));
@@ -1059,10 +1065,25 @@ fn report_main(
         let artifacts = env
             .var(crate::reports::ARTIFACTS_ENV)
             .map(std::path::PathBuf::from);
-        if let Some(answer) =
-            crate::perms::read_only::answer(input.as_deref(), &cwd, artifacts.as_deref())
-        {
+        let judged = crate::perms::read_only::verdict(input.as_deref(), &cwd, artifacts.as_deref());
+        let gemini = source == crate::agent::gemini::TRAITS.name;
+        let answer = if gemini {
+            judged.decision()
+        } else {
+            judged.claude_decision()
+        };
+        if let Some(answer) = answer {
             let _ = writeln!(out, "{answer}");
+            let _ = out.flush();
+        }
+        if let Some(body) = judged
+            .refusal()
+            .filter(|_| gemini)
+            .zip(input.as_deref())
+            .and_then(|(reason, body)| crate::perms::read_only::refused_report(body, reason))
+            && let Err(message) = send_report(refused, &mut body.as_slice(), env, &mut None)
+        {
+            let _ = writeln!(err, "fw hub report: {message}");
         }
         return 0;
     }

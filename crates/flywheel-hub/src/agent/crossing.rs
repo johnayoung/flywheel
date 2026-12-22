@@ -22,7 +22,7 @@ pub fn level(kind: SessionKind, launch: &AgentLaunch) -> Level {
     let mode = launch.permission_mode.as_deref();
     match kind {
         SessionKind::Claude => match mode {
-            Some("plan") => Level::ReadOnly,
+            Some("plan" | claude::READ_ONLY_MODE) => Level::ReadOnly,
             Some("acceptEdits") => Level::Edits,
             Some("auto") => Level::Auto,
             _ => Level::Ask,
@@ -128,6 +128,16 @@ pub fn cross(from: SessionKind, launch: &AgentLaunch, to: SessionKind) -> Crossi
     Crossing {
         launch: crossed,
         note,
+    }
+}
+
+pub fn reviewer_words(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::Claude => {
+            "Read-only: it has no edit tools, and the hub's hook refuses any command it does not \
+             know to only read."
+        }
+        SessionKind::Codex | SessionKind::Gemini | SessionKind::Shell => read_only_words(kind),
     }
 }
 

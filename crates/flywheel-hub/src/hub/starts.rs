@@ -276,7 +276,7 @@ impl Hub {
         if start.read_only {
             choice.launch = AgentLaunch {
                 model: choice.launch.model.take(),
-                ..AgentLaunch::read_only(choice.kind)
+                ..AgentLaunch::reviewer(choice.kind)
             };
         }
         Ok(choice)

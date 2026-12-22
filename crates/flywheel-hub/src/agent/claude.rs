@@ -79,6 +79,7 @@ pub struct Wiring<'a> {
     pub autocompact: Option<&'a str>,
     pub artifacts: Option<&'a Path>,
     pub lead_instructions: Option<&'a str>,
+    pub read_only: Option<&'a Path>,
 }
 
 pub(super) fn takes_model(model: &str) -> bool {
@@ -91,9 +92,10 @@ pub(super) fn takes_model(model: &str) -> bool {
 }
 
 fn hook(wiring: &Wiring<'_>, event: &str, detail: Option<&str>) -> Option<serde_json::Value> {
+    let judged = wiring.read_only.filter(|_| event == "PreToolUse");
     if let Some(url) = wiring
         .hub_url
-        .filter(|_| wiring.http_hooks && event != "SessionStart")
+        .filter(|_| wiring.http_hooks && event != "SessionStart" && judged.is_none())
     {
         return Some(serde_json::json!({
             "type": "http",
@@ -113,6 +115,9 @@ fn hook(wiring: &Wiring<'_>, event: &str, detail: Option<&str>) -> Option<serde_
         args.extend(["--detail".to_owned(), detail.to_owned()]);
     }
     args.push("--stdin".to_owned());
+    if let Some(cwd) = judged {
+        args.extend(["--read-only".to_owned(), cwd.to_string_lossy().into_owned()]);
+    }
     Some(serde_json::json!({
         "type": "command",
         "command": report[0],
@@ -320,6 +325,12 @@ pub const PERMISSION_MODES: &[&str] = &[
 
 pub const BYPASS_MODE: &str = "bypassPermissions";
 
+pub const READ_ONLY_MODE: &str = "read-only";
+
+const READ_ONLY_BASE: &str = "dontAsk";
+
+const EDIT_TOOLS: &str = "Edit,Write,NotebookEdit";
+
 pub fn config_dir(config_dir: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     if let Some(dir) = config_dir.filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir));
@@ -420,7 +431,10 @@ pub(super) fn check_launch(launch: &AgentLaunch) -> Result<(), String> {
         );
     }
     one_of(
-        launch.permission_mode.as_deref(),
+        launch
+            .permission_mode
+            .as_deref()
+            .filter(|mode| *mode != READ_ONLY_MODE),
         PERMISSION_MODES,
         "permission mode",
         "claude --permission-mode",
@@ -428,6 +442,13 @@ pub(super) fn check_launch(launch: &AgentLaunch) -> Result<(), String> {
 }
 
 pub(super) fn option_args(launch: &AgentLaunch) -> Vec<String> {
+    if launch.permission_mode.as_deref() == Some(READ_ONLY_MODE) {
+        return flags(&[
+            ("--model", &launch.model),
+            ("--permission-mode", &Some(READ_ONLY_BASE.to_owned())),
+            ("--disallowedTools", &Some(EDIT_TOOLS.to_owned())),
+        ]);
+    }
     flags(&[
         ("--model", &launch.model),
         ("--permission-mode", &launch.permission_mode),
@@ -441,6 +462,13 @@ pub(super) fn bypasses(launch: &AgentLaunch) -> bool {
 pub(super) fn read_only_launch() -> AgentLaunch {
     AgentLaunch {
         permission_mode: Some("plan".into()),
+        ..AgentLaunch::default()
+    }
+}
+
+pub(super) fn reviewer_launch() -> AgentLaunch {
+    AgentLaunch {
+        permission_mode: Some(READ_ONLY_MODE.into()),
         ..AgentLaunch::default()
     }
 }
@@ -656,6 +684,50 @@ mod tests {
     }
 
     #[test]
+    fn a_reviewer_has_no_edit_tools_never_asks_and_has_each_call_judged() {
+        let launch = AgentLaunch {
+            model: Some("haiku".into()),
+            ..reviewer_launch()
+        };
+        check_launch(&launch).unwrap();
+        assert_eq!(
+            option_args(&launch),
+            [
+                "--model",
+                "haiku",
+                "--permission-mode",
+                "dontAsk",
+                "--disallowedTools",
+                "Edit,Write,NotebookEdit"
+            ]
+        );
+        let report = ["/bin/fw".to_owned(), "hub".to_owned()];
+        let settings = hub_settings(&Wiring {
+            report: Some(&report),
+            hub_url: Some("http://127.0.0.1:7420"),
+            http_hooks: true,
+            read_only: Some(Path::new("/my repo")),
+            ..Wiring::default()
+        });
+        let judge = &settings["hooks"]["PreToolUse"][0]["hooks"][0];
+        assert_eq!(judge["type"], "command");
+        let args: Vec<&str> = judge["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.as_str())
+            .collect();
+        assert!(
+            args.ends_with(&["--stdin", "--read-only", "/my repo"]),
+            "{args:?}"
+        );
+        assert_eq!(
+            settings["hooks"]["PostToolUse"][0]["hooks"][0]["type"],
+            "http"
+        );
+    }
+
+    #[test]
     fn a_listening_hub_gets_http_hooks_a_status_line_and_the_progress_tool() {
         let report = report_prefix();
         let theirs = serde_json::json!({
@@ -669,6 +741,7 @@ mod tests {
             autocompact: None,
             artifacts: Some(Path::new("/state/artifacts/s1")),
             lead_instructions: None,
+            read_only: None,
         };
         let settings = hub_settings(&wiring);
         assert_eq!(

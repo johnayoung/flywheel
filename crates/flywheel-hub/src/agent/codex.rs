@@ -7,7 +7,7 @@ pub const TRAITS: Traits = Traits {
     env_markers: &["CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"],
     conversation_key: Some("thread-id"),
     preassigned_conversation: false,
-    takes_account: false,
+    takes_account: true,
     takes_hub_models: false,
     hooks_cover_turns: false,
     hooks_ask_permission: false,

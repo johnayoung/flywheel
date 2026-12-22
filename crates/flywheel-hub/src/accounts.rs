@@ -1,3 +1,6 @@
+pub mod codex;
+
+use crate::agent::{AgentPrograms, SessionKind};
 use crate::util::{FileMode, write_atomic};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -22,14 +25,118 @@ pub enum AccountError {
     Invalid(String),
     NotFound(String),
     Exists(String),
+    InUse(String),
     Io(String),
 }
 
 impl std::fmt::Display for AccountError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(m) | Self::NotFound(m) | Self::Exists(m) | Self::Io(m) => f.write_str(m),
+            Self::Invalid(m)
+            | Self::NotFound(m)
+            | Self::Exists(m)
+            | Self::InUse(m)
+            | Self::Io(m) => f.write_str(m),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Store {
+    Token,
+    Home,
+}
+
+pub fn store_of(kind: SessionKind) -> Option<Store> {
+    match kind {
+        SessionKind::Claude => Some(Store::Token),
+        SessionKind::Codex => Some(Store::Home),
+        SessionKind::Shell => None,
+    }
+    .filter(|_| kind.traits().takes_account)
+}
+
+impl Store {
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Token => "Claude account",
+            Self::Home => "Codex login",
+        }
+    }
+
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Token => CONNECTOR_NOTE,
+            Self::Home => codex::NOTE,
+        }
+    }
+
+    pub fn binds_conversations(self) -> bool {
+        self == Self::Home
+    }
+}
+
+pub fn unsupported(kind: SessionKind) -> String {
+    format!(
+        "{} has no accounts here: its CLI has no way to choose one, so its sessions use the \
+         CLI's own login",
+        kind.traits().label
+    )
+}
+
+pub fn of(kind: SessionKind, state_dir: &Path) -> Vec<Account> {
+    match store_of(kind) {
+        Some(Store::Token) => list(state_dir),
+        Some(Store::Home) => codex::list(state_dir),
+        None => Vec::new(),
+    }
+}
+
+pub fn check(
+    kind: SessionKind,
+    state_dir: &Path,
+    name: &str,
+    programs: &AgentPrograms,
+) -> Result<(), AccountError> {
+    let store = store_of(kind).ok_or_else(|| AccountError::Invalid(unsupported(kind)))?;
+    validate_name(name)?;
+    let known = match store {
+        Store::Token => exists(state_dir, name),
+        Store::Home => codex::exists(state_dir, name),
+    };
+    if !known {
+        return Err(AccountError::Invalid(format!(
+            "no {} {name:?} (`fw hub account ls` lists them)",
+            store.noun()
+        )));
+    }
+    if store == Store::Home {
+        codex::refuse_signed_out(state_dir, name, &programs.codex)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct Launch {
+    pub env: Vec<(String, String)>,
+    pub env_remove: Vec<&'static str>,
+    pub args: Vec<String>,
+}
+
+pub fn launch(
+    kind: SessionKind,
+    state_dir: &Path,
+    name: &str,
+    codex_home: Option<&Path>,
+) -> Result<Launch, AccountError> {
+    match store_of(kind) {
+        Some(Store::Token) => Ok(Launch {
+            env: vec![(TOKEN_ENV.to_owned(), token(state_dir, name)?)],
+            env_remove: OUTRANKING_ENV.to_vec(),
+            args: Vec::new(),
+        }),
+        Some(Store::Home) => codex::launch(state_dir, name, codex_home),
+        None => Err(AccountError::Invalid(unsupported(kind))),
     }
 }
 

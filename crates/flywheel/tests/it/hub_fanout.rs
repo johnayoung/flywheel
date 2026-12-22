@@ -241,6 +241,59 @@ exec cat
 }
 
 #[test]
+fn each_agent_in_a_fan_out_runs_on_its_own_account() {
+    let env = Env::new();
+    fake_agents(&env);
+    env.ok(&["start", "--port", "0"]);
+    flywheel_hub::accounts::codex::add(&env.state, "work", Some(&env.root.join("codex"))).unwrap();
+    env.ok(&[
+        "new",
+        "demo",
+        "--repo",
+        env.repo.to_str().unwrap(),
+        "--create",
+        "--kind",
+        "shell",
+    ]);
+    let fan_out = |account: &str| {
+        env.fw(&[
+            "fanout",
+            "new",
+            "demo",
+            "--prompt",
+            "x",
+            "--agent",
+            "claude:noop",
+            "--agent",
+            "codex:noop",
+            "--account",
+            account,
+            "--grader",
+            "true",
+        ])
+    };
+    let refused = fan_out("claude=work");
+    let said = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        !refused.status.success() && said.contains("no Claude account"),
+        "{said}"
+    );
+    let made = fan_out("codex=work");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let listed: Value = serde_json::from_str(&env.ok(&["ls", "--json"])).unwrap();
+    let account = |kind: &str| {
+        let sessions = listed["workspaces"][0]["sessions"].as_array().unwrap();
+        sessions.iter().find(|s| s["kind"] == kind).unwrap()["account"].clone()
+    };
+    assert_eq!(account("codex"), "work", "{listed}");
+    assert_eq!(account("claude"), Value::Null, "{listed}");
+}
+
+#[test]
 fn fan_out_grades_ranks_fixes_survives_restart_and_merges_the_winner() {
     let env = Env::new();
     fake_agents(&env);

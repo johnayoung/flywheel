@@ -85,19 +85,21 @@ impl Hub {
         let Some(asked) = asked.map(str::trim).filter(|a| !a.is_empty()) else {
             return Ok(from.account.clone());
         };
-        let known: Vec<String> = if from.kind.traits().takes_account {
-            crate::accounts::list(self.state_dir())
-                .into_iter()
-                .map(|a| a.name)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let known: Vec<String> = crate::accounts::of(from.kind, self.state_dir())
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
         if known.iter().any(|k| k == asked) {
+            self.check_account(from.kind, asked)?;
             return Ok(Some(asked.to_owned()));
         }
-        if asked == "default" {
+        if asked == super::accounts::DEFAULT_LOGIN {
             return Ok(None);
+        }
+        if !from.kind.traits().takes_account {
+            return Err(super::starts::refused(crate::accounts::unsupported(
+                from.kind,
+            )));
         }
         let mut listed = vec!["default (the CLI's own login)".to_owned()];
         listed.extend(known);
@@ -111,7 +113,7 @@ impl Hub {
     fn accounts_with_room(&self, kind: SessionKind, except: Option<&str>) -> Vec<String> {
         let mut names: Vec<Option<String>> = vec![None];
         names.extend(
-            crate::accounts::list(self.state_dir())
+            crate::accounts::of(kind, self.state_dir())
                 .into_iter()
                 .map(|a| Some(a.name)),
         );

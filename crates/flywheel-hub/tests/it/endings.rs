@@ -6210,7 +6210,13 @@ async fn a_loop_that_could_never_run_an_iteration_is_refused_at_create() {
         .call(reqwest::Method::POST, "/api/loops", Some(codex))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.to_string().contains("claude loops"), "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("no Codex login \"work\""),
+        "{body}"
+    );
     std::fs::create_dir_all(hub.root.join("repo.worktrees/loop-dup")).unwrap();
     let (status, body) = hub
         .call(

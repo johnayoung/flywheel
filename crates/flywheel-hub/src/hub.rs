@@ -1,3 +1,4 @@
+pub mod accounts;
 mod agents;
 mod auto_handoff;
 mod budget;
@@ -132,10 +133,7 @@ impl HubOptions {
                 std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
                 std::env::var_os("HOME").as_deref(),
             ),
-            codex_home: agent::codex::home_dir(
-                std::env::var_os("CODEX_HOME").as_deref(),
-                std::env::var_os("HOME").as_deref(),
-            ),
+            codex_home: crate::accounts::codex::shared_home_from_env(),
             agent_resume: true,
             relaunch_on_upgrade: crate::state::RelaunchMode::default(),
             import_root: std::env::var_os("HOME")
@@ -266,6 +264,8 @@ pub struct ConversationView {
     pub conversation: crate::conversations::Conversation,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_in: Option<SessionRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -143,7 +143,7 @@ struct NewArgs {
     /// a prompt mid-iteration; Codex's policy: `[agents.codex]`).
     #[arg(long, value_name = "MODE")]
     permission_mode: Option<String>,
-    /// A Claude account (`fw hub account ls`).
+    /// An account of the loop's agent (`fw hub account ls`).
     #[arg(long, value_name = "NAME")]
     account: Option<String>,
     /// Run it now.

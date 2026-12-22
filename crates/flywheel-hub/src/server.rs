@@ -263,6 +263,15 @@ pub fn router(hub: Arc<Hub>, options: ServerOptions, shutdown: watch::Receiver<b
             "/api/workspaces/{id}/conversations",
             get(conversations_api::list),
         )
+        .route("/api/accounts", get(conversations_api::agent_accounts))
+        .route(
+            "/api/accounts/{kind}",
+            post(conversations_api::add_agent_account),
+        )
+        .route(
+            "/api/accounts/{kind}/{name}",
+            get(conversations_api::agent_account).delete(conversations_api::remove_agent_account),
+        )
         .route(
             "/api/claude-accounts",
             get(conversations_api::accounts).post(conversations_api::add_account),

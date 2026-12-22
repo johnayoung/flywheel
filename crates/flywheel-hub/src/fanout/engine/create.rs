@@ -74,13 +74,14 @@ impl Fanouts {
         let base_sha = facts::resolve_commit(&self.tools, &folder, &base)
             .ok_or_else(|| invalid(format!("base {base:?} names no commit")))?;
         let kinds = hub.kinds();
-        for (kind, _) in &valid.candidates {
+        for (kind, _, account) in &valid.candidates {
             if !kinds.iter().any(|k| k.kind == *kind && k.available) {
                 return Err(invalid(format!(
                     "{} is not installed on this hub's PATH",
                     kind.as_str()
                 )));
             }
+            hub.chosen_account(*kind, account.as_deref())?;
         }
         let id = new_id();
         let tag = &id[..4];
@@ -109,7 +110,7 @@ impl Fanouts {
         };
         let (pins, protect) =
             super::pin_graders(&valid.graders, &folder, valid.protect.clone()).map_err(invalid)?;
-        for (i, (kind, launch)) in valid.candidates.iter().enumerate() {
+        for (i, (kind, launch, account)) in valid.candidates.iter().enumerate() {
             let label = format!("c{}", i + 1);
             let task = task_name(&named, tag, &label);
             let session_name = format!(
@@ -132,7 +133,7 @@ impl Fanouts {
                 prompt: Some(sent.clone()),
                 launch: launch.clone(),
                 resume: None,
-                account: None,
+                account: account.clone(),
                 opened_by: None,
                 origin: None,
                 parent: None,

@@ -1,3 +1,5 @@
+mod logins;
+
 use crate::support;
 
 use flywheel_hub::remote::RuntimeInfo;

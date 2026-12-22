@@ -73,8 +73,8 @@ enum HubCommand {
     /// A folder's past Claude Code or Codex conversations, newest first:
     /// `new --resume ID` (or `--continue`) picks one up.
     Conversations(script::ConversationsArgs),
-    /// Claude Code accounts (tokens from `claude setup-token`) a claude
-    /// session can launch with instead of the CLI's login: ls, add, rm.
+    /// Accounts beside each CLI's own login (Claude tokens, Codex logins) a
+    /// session can launch with instead: ls, add, check, rm.
     Account(crate::account_cli::AccountArgs),
     /// A workspace's launch templates: ls, save, rm.
     Template(crate::template_cli::TemplateArgs),

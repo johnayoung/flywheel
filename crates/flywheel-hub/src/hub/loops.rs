@@ -150,22 +150,7 @@ impl Hub {
             Some(folder) => self.workspace_folder(&workspace, folder)?,
             None => workspace.first_folder().to_path_buf(),
         };
-        let account = new
-            .account
-            .as_deref()
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .map(str::to_owned);
-        if account.is_some() && !kind.traits().takes_account {
-            return Err(invalid("an account is for claude loops"));
-        }
-        if let Some(account) = &account
-            && !crate::accounts::exists(&self.options.state_dir, account)
-        {
-            return Err(invalid(format!(
-                "no Claude account {account:?} (`fw hub account ls` lists them)"
-            )));
-        }
+        let account = self.chosen_account(kind, new.account.as_deref())?;
         if crate::state::is_git_root(&folder) {
             crate::git::plan(
                 &folder,

@@ -117,6 +117,7 @@ const ASSETS: &[(&str, &[u8], &str)] = &[
     ("onboarding.js", include_bytes!("../web/onboarding.js"), JS),
     ("worktree.js", include_bytes!("../web/worktree.js"), JS),
     ("fmt.js", include_bytes!("../web/fmt.js"), JS),
+    ("agents.js", include_bytes!("../web/agents.js"), JS),
     ("launcher.js", include_bytes!("../web/launcher.js"), JS),
     ("review.js", include_bytes!("../web/review.js"), JS),
     ("explain.js", include_bytes!("../web/explain.js"), JS),

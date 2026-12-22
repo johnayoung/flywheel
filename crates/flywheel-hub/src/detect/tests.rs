@@ -29,7 +29,7 @@ use ScreenState::{Blocked, Hold, Idle, Working};
 
 #[test]
 fn bundled_manifests_parse_and_name_their_files() {
-    for kind in SessionKind::ALL {
+    for &kind in SessionKind::all() {
         let manifest = Manifest::bundled(kind);
         assert_eq!(manifest.kind, kind);
         assert_eq!(manifest.origin, Origin::Bundled);
@@ -234,7 +234,7 @@ fn blocked_is_strict_quoted_prompts_and_unknown_screens_never_block() {
     let mut scrolled = fixture("codex-approval-exec");
     scrolled.extend(fixture("codex-idle"));
     assert_eq!(codex.evaluate(&scrolled).state, Some(Idle));
-    for kind in SessionKind::ALL {
+    for &kind in SessionKind::all() {
         let manifest = Manifest::bundled(kind);
         assert_eq!(manifest.evaluate(&[]).state, None);
         let noise: Vec<String> = (0..40).map(|i| format!("compiling crate {i}")).collect();

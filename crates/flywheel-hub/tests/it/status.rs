@@ -503,7 +503,7 @@ async fn claude_hooks_drive_status_with_per_client_seen_tracking() {
         .dir
         .path()
         .join("claude-config/projects")
-        .join(flywheel_hub::agent::claude_project_dir_name(&hub.repo()));
+        .join(flywheel_hub::agent::claude::project_dir_name(&hub.repo()));
     std::fs::create_dir_all(&transcript_dir).unwrap();
     std::fs::write(transcript_dir.join(format!("{cleared}.jsonl")), "{}\n").unwrap();
     wait_exited(&hub, &sid).await;

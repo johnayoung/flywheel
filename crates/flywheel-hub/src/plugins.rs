@@ -1,3 +1,4 @@
+use crate::agent::{self, SessionKind};
 use crate::hub::{Hub, HubEvent};
 use crate::util::path_identity;
 use serde::{Deserialize, Serialize};
@@ -52,7 +53,6 @@ pub const EVENTS: &[&str] = &[
     "decision.made",
 ];
 const STATUSES: &[&str] = &["working", "blocked", "done", "idle", "unknown"];
-const KINDS: &[&str] = &["shell", "claude", "codex"];
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_TIMEOUT_SECS: u64 = 300;
@@ -268,10 +268,10 @@ pub fn parse_manifest(name: &str, text: &str) -> Result<Manifest, String> {
             ));
         }
         let kinds = event.kinds.clone().unwrap_or_default();
-        if let Some(bad) = kinds.iter().find(|k| !KINDS.contains(&k.as_str())) {
+        if let Some(bad) = kinds.iter().find(|k| SessionKind::parse(k).is_none()) {
             return Err(format!(
                 "{what}: kind {bad:?} is not one of {}",
-                KINDS.join(", ")
+                agent::kind_names(", ")
             ));
         }
         events.push(Subscription {

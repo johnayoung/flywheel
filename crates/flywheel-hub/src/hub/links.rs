@@ -1,5 +1,5 @@
 use super::{Hub, HubError, HubEvent};
-use crate::agent::{self, SessionKind};
+use crate::agent;
 use crate::queue::Delivery;
 use crate::state::{
     PendingHandoff, SessionRecord, SessionState, StateError, new_id, validate_name,
@@ -213,8 +213,7 @@ impl Hub {
             kind: from.kind,
             cwd: from.cwd.clone(),
             command,
-            agent_session_id: (from.kind == SessionKind::Claude)
-                .then(|| uuid::Uuid::new_v4().hyphenated().to_string()),
+            agent_session_id: from.kind.new_conversation(),
             created_at: Utc::now(),
             state: SessionState::Running,
             fallback_command: None,

@@ -1,3 +1,4 @@
+use crate::agent::{SessionKind, is_agent_name};
 use crate::cli::{StateDirArg, resolve_state_dir};
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::util::{fail, print_json, str_field};
@@ -720,7 +721,7 @@ pub(crate) struct NewArgs {
     /// Workspace id, unique id prefix, or name.
     workspace: String,
     /// shell, claude, or codex (default: the template's, else shell).
-    #[arg(long, value_parser = ["shell", "claude", "codex"])]
+    #[arg(long, value_parser = crate::agent::kind_parser())]
     kind: Option<String>,
     /// Start from the workspace's launch template NAME (kind, prompt,
     /// model, permission options, worktree); flags given here win.
@@ -966,13 +967,11 @@ fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
 
 fn template_options(template: &Value, kind: &str, body: &mut Value) {
     let same = template.get("kind").and_then(Value::as_str) == Some(kind);
-    let keys: &[&str] = match kind {
-        "claude" if same => &["prompt", "model", "permission_mode"],
-        "codex" if same => &["prompt", "model", "approval", "sandbox"],
-        "claude" | "codex" => &["prompt"],
-        _ => &[],
-    };
-    for key in keys {
+    let traits = SessionKind::parse(kind)
+        .filter(|k| k.is_agent())
+        .map(SessionKind::traits);
+    let fields = traits.filter(|_| same).map_or(&[][..], |t| t.launch_fields);
+    for key in traits.map(|_| &"prompt").into_iter().chain(fields) {
         if let Some(value) = template.get(*key).filter(|v| v.is_string()) {
             body[*key] = value.clone();
         }
@@ -1362,7 +1361,7 @@ pub(crate) struct ConversationsArgs {
     /// Workspace id, unique id prefix, or name.
     workspace: String,
     /// claude or codex.
-    #[arg(long, default_value = "claude", value_parser = ["claude", "codex"])]
+    #[arg(long, default_value = "claude", value_parser = crate::agent::agent_parser())]
     kind: String,
     /// One of the workspace's folders (default: its first).
     #[arg(long, visible_alias = "repo", value_name = "FOLDER")]
@@ -1462,7 +1461,7 @@ pub(crate) struct RelaunchArgs {
     #[arg(long, conflicts_with_all = ["never", "auto"])]
     update: bool,
     /// With --all: only sessions of this kind (claude, codex; repeatable).
-    #[arg(long = "kind", value_name = "KIND", requires = "all", value_parser = ["claude", "codex"])]
+    #[arg(long = "kind", value_name = "KIND", requires = "all", value_parser = crate::agent::agent_parser())]
     kinds: Vec<String>,
     /// Wait until every relaunch at a safe point is done or held.
     #[arg(long, conflicts_with_all = ["never", "auto"])]
@@ -1515,7 +1514,7 @@ pub(crate) fn relaunch(args: &RelaunchArgs, out: &mut dyn Write, err: &mut dyn W
         return 0;
     }
     let (running, ended): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, view)| {
-        view["state"] == "running" && matches!(view["kind"].as_str(), Some("claude" | "codex"))
+        view["state"] == "running" && view["kind"].as_str().is_some_and(is_agent_name)
     });
     for (id, _) in &ended {
         match conn.blocking_call(

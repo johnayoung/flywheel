@@ -1228,11 +1228,11 @@ function renderMain() {
     $("#empty-body").textContent = state.notice || (hasWorkspace
       ? (running
         ? (narrow
-          ? "Open the menu to pick one, or launch a new shell, Claude Code, or Codex session."
-          : "Pick one from the left, or launch a new shell, Claude Code, or Codex session.")
+          ? `Open the menu to pick one, or launch a new shell, ${window.FwHubAgents.orShell} session.`
+          : `Pick one from the left, or launch a new shell, ${window.FwHubAgents.orShell} session.`)
         : narrow
-          ? "Open the menu for every session, or launch a shell, Claude Code, or Codex in one of your folders."
-          : "Pick a session from the left, or launch a shell, Claude Code, or Codex in one of your folders.")
+          ? `Open the menu for every session, or launch a shell, ${window.FwHubAgents.orShell} in one of your folders.`
+          : `Pick a session from the left, or launch a shell, ${window.FwHubAgents.orShell} in one of your folders.`)
       : "Group the folders you work on together (or import a VS Code workspace), then launch shells and agents inside them. Every terminal lives on the hub: close the tab, come back from your phone, it is still there.");
     actions.replaceChildren(
       ...[hasWorkspace

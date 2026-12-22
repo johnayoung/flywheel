@@ -39,7 +39,7 @@ pub struct ScreenTracker {
 impl ScreenTracker {
     pub fn new(kind: SessionKind) -> Self {
         Self {
-            hooks_cover_turns: kind == SessionKind::Claude,
+            hooks_cover_turns: kind.traits().hooks_cover_turns,
             spell: None,
             marker_seen: false,
             dialog_seen: false,

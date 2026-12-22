@@ -1,6 +1,6 @@
 use crate::support;
 
-use flywheel_hub::agent::claude_project_dir_name;
+use flywheel_hub::agent::claude::project_dir_name;
 use flywheel_hub::hub::RestoreOutcome;
 use flywheel_hub::remote::RuntimeInfo;
 use flywheel_hub::report::{self, Report};
@@ -245,7 +245,7 @@ async fn claude_transcript_blocks_reach_rest_events_and_the_cli_exactly() {
         .dir
         .path()
         .join("claude-config/projects")
-        .join(claude_project_dir_name(&hub.repo()));
+        .join(project_dir_name(&hub.repo()));
     std::fs::create_dir_all(&project).unwrap();
     let transcript = project.join(format!("{conversation}.jsonl"));
     let now = chrono::Utc::now().to_rfc3339();
@@ -610,7 +610,7 @@ async fn commands_survive_a_restart_and_resume_but_a_fallback_shell_is_not_follo
         .dir
         .path()
         .join("claude-config/projects")
-        .join(claude_project_dir_name(&hub.repo()));
+        .join(project_dir_name(&hub.repo()));
     std::fs::create_dir_all(&project).unwrap();
     let transcript = project.join(format!("{conversation}.jsonl"));
     append(&transcript, &reply("a1", "echo before restart"));
@@ -877,7 +877,7 @@ async fn replies_reach_rest_and_events_with_their_blocks_exactly() {
         .dir
         .path()
         .join("claude-config/projects")
-        .join(claude_project_dir_name(&hub.repo()));
+        .join(project_dir_name(&hub.repo()));
     std::fs::create_dir_all(&project).unwrap();
     let transcript = project.join(format!("{conversation}.jsonl"));
     let slack = "Hey team, the **release** is out:\n\n- API frozen\n- docs updated\n\n```sh\nfw hub\n\nfw docs\n```\n\nThanks!";

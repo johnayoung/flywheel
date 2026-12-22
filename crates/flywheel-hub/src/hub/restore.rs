@@ -1,5 +1,4 @@
 use super::{Hub, HubError, HubEvent, RestoreOutcome, SessionView, badge_key, forget};
-use crate::agent::SessionKind;
 use crate::restore::RestoreHow;
 use crate::state::{SessionRecord, SessionState, StateError};
 use std::path::PathBuf;
@@ -44,8 +43,9 @@ impl Hub {
         }
         let mut record = record;
         record.fallback_command = None;
-        if record.kind == SessionKind::Claude && record.agent_session_id.is_none() {
-            let conversation = uuid::Uuid::new_v4().hyphenated().to_string();
+        if record.agent_session_id.is_none()
+            && let Some(conversation) = record.kind.new_conversation()
+        {
             store.set_agent_session_id(id, &conversation)?;
             record.agent_session_id = Some(conversation);
         }

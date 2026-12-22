@@ -509,13 +509,13 @@ pub(crate) fn read(path: &Path) -> Result<Settings, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{CLAUDE_PERMISSION_MODES, CODEX_APPROVALS, CODEX_SANDBOXES};
+    use crate::agent::{claude, codex};
 
     #[test]
     fn agent_choices_match_the_launcher() {
-        assert_eq!(&CLAUDE_MODES[1..], CLAUDE_PERMISSION_MODES);
-        assert_eq!(&APPROVALS[1..], CODEX_APPROVALS);
-        assert_eq!(&SANDBOXES[1..], CODEX_SANDBOXES);
+        assert_eq!(&CLAUDE_MODES[1..], claude::PERMISSION_MODES);
+        assert_eq!(&APPROVALS[1..], codex::APPROVALS);
+        assert_eq!(&SANDBOXES[1..], codex::SANDBOXES);
     }
 
     #[test]

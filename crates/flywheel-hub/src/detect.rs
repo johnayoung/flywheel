@@ -25,24 +25,12 @@ pub const MAX_DETAIL_CHARS: usize = 160;
 const REGEX_SIZE_LIMIT: usize = 256 * 1024;
 const RECHECK_EVERY: Duration = Duration::from_secs(1);
 
-const BUNDLED_CLAUDE: &str = include_str!("../detect/claude.toml");
-const BUNDLED_CODEX: &str = include_str!("../detect/codex.toml");
-const BUNDLED_SHELL: &str = include_str!("../detect/shell.toml");
-
 pub fn file_name(kind: SessionKind) -> &'static str {
-    match kind {
-        SessionKind::Claude => "claude.toml",
-        SessionKind::Codex => "codex.toml",
-        SessionKind::Shell => "shell.toml",
-    }
+    kind.traits().screen_file
 }
 
 fn bundled_text(kind: SessionKind) -> &'static str {
-    match kind {
-        SessionKind::Claude => BUNDLED_CLAUDE,
-        SessionKind::Codex => BUNDLED_CODEX,
-        SessionKind::Shell => BUNDLED_SHELL,
-    }
+    kind.traits().screen_rules
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -371,8 +359,9 @@ impl Manifest {
     pub fn bundled(kind: SessionKind) -> Arc<Self> {
         static BUNDLED: OnceLock<HashMap<SessionKind, Arc<Manifest>>> = OnceLock::new();
         let all = BUNDLED.get_or_init(|| {
-            SessionKind::ALL
-                .into_iter()
+            SessionKind::all()
+                .iter()
+                .copied()
                 .map(|kind| {
                     let manifest = Manifest::parse(bundled_text(kind), kind, Origin::Bundled)
                         .expect("bundled detection manifest is valid");
@@ -763,10 +752,21 @@ fn load_overrides(
     let mut problems = Vec::new();
     for (name, (_, len)) in seen {
         let path = dir.join(name);
-        let Some(kind) = SessionKind::ALL.into_iter().find(|k| file_name(*k) == name) else {
+        let Some(kind) = SessionKind::all()
+            .iter()
+            .copied()
+            .find(|k| file_name(*k) == name)
+        else {
             problems.push(Problem {
                 path,
-                error: "no such kind (claude.toml, codex.toml, or shell.toml)".into(),
+                error: format!(
+                    "no such kind ({}, or {})",
+                    SessionKind::agents()
+                        .map(file_name)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    file_name(SessionKind::Shell)
+                ),
             });
             continue;
         };

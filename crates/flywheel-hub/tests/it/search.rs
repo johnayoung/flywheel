@@ -1,6 +1,6 @@
 use crate::support;
 
-use flywheel_hub::agent::claude_project_dir_name;
+use flywheel_hub::agent::claude::project_dir_name;
 use flywheel_hub::remote::RuntimeInfo;
 use flywheel_hub::report::{self, Report};
 use flywheel_hub::{HubOptions, ServerOptions, serve};
@@ -261,7 +261,7 @@ async fn fixture() -> Fixture {
         .dir
         .path()
         .join("claude-config/projects")
-        .join(claude_project_dir_name(&hub.repo()))
+        .join(project_dir_name(&hub.repo()))
         .join(format!("{conversation}.jsonl"));
     append(
         &transcript,

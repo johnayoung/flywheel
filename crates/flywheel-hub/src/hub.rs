@@ -1,3 +1,4 @@
+mod agents;
 mod auto_handoff;
 mod budget;
 mod capture;
@@ -127,11 +128,11 @@ impl HubOptions {
             default_shell: vec![shell],
             agents: AgentPrograms::default(),
             report_command: None,
-            claude_config_dir: agent::claude_config_dir(
+            claude_config_dir: agent::claude::config_dir(
                 std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
                 std::env::var_os("HOME").as_deref(),
             ),
-            codex_home: agent::codex_home(
+            codex_home: agent::codex::home_dir(
                 std::env::var_os("CODEX_HOME").as_deref(),
                 std::env::var_os("HOME").as_deref(),
             ),

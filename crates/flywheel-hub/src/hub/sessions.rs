@@ -1,10 +1,10 @@
+use super::agents::Wiring;
 use super::{
     BADGE_AFTER_RUN, CompanionPaste, ConversationView, CreateSession, DEFAULT_COLS, DEFAULT_ROWS,
     Hub, HubError, HubEvent, KILL_GRACE, KindAvailability, LiveView, READY_TIMEOUT, RESUME_LATEST,
     Readiness, SessionView, badge_key, forget, process_cwd, wait_ready,
 };
 use crate::agent::{self, SessionKind, which};
-use crate::conversations;
 use crate::git;
 use crate::pty::{ExitInfo, PtySession, SpawnSpec};
 use crate::report;
@@ -165,7 +165,7 @@ impl Hub {
         }
         let account = match request.account.as_deref().map(str::trim) {
             None | Some("") => None,
-            Some(_) if request.kind != SessionKind::Claude => {
+            Some(_) if !request.kind.traits().takes_account => {
                 return Err(StateError::Invalid(
                     "an account is for claude sessions (a Claude Code token)".into(),
                 )
@@ -312,10 +312,7 @@ impl Hub {
             kind: request.kind,
             cwd: worktree.as_ref().map_or(cwd, |w| w.path.clone()),
             command,
-            agent_session_id: resumed.clone().or_else(|| {
-                (request.kind == SessionKind::Claude)
-                    .then(|| uuid::Uuid::new_v4().hyphenated().to_string())
-            }),
+            agent_session_id: resumed.clone().or_else(|| request.kind.new_conversation()),
             created_at: Utc::now(),
             state: SessionState::Running,
             fallback_command: None,
@@ -467,9 +464,13 @@ impl Hub {
     ) -> Result<String, HubError> {
         let refuse = |why: String| -> HubError { StateError::Invalid(why).into() };
         if !kind.is_agent() {
-            return Err(refuse(
-                "resume is for claude and codex sessions; a shell has no conversation".into(),
-            ));
+            return Err(refuse(format!(
+                "resume is for {} sessions; a shell has no conversation",
+                agent::listed(
+                    &agent::agent_names().map(str::to_owned).collect::<Vec<_>>(),
+                    "and"
+                )
+            )));
         }
         if prompt {
             return Err(refuse(
@@ -482,10 +483,9 @@ impl Hub {
                     .into(),
             ));
         }
-        let claude_dir = self.options.claude_config_dir.as_deref();
-        let codex_home = self.options.codex_home.as_deref();
         let id = if resume == RESUME_LATEST {
-            conversations::latest(kind, claude_dir, codex_home, cwd)
+            self.list_conversations(kind, cwd, 1)
+                .and_then(|found| found.into_iter().next())
                 .map(|c| c.id)
                 .ok_or_else(|| {
                     refuse(format!(
@@ -496,19 +496,7 @@ impl Hub {
                 })?
         } else {
             let id = resume.trim();
-            let filed = agent::is_conversation_id(id)
-                && match kind {
-                    SessionKind::Claude => claude_dir.is_some_and(|dir| {
-                        dir.join("projects")
-                            .join(agent::claude_project_dir_name(cwd))
-                            .join(format!("{id}.jsonl"))
-                            .is_file()
-                    }),
-                    SessionKind::Codex => {
-                        codex_home.is_some_and(|home| agent::codex_rollout(home, id).is_some())
-                    }
-                    SessionKind::Shell => false,
-                };
+            let filed = agent::is_conversation_id(id) && self.conversation_filed(kind, id, cwd);
             if !filed {
                 return Err(refuse(format!(
                     "{id:?} is not a {} conversation of {} (`fw hub conversations` lists them)",
@@ -552,26 +540,20 @@ impl Hub {
             None => workspace.first_folder().to_path_buf(),
             Some(folder) => self.workspace_folder(&workspace, folder)?,
         };
-        let list = match kind {
-            SessionKind::Claude => self
-                .options
-                .claude_config_dir
-                .as_deref()
-                .map(|dir| conversations::claude(dir, &folder, limit)),
-            SessionKind::Codex => self
-                .options
-                .codex_home
-                .as_deref()
-                .map(|home| conversations::codex(home, &folder, limit)),
-            SessionKind::Shell => {
-                return Err(StateError::Invalid(
-                    "conversations are claude's or codex's; a shell has none".into(),
-                )
-                .into());
-            }
-        };
+        let list = self
+            .list_conversations(kind, &folder, limit)
+            .ok_or_else(|| {
+                StateError::Invalid(format!(
+                    "conversations are {}; a shell has none",
+                    agent::listed(
+                        &agent::agent_names()
+                            .map(|n| format!("{n}'s"))
+                            .collect::<Vec<_>>(),
+                        "or"
+                    )
+                ))
+            })?;
         Ok(list
-            .unwrap_or_default()
             .into_iter()
             .map(|conversation| {
                 let open_in =
@@ -747,16 +729,14 @@ impl Hub {
             ("FLYWHEEL_HUB_WORKSPACE".into(), record.workspace_id.clone()),
         ];
         let mut generation = None;
-        let mut env_remove: Vec<String> = agent::INHERITED_AGENT_ENV
-            .iter()
-            .copied()
+        let mut env_remove: Vec<String> = agent::inherited_agent_env()
             .chain([report::SOCKET_ENV, report::SECRET_ENV])
             .map(str::to_owned)
             .collect();
         if let Some(account) = record
             .account
             .as_deref()
-            .filter(|_| kind == SessionKind::Claude)
+            .filter(|_| kind.traits().takes_account)
         {
             let token = crate::accounts::token(&self.options.state_dir, account)
                 .map_err(|e| StateError::Invalid(e.to_string()))?;
@@ -803,65 +783,19 @@ impl Hub {
             let lead = (top_level && !spec_author)
                 .then(|| self.tunables().lead_instructions)
                 .flatten();
-            if spec_author && kind == SessionKind::Claude {
-                env.push((agent::CLAUDE_NO_AUTO_MEMORY_ENV.to_owned(), "1".to_owned()));
-            }
-            let options = record.launch.clone().unwrap_or_default();
-            let mut resuming = resume;
-            match kind {
-                SessionKind::Claude => {
-                    if let Some(conversation) = &record.agent_session_id {
-                        let exists = self.claude_transcript_exists(record, conversation);
-                        resuming |= exists;
-                        let theirs = agent::claude_user_settings(
-                            self.options.claude_config_dir.as_deref(),
-                            &record.cwd,
-                        );
-                        let version = argv
-                            .first()
-                            .and_then(|program| self.claude_version_of(program));
-                        let takes = |since| version.is_some_and(|v| v >= since);
-                        let http_hooks = hub_url.is_some()
-                            && !theirs.restricts_http_hooks
-                            && takes(agent::CLAUDE_HTTP_HOOKS_SINCE);
-                        let wiring = agent::ClaudeWiring {
-                            report,
-                            hub_url: hub_url.as_deref(),
-                            http_hooks,
-                            status_line: theirs.status_line.as_ref(),
-                            autocompact: takes(agent::CLAUDE_AUTOCOMPACT_SINCE)
-                                .then_some(agent::CLAUDE_AUTOCOMPACT_WINDOW),
-                            artifacts: artifacts.as_deref(),
-                            lead_instructions: lead.as_deref(),
-                        };
-                        argv.extend(agent::claude_args(conversation, exists, &wiring));
-                    }
-                    if spec_author {
-                        argv.push(agent::CLAUDE_NO_SKILLS_FLAG.to_owned());
-                    }
-                    argv.extend(options.args(kind));
-                }
-                SessionKind::Codex => {
-                    let theirs = agent::codex_user_instructions(self.options.codex_home.as_deref());
-                    argv.extend(agent::codex_args(
-                        report,
-                        hub_url.as_deref(),
-                        theirs.as_deref(),
-                        lead.as_deref(),
-                    ));
-                    if let Some(dir) = &artifacts {
-                        argv.extend(agent::codex_writable_root_args(
-                            self.options.codex_home.as_deref(),
-                            dir,
-                        ));
-                    }
-                    argv.extend(options.args(kind));
-                    if let Some(thread) = record.agent_session_id.as_deref().filter(|_| resume) {
-                        argv.extend(agent::codex_resume_args(thread));
-                    }
-                }
-                SessionKind::Shell => {}
-            }
+            let resuming = self.wire_agent(
+                record,
+                &Wiring {
+                    report,
+                    hub_url: hub_url.as_deref(),
+                    artifacts: artifacts.as_deref(),
+                    lead: lead.as_deref(),
+                    spec_author,
+                    resume,
+                },
+                &mut argv,
+                &mut env,
+            );
             if let Some(prompt) = prompt.filter(|_| !resuming) {
                 argv.extend(agent::prompt_args(kind, prompt));
             }
@@ -898,30 +832,6 @@ impl Hub {
         Ok(session)
     }
 
-    pub(super) fn conversation_exists(&self, record: &SessionRecord) -> bool {
-        let Some(conversation) = record.agent_session_id.as_deref() else {
-            return false;
-        };
-        match record.kind {
-            SessionKind::Claude => self.claude_transcript_exists(record, conversation),
-            SessionKind::Codex => self
-                .options
-                .codex_home
-                .as_deref()
-                .and_then(|home| agent::codex_rollout(home, conversation))
-                .is_some(),
-            SessionKind::Shell => false,
-        }
-    }
-
-    fn claude_transcript_exists(&self, record: &SessionRecord, conversation: &str) -> bool {
-        self.options
-            .claude_config_dir
-            .as_deref()
-            .and_then(|dir| agent::claude_transcript(dir, &record.cwd, conversation))
-            .is_some()
-    }
-
     pub(crate) fn agent_program(&self, kind: SessionKind) -> Result<PathBuf, HubError> {
         let program = self.options.agents.program(kind).unwrap_or_default();
         agent::which_agent(program).ok_or_else(|| {
@@ -934,8 +844,9 @@ impl Hub {
     }
 
     pub fn kinds(&self) -> Vec<KindAvailability> {
-        SessionKind::ALL
-            .into_iter()
+        SessionKind::all()
+            .iter()
+            .copied()
             .map(|kind| {
                 let program = match kind {
                     SessionKind::Shell => self

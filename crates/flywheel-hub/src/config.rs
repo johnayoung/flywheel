@@ -307,44 +307,50 @@ impl Default for AgentStarts {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ReviewerChoice {
     #[default]
     Other,
     Same,
-    Claude,
-    Codex,
+    Agent(SessionKind),
+}
+
+impl Serialize for ReviewerChoice {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
 impl ReviewerChoice {
-    pub const ALL: [Self; 4] = [Self::Other, Self::Same, Self::Claude, Self::Codex];
+    pub fn all() -> impl Iterator<Item = Self> {
+        [Self::Other, Self::Same]
+            .into_iter()
+            .chain(SessionKind::agents().map(Self::Agent))
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Other => "other",
             Self::Same => "same",
-            Self::Claude => "claude",
-            Self::Codex => "codex",
+            Self::Agent(kind) => kind.as_str(),
         }
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
         let raw = raw.trim();
-        Self::ALL
-            .into_iter()
-            .find(|c| c.as_str() == raw)
-            .ok_or_else(|| format!("{raw:?} is not one of other, same, claude, codex"))
+        Self::all().find(|c| c.as_str() == raw).ok_or_else(|| {
+            let known: Vec<&str> = Self::all().map(Self::as_str).collect();
+            format!("{raw:?} is not one of {}", known.join(", "))
+        })
     }
 
     pub fn preferred(self, author: SessionKind) -> SessionKind {
         match (self, author) {
-            (Self::Claude, _) => SessionKind::Claude,
-            (Self::Codex, _) => SessionKind::Codex,
-            (Self::Same, SessionKind::Codex) | (Self::Other, SessionKind::Claude) => {
-                SessionKind::Codex
-            }
-            (Self::Same | Self::Other, _) => SessionKind::Claude,
+            (Self::Agent(kind), _) => kind,
+            (Self::Same | Self::Other, SessionKind::Shell) => SessionKind::DEFAULT_AGENT,
+            (Self::Same, author) => author,
+            (Self::Other, SessionKind::Claude) => SessionKind::Codex,
+            (Self::Other, SessionKind::Codex) => SessionKind::Claude,
         }
     }
 }

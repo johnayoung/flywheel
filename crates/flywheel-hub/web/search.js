@@ -836,6 +836,7 @@ window.FwHubSearch = function (ctx) {
     ui.session = event.target.value;
     schedule(0);
   });
+  $("#search-kind").append(...window.FwHubAgents.list.map(({ kind }) => el("option", { value: kind, textContent: kind })));
   $("#search-kind").addEventListener("change", (event) => {
     ui.kind = event.target.value;
     schedule(0);

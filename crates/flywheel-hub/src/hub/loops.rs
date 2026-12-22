@@ -134,11 +134,12 @@ impl Hub {
                 "a loop's goal is 1-{MAX_GOAL_BYTES} bytes: what done looks like"
             )));
         }
-        let kind = new.kind.unwrap_or(crate::agent::SessionKind::Claude);
+        let kind = new.kind.unwrap_or(crate::agent::SessionKind::DEFAULT_AGENT);
         if !kind.is_agent() {
-            return Err(invalid(
-                "a loop's iterations are agent sessions: claude or codex",
-            ));
+            return Err(invalid(format!(
+                "a loop's iterations are agent sessions: {}",
+                crate::agent::agents_or()
+            )));
         }
         let launch = new.launch.validated(kind).map_err(invalid)?;
         let oracle = Oracle::new(1, new.checks).map_err(invalid)?;
@@ -155,7 +156,7 @@ impl Hub {
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .map(str::to_owned);
-        if account.is_some() && kind != crate::agent::SessionKind::Claude {
+        if account.is_some() && !kind.traits().takes_account {
             return Err(invalid("an account is for claude loops"));
         }
         if let Some(account) = &account
@@ -420,9 +421,7 @@ impl Hub {
             let dir = worktree
                 .as_ref()
                 .map_or(lp.folder.clone(), |w| w.path.clone());
-            if lp.kind == crate::agent::SessionKind::Claude {
-                claude_trust(self.options.claude_config_dir.as_deref(), &lp.folder, &dir)?;
-            }
+            self.trust_worktree(lp.kind, &lp.folder, &dir)?;
             let base = worktree.as_ref().and_then(|_| head(&dir));
             let note = lp.note.clone();
             let name = self.unique_session_name(&format!("{}-it{n}", lp.name));
@@ -804,53 +803,7 @@ fn git_lines(dir: &Path, args: &[&str]) -> Vec<String> {
         .unwrap_or_default()
 }
 
-const UNTRUSTED: &str = "untrusted folder";
-
-fn claude_trust(config_dir: Option<&Path>, folder: &Path, dir: &Path) -> Result<(), String> {
-    let Some(config_dir) = config_dir else {
-        return Ok(());
-    };
-    let path = match (config_dir.file_name(), config_dir.parent()) {
-        (Some(name), Some(home)) if name == ".claude" => home.join(".claude.json"),
-        _ => config_dir.join(".claude.json"),
-    };
-    let Some(mut config) = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-    else {
-        return Ok(());
-    };
-    if !crate::loops::claude_trusts(&config, folder) {
-        return Err(format!(
-            "{UNTRUSTED}: Claude Code has not trusted {} (accept its trust dialog once in a \
-             session there, then start the loop)",
-            folder.display()
-        ));
-    }
-    let Some(key) = dir.to_str() else {
-        return Ok(());
-    };
-    if !crate::loops::trust_in_claude(&mut config, key) {
-        return Ok(());
-    }
-    let text = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!("json.fw-hub-{}", std::process::id()));
-    let written = std::fs::write(&tmp, text)
-        .and_then(|()| {
-            let mode = std::fs::metadata(&path)?.permissions();
-            std::fs::set_permissions(&tmp, mode)
-        })
-        .and_then(|()| std::fs::rename(&tmp, &path));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!(
-            "trusting {} in {}: {e}",
-            dir.display(),
-            path.display()
-        ));
-    }
-    Ok(())
-}
+pub(super) const UNTRUSTED: &str = "untrusted folder";
 
 fn toplevel(dir: &Path) -> Option<String> {
     git(dir, &["rev-parse", "--show-toplevel"])

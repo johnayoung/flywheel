@@ -546,7 +546,7 @@ impl Hub {
             .as_deref()
             .and_then(|s| self.store().session(s).ok().map(|r| r.kind))
             .filter(|k| k.is_agent())
-            .unwrap_or(SessionKind::Claude);
+            .unwrap_or(SessionKind::DEFAULT_AGENT);
         let (workspace_id, folder) = self.spec_workspace(&record.spec.folder)?;
         let name = validate_name(&format!("build-{}", record.spec.name))?;
         let view = self.create_session(CreateSession {
@@ -696,7 +696,7 @@ impl Hub {
     }
 
     pub(crate) fn role_launch(&self, kind: SessionKind, role: SpecRole) -> Option<AgentLaunch> {
-        (kind == SessionKind::Claude).then(|| AgentLaunch {
+        kind.traits().takes_hub_models.then(|| AgentLaunch {
             model: Some(self.tunables().spec_models.of(role).to_owned()),
             ..AgentLaunch::default()
         })
@@ -775,7 +775,7 @@ impl Hub {
         let request = Self::checked_request(request)?;
         let session = self.spec_session(
             folder,
-            kind.unwrap_or(SessionKind::Claude),
+            kind.unwrap_or(SessionKind::DEFAULT_AGENT),
             SPEC_SESSION_NAME.to_owned(),
             specs::start_prompt(request),
             None,
@@ -813,7 +813,7 @@ impl Hub {
             .as_ref()
             .map(|o| o.kind)
             .filter(|k| k.is_agent())
-            .unwrap_or(SessionKind::Claude);
+            .unwrap_or(SessionKind::DEFAULT_AGENT);
         let session = self.spec_session(
             &record.spec.folder,
             kind,

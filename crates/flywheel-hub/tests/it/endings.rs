@@ -3,7 +3,7 @@ use crate::support;
 #[path = "auto_handoff.rs"]
 mod auto_handoff;
 
-use flywheel_hub::agent::{SECRET_HEADER, SESSION_HEADER, claude_project_dir_name};
+use flywheel_hub::agent::{SECRET_HEADER, SESSION_HEADER, claude::project_dir_name};
 use flywheel_hub::report;
 use flywheel_hub::{Hub, HubOptions, ServerOptions, serve};
 use reqwest::StatusCode;
@@ -196,7 +196,7 @@ impl TestHub {
         let project = self
             .root
             .join("claude-config/projects")
-            .join(claude_project_dir_name(&self.root.join("repo")));
+            .join(project_dir_name(&self.root.join("repo")));
         std::fs::create_dir_all(&project).unwrap();
         Agent {
             name: view["name"].as_str().unwrap().to_owned(),

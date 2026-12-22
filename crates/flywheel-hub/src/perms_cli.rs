@@ -1,3 +1,4 @@
+use crate::agent::SessionKind;
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::find_session;
 use crate::util::Canonical;
@@ -63,7 +64,7 @@ struct AllowArgs {
     #[arg(long, value_parser = ["local", "project", "user"])]
     file: Option<String>,
     /// claude (default; a Codex session: codex).
-    #[arg(long, value_parser = ["claude", "codex"])]
+    #[arg(long, value_parser = crate::agent::agent_parser())]
     agent: Option<String>,
     /// Write without asking (dangerous rules still need typing on a
     /// terminal).
@@ -343,11 +344,10 @@ fn print_view(out: &mut dyn Write, view: &Value) {
         if let Some(d) = pending.get("decision").filter(|d| d.is_object()) {
             let _ = writeln!(out, "  now: {}", str_field(d, "text"));
         }
-        let proposal = if pending["claude"].is_object() {
-            &pending["claude"]
-        } else {
-            &pending["codex"]
-        };
+        let proposal = SessionKind::agents()
+            .map(|kind| &pending[kind.as_str()])
+            .find(|proposal| proposal.is_object())
+            .unwrap_or(&Value::Null);
         for c in list(&proposal["candidates"]) {
             let rule = c
                 .get("text")
@@ -522,24 +522,27 @@ fn run(args: &PermsArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32
         PermsCommand::Allow(a) => {
             let conn = connect(&a.endpoint)?;
             let (query, mut body) = target(&conn, &a.target)?;
-            if a.agent.as_deref() == Some("codex") {
-                let mut patterns = Vec::new();
-                for raw in &a.rules {
-                    let parts =
-                        crate::perms::shell::split(raw).map_err(|e| format!("{raw}: {e}"))?;
-                    if parts.len() != 1 {
-                        return Err(format!("{raw}: one command prefix per argument"));
+            match a.agent.as_deref().and_then(SessionKind::parse) {
+                Some(SessionKind::Codex) => {
+                    let mut patterns = Vec::new();
+                    for raw in &a.rules {
+                        let parts =
+                            crate::perms::shell::split(raw).map_err(|e| format!("{raw}: {e}"))?;
+                        if parts.len() != 1 {
+                            return Err(format!("{raw}: one command prefix per argument"));
+                        }
+                        let words: Vec<String> =
+                            parts[0].words.iter().map(|w| w.text.clone()).collect();
+                        patterns.push(words);
                     }
-                    let words: Vec<String> =
-                        parts[0].words.iter().map(|w| w.text.clone()).collect();
-                    patterns.push(words);
+                    body["patterns"] = json!(patterns);
+                    body["agent"] = json!("codex");
                 }
-                body["patterns"] = json!(patterns);
-                body["agent"] = json!("codex");
-            } else {
-                body["rules"] = json!(a.rules);
-                if let Some(agent) = &a.agent {
-                    body["agent"] = json!(agent);
+                Some(SessionKind::Claude | SessionKind::Shell) | None => {
+                    body["rules"] = json!(a.rules);
+                    if let Some(agent) = &a.agent {
+                        body["agent"] = json!(agent);
+                    }
                 }
             }
             if let Some(file) = &a.file {

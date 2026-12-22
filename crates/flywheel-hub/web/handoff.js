@@ -89,7 +89,7 @@ window.FwHubHandoff = function (ctx) {
     if (!session) return;
     const pool = targets(from);
     if (!pool.length) {
-      toast("No other agent session is running to send it to: start a Claude Code or Codex session first.", { tone: "bad" });
+      toast(`No other agent session is running to send it to: start a ${window.FwHubAgents.either} session first.`, { tone: "bad" });
       return;
     }
     const chosen = defaultTarget(session, pool);
@@ -413,8 +413,7 @@ window.FwHubHandoff = function (ctx) {
       "select",
       { className: "ho-kind", "aria-label": "Reviewer kind", title: "Which agent reviews (default: the other kind)" },
       el("option", { value: "", textContent: "other kind" }),
-      el("option", { value: "claude", textContent: "claude" }),
-      el("option", { value: "codex", textContent: "codex" }),
+      window.FwHubAgents.list.map(({ kind }) => el("option", { value: kind, textContent: kind })),
     );
     kindPick.value = panel.kind || (reviewer ? reviewer.kind : "");
     kindPick.addEventListener("change", () => {

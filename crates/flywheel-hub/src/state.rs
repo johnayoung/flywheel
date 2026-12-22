@@ -594,9 +594,10 @@ impl LaunchTemplate {
     pub fn validated(mut self) -> Result<Self, StateError> {
         self.name = validate_name(&self.name)?;
         if !self.kind.is_agent() {
-            return Err(StateError::Invalid(
-                "a template starts an agent: kind claude or codex".into(),
-            ));
+            return Err(StateError::Invalid(format!(
+                "a template starts an agent: kind {}",
+                crate::agent::agents_or()
+            )));
         }
         self.launch = self
             .launch

@@ -735,8 +735,6 @@
   color: var(--ink);
   font: 12px var(--term);
 }
-.agent-opts[data-kind="claude"] .codex-only,
-.agent-opts[data-kind="codex"] .claude-only { display: none; }
 .agent-warn {
   margin: 0;
   padding: .5rem .6rem;

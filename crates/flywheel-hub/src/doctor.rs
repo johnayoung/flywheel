@@ -196,11 +196,16 @@ fn run_checks(
     let hub = running_hub(dir);
     checks.push(hub_check(&hub, exe, dir));
     let hub_path = hub.as_ref().and_then(|h| h.path.clone());
-    let claude = agent_check(SessionKind::Claude, path, hub_path.as_deref());
-    let claude_program = agent::resolve_program("claude", path);
-    checks.push(claude);
-    checks.push(hooks_check(claude_program.as_deref(), exe));
-    checks.push(agent_check(SessionKind::Codex, path, hub_path.as_deref()));
+    for kind in SessionKind::agents() {
+        checks.push(agent_check(kind, path, hub_path.as_deref()));
+        match kind {
+            SessionKind::Claude => {
+                let program = agent::resolve_program(kind.as_str(), path);
+                checks.push(hooks_check(program.as_deref(), exe));
+            }
+            SessionKind::Codex | SessionKind::Shell => {}
+        }
+    }
     checks.extend(state_dir_checks(dir));
     let home = crate::config::home_dir();
     checks.extend(config_checks(dir, home.as_deref()));
@@ -733,17 +738,17 @@ mod tests {
     #[test]
     fn the_hubs_hook_settings_have_claudes_shape() {
         let report = vec!["/x/fw".to_owned(), "hub".to_owned()];
-        let wiring = agent::ClaudeWiring {
+        let wiring = agent::claude::Wiring {
             report: Some(&report),
-            ..agent::ClaudeWiring::default()
+            ..agent::claude::Wiring::default()
         };
-        assert_eq!(hooks_shape(&agent::claude_settings(&wiring)), Ok(()));
-        let http = agent::ClaudeWiring {
+        assert_eq!(hooks_shape(&agent::claude::hub_settings(&wiring)), Ok(()));
+        let http = agent::claude::Wiring {
             hub_url: Some("http://127.0.0.1:7420"),
             http_hooks: true,
             ..wiring
         };
-        assert_eq!(hooks_shape(&agent::claude_settings(&http)), Ok(()));
+        assert_eq!(hooks_shape(&agent::claude::hub_settings(&http)), Ok(()));
         let bad = |v: serde_json::Value| hooks_shape(&v).unwrap_err();
         assert!(bad(serde_json::json!({ "hooks": "notanobject" })).contains("not an object"));
         assert!(bad(serde_json::json!({ "hooks": { "Stop": {} } })).contains("not a list"));

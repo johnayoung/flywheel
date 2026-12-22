@@ -53,7 +53,10 @@ impl Hub {
         let url = self
             .agent_url()
             .ok_or("the hub is not listening yet: try again in a moment")?;
-        Ok(crate::agent::capture_settings(&url, &self.capture_token()?))
+        Ok(crate::agent::claude::capture_settings(
+            &url,
+            &self.capture_token()?,
+        ))
     }
 
     pub fn capture_report(

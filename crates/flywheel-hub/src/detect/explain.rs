@@ -1,8 +1,9 @@
 use super::{Detection, Origin, Problem, RuleTrace, Verdict};
-use crate::agent::SessionKind;
+use crate::agent::{self, SessionKind};
 use crate::cli::{StateDirArg, resolve_state_dir};
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::status::{StatusSource, StatusView};
+use clap::builder::PossibleValuesParser;
 use serde::Serialize;
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -100,7 +101,7 @@ pub struct ExplainArgs {
     #[arg(long, value_name = "FILE", requires = "kind")]
     file: Option<PathBuf>,
     /// With --file: the manifest to read it with.
-    #[arg(long, alias = "agent", value_parser = ["claude", "codex", "shell"])]
+    #[arg(long, alias = "agent", value_parser = PossibleValuesParser::new(agent::agent_names().chain(["shell"])))]
     kind: Option<String>,
     /// Print JSON.
     #[arg(long)]
@@ -134,11 +135,7 @@ pub fn run(args: &ExplainArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 
 }
 
 fn offline(file: &PathBuf, kind: Option<&str>, state: &StateDirArg) -> Result<Value, String> {
-    let kind = match kind {
-        Some("claude") => SessionKind::Claude,
-        Some("codex") => SessionKind::Codex,
-        _ => SessionKind::Shell,
-    };
+    let kind = kind.and_then(SessionKind::parse).unwrap_or_default();
     let mut text = String::new();
     if file.as_os_str() == "-" {
         std::io::stdin()

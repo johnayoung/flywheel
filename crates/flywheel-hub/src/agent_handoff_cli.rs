@@ -73,7 +73,7 @@ pub(crate) struct AskReviewArgs {
     /// The reviewer's kind (default: hub.toml review.reviewer, "other":
     /// Claude work gets Codex and back; the other kind when that is not
     /// installed).
-    #[arg(long, value_parser = ["claude", "codex"])]
+    #[arg(long, value_parser = crate::agent::agent_parser())]
     kind: Option<String>,
     /// Compare against REF instead of the session's base.
     #[arg(long, value_name = "REF")]

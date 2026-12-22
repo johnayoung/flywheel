@@ -581,7 +581,7 @@ pub fn trust_activates(folder: &Folder, env: &Env, anchors: &super::rule::Anchor
                 ));
             }
             for rule in file.rules.iter().filter(|r| r.decision == "allow") {
-                let risk = super::synth::codex_candidate(
+                let risk = super::synth::codex::candidate(
                     rule.pattern.clone(),
                     "custom",
                     anchors,

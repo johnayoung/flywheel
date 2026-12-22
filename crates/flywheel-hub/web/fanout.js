@@ -2,22 +2,10 @@
 
 window.FwHubFanout = function (ctx) {
   const { $, el, icon, api, state, age, sessionById, workspaceById, folderLabel, openSession, toast } = ctx;
+  const Agents = window.FwHubAgents;
 
   const MIN = 2;
   const MAX = 6;
-  const MODELS = {
-    claude: ["opus", "sonnet", "haiku", "fable", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
-    codex: ["gpt-5-codex", "gpt-5", "gpt-5.1-codex", "gpt-5.1"],
-  };
-  const CLAUDE_MODES = [
-    ["", "CLI default (asks)"],
-    ["acceptEdits", "acceptEdits: edits without asking"],
-    ["auto", "auto: a classifier approves safe actions"],
-    ["dontAsk", "dontAsk: deny whatever would ask"],
-    ["bypassPermissions", "bypassPermissions: no checks at all"],
-  ];
-  const CODEX_APPROVALS = [["", "CLI default"], ["on-request", "on-request"], ["on-failure", "on-failure"], ["never", "never"]];
-  const CODEX_SANDBOXES = [["", "CLI default"], ["workspace-write", "workspace-write"], ["read-only", "read-only"], ["danger-full-access", "danger-full-access"]];
   const VERDICT = { pass: "pass", fail: "fail", stale: "stale", pending: "grading", none: "—" };
   const PHASE = {
     working: "working",
@@ -358,7 +346,7 @@ window.FwHubFanout = function (ctx) {
           "div",
           { className: "fo-line" },
           el("b", { className: "fo-label", textContent: c.label }),
-          el("span", { className: `glyph ${c.kind}` }, icon(c.kind === "codex" ? "codex" : "claude")),
+          el("span", { className: `glyph ${c.kind}` }, icon(Agents.glyph(c.kind))),
           el("span", { className: "fo-agent", textContent: agentLabel(c) }),
           el("span", { className: `fo-verdict ${c.verdict}`, textContent: c.winner ? "winner" : VERDICT[c.verdict] || c.verdict }),
           el("span", { className: `fo-phase ${c.phase}`, textContent: PHASE[c.phase] || c.phase }),
@@ -712,13 +700,13 @@ window.FwHubFanout = function (ctx) {
     const kindSelect = el(
       "select",
       { "aria-label": "Agent", className: "fo-kind" },
-      ["claude", "codex"].map((k) => el("option", { value: k, textContent: k, selected: k === kind, disabled: !kindAvailable(k) })),
+      Agents.list.map(({ kind: k }) => el("option", { value: k, textContent: k, selected: k === kind, disabled: !kindAvailable(k) })),
     );
     const listId = `fo-models-${Math.random().toString(36).slice(2, 8)}`;
     const models = el("datalist", { id: listId });
     const modelInput = el("input", { type: "text", value: model || "", placeholder: "model (CLI default)", spellcheck: false, autocomplete: "off", "aria-label": "Model" });
     modelInput.setAttribute("list", listId);
-    const fill = () => models.replaceChildren(...(MODELS[kindSelect.value] || []).map((m) => el("option", { value: m })));
+    const fill = () => models.replaceChildren(...((Agents.of(kindSelect.value) || { fanout: { models: [] } }).fanout.models).map((m) => el("option", { value: m })));
     kindSelect.addEventListener("change", fill);
     fill();
     const row = el("li", { className: "fo-cand-row" }, kindSelect, modelInput, models);
@@ -798,18 +786,21 @@ window.FwHubFanout = function (ctx) {
     const name = el("input", { type: "text", maxLength: 100, placeholder: "default: workspace name + prompt hash", autocomplete: "off" });
     const prompt = el("textarea", { rows: 5, placeholder: "The task every agent gets, word for word", required: true });
     const cands = el("ol", { className: "fo-cands" });
-    const defaults = kindAvailable("codex") ? [["claude", "opus"], ["claude", "sonnet"], ["codex", ""]] : [["claude", "opus"], ["claude", "sonnet"]];
+    const defaults = Agents.list
+      .filter((agent) => agent === Agents.fallback || kindAvailable(agent.kind))
+      .flatMap((agent) => agent.fanout.candidates.map((model) => [agent.kind, model]));
     for (const [k, m] of defaults) cands.append(candidateRow(k, m));
     const addCand = el("button", { type: "button", className: "text-btn", onclick: () => {
-      if (cands.children.length < MAX) cands.append(candidateRow("claude", ""));
+      if (cands.children.length < MAX) cands.append(candidateRow(Agents.fallback.kind, ""));
       launchCount();
     } }, icon("plus"), "agent");
     const graders = el("ol", { className: "fo-grader-rows" },
       seed && seed.graders.length ? seed.graders.map((g) => graderRow(g.name || "", g.run)) : graderRow("", ""));
     const addGrader = el("button", { type: "button", className: "text-btn", onclick: () => graders.append(graderRow("", "")) }, icon("plus"), "grader");
-    const mode = selectOf(CLAUDE_MODES, "", "Claude permission mode");
-    const approval = selectOf(CODEX_APPROVALS, "", "Codex approval");
-    const sandbox = selectOf(CODEX_SANDBOXES, "", "Codex sandbox");
+    const permissions = Agents.list.map((agent) => ({
+      agent,
+      fields: agent.fanout.options.map((option) => ({ ...option, select: selectOf(option.choices, "", option.label) })),
+    }));
     const timeout = el("input", { type: "number", min: 1, max: 14400, value: 900, "aria-label": "Grader timeout (seconds)" });
     const protect = el("textarea", { rows: 2, placeholder: "tests/\nscripts/check.sh", spellcheck: false });
     const commit = el("input", { type: "checkbox", checked: true });
@@ -819,6 +810,9 @@ window.FwHubFanout = function (ctx) {
       el("label", { className: "field" }, el("span", { className: "field-label" }, label, hint ? el("span", { className: "field-hint", textContent: ` ${hint}` }) : null), ...children);
     const group = (label, hint, ...children) =>
       el("div", { className: "field" }, el("span", { className: "field-label" }, label, hint ? el("span", { className: "field-hint", textContent: ` ${hint}` }) : null), ...children);
+    const optionFields = permissions.map(({ fields }) => fields.map((o) => field(o.label, "", o.select)));
+    optionFields[0].push(field("Grader timeout", "seconds, each", timeout));
+    const permissionRows = optionFields.map((row) => el("div", { className: "fo-two" }, row));
     const formNode = el(
       "form",
       { method: "dialog", novalidate: true },
@@ -835,14 +829,13 @@ window.FwHubFanout = function (ctx) {
       group("Graders", "run by the hub with /bin/sh -c in each worktree; not added to the prompt (a task's prompt lists its visible graders, as the worker's does). A script named by absolute path is pinned (changed, it fails every grading); one inside the repo is protected.", graders, addGrader),
       el("details", { className: "fo-more" },
         el("summary", { textContent: "options: permissions, timeout, protected paths" }),
-        el("div", { className: "fo-two" }, field("Claude permission mode", "", mode), field("Grader timeout", "seconds, each", timeout)),
-        el("div", { className: "fo-two" }, field("Codex approval", "", approval), field("Codex sandbox", "", sandbox)),
+        ...permissionRows,
         field("Protected paths", "one per line, relative to the repo; a candidate changing one fails", protect)),
       el("label", { className: "fo-check" }, commit, el("span", { textContent: "ask the agents to commit their work when done (the winner lands as commits)" })),
       error,
       el("footer", { className: "sheet-foot" }, el("button", { type: "button", className: "slab ghost", "data-close": true, textContent: "Cancel" }), submit),
     );
-    form = { node: formNode, workspace, folder, base, bases, name, prompt, cands, addCand, graders, mode, approval, sandbox, timeout, protect, commit, error, submit, seed: seed || null };
+    form = { node: formNode, workspace, folder, base, bases, name, prompt, cands, addCand, graders, permissions, timeout, protect, commit, error, submit, seed: seed || null };
     if (seed) {
       name.value = seed.task_id;
       prompt.value = seed.prompt;
@@ -850,14 +843,14 @@ window.FwHubFanout = function (ctx) {
     }
     workspace.addEventListener("change", fillFolders);
     folder.addEventListener("change", loadBases);
-    mode.addEventListener("change", () => {
-      if (mode.value === "bypassPermissions") {
-        error.hidden = false;
-        error.textContent = "bypassPermissions: every Claude agent runs every tool (shell, edits, network) without asking.";
-      } else {
-        error.hidden = true;
-      }
-    });
+    for (const { agent, fields } of permissions) {
+      const warn = () => {
+        const text = agent.fanout.warning(Object.fromEntries(fields.map((o) => [o.key, o.select.value])));
+        error.hidden = !text;
+        if (text) error.textContent = text;
+      };
+      if (agent.fanout.warning) for (const o of fields) o.select.addEventListener("change", warn);
+    }
     formNode.addEventListener("submit", (event) => {
       event.preventDefault();
       submitLaunch();
@@ -883,9 +876,10 @@ window.FwHubFanout = function (ctx) {
       const { kind, model } = row.read();
       const spec = { kind };
       if (model) spec.model = model;
-      if (kind === "claude" && f.mode.value) spec.permission_mode = f.mode.value;
-      if (kind === "codex" && f.approval.value) spec.approval = f.approval.value;
-      if (kind === "codex" && f.sandbox.value) spec.sandbox = f.sandbox.value;
+      for (const { agent, fields } of f.permissions) {
+        if (agent.kind !== kind) continue;
+        for (const o of fields) if (o.select.value) spec[o.key] = o.select.value;
+      }
       return spec;
     });
     const graders = [...f.graders.children].map((row) => row.read()).filter((g) => g.run).map((g) => (g.name ? g : { run: g.run }));

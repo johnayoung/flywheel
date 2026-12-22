@@ -1,8 +1,7 @@
 use super::Hub;
 use crate::agent::{self, SessionKind};
-use crate::report::{self, Report};
 use crate::state::SessionRecord;
-use crate::telemetry::{Draft, Telemetry, What, claude, now_ms};
+use crate::telemetry::{Draft, Telemetry, What, now_ms};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -10,8 +9,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 #[derive(Default)]
 pub(super) struct Capture {
     url: RwLock<Option<String>>,
-    status_lines: Mutex<HashSet<String>>,
-    claude_version: Mutex<Option<(u32, u32, u32)>>,
+    pub(super) status_lines: Mutex<HashSet<String>>,
+    pub(super) claude_version: Mutex<Option<(u32, u32, u32)>>,
     ended_by: Mutex<std::collections::HashMap<String, String>>,
     pub(super) token: Mutex<Option<String>>,
 }
@@ -22,7 +21,7 @@ impl Capture {
     pub(super) fn load(state_dir: &Path) -> Self {
         let seen = std::fs::read_to_string(state_dir.join(CLAUDE_VERSION_FILE))
             .ok()
-            .and_then(|text| agent::parse_claude_version(&text));
+            .and_then(|text| agent::parse_version(&text));
         Self {
             claude_version: Mutex::new(seen),
             ..Self::default()
@@ -73,16 +72,7 @@ impl Hub {
         };
         let (plain, urgent) = match record.kind {
             SessionKind::Codex => (Some(Submit::Enter), Some(Submit::Enter)),
-            SessionKind::Claude => {
-                let send_now = record
-                    .command
-                    .first()
-                    .and_then(|program| self.claude_version_of(program))
-                    .is_some_and(|v| v >= agent::CLAUDE_SEND_NOW_SINCE)
-                    .then_some(Submit::SendNow);
-                let haiku = model.is_some_and(|m| m.to_ascii_lowercase().contains("haiku"));
-                (if haiku { send_now } else { Some(Submit::Enter) }, send_now)
-            }
+            SessionKind::Claude => self.claude_submits(record, model),
             SessionKind::Shell => return None,
         };
         Some(Steering {
@@ -92,151 +82,8 @@ impl Hub {
         })
     }
 
-    pub(crate) fn claude_version_of(&self, program: &str) -> Option<(u32, u32, u32)> {
-        agent::which_agent(program)
-            .and_then(|path| agent::installed_claude_version(&path))
-            .or_else(|| {
-                *self
-                    .capture
-                    .claude_version
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-            })
-    }
-
-    fn note_claude_version(&self, payload: &serde_json::Value) {
-        let Some(seen) = payload
-            .get("version")
-            .and_then(serde_json::Value::as_str)
-            .and_then(agent::parse_claude_version)
-        else {
-            return;
-        };
-        let mut known = self
-            .capture
-            .claude_version
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if *known != Some(seen) {
-            *known = Some(seen);
-            let text = format!("{}.{}.{}\n", seen.0, seen.1, seen.2);
-            let path = self.options.state_dir.join(CLAUDE_VERSION_FILE);
-            if let Err(e) = crate::auth::write_private(&path, text.as_bytes()) {
-                eprintln!("fw hub: cannot save {}: {e}", path.display());
-            }
-        }
-    }
-
     pub fn agent_authenticated(&self, session: &str, secret: &str) -> bool {
         self.board().authenticate(session, secret).is_some()
-    }
-
-    pub fn hook_report(
-        &self,
-        session: &str,
-        secret: &str,
-        payload: serde_json::Value,
-    ) -> Result<(), String> {
-        let str_of = |key: &str| {
-            payload
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
-        let event = str_of("hook_event_name").ok_or("the hook payload names no hook_event_name")?;
-        let detail = (event == "Notification")
-            .then(|| str_of("notification_type"))
-            .flatten();
-        self.handle_report(Report {
-            session: session.to_owned(),
-            secret: secret.to_owned(),
-            source: SessionKind::Claude.as_str().to_owned(),
-            event,
-            detail,
-            payload: Some(report::fit_payload(payload, report::MAX_REPORT_BYTES / 2)),
-        })
-    }
-
-    pub(crate) fn record_declared(&self, session: &str, tool: &str, args: &serde_json::Value) {
-        let kind = match self.store().session(session) {
-            Ok(record) => record.kind,
-            Err(_) => return,
-        };
-        if kind != SessionKind::Codex {
-            return;
-        }
-        let name = format!("mcp__{}__{tool}", crate::telemetry::mcp::SERVER_NAME);
-        let id = format!("mcp-{}", crate::state::new_id());
-        let at = now_ms();
-        let mut drafts = claude::hook(
-            "PreToolUse",
-            &serde_json::json!({"tool_name": name, "tool_use_id": id, "tool_input": args}),
-            at,
-        );
-        drafts.extend(claude::hook(
-            "PostToolUse",
-            &serde_json::json!({"tool_name": name, "tool_use_id": id}),
-            at,
-        ));
-        self.telemetry.record(session, drafts);
-    }
-
-    pub(super) fn record_report(
-        &self,
-        session: &str,
-        kind: SessionKind,
-        event: &str,
-        payload: &serde_json::Value,
-    ) -> bool {
-        if kind != SessionKind::Claude {
-            return false;
-        }
-        if event == claude::STATUS_LINE_EVENT {
-            self.note_claude_version(payload);
-            self.capture
-                .status_lines
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(session.to_owned());
-            self.telemetry
-                .record(session, claude::status_line(payload, now_ms()));
-            return true;
-        }
-        let relayed = event == "UserPromptSubmit"
-            && payload
-                .get("prompt")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|prompt| !self.note_prompt(session, prompt));
-        let mut drafts = claude::hook(event, payload, now_ms());
-        if relayed {
-            mark_relayed(&mut drafts);
-        }
-        if event == "UserPromptSubmit"
-            && let Some(prompt) = payload.get("prompt").and_then(serde_json::Value::as_str)
-        {
-            self.mark_sender(&mut drafts, prompt);
-        }
-        if event == "UserPromptSubmit"
-            && let Some(prompt) = payload.get("prompt").and_then(serde_json::Value::as_str)
-        {
-            self.note_answer_prompt(session, prompt);
-        } else {
-            self.note_answer_turn_end(session, &drafts);
-        }
-        if let Ok(record) = self.store().session(session) {
-            name_session(&mut drafts, SessionKind::Claude, record);
-        }
-        let rate_limited = drafts
-            .iter()
-            .any(|d| matches!(d.what, What::RateLimited { .. }));
-        self.telemetry.record(session, drafts);
-        if rate_limited {
-            self.arm_rate_limit_resume(session);
-        } else if event == "UserPromptSubmit" {
-            self.drop_rate_limit_resume(session);
-        }
-        false
     }
 
     pub(crate) fn record_rollout(&self, record: &SessionRecord, drafts: Vec<Draft>) {
@@ -247,7 +94,7 @@ impl Hub {
         if drafts.is_empty() {
             return;
         }
-        name_session(&mut drafts, SessionKind::Codex, record);
+        name_session(&mut drafts, record.kind, record);
         if let Some(title) = drafts.iter().find_map(|d| match &d.what {
             What::TurnStarted { title, .. } => Some(title.clone()),
             _ => None,
@@ -271,51 +118,6 @@ impl Hub {
             }
         }
         self.telemetry.record_log(&record.id, drafts);
-    }
-
-    pub(crate) fn record_usage_fallback(&self, record: &SessionRecord) {
-        if record.kind != SessionKind::Claude
-            || self
-                .capture
-                .status_lines
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .contains(&record.id)
-        {
-            return;
-        }
-        let Some(view) = self
-            .commands
-            .usage(record, chrono::Local::now().date_naive())
-        else {
-            return;
-        };
-        let now = now_ms();
-        let tokens = &view.total.tokens;
-        let mut drafts = vec![Draft::new(
-            now,
-            What::Usage {
-                input: tokens.input,
-                output: tokens.output,
-                cache_read: tokens.cache_read,
-                cache_write: tokens.cache_write_5m + tokens.cache_write_1h,
-                cost_usd: view.total.priced.then_some(view.total.cost_usd),
-            },
-        )];
-        if let Some(last) = &view.last_turn {
-            let tokens = &last.tokens;
-            let used =
-                tokens.input + tokens.cache_read + tokens.cache_write_5m + tokens.cache_write_1h;
-            drafts.push(Draft::new(
-                now,
-                What::ContextUsage {
-                    used,
-                    window: assumed_window(used),
-                    exact: false,
-                },
-            ));
-        }
-        self.telemetry.record(&record.id, drafts);
     }
 
     pub(super) fn note_ending(&self, id: &str, by: &crate::state::Actor) {
@@ -452,7 +254,7 @@ fn links_of(record: &SessionRecord) -> crate::telemetry::SessionLinks {
 }
 
 impl Hub {
-    fn note_answer_turn_end(&self, session: &str, drafts: &[Draft]) {
+    pub(super) fn note_answer_turn_end(&self, session: &str, drafts: &[Draft]) {
         for draft in drafts {
             match &draft.what {
                 What::TurnFinished { ending, .. } => {
@@ -466,7 +268,7 @@ impl Hub {
 }
 
 impl Hub {
-    fn mark_sender(&self, drafts: &mut [Draft], prompt: &str) {
+    pub(super) fn mark_sender(&self, drafts: &mut [Draft], prompt: &str) {
         let from = {
             let store = self.store();
             let sessions = store.sessions();
@@ -495,7 +297,7 @@ impl Hub {
     }
 }
 
-fn mark_relayed(drafts: &mut [Draft]) {
+pub(super) fn mark_relayed(drafts: &mut [Draft]) {
     for draft in drafts {
         if let What::TurnStarted { relayed, .. } = &mut draft.what {
             *relayed = true;
@@ -503,7 +305,7 @@ fn mark_relayed(drafts: &mut [Draft]) {
     }
 }
 
-fn name_session(drafts: &mut Vec<Draft>, kind: SessionKind, record: &SessionRecord) {
+pub(super) fn name_session(drafts: &mut Vec<Draft>, kind: SessionKind, record: &SessionRecord) {
     let Some(first) = drafts.first().map(|d| d.ts) else {
         return;
     };

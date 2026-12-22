@@ -1,6 +1,6 @@
 use crate::support;
 
-use flywheel_hub::agent::claude_project_dir_name;
+use flywheel_hub::agent::claude::project_dir_name;
 use flywheel_hub::remote::{RuntimeInfo, ServeLock};
 use flywheel_hub::{Hub, HubEvent, HubOptions, ServerOptions, serve};
 use reqwest::StatusCode;
@@ -337,7 +337,7 @@ fn append(path: &Path, line: &Value) {
 fn claude_transcript(root: &Path, session: &Value) -> PathBuf {
     let cwd = PathBuf::from(session["cwd"].as_str().unwrap());
     root.join("claude-config/projects")
-        .join(claude_project_dir_name(&cwd))
+        .join(project_dir_name(&cwd))
         .join(format!(
             "{}.jsonl",
             session["agent_session_id"].as_str().unwrap()

@@ -26,7 +26,7 @@ async function relaunchAllDialog(ids) {
   const agents = all
     ? state.sessions.filter((s) => running(s) && !s.machine)
     : ids.map(sessionById).filter(running);
-  const updated = window.FwHubAgents.list.filter((a) => a.update);
+  const updated = window.FwHubAgents.list.filter((a) => a.update && ((all && a.kind === "claude") || agents.some((s) => s.kind === a.kind)));
   const n = agents.length;
   const skipped = all ? 0 : ids.length - n;
   const one = !all && n === 1 ? agents[0] : null;

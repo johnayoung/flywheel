@@ -351,7 +351,7 @@ pub fn tokens_label(n: u64) -> String {
 pub fn cost_label(cost: &Value) -> String {
     let usd = cost.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
     let priced = cost.get("priced").and_then(Value::as_bool) != Some(false);
-    let amount = crate::util::dollars(usd);
+    let amount = crate::util::dollars_or_estimate(usd, cost["cost_estimated"] == true);
     if priced {
         amount
     } else if usd == 0.0 {
@@ -1456,8 +1456,9 @@ pub(crate) struct RelaunchArgs {
     /// a time: to pick up a new agent CLI, MCP config, or hooks.
     #[arg(long, conflicts_with_all = ["never", "auto"])]
     all: bool,
-    /// Update Claude Code first (`claude update` on the hub's machine); a
-    /// failed update relaunches nothing.
+    /// Update the agents' CLIs first (`claude update`, and `codex update`
+    /// when a Codex session relaunches, on the hub's machine); a failed
+    /// update relaunches nothing.
     #[arg(long, conflicts_with_all = ["never", "auto"])]
     update: bool,
     /// With --all: only sessions of this kind (claude, codex; repeatable).
@@ -1549,7 +1550,7 @@ fn relaunch_running(
     err: &mut dyn Write,
 ) -> i32 {
     if args.update {
-        let _ = writeln!(out, "updating Claude Code (claude update) ...");
+        let _ = writeln!(out, "updating the agent CLIs ...");
     }
     let body = json!({ "update": args.update, "kinds": args.kinds, "ids": ids, "now": args.now });
     let done = match conn.blocking_call("POST", "/api/sessions/relaunch-all", Some(&body)) {

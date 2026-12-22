@@ -509,6 +509,19 @@ pub struct RelaunchAllSession {
 }
 
 impl Hub {
+    fn updates_for(&self, kind: SessionKind, kinds: &[SessionKind], ids: &[String]) -> bool {
+        if !kinds.is_empty() {
+            return kinds.contains(&kind);
+        }
+        (ids.is_empty() && kind.traits().expected)
+            || self
+                .store()
+                .sessions()
+                .iter()
+                .filter(|s| s.kind == kind && s.state.is_running())
+                .any(|s| ids.is_empty() || ids.contains(&s.id))
+    }
+
     pub fn relaunch_every(
         &self,
         update: bool,
@@ -534,6 +547,7 @@ impl Hub {
         }
         let updates: Vec<AgentUpdate> = if update {
             SessionKind::agents()
+                .filter(|kind| self.updates_for(*kind, kinds, ids))
                 .filter_map(|kind| self.update_agent(kind))
                 .collect()
         } else {

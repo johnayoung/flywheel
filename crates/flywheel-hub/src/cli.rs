@@ -105,7 +105,7 @@ enum HubCommand {
     Change(crate::change_cli::ChangeArgs),
     /// Start an ended or stopped session again in place (same id, name,
     /// command, and folder; a fresh terminal); --all relaunches every agent
-    /// session at its next safe point (--update: Claude Code first).
+    /// session at its next safe point (--update: their CLIs first).
     Relaunch(script::RelaunchArgs),
     /// Continue an agent session's work in a new session (same directory,
     /// worktree, model, and account), linked to it: from a handoff its

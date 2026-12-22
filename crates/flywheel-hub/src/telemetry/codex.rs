@@ -170,15 +170,20 @@ pub fn beside_hooks(drafts: Vec<Draft>, turn_since: Option<i64>, last_ts: i64) -
             (What::RateLimit { window: a, .. }, What::RateLimit { window: b, .. }) => a == b,
             (a, b) => a.kind() == b.kind(),
         };
-        match &draft.what {
+        let reading = matches!(
+            draft.what,
             What::Usage { .. }
-            | What::ContextUsage { .. }
-            | What::RateLimit { .. }
-            | What::PlanSet { .. }
-            | What::SessionStarted { .. } => {}
+                | What::ContextUsage { .. }
+                | What::RateLimit { .. }
+                | What::PlanSet { .. }
+                | What::SessionStarted { .. }
+        );
+        let failure = matches!(
+            draft.what,
             What::RateLimited { .. } | What::TurnFailed { .. }
-                if turn_since.is_some_and(|since| draft.ts >= since) => {}
-            _ => continue,
+        ) && turn_since.is_some_and(|since| draft.ts >= since);
+        if !reading && !failure {
+            continue;
         }
         kept.retain(|have| !same(have));
         draft.ts = draft.ts.max(last_ts);
@@ -281,11 +286,10 @@ fn event_msg(payload: &Value, ts: i64) -> Vec<Draft> {
 
 fn failed(error: &Value, ts: i64) -> Vec<Draft> {
     let info = error.get("codex_error_info").unwrap_or(&Value::Null);
-    let name = match info {
-        Value::String(name) => name.as_str(),
-        Value::Object(fields) => fields.keys().next().map_or("error", String::as_str),
-        _ => "error",
-    };
+    let name = info
+        .as_str()
+        .or_else(|| info.as_object()?.keys().next().map(String::as_str))
+        .unwrap_or("error");
     let detail = str_of(error, "message").map(summary::text);
     let mut drafts = Vec::new();
     let limited = name == "usage_limit_exceeded";

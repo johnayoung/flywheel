@@ -6,7 +6,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::time::Instant;
 
 const THREAD: &str = "01a07c85-9201-7123-8801-041350ceed6a";
 
@@ -16,13 +15,11 @@ struct Launch {
 }
 
 async fn start() -> (TestHub, String) {
-    let hub = TestHub::start(tempfile::tempdir().unwrap(), "exec sleep 600").await;
+    let hub = TestHub::start_new().await;
     let root = hub.dir.path();
-    std::fs::create_dir_all(root.join("launches")).unwrap();
-    support::write_script(
-        &root.join("codex"),
-        &format!(
-            "#!/bin/sh\n\
+    support::write(&root.join("launches/.keep"), "");
+    let script = format!(
+        "#!/bin/sh\n\
              case \"$1 $2\" in\n\
              'login status') [ -e \"$CODEX_HOME/signed-in\" ]; exit $? ;;\n\
              'logout '*) echo \"$CODEX_HOME\" >> '{root}/logouts'; rm \"$CODEX_HOME/signed-in\"; exit 0 ;;\n\
@@ -32,10 +29,11 @@ async fn start() -> (TestHub, String) {
              env -0 > \"$at.tmp\" && mv \"$at.tmp\" \"$at.env\"\n\
              [ -e '{root}/screen' ] && cat '{root}/screen'\n\
              exec sleep 600\n",
-            root = root.display()
-        ),
+        root = root.display()
     );
-    std::fs::copy(root.join("codex"), root.join("gemini")).unwrap();
+    for agent in ["codex", "gemini"] {
+        support::write_script(&root.join(agent), &script);
+    }
     let wid = hub.workspace().await;
     (hub, wid)
 }
@@ -53,29 +51,26 @@ async fn add(hub: &TestHub, name: &str, signed_in: bool) -> Value {
         )
         .await;
     if signed_in {
-        std::fs::write(login_home(hub, name).join("signed-in"), "").unwrap();
+        support::write(&login_home(hub, name).join("signed-in"), "");
     }
     added
 }
 
 async fn launch_of(hub: &TestHub, session: &Value) -> Launch {
-    let id = session["id"].as_str().unwrap();
-    let at = hub.dir.path().join("launches").join(id);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !at.with_extension("env").exists() {
-        assert!(Instant::now() < deadline, "{id} never launched");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let read = |extension: &str| {
-        let raw = std::fs::read_to_string(at.with_extension(extension)).unwrap();
-        raw.split_terminator('\0')
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
-    };
+    let at = hub
+        .dir
+        .path()
+        .join("launches")
+        .join(support::text(session, "id"));
+    let env = support::eventually_async("the launch", support::WAIT, async || {
+        std::fs::read_to_string(at.with_extension("env")).ok()
+    })
+    .await;
+    let args = support::typed(&at.with_extension("args"));
     Launch {
-        args: read("args"),
-        env: read("env")
-            .iter()
+        args: args.split_terminator('\0').map(str::to_owned).collect(),
+        env: env
+            .split_terminator('\0')
             .filter_map(|l| l.split_once('='))
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect(),
@@ -85,51 +80,44 @@ async fn launch_of(hub: &TestHub, session: &Value) -> Launch {
 async fn refused(hub: &TestHub, path: &str, body: Value) -> String {
     let (status, said) = hub.call(Method::POST, path, Some(body)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
-    said["error"].as_str().unwrap().to_owned()
+    support::text(&said, "error").to_owned()
 }
 
 async fn hold_thread(hub: &TestHub, session: &Value, launch: &Launch, thread: &str) {
-    let id = session["id"].as_str().unwrap();
-    flywheel_hub::report::send(
-        std::path::Path::new(&launch.env[flywheel_hub::report::SOCKET_ENV]),
-        &flywheel_hub::report::Report {
-            session: id.to_owned(),
-            secret: launch.env[flywheel_hub::report::SECRET_ENV].clone(),
-            source: "codex".into(),
-            event: "notify".into(),
-            detail: None,
-            payload: Some(json!({
-                "type": "agent-turn-complete", "thread-id": thread, "turn-id": "t1",
-                "last-assistant-message": "done",
-            })),
-        },
-    )
-    .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let now = hub
-            .ok(Method::GET, &format!("/api/sessions/{id}"), None)
-            .await;
+    let done = json!({"type": "agent-turn-complete", "thread-id": thread, "turn-id": "t1",
+                      "last-assistant-message": "done"});
+    support::report(&launch.env, "codex", "notify", done).await;
+    let path = format!("/api/sessions/{}", support::text(session, "id"));
+    support::eventually_async("the thread", support::WAIT, async || {
+        let now = hub.ok(Method::GET, &path, None).await;
         if now["agent_session_id"] == thread {
-            return;
+            Ok(())
+        } else {
+            Err(now)
         }
-        assert!(Instant::now() < deadline, "{now}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await;
+}
+
+fn rollout(hub: &TestHub, thread: &str) -> PathBuf {
+    hub.dir.path().join(format!(
+        "codex-home/sessions/2026/11/02/rollout-2026-11-02T10-00-00-{thread}.jsonl"
+    ))
 }
 
 fn write_rollout(hub: &TestHub, thread: &str) {
-    let day = hub.dir.path().join("codex-home/sessions/2026/11/02");
-    std::fs::create_dir_all(&day).unwrap();
     let meta = json!({"timestamp": "2026-11-02T10:00:00Z", "type": "session_meta",
         "payload": {"id": thread, "cwd": hub.repo(), "timestamp": "2026-11-02T10:00:00Z"}});
     let said = json!({"timestamp": "2026-11-02T10:00:01Z", "type": "event_msg",
         "payload": {"type": "user_message", "message": "fix it"}});
-    std::fs::write(
-        day.join(format!("rollout-2026-11-02T10-00-00-{thread}.jsonl")),
-        format!("{meta}\n{said}\n"),
-    )
-    .unwrap();
+    support::write(&rollout(hub, thread), &format!("{meta}\n{said}\n"));
+}
+
+fn add_to_rollout(hub: &TestHub, payload: &Value) {
+    let path = rollout(hub, THREAD);
+    let line = json!({"timestamp": chrono::Utc::now().to_rfc3339(), "type": "event_msg",
+                      "payload": payload});
+    support::write(&path, &format!("{}{line}\n", support::typed(&path)));
 }
 
 #[tokio::test]
@@ -340,6 +328,16 @@ async fn loops_and_reviews_take_the_login_of_their_own_agent() {
     assert_eq!(made["account"], "work", "{made}");
     let said = refused(&hub, "/api/loops", looped("claude", "cc")).await;
     assert!(said.contains("no Claude account \"work\""), "{said}");
+    let said = refused(&hub, "/api/loops", looped("gemini", "gm")).await;
+    assert!(said.contains("Gemini has no accounts here"), "{said}");
+    let mut plain = looped("gemini", "gm");
+    plain.as_object_mut().unwrap().remove("account");
+    let made = hub.ok(Method::POST, "/api/loops", Some(plain)).await;
+    assert_eq!(
+        (&made["kind"], &made["account"]),
+        (&json!("gemini"), &Value::Null),
+        "{made}"
+    );
 
     let author = hub
         .ok(
@@ -357,7 +355,11 @@ async fn loops_and_reviews_take_the_login_of_their_own_agent() {
     super::git(&tree, &["add", "."]);
     super::git(&tree, &["commit", "-q", "-m", "change"]);
     let id = author["id"].as_str().unwrap();
-    for (kind, account) in [("codex", json!("work")), ("claude", Value::Null)] {
+    for (kind, account) in [
+        ("codex", json!("work")),
+        ("claude", Value::Null),
+        ("gemini", Value::Null),
+    ] {
         let launched = hub
             .ok(
                 Method::POST,
@@ -391,26 +393,22 @@ async fn each_login_shows_the_quota_its_own_sessions_read() {
     write_rollout(&hub, THREAD);
     let now = chrono::Utc::now();
     let window = |used: f64, minutes: u64| json!({"used_percent": used, "window_minutes": minutes, "resets_at": now.timestamp() + 3600});
-    let count = json!({"timestamp": now.to_rfc3339(), "type": "event_msg", "payload": {
+    let count = json!({
         "type": "token_count",
         "info": {"total_token_usage": {"input_tokens": 9, "cached_input_tokens": 0, "output_tokens": 1}},
         "rate_limits": {"primary": window(61.0, 300), "secondary": window(12.0, 10080)},
-    }});
-    let rollout = hub.dir.path().join(format!(
-        "codex-home/sessions/2026/11/02/rollout-2026-11-02T10-00-00-{THREAD}.jsonl"
-    ));
-    let before = std::fs::read_to_string(&rollout).unwrap();
-    std::fs::write(&rollout, format!("{before}{count}\n")).unwrap();
+    });
+    add_to_rollout(&hub, &count);
     hold_thread(&hub, &session, &launch, THREAD).await;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
+    support::eventually_async("the quota", support::WAIT, async || {
         let work = hub.ok(Method::GET, "/api/accounts/codex/work", None).await;
         if work["quota"][0]["used_pct"] == 61.0 {
-            break;
+            Ok(())
+        } else {
+            Err(work)
         }
-        assert!(Instant::now() < deadline, "{work}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    })
+    .await;
     let home = hub.ok(Method::GET, "/api/accounts/codex/home", None).await;
     assert!(home.get("quota").is_none(), "{home}");
     hub.stop().await;
@@ -432,68 +430,43 @@ async fn new_on(hub: &TestHub, wid: &str, account: &str, prompt: &str) -> (Value
 }
 
 async fn tool(hub: &TestHub, launch: &Launch, tool: &str, arguments: Value) -> String {
-    let answer: Value = hub
+    let secret = |name: &str| launch.env[name].clone();
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": tool, "arguments": arguments}});
+    let request = hub
         .http
         .post(format!("http://{}/api/telemetry/mcp", hub.addr))
         .header(
             flywheel_hub::agent::SESSION_HEADER,
-            &launch.env[flywheel_hub::report::SESSION_ENV],
+            secret(flywheel_hub::report::SESSION_ENV),
         )
         .header(
             flywheel_hub::agent::SECRET_HEADER,
-            &launch.env[flywheel_hub::report::SECRET_ENV],
-        )
-        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                      "params": {"name": tool, "arguments": arguments}}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+            secret(flywheel_hub::report::SECRET_ENV),
+        );
+    let (_, answer) = super::answer(request.json(&body)).await;
     let result = &answer["result"];
     assert_ne!(result["isError"], true, "{tool}: {answer}");
-    result["content"][0]["text"].as_str().unwrap().to_owned()
+    support::text(&result["content"][0], "text").to_owned()
 }
 
 async fn hook(launch: &Launch, event: &str, extra: Value) {
     let mut payload = json!({"session_id": THREAD, "hook_event_name": event});
-    payload
-        .as_object_mut()
-        .unwrap()
-        .extend(extra.as_object().unwrap().clone());
-    reported(launch, "codex", event, payload).await;
-}
-
-async fn reported(launch: &Launch, source: &str, event: &str, payload: Value) {
-    let socket = launch.env[flywheel_hub::report::SOCKET_ENV].clone();
-    let report = flywheel_hub::report::Report {
-        session: launch.env[flywheel_hub::report::SESSION_ENV].clone(),
-        secret: launch.env[flywheel_hub::report::SECRET_ENV].clone(),
-        source: source.into(),
-        event: event.into(),
-        detail: None,
-        payload: Some(payload),
-    };
-    tokio::task::spawn_blocking(move || {
-        flywheel_hub::report::send(std::path::Path::new(&socket), &report)
-    })
-    .await
-    .unwrap()
-    .unwrap();
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        payload[key] = value.clone();
+    }
+    support::report(&launch.env, "codex", event, payload).await;
 }
 
 async fn session_where(hub: &TestHub, what: &str, is: impl Fn(&Value) -> bool) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
+    support::eventually_async(what, support::WAIT, async || {
         let listed = hub.ok(Method::GET, "/api/sessions", None).await;
-        let rows = listed.as_array().or_else(|| listed["sessions"].as_array());
-        if let Some(found) = rows.unwrap().iter().find(|s| is(s)) {
-            return found.clone();
-        }
-        assert!(Instant::now() < deadline, "no {what}: {listed}");
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
+        let found = listed["sessions"]
+            .as_array()
+            .and_then(|all| all.iter().find(|s| is(s)).cloned());
+        found.ok_or(listed)
+    })
+    .await
 }
 
 fn runs_on(hub: &TestHub, launch: &Launch, account: &str) {
@@ -623,9 +596,6 @@ async fn an_auto_handoff_keeps_the_login() {
     std::fs::write(hub.dir.path().join("screen"), idle).unwrap();
     let (session, launch) = new_on(&hub, &wid, "work", "land the parser").await;
     write_rollout(&hub, THREAD);
-    let rollout = hub.dir.path().join(format!(
-        "codex-home/sessions/2026/11/02/rollout-2026-11-02T10-00-00-{THREAD}.jsonl"
-    ));
     hook(&launch, "SessionStart", json!({"source": "startup"})).await;
     hook(
         &launch,
@@ -633,13 +603,11 @@ async fn an_auto_handoff_keeps_the_login() {
         json!({"prompt": "land the parser"}),
     )
     .await;
-    let count = json!({"timestamp": chrono::Utc::now().to_rfc3339(), "type": "event_msg",
-        "payload": {"type": "token_count", "info": {
-            "total_token_usage": {"input_tokens": 90_000, "output_tokens": 10},
-            "last_token_usage": {"input_tokens": 90_000, "total_tokens": 90_010},
-            "model_context_window": 100_000}}});
-    let before = std::fs::read_to_string(&rollout).unwrap();
-    std::fs::write(&rollout, format!("{before}{count}\n")).unwrap();
+    let count = json!({"type": "token_count", "info": {
+        "total_token_usage": {"input_tokens": 90_000, "output_tokens": 10},
+        "last_token_usage": {"input_tokens": 90_000, "total_tokens": 90_010},
+        "model_context_window": 100_000}});
+    add_to_rollout(&hub, &count);
     hook(
         &launch,
         "Stop",
@@ -662,23 +630,20 @@ async fn an_auto_handoff_keeps_the_login() {
 }
 
 async fn queue_delivers(hub: &TestHub, session: &Value) -> String {
-    let path = format!("/api/sessions/{}/queue", session["id"].as_str().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
+    let path = format!("/api/sessions/{}/queue", support::text(session, "id"));
+    support::eventually_async("the delivery", support::WAIT, async || {
         let queue = hub.ok(Method::GET, &path, None).await;
         let mut items = queue["items"].as_array().into_iter().flatten();
-        if let Some(item) = items.find(|i| i["state"] == "delivered") {
-            return item["text"].as_str().unwrap().to_owned();
-        }
-        assert!(Instant::now() < deadline, "never delivered: {queue}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+        let item = items.find(|i| i["state"] == "delivered");
+        item.map(|i| support::text(i, "text").to_owned())
+            .ok_or_else(|| queue.clone())
+    })
+    .await
 }
 
 async fn status_is(hub: &TestHub, session: &Value, want: &str) -> Value {
-    let id = session["id"].as_str().unwrap().to_owned();
-    session_where(hub, &format!("{want} status"), |s| {
-        s["id"] == id.as_str() && s["agent"]["status"] == want
+    session_where(hub, want, |s| {
+        s["id"] == session["id"] && s["agent"]["status"] == want
     })
     .await
 }
@@ -688,19 +653,13 @@ async fn a_codex_turn_whose_stop_report_was_lost_ends_from_its_rollout() {
     let (hub, wid) = start().await;
     let (session, launch) = new_on(&hub, &wid, "default", "fix it").await;
     write_rollout(&hub, THREAD);
-    let rollout = hub.dir.path().join(format!(
-        "codex-home/sessions/2026/11/02/rollout-2026-11-02T10-00-00-{THREAD}.jsonl"
-    ));
-    let ends = |payload: Value| {
-        let line = json!({"timestamp": chrono::Utc::now().to_rfc3339(), "type": "event_msg",
-                          "payload": payload});
-        let before = std::fs::read_to_string(&rollout).unwrap();
-        std::fs::write(&rollout, format!("{before}{line}\n")).unwrap();
-    };
     hook(&launch, "SessionStart", json!({"source": "startup"})).await;
     hook(&launch, "UserPromptSubmit", json!({"prompt": "fix it"})).await;
     status_is(&hub, &session, "working").await;
-    ends(json!({"type": "task_complete", "last_agent_message": "Fixed it."}));
+    add_to_rollout(
+        &hub,
+        &json!({"type": "task_complete", "last_agent_message": "Fixed it."}),
+    );
     let done = status_is(&hub, &session, "done").await;
     assert_eq!(done["answer"]["text"], "Fixed it.", "{done}");
 
@@ -714,7 +673,10 @@ async fn a_codex_turn_whose_stop_report_was_lost_ends_from_its_rollout() {
     status_is(&hub, &session, "working").await;
     tokio::time::sleep(flywheel_hub::report::LOST_AFTER + Duration::from_secs(2)).await;
     status_is(&hub, &session, "working").await;
-    ends(json!({"type": "turn_aborted", "reason": "interrupted"}));
+    add_to_rollout(
+        &hub,
+        &json!({"type": "turn_aborted", "reason": "interrupted"}),
+    );
     status_is(&hub, &session, "idle").await;
     hub.stop().await;
 }
@@ -740,17 +702,17 @@ async fn a_gemini_turn_whose_stop_report_was_lost_ends_from_its_status_line() {
             .extend(extra.as_object().unwrap().clone());
         payload
     };
-    reported(&launch, "gemini", "SessionStart", of(json!({}))).await;
-    reported(
-        &launch,
+    support::report(&launch.env, "gemini", "SessionStart", of(json!({}))).await;
+    support::report(
+        &launch.env,
         "gemini",
         "PreInvocation",
         of(json!({"invocationNum": 0, "lastUserInput": "fix it"})),
     )
     .await;
     status_is(&hub, &session, "working").await;
-    reported(
-        &launch,
+    support::report(
+        &launch.env,
         "gemini",
         "statusline",
         json!({"agent_state": "idle", "conversation_id": CONVERSATION}),

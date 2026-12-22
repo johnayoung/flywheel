@@ -988,3 +988,114 @@ fn hub_worker_account_refused_off_the_default_state_dir() {
     assert_eq!(code, 201, "{worker}");
     assert_eq!(worker_argv(&worker)[1..], ["worker"]);
 }
+
+const FAKE_CODEX: &str = r#"#!/bin/sh
+case "$1 $2" in
+'login status') [ -e "$CODEX_HOME/signed-in" ]; exit $? ;;
+'--version '*) echo 'codex-cli 0.160.0'; exit 0 ;;
+esac
+emit() { printf '%s\n' "$1"; }
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([^,]*\),.*/\1/p')
+  method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$method" in
+  initialized) ;;
+  initialize) emit '{"id":'"$id"',"result":{}}' ;;
+  config/read) emit '{"id":'"$id"',"result":{"config":{}}}' ;;
+  thread/start) emit '{"id":'"$id"',"result":{"thread":{"id":"thr"},"model":"gpt-fake"}}' ;;
+  turn/start) emit '{"id":'"$id"',"result":{"turn":{"id":"t1"}}}'; break ;;
+  *) emit '{"id":'"$id"',"error":{"code":-32600,"message":"unexpected"}}' ;;
+  esac
+done
+case "$line" in
+*"headless authoring agent"*"Cover the parser"*)
+  did=authoring
+  : > "$FAKE_STATE/authored"
+  text='```json\n{\"tasks\": [{\"task\": {\"id\": \"cover-parser\", \"goal\": \"Cover the parser with tests.\", \"graders\": [{\"type\": \"command\", \"name\": \"check\", \"run\": \"sh check.sh\"}], \"tags\": [], \"context\": {}}, \"authoritative_grader\": \"sh check.sh\", \"grader_source\": \"repo_command\", \"grader_target\": \"check.sh\", \"creates_files\": [\"tests/parser_test.sh\"], \"assumptions\": []}], \"dropped\": \"\"}\n```'
+  ;;
+*"headless authoring agent"*)
+  did=authoring
+  text='```json\n{\"tasks\": [], \"dropped\": \"no committed check can grade a README\"}\n```'
+  ;;
+*)
+  did=worker
+  mkdir -p tests && echo ok > tests/parser_test.sh
+  git add -A >/dev/null 2>&1 && git commit -qm "test: cover the parser" >/dev/null 2>&1
+  text='<!-- LOOP_STATUS -->\n{\"intent\":\"verify\",\"reason\":\"done\"}\n<!-- /LOOP_STATUS -->'
+  ;;
+esac
+echo "$did|$CODEX_HOME|${OPENAI_API_KEY-unset}" >> "$FAKE_STATE/codex.log"
+at='"threadId":"thr","turnId":"t1"'
+emit '{"method":"turn/started","params":{'"$at"',"turn":{"id":"t1","status":"inProgress"}}}'
+emit '{"method":"item/completed","params":{'"$at"',"item":{"type":"agentMessage","id":"m1","text":"'"$text"'"}}}'
+emit '{"method":"turn/completed","params":{'"$at"',"turn":{"id":"t1","status":"completed","error":null}}}'
+"#;
+
+#[test]
+fn a_full_autopilot_run_authors_and_works_on_the_chosen_codex_login() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    write_script(&dir.join("bin/claude"), FAKE_CLAUDE);
+    write_script(&dir.join("bin/codex"), FAKE_CODEX);
+    let root = dir.join("repo");
+    adopted_repo(&root, &flywheel_home(&dir));
+    let state = flywheel_home(&dir).join("hub");
+    let shared = dir.join("codex-home");
+    std::fs::create_dir_all(&shared).unwrap();
+    flywheel_hub::accounts::codex::add(&state, "work", Some(&shared)).unwrap();
+    let login = flywheel_hub::accounts::codex::home(&state, "work");
+    std::fs::write(login.join("signed-in"), "").unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_fw"))
+            .args(args)
+            .args(["--agent", "codex", "--account", "work"])
+            .current_dir(&root)
+            .env("PATH", path_with_bin(&dir))
+            .env("HOME", dir.join("home"))
+            .env("FLYWHEEL_HOME", flywheel_home(&dir))
+            .env("FAKE_STATE", &dir)
+            .env("CLAUDE_CONFIG_DIR", dir.join("claude-config"))
+            .env("CODEX_HOME", &shared)
+            .env("OPENAI_API_KEY", "decoy")
+            .env_remove("FLYWHEEL_PG_DSN")
+            .env_remove("DATABASE_URL")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {said}");
+        said
+    };
+    let log = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+
+    let authored = run(&["autopilot", "--once"]);
+    let on_login = |did: &str| format!("{did}|{}|unset", login.display());
+    let calls = log("codex.log");
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [on_login("authoring"), on_login("authoring")],
+        "{authored}"
+    );
+    let discovery = log("claude.log");
+    assert!(
+        discovery.lines().count() == 1 && discovery.starts_with("discovery"),
+        "{discovery}"
+    );
+
+    let worked = run(&["worker", "--once"]);
+    let calls = log("codex.log");
+    assert!(
+        calls.lines().skip(2).all(|call| call == on_login("worker")) && calls.lines().count() > 2,
+        "{calls}\n{worked}"
+    );
+    assert!(
+        root.join("tests/parser_test.sh").exists(),
+        "landed: {worked}"
+    );
+}

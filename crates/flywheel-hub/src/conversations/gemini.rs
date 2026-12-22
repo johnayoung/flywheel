@@ -48,20 +48,22 @@ pub fn list(home: &Path, folder: &Path, limit: usize) -> Vec<Conversation> {
 
 pub fn last_reply(path: &Path) -> Option<String> {
     let mut last = None;
-    let _ = JsonlTail::new(path.to_path_buf()).read(None, &mut |read| {
-        let agentlog::Read::Line { bytes, start } = read else {
-            return;
-        };
-        let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
-            return;
-        };
-        for event in agentlog::parse(Format::Gemini, &value, start).events {
-            if let Event::Text { role, parts, .. } = event {
-                last = (role == Role::Assistant)
-                    .then(|| parts.into_iter().map(|p| p.text).collect::<String>());
+    JsonlTail::new(path.to_path_buf())
+        .read(None, &mut |read| {
+            let agentlog::Read::Line { bytes, start } = read else {
+                return;
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+                return;
+            };
+            for event in agentlog::parse(Format::Gemini, &value, start).events {
+                if let Event::Text { role, parts, .. } = event {
+                    last = (role == Role::Assistant)
+                        .then(|| parts.into_iter().map(|p| p.text).collect::<String>());
+                }
             }
-        }
-    });
+        })
+        .ok();
     last.filter(|text| !text.trim().is_empty())
 }
 

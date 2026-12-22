@@ -137,19 +137,20 @@ fn ls(args: &LsArgs, out: &mut dyn Write) -> Result<(), String> {
         let list = accounts::of(kind, &state_dir);
         match accounts::store_of(kind) {
             None => {
-                let _ = writeln!(out, "{}", accounts::unsupported(kind));
+                writeln!(out, "{}", accounts::unsupported(kind)).ok();
             }
             Some(Store::Token) if list.is_empty() => {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "no Claude accounts: `claude setup-token` (signed in as the account), then `fw hub account add NAME`"
-                );
+                ).ok();
             }
             Some(Store::Home) if list.is_empty() => {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "no Codex logins beside ~/.codex: `fw hub account add NAME --agent codex`"
-                );
+                )
+                .ok();
             }
             Some(store) => {
                 for account in list {
@@ -166,13 +167,14 @@ fn ls(args: &LsArgs, out: &mut dyn Write) -> Result<(), String> {
                             }
                         }
                     };
-                    let _ = writeln!(
+                    writeln!(
                         out,
                         "{}  {}  {}{status}",
                         account.name,
                         crate::search_cli::local_time(&account.updated.to_rfc3339()),
                         kind.as_str()
-                    );
+                    )
+                    .ok();
                 }
             }
         }
@@ -200,12 +202,13 @@ fn add(args: &AddArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), S
                 codex::shared_home_from_env().as_deref(),
             )
             .map_err(|e| e.to_string())?;
-            let _ = writeln!(
+            writeln!(
                 out,
                 "added Codex login {:?}. Sign it in:\n{}",
                 args.name,
                 codex::login_command(&state_dir, &args.name)
-            );
+            )
+            .ok();
             Ok(())
         }
     }
@@ -258,7 +261,7 @@ fn check(args: &CheckArgs, out: &mut dyn Write) -> Result<(), String> {
             codex::SignIn::In | codex::SignIn::Out => "signed in",
         },
     };
-    let _ = writeln!(out, "{} {:?}: {said}", store.noun(), args.name);
+    writeln!(out, "{} {:?}: {said}", store.noun(), args.name).ok();
     Ok(())
 }
 
@@ -286,6 +289,6 @@ fn rm(args: &RmArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), Str
             codex::remove(&state_dir, &args.name, codex::PROGRAM).map_err(|e| e.to_string())?;
         }
     }
-    let _ = writeln!(out, "removed {} {:?}", store.noun(), args.name);
+    writeln!(out, "removed {} {:?}", store.noun(), args.name).ok();
     Ok(())
 }

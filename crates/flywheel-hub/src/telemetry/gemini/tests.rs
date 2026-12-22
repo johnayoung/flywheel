@@ -210,11 +210,14 @@ fn the_status_line_gives_context_and_only_the_quota_the_model_spends() {
     };
     let windows = |all: &[What]| -> Vec<(String, f64)> {
         all.iter()
-            .filter_map(|w| match w {
-                What::RateLimit {
+            .filter_map(|w| {
+                let What::RateLimit {
                     window, used_pct, ..
-                } => Some((window.clone(), *used_pct)),
-                _ => None,
+                } = w
+                else {
+                    return None;
+                };
+                Some((window.clone(), *used_pct))
             })
             .collect()
     };

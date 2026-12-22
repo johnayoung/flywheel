@@ -189,3 +189,38 @@ pub async fn typed_has(file: &std::path::Path, needle: &str) {
     })
     .await
 }
+
+pub fn write(path: &std::path::Path, text: &str) {
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(path, text));
+    assert!(written.is_ok(), "{}: {written:?}", path.display());
+}
+
+pub fn text<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
+    value[key]
+        .as_str()
+        .unwrap_or_else(|| panic!("no text {key:?} in {value}"))
+}
+
+pub async fn report(
+    env: &std::collections::HashMap<String, String>,
+    source: &str,
+    event: &str,
+    payload: serde_json::Value,
+) {
+    use flywheel_hub::report::{Report, SECRET_ENV, SESSION_ENV, SOCKET_ENV, send};
+    let socket = env[SOCKET_ENV].clone();
+    let report = Report {
+        session: env[SESSION_ENV].clone(),
+        secret: env[SECRET_ENV].clone(),
+        source: source.into(),
+        event: event.into(),
+        detail: None,
+        payload: Some(payload),
+    };
+    let sent =
+        tokio::task::spawn_blocking(move || send(std::path::Path::new(&socket), &report)).await;
+    assert!(matches!(sent, Ok(Ok(_))), "{source} {event}: {sent:?}");
+}

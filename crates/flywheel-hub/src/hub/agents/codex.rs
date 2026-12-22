@@ -158,11 +158,11 @@ impl Hub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for draft in read {
-            match draft.what {
-                What::TurnStarted { .. } => ends.remove(&record.id),
-                What::TurnFinished { .. } => ends.insert(record.id.clone(), draft.clone()),
-                _ => None,
-            };
+            if matches!(draft.what, What::TurnStarted { .. }) {
+                ends.remove(&record.id);
+            } else if matches!(draft.what, What::TurnFinished { .. }) {
+                ends.insert(record.id.clone(), draft.clone());
+            }
         }
         let Some(end) = ends.get(&record.id) else {
             return Vec::new();

@@ -218,7 +218,7 @@ pub fn render(value: &Value, out: &mut dyn Write) {
         let _ = writeln!(out, "source   {why}");
         let limits = text(value, "/limits");
         if !limits.is_empty() {
-            let _ = writeln!(out, "limited  {limits}");
+            writeln!(out, "limited  {limits}").ok();
         }
     } else if value.get("session").is_some_and(Value::is_object) {
         let _ = writeln!(out, "status   none (shell sessions have no agent status)");

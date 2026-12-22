@@ -1615,6 +1615,8 @@ mod tests {
             .chain(codex.flags())
             .collect();
         assert_eq!(WorkerScope::of_command(&argv), Some(codex));
+        let gemini = WorkerScope::default().with_agent(crate::agent::SessionKind::Gemini);
+        assert_eq!(gemini.flags(), ["--agent", "gemini"]);
         let all = WorkerScope::default().with_account("me_2").unwrap();
         assert_eq!(all.flags(), ["--account", "me_2"]);
         for bad in ["", "-x", "Work", "a b", "--once"] {

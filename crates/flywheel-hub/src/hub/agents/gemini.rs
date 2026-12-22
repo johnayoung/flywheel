@@ -2,6 +2,7 @@ use super::super::telemetry::name_session;
 use super::{Hub, Wiring, options_of};
 use crate::agent::{self, SessionKind, gemini as cli};
 use crate::conversations::{self, Conversation};
+use crate::daemon::wait_until;
 use crate::hub::HubError;
 use crate::hub::loops::UNTRUSTED;
 use crate::pty::PtySession;
@@ -361,16 +362,12 @@ fn wait_for(
     limit: Duration,
     ready: impl Fn(&[String]) -> bool,
 ) -> Option<bool> {
-    let from = Instant::now();
-    loop {
-        if ready(&rows_of(pty)?) {
-            return Some(true);
-        }
-        if from.elapsed() >= limit {
-            return Some(false);
-        }
-        std::thread::sleep(LOOK_EVERY);
-    }
+    let mut seen = Some(false);
+    wait_until(limit, || {
+        seen = rows_of(pty).map(|rows| ready(&rows));
+        seen != Some(false)
+    });
+    seen
 }
 
 fn connect(hub: &Weak<Hub>, pty: &Weak<PtySession>, id: &str) -> Option<()> {

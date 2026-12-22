@@ -1,5 +1,6 @@
 mod claude;
 mod codex;
+mod gemini;
 mod tail;
 
 pub use tail::{JsonlTail, Read};
@@ -17,6 +18,7 @@ pub const READ_CHUNK: usize = 256 * 1024;
 pub enum Format {
     Claude,
     Codex,
+    Gemini,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -76,21 +78,30 @@ pub struct Line {
 
 pub fn parse(format: Format, value: &Value, offset: u64) -> Line {
     let mut line = Line {
-        timestamp: str_of(value, "timestamp").map(str::to_owned),
+        timestamp: str_of(value, format.timestamp_key()).map(str::to_owned),
         events: Vec::new(),
     };
     match format {
         Format::Claude => claude::events(value, &mut line.events),
         Format::Codex => codex::events(value, offset, &mut line.events),
+        Format::Gemini => gemini::events(value, &mut line.events),
     }
     line
 }
 
 impl Format {
+    fn timestamp_key(self) -> &'static str {
+        match self {
+            Self::Claude | Self::Codex => "timestamp",
+            Self::Gemini => "created_at",
+        }
+    }
+
     pub(crate) fn has_reply(self, bytes: &[u8]) -> bool {
         match self {
             Self::Claude => claude::has_reply(bytes),
             Self::Codex => codex::has_reply(bytes),
+            Self::Gemini => gemini::has_reply(bytes),
         }
     }
 
@@ -98,6 +109,7 @@ impl Format {
         match self {
             Self::Claude => claude::has_usage(bytes),
             Self::Codex => codex::has_usage(bytes),
+            Self::Gemini => gemini::has_usage(bytes),
         }
     }
 
@@ -105,6 +117,7 @@ impl Format {
         match self {
             Self::Claude => claude::reply_texts(parts),
             Self::Codex => codex::reply_texts(parts),
+            Self::Gemini => gemini::reply_texts(parts),
         }
     }
 
@@ -112,6 +125,7 @@ impl Format {
         match self {
             Self::Claude => claude::drafts(bytes),
             Self::Codex => codex::drafts(bytes),
+            Self::Gemini => gemini::drafts(bytes),
         }
     }
 }

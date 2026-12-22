@@ -1213,7 +1213,15 @@ fn bash_risk(spec: Option<&str>, anchors: &Anchors, repo: &Path) -> Risk {
     Risk::ok()
 }
 
-const PROTECTED: &[&str] = &[".claude", ".git", ".codex", ".mcp.json", ".gitmodules"];
+const PROTECTED: &[&str] = &[
+    ".claude",
+    ".git",
+    ".codex",
+    ".agents",
+    ".gemini",
+    ".mcp.json",
+    ".gitmodules",
+];
 
 const SECRET_DIRS: &[&str] = &[
     ".ssh",
@@ -1222,6 +1230,7 @@ const SECRET_DIRS: &[&str] = &[
     ".config",
     ".claude",
     ".codex",
+    ".gemini",
     ".docker",
     ".kube",
     ".netrc",

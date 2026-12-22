@@ -180,12 +180,28 @@ impl Hub {
                 .record(session, claude::status_line(payload, now_ms()));
             return true;
         }
+        self.record_hooks(SessionKind::Claude, session, event, payload);
+        false
+    }
+
+    pub(super) fn record_hooks(
+        &self,
+        kind: SessionKind,
+        session: &str,
+        event: &str,
+        payload: &serde_json::Value,
+    ) {
         let relayed = event == "UserPromptSubmit"
             && payload
                 .get("prompt")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|prompt| !self.note_prompt(session, prompt));
         let mut drafts = claude::hook(event, payload, now_ms());
+        for draft in &mut drafts {
+            if let What::SessionStarted { harness, .. } = &mut draft.what {
+                kind.as_str().clone_into(harness);
+            }
+        }
         if relayed {
             mark_relayed(&mut drafts);
         }
@@ -202,7 +218,7 @@ impl Hub {
             self.note_answer_turn_end(session, &drafts);
         }
         if let Ok(record) = self.store().session(session) {
-            name_session(&mut drafts, SessionKind::Claude, record);
+            name_session(&mut drafts, kind, record);
         }
         let rate_limited = drafts
             .iter()
@@ -213,7 +229,6 @@ impl Hub {
         } else if event == "UserPromptSubmit" {
             self.drop_rate_limit_resume(session);
         }
-        false
     }
 
     pub(super) fn claude_usage_fallback(&self, record: &SessionRecord) {

@@ -70,7 +70,7 @@ enum HubCommand {
     /// Open a session in a workspace; prints its id. Agents take a first
     /// prompt, model, and permission options, or a saved --template.
     New(script::NewArgs),
-    /// A folder's past Claude Code or Codex conversations, newest first:
+    /// A folder's past Claude Code, Codex or Gemini conversations, newest first:
     /// `new --resume ID` (or `--continue`) picks one up.
     Conversations(script::ConversationsArgs),
     /// Claude Code accounts (tokens from `claude setup-token`) a claude
@@ -243,8 +243,8 @@ enum HubCommand {
     /// its terminal printed last (--output), or a transcript message
     /// (--message); pasted, then Enter. Capped, with a truncation notice.
     Handoff(crate::agent_handoff_cli::HandoffArgs),
-    /// Ask an agent of the other kind (Claude <-> Codex; hub.toml
-    /// review.reviewer) to review a session's branch read-only, in its
+    /// Ask an agent of the other kind (Claude work goes to Codex, any
+    /// other to Claude; hub.toml review.reviewer) to review a session's branch read-only, in its
     /// worktree (launched, or the paired reviewer asked again);
     /// --findings prints its answer, --send-findings pastes it into the
     /// author.
@@ -347,7 +347,7 @@ enum HubCommand {
     /// list, download (get), and delete recordings.
     Record(crate::share_cli::RecordArgs),
     /// Check this machine for the hub: fw/flywheel on PATH (a stale or
-    /// foreign `fw` shadowing this one), claude/codex and the status
+    /// foreign `fw` shadowing this one), claude/codex/agy and the status
     /// hooks, state dir permissions, config files, the port, tailscale,
     /// the browser opener, systemd --user, the clock, and disk space; each
     /// finding with a fix. Read-only. Exit 0 nothing failed, 1 otherwise.
@@ -392,7 +392,7 @@ struct ReportArgs {
     /// Event qualifier (a Claude Code notification type).
     #[arg(long)]
     detail: Option<String>,
-    /// Read the event's JSON payload from stdin (Claude Code hooks).
+    /// Read the event's JSON payload from stdin (Claude Code and agy hooks).
     #[arg(long)]
     stdin: bool,
     /// With `--event statusline`: the user's own status line command,
@@ -588,7 +588,7 @@ pub(crate) struct HubArgs {
     #[arg(long)]
     no_restore: bool,
     /// Restore agent sessions as fresh shells instead of resuming their
-    /// conversations (Claude Code `--resume`, `codex resume`).
+    /// conversations (Claude Code `--resume`, `codex resume`, `agy --conversation`).
     #[arg(long)]
     no_agent_resume: bool,
     /// Turn off the Flywheel panel (verified-loop status for the
@@ -1036,6 +1036,7 @@ fn report_main(
     let status_line = cli.args.event == crate::telemetry::claude::STATUS_LINE_EVENT;
     let chain = cli.args.chain.clone();
     let event = cli.args.event.clone();
+    let source = cli.args.source.clone();
     let mut input = None;
     let sent = send_report(cli.args, stdin, env, &mut input);
     if status_line {
@@ -1044,9 +1045,15 @@ fn report_main(
     }
     match sent {
         Ok(Some(context)) => {
-            let output = serde_json::json!({
-                "hookSpecificOutput": { "hookEventName": event, "additionalContext": context }
-            });
+            let output = if source == crate::agent::gemini::TRAITS.name {
+                serde_json::json!({
+                    "injectSteps": [{ "systemMessage": { "systemMessage": context } }]
+                })
+            } else {
+                serde_json::json!({
+                    "hookSpecificOutput": { "hookEventName": event, "additionalContext": context }
+                })
+            };
             let _ = writeln!(out, "{output}");
             0
         }
@@ -1115,6 +1122,13 @@ fn send_report(
     let payload = raw
         .filter(|bytes| !bytes.iter().all(u8::is_ascii_whitespace))
         .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .map(|value| {
+            if args.source == crate::agent::gemini::TRAITS.name {
+                crate::telemetry::gemini::without_account(value)
+            } else {
+                value
+            }
+        })
         .map(|value| report::fit_payload(value, report::MAX_REPORT_BYTES / 2));
     let message = report::Report {
         session,

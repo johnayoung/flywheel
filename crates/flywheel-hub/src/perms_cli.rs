@@ -538,7 +538,7 @@ fn run(args: &PermsArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32
                     body["patterns"] = json!(patterns);
                     body["agent"] = json!("codex");
                 }
-                Some(SessionKind::Claude | SessionKind::Shell) | None => {
+                Some(SessionKind::Claude | SessionKind::Gemini | SessionKind::Shell) | None => {
                     body["rules"] = json!(a.rules);
                     if let Some(agent) = &a.agent {
                         body["agent"] = json!(agent);

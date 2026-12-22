@@ -1,0 +1,532 @@
+use super::event::{Draft, What};
+use super::summary;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+pub const RESUMED: &str = "TurnResumed";
+
+const MCP_CALL: &str = "call_mcp_tool";
+const SPAWN: &str = "invoke_subagent";
+const QUESTION: &str = "ask_question";
+const COMMAND: &str = "run_command";
+const EDITS: [&str; 5] = [
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "edit_file",
+    "create_file",
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub event: &'static str,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone)]
+struct Child {
+    id: String,
+    running: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Open {
+    id: String,
+    agent: Option<String>,
+    name: String,
+    input: Value,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Track {
+    root: Option<String>,
+    prompt: Option<String>,
+    turn: bool,
+    running: bool,
+    worked: bool,
+    may_wake: bool,
+    waiting: bool,
+    children: Vec<Child>,
+    open: Vec<Open>,
+    compaction: Option<(PathBuf, u64)>,
+}
+
+fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn call(name: &str, args: &Value) -> (String, Value) {
+    let text = |keys: &[&str]| keys.iter().find_map(|k| str_of(args, k));
+    let path = || {
+        text(&[
+            "TargetFile",
+            "AbsolutePath",
+            "DirectoryPath",
+            "SearchDirectory",
+            "SearchPath",
+            "FilePath",
+        ])
+    };
+    match name {
+        COMMAND => (
+            "Bash".to_owned(),
+            json!({ "command": text(&["CommandLine"]), "description": text(&["toolSummary"]) }),
+        ),
+        MCP_CALL => {
+            let server = str_of(args, "ServerName").unwrap_or("mcp");
+            let tool = str_of(args, "ToolName").unwrap_or("tool");
+            let input = args.get("Arguments").cloned().unwrap_or(Value::Null);
+            (format!("mcp__{server}__{tool}"), input)
+        }
+        SPAWN => (
+            "Agent".to_owned(),
+            json!({
+                "description": text(&["Role"]),
+                "prompt": text(&["Prompt"]),
+                "subagent_type": text(&["TypeName"]),
+            }),
+        ),
+        QUESTION => ("AskUserQuestion".to_owned(), questions(args)),
+        "write_to_file" | "create_file" => ("Write".to_owned(), json!({ "file_path": path() })),
+        name if EDITS.contains(&name) => ("Edit".to_owned(), json!({ "file_path": path() })),
+        "view_file" => ("Read".to_owned(), json!({ "file_path": path() })),
+        "list_dir" => ("LS".to_owned(), json!({ "path": path() })),
+        "grep_search" => (
+            "Grep".to_owned(),
+            json!({ "pattern": text(&["Query", "query"]), "path": path() }),
+        ),
+        "read_url_content" => (
+            "WebFetch".to_owned(),
+            json!({ "url": text(&["Url", "url"]) }),
+        ),
+        "search_web" => (
+            "WebSearch".to_owned(),
+            json!({ "query": text(&["query", "Query"]) }),
+        ),
+        other => (other.to_owned(), args.clone()),
+    }
+}
+
+fn questions(args: &Value) -> Value {
+    let asked = match args.get("questions") {
+        Some(Value::Array(list)) => list.clone(),
+        _ => vec![args.clone()],
+    };
+    let asked: Vec<Value> = asked
+        .iter()
+        .filter_map(|q| {
+            let options: Vec<Value> = q
+                .get("options")
+                .and_then(Value::as_array)?
+                .iter()
+                .filter_map(|o| match o {
+                    Value::String(label) => Some(json!({ "label": label })),
+                    Value::Object(_) => Some(json!({
+                        "label": str_of(o, "label").or_else(|| str_of(o, "text"))?,
+                        "description": str_of(o, "description").unwrap_or_default(),
+                    })),
+                    _ => None,
+                })
+                .collect();
+            Some(json!({ "question": str_of(q, "question")?, "options": options }))
+        })
+        .collect();
+    json!({ "questions": asked })
+}
+
+pub fn exit_code(result: &str) -> Option<i64> {
+    let rest = result
+        .trim_start()
+        .strip_prefix("Command exited with code ")?;
+    rest.split(['.', '\n']).next()?.trim().parse().ok()
+}
+
+fn spawned(result: &str) -> Option<String> {
+    let from = result.find('{')?;
+    let to = result.rfind('}')?;
+    let value: Value = serde_json::from_str(result.get(from..=to)?).ok()?;
+    str_of(&value, "conversationId").map(str::to_owned)
+}
+
+impl Track {
+    pub fn root(&self) -> Option<&str> {
+        self.root.as_deref()
+    }
+
+    pub fn children(&self) -> impl Iterator<Item = &str> {
+        self.children.iter().map(|c| c.id.as_str())
+    }
+
+    fn child_running(&self) -> bool {
+        self.children.iter().any(|c| c.running)
+    }
+
+    fn payload(&self, agent: Option<&str>, extra: Value) -> Value {
+        let mut payload = extra;
+        payload["session_id"] = json!(self.root);
+        if let Some(agent) = agent {
+            payload["agent_id"] = json!(agent);
+        }
+        payload
+    }
+
+    fn step(&self, event: &'static str, agent: Option<&str>, extra: Value) -> Step {
+        Step {
+            event,
+            payload: self.payload(agent, extra),
+        }
+    }
+
+    fn child(&mut self, id: &str, running: bool, kind: Option<&str>) -> Option<Step> {
+        if let Some(child) = self.children.iter_mut().find(|c| c.id == id) {
+            child.running = running;
+            return None;
+        }
+        self.children.push(Child {
+            id: id.to_owned(),
+            running,
+        });
+        Some(self.step("SubagentStart", Some(id), json!({ "agent_type": kind })))
+    }
+
+    fn end_turn(&mut self, extra: Value) -> Step {
+        self.turn = false;
+        self.waiting = false;
+        self.step("Stop", None, extra)
+    }
+
+    pub fn hook(&mut self, event: &str, payload: &Value) -> Vec<Step> {
+        let Some(conversation) = str_of(payload, "conversationId").map(str::to_owned) else {
+            return Vec::new();
+        };
+        let root = str_of(payload, "rootConversationId").unwrap_or(&conversation);
+        if self.root.as_deref() != Some(root) {
+            *self = Self {
+                root: Some(root.to_owned()),
+                ..Self::default()
+            };
+        }
+        let agent = (conversation != root).then_some(conversation.as_str());
+        match event {
+            "SessionStart" => match agent {
+                Some(id) => self.child(id, true, None).into_iter().collect(),
+                None => vec![self.step("SessionStart", None, json!({ "source": "startup" }))],
+            },
+            "PreInvocation" => self.invocation(agent, payload),
+            "PreToolUse" => self.tool_started(agent, payload),
+            "PostToolUse" => self.tool_finished(agent, payload),
+            "Stop" => self.stopped(agent, payload),
+            _ => Vec::new(),
+        }
+    }
+
+    fn invocation(&mut self, agent: Option<&str>, payload: &Value) -> Vec<Step> {
+        if let Some(id) = agent {
+            return self.child(id, true, None).into_iter().collect();
+        }
+        let first = payload.get("invocationNum").and_then(Value::as_u64) == Some(0);
+        let prompt = str_of(payload, "lastUserInput").unwrap_or_default();
+        let same = self.prompt.as_deref() == Some(prompt);
+        let woken = first && same && std::mem::take(&mut self.may_wake);
+        self.worked = self.worked && self.running && !first;
+        self.running = true;
+        if (first && !woken) || !same {
+            self.prompt = Some(prompt.to_owned());
+            self.turn = true;
+            self.may_wake = false;
+            return vec![self.step("UserPromptSubmit", None, json!({ "prompt": prompt }))];
+        }
+        if woken || !self.turn {
+            self.turn = true;
+            return vec![self.step(RESUMED, None, json!({}))];
+        }
+        Vec::new()
+    }
+
+    fn tool_started(&mut self, agent: Option<&str>, payload: &Value) -> Vec<Step> {
+        let tool = payload.get("toolCall").unwrap_or(&Value::Null);
+        let args = tool.get("args").unwrap_or(&Value::Null);
+        let raw = str_of(tool, "name").unwrap_or("tool");
+        let (name, input) = call(raw, args);
+        let id = call_id(payload, tool, raw);
+        self.open.retain(|o| o.id != id);
+        self.open.push(Open {
+            id: id.clone(),
+            agent: agent.map(str::to_owned),
+            name: name.clone(),
+            input: input.clone(),
+        });
+        let body = json!({ "tool_name": name, "tool_use_id": id, "tool_input": input });
+        let mut steps = vec![self.step("PreToolUse", agent, body.clone())];
+        if raw == QUESTION {
+            steps.push(self.step("PermissionRequest", agent, body));
+        }
+        steps
+    }
+
+    fn tool_finished(&mut self, agent: Option<&str>, payload: &Value) -> Vec<Step> {
+        let tool = payload.get("toolCall").unwrap_or(&Value::Null);
+        let args = tool.get("args").unwrap_or(&Value::Null);
+        let raw = str_of(tool, "name").unwrap_or("tool");
+        let (name, input) = call(raw, args);
+        let id = call_id(payload, tool, raw);
+        self.open.retain(|o| o.id != id);
+        self.waiting = false;
+        let result = str_of(payload, "result").unwrap_or_default();
+        let error = str_of(payload, "error");
+        let mut steps = Vec::new();
+        if raw == SPAWN
+            && error.is_none()
+            && let Some(child) = spawned(result)
+        {
+            steps.extend(self.child(&child, true, str_of(args, "TypeName")));
+        }
+        let failed = exit_code(result)
+            .filter(|code| *code != 0)
+            .map(|code| format!("exit code {code}"));
+        let mut body = json!({ "tool_name": name, "tool_use_id": id, "tool_input": input });
+        let event = match error.map(str::to_owned).or(failed) {
+            Some(why) if why.contains("denied permission") || why.contains("User declined") => {
+                body["reason"] = json!(why);
+                "PermissionDenied"
+            }
+            Some(why) => {
+                body["error"] = json!(why);
+                "PostToolUseFailure"
+            }
+            None => "PostToolUse",
+        };
+        steps.push(self.step(event, agent, body));
+        steps
+    }
+
+    fn stopped(&mut self, agent: Option<&str>, payload: &Value) -> Vec<Step> {
+        if let Some(id) = agent {
+            let mut steps: Vec<Step> = self.child(id, false, None).into_iter().collect();
+            steps.push(self.step("SubagentStop", Some(id), json!({})));
+            if self.turn && !self.running && !self.child_running() {
+                steps.push(self.end_turn(json!({})));
+            }
+            return steps;
+        }
+        self.running = false;
+        self.open.retain(|o| o.agent.is_some());
+        self.may_wake = self.child_running();
+        let reason = str_of(payload, "terminationReason").unwrap_or_default();
+        if let Some(error) = str_of(payload, "error").or((reason == "ERROR").then_some("error")) {
+            self.turn = false;
+            let limited = ["RESOURCE_EXHAUSTED", "429", "quota"]
+                .iter()
+                .any(|word| error.contains(word));
+            let body = json!({
+                "error": if limited { "rate_limit" } else { "error" },
+                "error_details": error,
+            });
+            return vec![self.step("StopFailure", None, body)];
+        }
+        if self.child_running() {
+            return Vec::new();
+        }
+        vec![self.end_turn(json!({}))]
+    }
+
+    pub fn status(&mut self, payload: &Value) -> Vec<Step> {
+        let state = str_of(payload, "agent_state").unwrap_or_default();
+        let conversation = str_of(payload, "conversation_id");
+        if conversation.is_none() || conversation != self.root.as_deref() {
+            return Vec::new();
+        }
+        if matches!(state, "working" | "tool_use") && self.running {
+            self.worked = true;
+        }
+        let pending = payload
+            .get("tool_confirmation_pending")
+            .and_then(Value::as_bool)
+            == Some(true);
+        if pending {
+            if std::mem::replace(&mut self.waiting, true) {
+                return Vec::new();
+            }
+            return vec![self.asks(state)];
+        }
+        let resting = payload
+            .get("subagents")
+            .and_then(Value::as_array)
+            .is_none_or(|all| {
+                all.iter()
+                    .all(|s| !matches!(str_of(s, "status"), Some("running" | "waiting")))
+            });
+        if state == "idle" && resting {
+            self.children.iter_mut().for_each(|c| c.running = false);
+        }
+        let interrupted = state == "idle" && self.running && (self.worked || self.waiting);
+        if interrupted {
+            self.running = false;
+            self.open.retain(|o| o.agent.is_some());
+        }
+        if state == "idle" && self.turn && !self.running && !self.child_running() {
+            return vec![self.end_turn(json!({}))];
+        }
+        if std::mem::take(&mut self.waiting) {
+            return vec![self.step(RESUMED, None, json!({}))];
+        }
+        Vec::new()
+    }
+
+    fn asks(&self, state: &str) -> Step {
+        let own_first = state == "tool_use";
+        let ours = format!("mcp__{}__", super::mcp::SERVER_NAME);
+        let mut calls: Vec<&Open> = self
+            .open
+            .iter()
+            .filter(|o| o.name != "AskUserQuestion" && !o.name.starts_with(&ours))
+            .collect();
+        calls.sort_by_key(|o| o.agent.is_none() != own_first);
+        match calls.first() {
+            Some(open) => self.step(
+                "PermissionRequest",
+                open.agent.as_deref(),
+                json!({
+                    "tool_name": open.name,
+                    "tool_use_id": open.id,
+                    "tool_input": open.input,
+                }),
+            ),
+            None => self.step(
+                "PermissionRequest",
+                None,
+                json!({ "tool_name": "tool", "tool_input": {} }),
+            ),
+        }
+    }
+
+    pub fn compacted(&mut self, transcript: &Path) -> bool {
+        let Ok(len) = std::fs::metadata(transcript).map(|m| m.len()) else {
+            return false;
+        };
+        let from = match &self.compaction {
+            Some((path, at)) if path == transcript && *at <= len => *at,
+            _ => {
+                self.compaction = Some((transcript.to_path_buf(), len));
+                return false;
+            }
+        };
+        let (seen, end) = checkpoints_after(transcript, from);
+        self.compaction = Some((transcript.to_path_buf(), end));
+        seen
+    }
+}
+
+fn checkpoints_after(path: &Path, from: u64) -> (bool, u64) {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (false, from);
+    };
+    if file.seek(SeekFrom::Start(from)).is_err() {
+        return (false, from);
+    }
+    let mut reader = BufReader::new(file);
+    let (mut seen, mut at, mut line) = (false, from, Vec::new());
+    while let Ok(n) = reader.read_until(b'\n', &mut line) {
+        if n == 0 || line.last() != Some(&b'\n') {
+            break;
+        }
+        at += n as u64;
+        seen |= is_checkpoint(&line);
+        line.clear();
+    }
+    (seen, at)
+}
+
+pub fn is_checkpoint(line: &[u8]) -> bool {
+    let marked = line
+        .windows(b"\"CHECKPOINT\"".len())
+        .any(|w| w == b"\"CHECKPOINT\"");
+    marked
+        && serde_json::from_slice::<Value>(line)
+            .is_ok_and(|row| str_of(&row, "type") == Some("CHECKPOINT"))
+}
+
+fn call_id(payload: &Value, tool: &Value, name: &str) -> String {
+    str_of(tool, "id").map_or_else(
+        || {
+            let step = payload.get("stepIdx").and_then(Value::as_u64).unwrap_or(0);
+            format!("{name}@{step}")
+        },
+        str::to_owned,
+    )
+}
+
+pub fn without_account(mut payload: Value) -> Value {
+    if let Some(fields) = payload.as_object_mut() {
+        fields.remove("email");
+    }
+    payload
+}
+
+fn window_name(bucket: &str) -> String {
+    match bucket {
+        "gemini-5h" => "five_hour".to_owned(),
+        "gemini-weekly" => "seven_day".to_owned(),
+        other => summary::text(other),
+    }
+}
+
+pub fn status_line(payload: &Value, ts: i64) -> Vec<Draft> {
+    let num = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite())
+    };
+    let mut drafts = Vec::new();
+    let window = payload.get("context_window").unwrap_or(&Value::Null);
+    if let (Some(pct), Some(size)) = (
+        num(window, "used_percentage").filter(|p| *p > 0.0),
+        num(window, "context_window_size").filter(|s| *s > 0.0),
+    ) {
+        drafts.push(Draft::new(
+            ts,
+            What::ContextUsage {
+                used: (pct.clamp(0.0, 100.0) / 100.0 * size).round() as u64,
+                window: size as u64,
+                exact: true,
+            },
+        ));
+    }
+    let model = payload
+        .get("model")
+        .and_then(|m| str_of(m, "id"))
+        .unwrap_or_default();
+    let third_party = !model.is_empty()
+        && !model.starts_with("Gemini")
+        && !model.starts_with("gemini")
+        && !model.starts_with("Orchestrator");
+    if let Some(Value::Object(quota)) = payload.get("quota") {
+        for (bucket, reading) in quota {
+            if bucket.starts_with("3p-") != third_party {
+                continue;
+            }
+            let Some(left) = num(reading, "remaining_fraction") else {
+                continue;
+            };
+            drafts.push(Draft::new(
+                ts,
+                What::RateLimit {
+                    window: window_name(bucket),
+                    used_pct: ((1.0 - left.clamp(0.0, 1.0)) * 1000.0).round() / 10.0,
+                    resets_at: str_of(reading, "reset_time")
+                        .and_then(super::ms_of)
+                        .map(|ms| ms / 1000),
+                },
+            ));
+        }
+    }
+    drafts
+}
+
+#[cfg(test)]
+mod tests;

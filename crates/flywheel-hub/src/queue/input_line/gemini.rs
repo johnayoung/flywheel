@@ -1,0 +1,25 @@
+use super::{chars, is_rule};
+
+const DIALOG_FOOTER: &str = "↑/↓ Navigate";
+
+pub(super) fn unsent(rows: &[&str]) -> Option<usize> {
+    let mut foot = rows.iter().rev().filter(|r| !r.trim().is_empty()).take(4);
+    if foot.any(|r| r.contains(DIALOG_FOOTER)) {
+        return None;
+    }
+    let rules: Vec<usize> = (0..rows.len()).filter(|&i| is_rule(rows[i])).collect();
+    let (top, bottom) =
+        rules
+            .windows(2)
+            .rev()
+            .map(|pair| (pair[0], pair[1]))
+            .find(|(top, bottom)| {
+                bottom - top > 1
+                    && rows[top + 1].starts_with('>')
+                    && rows[*top].chars().count() == rows[*bottom].chars().count()
+            })?;
+    let first = rows[top + 1].strip_prefix('>')?;
+    Some(chars(
+        std::iter::once(first).chain(rows[top + 2..bottom].iter().copied()),
+    ))
+}

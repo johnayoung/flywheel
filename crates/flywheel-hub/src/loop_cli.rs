@@ -133,14 +133,14 @@ struct NewArgs {
     oracle: OracleArgs,
     #[command(flatten)]
     stops: StopArgs,
-    /// The agent each iteration runs: claude (default) or codex.
+    /// The agent each iteration runs: claude (default), codex or gemini.
     #[arg(long, value_name = "KIND")]
     kind: Option<String>,
-    /// The agent's model (`claude --model`, `codex -m`).
+    /// The agent's model (`claude --model`, `codex -m`, `agy --model`).
     #[arg(long, value_name = "MODEL")]
     model: Option<String>,
-    /// Claude Code's --permission-mode for its iterations (no one answers
-    /// a prompt mid-iteration; Codex's policy: `[agents.codex]`).
+    /// Claude Code's --permission-mode or agy's mode for its iterations (no
+    /// one answers a prompt mid-iteration; Codex's policy: `[agents.codex]`).
     #[arg(long, value_name = "MODE")]
     permission_mode: Option<String>,
     /// A Claude account (`fw hub account ls`).

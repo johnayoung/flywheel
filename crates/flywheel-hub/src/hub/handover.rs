@@ -1,4 +1,5 @@
 use super::Hub;
+use crate::agent::SessionKind;
 use crate::state::SessionState;
 
 const BRIEF_TITLE_CHARS: usize = 120;
@@ -265,26 +266,26 @@ impl Hub {
     }
 
     pub(crate) fn restores_on(&self, report: &crate::report::Report) -> Option<String> {
-        let compacted = match crate::agent::SessionKind::parse(&report.source)? {
-            crate::agent::SessionKind::Claude => {
-                crate::agent::claude::compacted(&report.event, report.payload.as_ref())
-            }
-            crate::agent::SessionKind::Codex | crate::agent::SessionKind::Shell => false,
-        };
-        compacted.then(|| report.session.clone())
+        self.compacted(report).then(|| report.session.clone())
     }
 
     pub(crate) fn compaction_brief(&self, id: &str) -> Option<String> {
-        self.store().session(id).ok()?;
+        let kind = self.store().session(id).ok()?.kind;
         let prefix = format!("mcp__{}", crate::telemetry::mcp::SERVER_NAME);
-        let mut lines = vec![
-            "--- Restored by the flywheel hub after compaction ---".to_owned(),
-            format!(
+        let tools = match kind {
+            SessionKind::Gemini => {
+                "Your flywheel MCP tools are still connected: call them as before.".to_owned()
+            }
+            SessionKind::Claude | SessionKind::Codex | SessionKind::Shell => format!(
                 "Your hub tools ({}__*) may need their schemas loaded again: load the ones you \
                  use with ToolSearch (\"select:{}__message_session,{}__watch\", ...) before \
                  calling them.",
                 prefix, prefix, prefix
             ),
+        };
+        let mut lines = vec![
+            "--- Restored by the flywheel hub after compaction ---".to_owned(),
+            tools,
         ];
         let children = self.controlled_by(id).len();
         if children > 0 {

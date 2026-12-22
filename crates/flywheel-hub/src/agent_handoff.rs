@@ -477,7 +477,7 @@ impl Hub {
         }
         if !record.runs_agent() {
             return Err(StateError::Invalid(format!(
-                "{} is not an agent session: hand off to a Claude Code or Codex session (fw hub send types into any)",
+                "{} is not an agent session: hand off to a Claude Code, Codex or Gemini session (fw hub send types into any)",
                 record.label()
             ))
             .into());

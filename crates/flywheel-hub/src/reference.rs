@@ -76,6 +76,8 @@ pub const KEY_DOCS: &[(&str, &str, &str)] = &[
     ("agents.codex.model", "", "none"),
     ("agents.codex.approval", "", "none"),
     ("agents.codex.sandbox", "", "none"),
+    ("agents.gemini.model", "", "none"),
+    ("agents.gemini.permission_mode", "", "none"),
     ("plugins.enabled", "", "`true`"),
     ("plugins.max_concurrent", "", "`4` (1-16)"),
     (

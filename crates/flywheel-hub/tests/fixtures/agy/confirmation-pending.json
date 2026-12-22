@@ -1,0 +1,61 @@
+{
+ "cwd": "/work/lab/repoA",
+ "session_id": "eed1a2e8-609e-4a8f-a547-098212b44221",
+ "conversation_id": "eed1a2e8-609e-4a8f-a547-098212b44221",
+ "conversation_title": "Flywheel Lab Session Command Execution",
+ "transcript_path": "/home/user/.gemini/antigravity-cli/brain/eed1a2e8-609e-4a8f-a547-098212b44221/.system_generated/logs/transcript.jsonl",
+ "model": {
+  "id": "Gemini Hydrogen (Low)",
+  "display_name": "Gemini Hydrogen (Low)",
+  "effort": "low"
+ },
+ "workspace": {
+  "current_dir": "/work/lab/repoA",
+  "project_dir": "/work/lab/repoA"
+ },
+ "version": "1.6.2",
+ "context_window": {
+  "total_input_tokens": 26191,
+  "total_output_tokens": 193,
+  "context_window_size": 1048576,
+  "used_percentage": 5.1154296875,
+  "remaining_percentage": 94.8845703125,
+  "current_usage": {
+   "input_tokens": 2399,
+   "output_tokens": 53,
+   "cache_creation_input_tokens": 0,
+   "cache_read_input_tokens": 16050
+  }
+ },
+ "exceeds_200k_tokens": false,
+ "product": "antigravity",
+ "quota": {
+  "3p-5h": {
+   "remaining_fraction": 1
+  },
+  "3p-weekly": {
+   "remaining_fraction": 1
+  },
+  "gemini-5h": {
+   "remaining_fraction": 0.92742795,
+   "reset_time": "2026-12-23T01:14:01Z",
+   "reset_in_seconds": 17086
+  },
+  "gemini-weekly": {
+   "remaining_fraction": 0.964357,
+   "reset_time": "2026-12-29T20:14:01Z",
+   "reset_in_seconds": 603886
+  }
+ },
+ "agent_state": "tool_use",
+ "vcs": {
+  "type": "git"
+ },
+ "sandbox": {
+  "enabled": false
+ },
+ "plan_tier": "Google AI Pro",
+ "email": "user@example.invalid",
+ "tool_confirmation_pending": true,
+ "terminal_width": 130
+}

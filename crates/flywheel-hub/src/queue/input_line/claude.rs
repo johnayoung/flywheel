@@ -1,9 +1,4 @@
-use super::chars;
-
-fn is_rule(row: &str) -> bool {
-    let row = row.trim();
-    row.chars().count() >= 20 && row.chars().all(|c| c == '─')
-}
+use super::{chars, is_rule};
 
 pub(super) fn unsent(rows: &[&str]) -> Option<usize> {
     let bottom = rows.iter().rposition(|r| is_rule(r))?;

@@ -55,6 +55,9 @@ pub struct AllowBody {
     pub request_key: Option<String>,
 }
 
+const NO_GEMINI_RULES: &str = "the hub writes no permission rules for Gemini: agy keeps them in \
+     your own settings.json. Allow once here, or choose an always option in agy's dialog";
+
 const MAX_RULES: usize = 8;
 pub const MAX_SUGGEST_DAYS: i64 = super::journal::KEEP_DAYS;
 
@@ -146,7 +149,7 @@ impl Hub {
                 return;
             };
             let cwd = record.cwd.canonical().unwrap_or(record.cwd);
-            match synth::claude::from_hook(payload, &cwd) {
+            match synth::from_hook(record.kind, payload, &cwd) {
                 Some(request) => {
                     self.perms().set_pending(session, request.clone());
                     let runtime = std::sync::Arc::clone(self.perms());
@@ -209,7 +212,7 @@ impl Hub {
                 false,
                 Some((launch.approval.as_deref(), launch.sandbox.as_deref())),
             ),
-            Some(SessionKind::Shell) | None => (false, None),
+            Some(SessionKind::Gemini | SessionKind::Shell) | None => (false, None),
         };
         let (mut sources, managed_only) = claude::sources(
             &folder,
@@ -311,6 +314,7 @@ impl Hub {
             SessionKind::Claude | SessionKind::Codex => {
                 Self::plan_codex_setting(body, &folder, &env)?
             }
+            SessionKind::Gemini => return Err(invalid(NO_GEMINI_RULES)),
             SessionKind::Shell => return Err(invalid("a shell has no permission rules")),
         };
         Ok((plan, folder, record))
@@ -858,7 +862,7 @@ impl Hub {
                     Some(SessionKind::Codex) => {
                         words_of(r).is_some_and(|words| !allowed_codex(&words))
                     }
-                    Some(SessionKind::Shell) | None => false,
+                    Some(SessionKind::Gemini | SessionKind::Shell) | None => false,
                 })
             });
         let mut out = Vec::new();
@@ -881,7 +885,7 @@ impl Hub {
                         let c = synth::codex::candidate(words, "suggested", &anchors, folder.repo()).ok()?;
                         Some(json!({"pattern": c.pattern, "rule": c.text, "risk": c.risk, "sentence": c.sentence}))
                     }
-                    SessionKind::Shell => None,
+                    SessionKind::Gemini | SessionKind::Shell => None,
                 })
                 .collect();
             if views.iter().any(|v| v["risk"]["dangerous"] == true) || views.is_empty() {
@@ -945,11 +949,15 @@ pub fn yes_key(kind: SessionKind, rows: &[String]) -> Option<&'static str> {
     match kind {
         SessionKind::Claude => synth::claude::yes_key(&options),
         SessionKind::Codex => synth::codex::yes_key(&options),
+        SessionKind::Gemini => synth::gemini::yes_key(&options),
         SessionKind::Shell => None,
     }
 }
 
-const TRUST_DIALOG: [&str; 5] = [
+const GEMINI_FOOTER: &str = "navigate · enter confirm";
+
+const TRUST_DIALOG: [&str; 6] = [
+    "trust the contents of this project",
     "trust this folder",
     "trust the files in this folder",
     "trust the contents of this directory",
@@ -1006,7 +1014,7 @@ pub fn trust_keys(rows: &[String]) -> Option<String> {
         return None;
     }
     let footer = after.iter().find(|r| !r.trim().is_empty())?.to_lowercase();
-    if !(footer.contains("enter") && footer.contains("esc")) {
+    if !(footer.contains("enter") && footer.contains("esc") || footer.contains(GEMINI_FOOTER)) {
         return None;
     }
     let top = *block.last()?;

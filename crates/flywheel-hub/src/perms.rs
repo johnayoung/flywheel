@@ -63,7 +63,7 @@ impl Env {
         let (missing, var) = match kind {
             SessionKind::Claude => (self.no_claude_user, "CLAUDE_CONFIG_DIR"),
             SessionKind::Codex => (self.no_codex_user, "CODEX_HOME"),
-            SessionKind::Shell => return Ok(()),
+            SessionKind::Gemini | SessionKind::Shell => return Ok(()),
         };
         if missing {
             return Err(format!(
@@ -310,7 +310,7 @@ impl Runtime {
             .into_iter()
             .map(serde_json::Value::String)
             .collect(),
-            SessionKind::Shell => Vec::new(),
+            SessionKind::Gemini | SessionKind::Shell => Vec::new(),
         };
         self.journal.append(&journal::Entry {
             at: chrono::Utc::now().timestamp(),
@@ -450,7 +450,7 @@ pub fn pending_view(
     let anchors = folder.anchors(env, claude::File::Local);
     let summary = request.summary();
     match request.agent {
-        SessionKind::Shell => Pending {
+        SessionKind::Gemini | SessionKind::Shell => Pending {
             codex: None,
             claude: None,
             decision: None,

@@ -234,6 +234,7 @@ mod tests {
         options.default_shell = vec!["/bin/sh".into()];
         options.claude_config_dir = Some(dir.path().join("claude-config"));
         options.codex_home = Some(dir.path().join("codex-home"));
+        options.gemini_home = Some(dir.path().join("gemini-home"));
         options.import_root = Some(dir.path().join("home/code"));
         let hub = Hub::open(options).unwrap();
         let workspace = hub

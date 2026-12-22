@@ -3,6 +3,7 @@ pub mod claude;
 pub mod codex;
 pub mod event;
 pub mod forward;
+pub mod gemini;
 pub mod insights;
 pub mod lanes;
 pub mod log;

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 
-pub const PRICE_SOURCE: &str = "Anthropic API pricing (claude-api reference, cached 2026-11-03: per-model input/output/cache-read rates; cache writes 1.25x input for 5-minute TTL, 2x for 1-hour; fast mode 2x) and OpenAI API pricing (openai.com/api/pricing, 2025-11) for GPT-5 models; first-party API list prices, not Bedrock/Vertex or subscription plans";
+pub const PRICE_SOURCE: &str = "Anthropic API pricing (claude-api reference, cached 2026-11-03: per-model input/output/cache-read rates; cache writes 1.25x input for 5-minute TTL, 2x for 1-hour; fast mode 2x) and OpenAI API pricing (openai.com/api/pricing, 2025-11) for GPT-5 models and Gemini API pricing (aistudio.google.com/docs/pricing, 2026-12-22) for Gemini models; first-party API list prices, not Bedrock/Vertex or subscription plans";
 pub const PRICE_AS_OF: &str = "2026-10-06";
 pub const KEEP_DAYS: i64 = 62;
 pub(crate) const RECENT_TURNS: usize = 512;
@@ -149,9 +149,20 @@ pub const PRICES: &[ModelPrice] = &[
     model("gpt-5.1-codex", rate(1.25, 10.0, 0.125)),
     model("gpt-5-mini", rate(0.25, 2.0, 0.025)),
     model("gpt-5.1-codex-mini", rate(0.25, 2.0, 0.025)),
+    model("gemini-4-carbon", rate(4.0, 20.0, 0.20)),
+    model("gemini-4-neon", rate(3.0, 15.0, 0.15)),
+    model("gemini-4-hydrogen", rate(1.5, 7.5, 0.075)),
+    model("gemini-helium", rate(1.5, 7.5, 0.075)),
 ];
 
+const GEMINI_EFFORTS: [&str; 4] = ["-low", "-medium", "-high", "-xhigh"];
+
 pub fn price_of(model: &str) -> Option<&'static ModelPrice> {
+    let model = GEMINI_EFFORTS
+        .iter()
+        .find_map(|effort| model.strip_suffix(effort))
+        .filter(|base| base.starts_with("gemini-"))
+        .unwrap_or(model);
     PRICES.iter().find(|p| {
         model == p.id
             || model.strip_prefix(p.id).is_some_and(|rest| {
@@ -845,5 +856,23 @@ mod tests {
         let turn = fresh.feed(codex_line(&only_last).unwrap()).unwrap();
         assert_eq!(turn.model, CODEX_UNKNOWN_MODEL);
         assert!(price_of(&turn.model).is_none());
+    }
+
+    #[test]
+    fn gemini_models_are_priced_whatever_their_effort_and_unknown_ones_not_at_all() {
+        let price = price_of("gemini-4-hydrogen-low").unwrap();
+        assert_eq!(
+            price_of("gemini-4-hydrogen-xhigh").map(|p| p.id),
+            Some(price.id)
+        );
+        assert!(price_of("gemini-4-neon-high").is_some());
+        for unknown in [
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-neon",
+            "gemini-9-xenon-low",
+            "claude-opus-5-5-low",
+        ] {
+            assert!(price_of(unknown).is_none(), "{unknown}");
+        }
     }
 }

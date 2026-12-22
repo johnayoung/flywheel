@@ -528,7 +528,8 @@ impl SessionState {
                 let status_line = source.is_none()
                     && match SessionKind::parse(harness) {
                         Some(SessionKind::Claude) => true,
-                        Some(SessionKind::Codex | SessionKind::Shell) | None => false,
+                        Some(SessionKind::Codex | SessionKind::Gemini | SessionKind::Shell)
+                        | None => false,
                     };
                 if conversation.is_some() && (!status_line || self.conversation.is_none()) {
                     if *conversation != self.conversation {

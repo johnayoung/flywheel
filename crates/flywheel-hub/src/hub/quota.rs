@@ -23,6 +23,9 @@ impl Hub {
                 continue;
             };
             for reading in snap.rate {
+                if reading.window.starts_with("3p-") {
+                    continue;
+                }
                 let current = match reading.resets_at {
                     Some(reset) => reset * 1000 > now_ms,
                     None => now_ms - reading.at < UNDATED_FRESH_MS,

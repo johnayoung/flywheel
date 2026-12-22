@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod codex;
+pub mod gemini;
 
 use crate::status::Signal;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,7 @@ pub enum SessionKind {
     Shell,
     Claude,
     Codex,
+    Gemini,
 }
 
 #[derive(Debug)]
@@ -75,6 +77,7 @@ impl SessionKind {
             Self::Shell => &SHELL,
             Self::Claude => &claude::TRAITS,
             Self::Codex => &codex::TRAITS,
+            Self::Gemini => &gemini::TRAITS,
         }
     }
 
@@ -134,6 +137,7 @@ pub fn listed(names: &[String], word: &str) -> String {
 pub struct AgentPrograms {
     pub claude: String,
     pub codex: String,
+    pub gemini: String,
 }
 
 impl Default for AgentPrograms {
@@ -141,6 +145,7 @@ impl Default for AgentPrograms {
         Self {
             claude: "claude".into(),
             codex: "codex".into(),
+            gemini: gemini::PROGRAM.into(),
         }
     }
 }
@@ -151,6 +156,7 @@ impl AgentPrograms {
             SessionKind::Shell => None,
             SessionKind::Claude => Some(&self.claude),
             SessionKind::Codex => Some(&self.codex),
+            SessionKind::Gemini => Some(&self.gemini),
         }
     }
 }
@@ -294,6 +300,7 @@ impl AgentLaunch {
         match kind {
             SessionKind::Claude => claude::check_launch(&launch)?,
             SessionKind::Codex => codex::check_launch(&launch)?,
+            SessionKind::Gemini => gemini::check_launch(&launch)?,
             SessionKind::Shell => {
                 return Err("a shell session takes no model or permission mode".into());
             }
@@ -305,6 +312,7 @@ impl AgentLaunch {
         match kind {
             SessionKind::Claude => claude::option_args(self),
             SessionKind::Codex => codex::option_args(self),
+            SessionKind::Gemini => gemini::option_args(self),
             SessionKind::Shell => Vec::new(),
         }
     }
@@ -313,6 +321,7 @@ impl AgentLaunch {
         match kind {
             SessionKind::Claude => claude::read_only_launch(),
             SessionKind::Codex => codex::read_only_launch(),
+            SessionKind::Gemini => gemini::read_only_launch(),
             SessionKind::Shell => Self::default(),
         }
     }
@@ -321,6 +330,7 @@ impl AgentLaunch {
         SessionKind::all().iter().any(|kind| match kind {
             SessionKind::Claude => claude::bypasses(self),
             SessionKind::Codex => codex::bypasses(self),
+            SessionKind::Gemini => gemini::bypasses(self),
             SessionKind::Shell => false,
         })
     }
@@ -379,7 +389,14 @@ pub fn prompt_args(kind: SessionKind, prompt: &str) -> Vec<String> {
     match kind {
         SessionKind::Claude => claude::prompt_args(prompt),
         SessionKind::Codex => codex::prompt_args(prompt),
-        SessionKind::Shell => Vec::new(),
+        SessionKind::Gemini | SessionKind::Shell => Vec::new(),
+    }
+}
+
+pub fn prompt_waits(kind: SessionKind) -> bool {
+    match kind {
+        SessionKind::Gemini => true,
+        SessionKind::Claude | SessionKind::Codex | SessionKind::Shell => false,
     }
 }
 
@@ -417,6 +434,7 @@ pub fn read_report(
     match kind {
         SessionKind::Claude => claude::read_report(event, qualifier, payload),
         SessionKind::Codex => codex::read_report(event, payload),
+        SessionKind::Gemini => gemini::read_report(event, payload),
         SessionKind::Shell => Reading::default(),
     }
 }
@@ -447,6 +465,7 @@ pub fn is_tool_shell(kind: SessionKind, command: &str) -> bool {
     match kind {
         SessionKind::Claude | SessionKind::Shell => claude::is_tool_shell(command),
         SessionKind::Codex => codex::is_tool_shell(command),
+        SessionKind::Gemini => gemini::is_tool_shell(command),
     }
 }
 
@@ -543,7 +562,7 @@ mod tests {
             assert_eq!(json, format!("\"{}\"", kind.as_str()));
         }
         assert_eq!(SessionKind::default(), SessionKind::Shell);
-        assert_eq!(agents_or(), "claude or codex");
+        assert_eq!(agents_or(), "claude, codex or gemini");
         assert_eq!(SessionKind::parse("codex"), Some(SessionKind::Codex));
         assert_eq!(SessionKind::parse("Codex"), None);
         assert!(SessionKind::Claude.is_agent() && !SessionKind::Shell.is_agent());

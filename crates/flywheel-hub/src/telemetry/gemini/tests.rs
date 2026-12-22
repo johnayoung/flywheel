@@ -1,0 +1,258 @@
+use super::*;
+
+const ROOT: &str = "3e7043a5-65fe-47b0-beeb-e65c36376721";
+const CHILD: &str = "1fe2ab24-bf1d-4bfe-87fa-f29b54d74745";
+
+fn rows(name: &str) -> Vec<Value> {
+    let path = format!("{}/tests/fixtures/agy/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn feed(track: &mut Track, row: &Value) -> Vec<Step> {
+    let event = row["event"].as_str().unwrap();
+    if event == "statusLine" {
+        track.status(&row["payload"])
+    } else {
+        track.hook(event, &row["payload"])
+    }
+}
+
+fn names(steps: &[Step]) -> Vec<&'static str> {
+    steps.iter().map(|s| s.event).collect()
+}
+
+fn hook(event: &str, id: &str, extra: Value) -> Value {
+    let mut payload = json!({ "conversationId": id, "rootConversationId": ROOT });
+    for (key, value) in extra.as_object().unwrap() {
+        payload[key] = value.clone();
+    }
+    json!({ "event": event, "payload": payload })
+}
+
+fn status(state: &str, pending: bool) -> Value {
+    json!({ "event": "statusLine", "payload": {
+        "agent_state": state, "conversation_id": ROOT, "tool_confirmation_pending": pending,
+    }})
+}
+
+fn prompted(track: &mut Track, text: &str) -> Vec<Step> {
+    feed(
+        track,
+        &hook(
+            "PreInvocation",
+            ROOT,
+            json!({ "invocationNum": 0, "lastUserInput": text }),
+        ),
+    )
+}
+
+fn started(track: &mut Track, id: &str, tool: &str, args: Value) -> Vec<Step> {
+    feed(
+        track,
+        &hook(
+            "PreToolUse",
+            id,
+            json!({ "toolCall": { "name": tool, "args": args } }),
+        ),
+    )
+}
+
+#[test]
+fn a_captured_turn_with_a_subagent_is_one_turn_that_ends_once_after_the_child() {
+    let mut all = rows("tui-subagent.jsonl");
+    all.extend(rows("statusline.jsonl"));
+    all.sort_by(|a, b| {
+        a["t"]
+            .as_f64()
+            .unwrap()
+            .total_cmp(&b["t"].as_f64().unwrap())
+    });
+    let mut track = Track::default();
+    let steps: Vec<Step> = all.iter().flat_map(|row| feed(&mut track, row)).collect();
+    let events = names(&steps);
+    let count = |name: &str| events.iter().filter(|e| **e == name).count();
+    assert_eq!(count("UserPromptSubmit"), 1, "{events:?}");
+    assert_eq!(count("Stop"), 1, "{events:?}");
+    assert_eq!(count("SubagentStart"), 1, "{events:?}");
+    assert_eq!(count("SubagentStop"), 1, "{events:?}");
+    assert_eq!(events.last(), Some(&"Stop"), "{events:?}");
+    let asked = steps
+        .iter()
+        .find(|s| s.event == "PermissionRequest")
+        .unwrap();
+    assert_eq!(asked.payload["agent_id"], CHILD);
+    assert_eq!(asked.payload["tool_name"], "Bash");
+    assert_eq!(asked.payload["tool_input"]["command"], "touch sub.txt");
+}
+
+#[test]
+fn a_turn_without_the_tui_gives_the_tools_under_the_names_the_hub_knows() {
+    let mut track = Track::default();
+    let steps: Vec<Step> = rows("print-auto-approve.jsonl")
+        .iter()
+        .flat_map(|row| feed(&mut track, row))
+        .collect();
+    let tools: Vec<(&str, &str)> = steps
+        .iter()
+        .filter_map(|s| Some((s.event, s.payload["tool_name"].as_str()?)))
+        .collect();
+    assert_eq!(
+        tools,
+        [
+            ("PreToolUse", "mcp__fwB__hub_ping"),
+            ("PostToolUse", "mcp__fwB__hub_ping"),
+            ("PreToolUse", "Bash"),
+            ("PostToolUse", "Bash"),
+        ]
+    );
+    assert_eq!(names(&steps).last(), Some(&"Stop"));
+}
+
+#[test]
+fn esc_ends_the_turn_only_once_the_status_line_said_it_worked() {
+    let mut track = Track::default();
+    prompted(&mut track, "go");
+    assert!(feed(&mut track, &status("idle", false)).is_empty());
+    assert!(feed(&mut track, &status("working", false)).is_empty());
+    assert_eq!(names(&feed(&mut track, &status("idle", false))), ["Stop"]);
+    assert!(feed(&mut track, &status("idle", false)).is_empty());
+    assert_eq!(names(&prompted(&mut track, "go")), ["UserPromptSubmit"]);
+}
+
+#[test]
+fn an_approval_is_asked_once_and_its_answer_resumes_the_turn() {
+    let mut track = Track::default();
+    prompted(&mut track, "go");
+    started(
+        &mut track,
+        ROOT,
+        "write_to_file",
+        json!({ "TargetFile": "/r/a.txt" }),
+    );
+    let asked = feed(&mut track, &status("tool_use", true));
+    assert_eq!(names(&asked), ["PermissionRequest"]);
+    assert_eq!(asked[0].payload["tool_name"], "Write");
+    assert_eq!(asked[0].payload["tool_input"]["file_path"], "/r/a.txt");
+    assert!(feed(&mut track, &status("tool_use", true)).is_empty());
+    assert_eq!(
+        names(&feed(&mut track, &status("working", false))),
+        [RESUMED]
+    );
+}
+
+#[test]
+fn a_declined_tool_is_a_denial_and_a_failing_command_a_failure() {
+    let mut track = Track::default();
+    prompted(&mut track, "go");
+    let done = |extra: Value| {
+        let mut body =
+            json!({ "toolCall": { "name": "run_command", "args": { "CommandLine": "x" } } });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        hook("PostToolUse", ROOT, body)
+    };
+    let denied = feed(
+        &mut track,
+        &done(json!({ "error": "user denied permission for command(x)" })),
+    );
+    assert_eq!(names(&denied), ["PermissionDenied"]);
+    let failed = feed(
+        &mut track,
+        &done(json!({ "result": "Command exited with code 2.\n\nno" })),
+    );
+    assert_eq!(names(&failed), ["PostToolUseFailure"]);
+    assert_eq!(failed[0].payload["error"], "exit code 2");
+}
+
+#[test]
+fn a_question_is_seen_when_the_tool_starts() {
+    let mut track = Track::default();
+    prompted(&mut track, "go");
+    let steps = started(
+        &mut track,
+        ROOT,
+        QUESTION,
+        json!({ "questions": [{ "question": "tea or coffee?", "options": ["Tea", "Coffee"] }] }),
+    );
+    assert_eq!(names(&steps), ["PreToolUse", "PermissionRequest"]);
+    assert_eq!(steps[1].payload["tool_name"], "AskUserQuestion");
+    assert_eq!(
+        steps[1].payload["tool_input"]["questions"][0]["options"][1]["label"],
+        "Coffee"
+    );
+}
+
+#[test]
+fn the_account_email_never_leaves_the_status_line() {
+    for row in rows("statusline.jsonl") {
+        let clean = without_account(row["payload"].clone());
+        assert!(!clean.to_string().contains("user@example.invalid"));
+    }
+}
+
+#[test]
+fn the_status_line_gives_context_and_only_the_quota_the_model_spends() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/agy/confirmation-pending.json"
+    );
+    let mut payload: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let read = |payload: &Value| -> Vec<What> {
+        status_line(payload, 5)
+            .into_iter()
+            .map(|d| d.what)
+            .collect()
+    };
+    let windows = |all: &[What]| -> Vec<(String, f64)> {
+        all.iter()
+            .filter_map(|w| match w {
+                What::RateLimit {
+                    window, used_pct, ..
+                } => Some((window.clone(), *used_pct)),
+                _ => None,
+            })
+            .collect()
+    };
+    let seen = read(&payload);
+    assert!(seen.iter().any(|w| matches!(
+        w,
+        What::ContextUsage {
+            used: 53_639,
+            window: 1_048_576,
+            exact: true
+        }
+    )));
+    assert_eq!(
+        windows(&seen),
+        [("five_hour".to_owned(), 7.3), ("seven_day".to_owned(), 3.6)]
+    );
+    payload["model"]["id"] = json!("Claude Sonnet 5.5 (Low)");
+    assert_eq!(
+        windows(&read(&payload)),
+        [("3p-5h".to_owned(), 0.0), ("3p-weekly".to_owned(), 0.0)]
+    );
+}
+
+#[test]
+fn a_checkpoint_row_added_since_the_last_look_is_a_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("transcript_full.jsonl");
+    let source = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/agy/tools-resume-compact.full.jsonl"
+    );
+    let text = std::fs::read_to_string(source).unwrap();
+    let last = text.trim_end().rfind('\n').unwrap() + 1;
+    std::fs::write(&path, &text[..last]).unwrap();
+    let mut track = Track::default();
+    assert!(!track.compacted(&path));
+    assert!(!track.compacted(&path));
+    std::fs::write(&path, &text).unwrap();
+    assert!(track.compacted(&path));
+    assert!(!track.compacted(&path));
+}

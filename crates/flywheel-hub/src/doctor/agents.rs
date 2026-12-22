@@ -30,8 +30,9 @@ pub(crate) fn agent_check(
     path: Option<&OsStr>,
     hub_path: Option<&OsStr>,
 ) -> Check {
-    let name = kind.as_str();
-    let (id, install) = (name, kind.traits().install);
+    let programs = agent::AgentPrograms::default();
+    let name = programs.program(kind).unwrap_or_default();
+    let (id, install) = (kind.as_str(), kind.traits().install);
     let Some(program) = agent::resolve_program(name, path) else {
         let level = if kind.traits().expected {
             Level::Warn
@@ -41,9 +42,9 @@ pub(crate) fn agent_check(
         return Check::new(
             id,
             level,
-            format!("`{name}` not found on PATH: {name} sessions cannot start"),
+            format!("`{name}` not found on PATH: {id} sessions cannot start"),
         )
-        .fix(format!("{install}, or ignore it if you do not run {name}"));
+        .fix(format!("{install}, or ignore it if you do not run {id}"));
     };
     let mut check = match bounded(&program, &["--version"]) {
         Some(out) if out.success() => Check::new(
@@ -195,4 +196,48 @@ pub fn hooks_shape(settings: &serde_json::Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn gemini_check(program: &Path, home: Option<&Path>) -> Check {
+    use agent::gemini::{TESTED_SINCE, home_dir};
+    let id = "gemini setup";
+    let version = bounded(program, &["--version"])
+        .filter(runner::Output::success)
+        .and_then(|out| agent::parse_version(&out.stdout_text()));
+    if version.is_none_or(|v| v < TESTED_SINCE) {
+        let (major, minor, patch) = TESTED_SINCE;
+        return Check::new(
+            id,
+            Level::Warn,
+            format!(
+                "agy is older than {major}.{minor}.{patch}, the first version the hub knows how \
+                 to read"
+            ),
+        )
+        .fix("run `agy update`");
+    }
+    match bounded(program, &["login", "--status"]) {
+        Some(out) if out.success() => {}
+        Some(_) => {
+            return Check::new(id, Level::Warn, "agy is not signed in to a Google account")
+                .fix("run `agy login` in a terminal");
+        }
+        None => {
+            return Check::new(id, Level::Warn, "agy did not say whether it is signed in")
+                .fix("run `agy login --status` by hand");
+        }
+    }
+    let onboarded = home_dir(home.map(Path::as_os_str))
+        .and_then(|dir| std::fs::read(dir.join("cache/onboarding.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|state| state["onboardingComplete"] == true);
+    if !onboarded {
+        return Check::new(id, Level::Warn, "agy's first-run setup is not finished")
+            .fix("run `agy` once in a terminal and answer its questions, then quit it");
+    }
+    Check::new(
+        id,
+        Level::Ok,
+        "agy is recent enough, signed in, and past its first-run setup",
+    )
 }

@@ -63,6 +63,14 @@ const CLAUDE_MODES: &[&str] = &[
     "bypassPermissions",
 ];
 const APPROVALS: &[&str] = &["", "untrusted", "on-failure", "on-request", "never"];
+const GEMINI_MODES: &[&str] = &[
+    "",
+    "default",
+    "accept-edits",
+    "auto",
+    "plan",
+    "dangerously-skip-permissions",
+];
 const SANDBOXES: &[&str] = &["", "read-only", "workspace-write", "danger-full-access"];
 
 pub const PREFS: &[PrefSpec] = &[
@@ -263,6 +271,26 @@ pub const PREFS: &[PrefSpec] = &[
         label: "Codex sandbox",
         help: "",
         kind: PrefKind::Choice { choices: SANDBOXES },
+        default: PrefDefault::Str(""),
+        device_only: false,
+    },
+    PrefSpec {
+        id: "agents.gemini.model",
+        section: "agents",
+        label: "Gemini model",
+        help: "pre-filled in the new-session form",
+        kind: PrefKind::Model,
+        default: PrefDefault::None,
+        device_only: false,
+    },
+    PrefSpec {
+        id: "agents.gemini.permission_mode",
+        section: "agents",
+        label: "Gemini permission mode",
+        help: "unset leaves agy on its own mode, which runs edits and safe commands without asking",
+        kind: PrefKind::Choice {
+            choices: GEMINI_MODES,
+        },
         default: PrefDefault::Str(""),
         device_only: false,
     },
@@ -509,13 +537,14 @@ pub(crate) fn read(path: &Path) -> Result<Settings, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::{claude, codex};
+    use crate::agent::{claude, codex, gemini};
 
     #[test]
     fn agent_choices_match_the_launcher() {
         assert_eq!(&CLAUDE_MODES[1..], claude::PERMISSION_MODES);
         assert_eq!(&APPROVALS[1..], codex::APPROVALS);
         assert_eq!(&SANDBOXES[1..], codex::SANDBOXES);
+        assert_eq!(&GEMINI_MODES[1..], gemini::PERMISSION_MODES);
     }
 
     #[test]

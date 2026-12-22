@@ -79,10 +79,10 @@ impl Tail {
         }
     }
 
-    fn usage_only(path: PathBuf, conversation: Option<String>) -> Self {
+    fn usage_only(path: PathBuf, format: Format, conversation: Option<String>) -> Self {
         Self {
             usage_only: true,
-            ..Self::new(path, Format::Claude, conversation)
+            ..Self::new(path, format, conversation)
         }
     }
 
@@ -156,7 +156,7 @@ fn line(
     let parsed = agentlog::parse(format, &value, start);
     if usage {
         let turn = match format {
-            Format::Claude => claude_usage(&parsed),
+            Format::Claude | Format::Gemini => claude_usage(&parsed),
             Format::Codex => codex_usage(&parsed).and_then(|l| codex.feed(l)),
         };
         if let Some(turn) = turn {
@@ -231,6 +231,7 @@ struct SessionCommands {
     key_order: VecDeque<(String, String, usize)>,
     tail: Option<Tail>,
     hinted: Option<PathBuf>,
+    spawned: Vec<PathBuf>,
     missed: Option<(Option<String>, Instant)>,
     notified: VecDeque<(String, String)>,
     from_hook: Vec<(Option<String>, String)>,
@@ -517,6 +518,10 @@ impl SessionCommands {
             .filter(|p| p.extension().is_some_and(|e| e == "jsonl") && p.is_file())
             .collect();
         found.sort();
+        self.follow(found, Format::Claude, conversation);
+    }
+
+    fn follow(&mut self, found: Vec<PathBuf>, format: Format, conversation: Option<&str>) {
         for path in found {
             if self.subagents.len() >= MAX_SUBAGENT_TAILS {
                 break;
@@ -524,9 +529,9 @@ impl SessionCommands {
             if !self.subagents.iter().any(|t| t.path == path) {
                 let conversation = conversation.map(str::to_owned);
                 let tail = if self.parked.iter().any(|p| p.path == path) {
-                    self.reopen(path, Format::Claude, conversation)
+                    self.reopen(path, format, conversation)
                 } else {
-                    Tail::usage_only(path, conversation)
+                    Tail::usage_only(path, format, conversation)
                 };
                 self.subagents.push(tail);
             }
@@ -557,6 +562,7 @@ fn push_bounded(added: &mut Vec<Command>, more: Vec<Command>) {
 pub struct CommandBook {
     claude_config_dir: Option<PathBuf>,
     codex_home: Option<PathBuf>,
+    gemini_home: Option<PathBuf>,
     dir: Option<PathBuf>,
     swept: std::sync::atomic::AtomicBool,
     sessions: Mutex<HashMap<String, Arc<Slot>>>,
@@ -637,6 +643,7 @@ impl CommandBook {
         Self {
             claude_config_dir,
             codex_home,
+            gemini_home: None,
             dir,
             swept: std::sync::atomic::AtomicBool::new(false),
             sessions: Mutex::new(HashMap::new()),
@@ -709,6 +716,15 @@ impl CommandBook {
                         log.notified.push_back((turn, message));
                     }
                 }
+                SessionKind::Gemini => {
+                    let spawned = payload["agent_id"]
+                        .as_str()
+                        .zip(self.gemini_home.as_deref())
+                        .and_then(|(id, home)| agent::gemini::transcript(home, id));
+                    if let Some(path) = spawned.filter(|p| !log.spawned.contains(p)) {
+                        log.spawned.push(path);
+                    }
+                }
                 SessionKind::Shell => {}
             }
         }
@@ -719,7 +735,7 @@ impl CommandBook {
         let mut added = Refreshed::default();
         let last = match record.kind {
             SessionKind::Claude => agent::claude::final_message(payload),
-            SessionKind::Codex | SessionKind::Shell => None,
+            SessionKind::Codex | SessionKind::Gemini | SessionKind::Shell => None,
         };
         let Some((turn, text)) = last.filter(|_| record.runs_agent()) else {
             return added;
@@ -777,6 +793,10 @@ impl CommandBook {
                 let thread = conversation.filter(|c| is_conversation_id(c))?;
                 agent::codex::rollout(self.codex_home.as_deref()?, thread)
                     .map(|p| (p, Format::Codex))
+            }
+            SessionKind::Gemini => {
+                agent::gemini::transcript(self.gemini_home.as_deref()?, conversation?)
+                    .map(|p| (p, Format::Gemini))
             }
             SessionKind::Shell => None,
         }
@@ -876,6 +896,10 @@ impl CommandBook {
                 Format::Claude => {
                     log.follow_subagents(&tail.path.clone(), conversation.as_deref());
                 }
+                Format::Gemini => {
+                    let found = std::mem::take(&mut log.spawned);
+                    log.follow(found, Format::Gemini, conversation.as_deref());
+                }
                 Format::Codex => {}
             }
             log.tail = Some(tail);
@@ -942,6 +966,11 @@ impl CommandBook {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    pub fn with_gemini_home(mut self, home: Option<PathBuf>) -> Self {
+        self.gemini_home = home;
+        self
     }
 
     pub fn with_archive(mut self, path: PathBuf) -> Self {
@@ -1097,7 +1126,7 @@ impl CommandBook {
 
 fn source_of(format: Format) -> CommandSource {
     match format {
-        Format::Claude => CommandSource::Transcript,
+        Format::Claude | Format::Gemini => CommandSource::Transcript,
         Format::Codex => CommandSource::Rollout,
     }
 }
@@ -1382,7 +1411,10 @@ mod tests {
             ends(Tail::new(path.clone(), Format::Codex, conversation.clone())),
             0
         );
-        assert_eq!(ends(Tail::usage_only(path, conversation)), 0);
+        assert_eq!(
+            ends(Tail::usage_only(path, Format::Claude, conversation)),
+            0
+        );
     }
 
     #[test]
@@ -1407,7 +1439,8 @@ mod tests {
                 );
             }
             let mut usage_only = Vec::new();
-            Tail::usage_only(path.clone(), conversation.clone()).read(&mut |i| usage_only.push(i));
+            Tail::usage_only(path.clone(), format, conversation.clone())
+                .read(&mut |i| usage_only.push(i));
             let usage: Vec<&Item> = items
                 .iter()
                 .filter(|i| matches!(i, Item::Usage(_)))

@@ -17,7 +17,7 @@ pub(crate) mod running;
 #[cfg(test)]
 use crate::review::runner;
 pub use agents::hooks_shape;
-use agents::{agent_check, hooks_check};
+use agents::{agent_check, gemini_check, hooks_check};
 pub use files::{config_checks, state_dir_checks};
 pub use machine::service_check;
 use machine::{browser_check, clock_check, systemd_checks};
@@ -196,6 +196,7 @@ fn run_checks(
     let hub = running_hub(dir);
     checks.push(hub_check(&hub, exe, dir));
     let hub_path = hub.as_ref().and_then(|h| h.path.clone());
+    let home = crate::config::home_dir();
     for kind in SessionKind::agents() {
         checks.push(agent_check(kind, path, hub_path.as_deref()));
         match kind {
@@ -203,11 +204,14 @@ fn run_checks(
                 let program = agent::resolve_program(kind.as_str(), path);
                 checks.push(hooks_check(program.as_deref(), exe));
             }
+            SessionKind::Gemini => {
+                let program = agent::resolve_program(agent::gemini::PROGRAM, path);
+                checks.extend(program.map(|p| gemini_check(&p, home.as_deref())));
+            }
             SessionKind::Codex | SessionKind::Shell => {}
         }
     }
     checks.extend(state_dir_checks(dir));
-    let home = crate::config::home_dir();
     checks.extend(config_checks(dir, home.as_deref()));
     let flags = crate::config::Flags {
         port,

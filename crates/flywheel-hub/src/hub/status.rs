@@ -299,11 +299,11 @@ impl Hub {
     }
 
     pub fn handle_report(&self, report: Report) -> Result<(), String> {
-        let (kind, conversation) = {
-            let store = self.store();
-            let record = store.session(&report.session).map_err(|e| e.to_string())?;
-            (record.kind, record.agent_session_id.clone())
-        };
+        let kind = self
+            .store()
+            .session(&report.session)
+            .map_err(|e| e.to_string())?
+            .kind;
         if !kind.is_agent() || report.source != kind.as_str() {
             return Err(format!(
                 "session {} is a {} session, not {}",
@@ -318,6 +318,25 @@ impl Hub {
                 report.session
             ));
         };
+        let mut taken = Ok(());
+        for report in self.translated(kind, report) {
+            taken = taken.and(self.take_report(kind, generation, &report));
+        }
+        taken
+    }
+
+    fn take_report(
+        &self,
+        kind: SessionKind,
+        generation: u64,
+        report: &Report,
+    ) -> Result<(), String> {
+        let conversation = self
+            .store()
+            .session(&report.session)
+            .map_err(|e| e.to_string())?
+            .agent_session_id
+            .clone();
         let payload = report.payload.clone().unwrap_or(serde_json::Value::Null);
         if self.record_report(&report.session, kind, &report.event, &payload) {
             return Ok(());

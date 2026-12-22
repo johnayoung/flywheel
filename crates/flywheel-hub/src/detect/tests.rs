@@ -434,7 +434,7 @@ fn overrides_win_bad_ones_are_reported_and_changes_reload() {
 
     let custom = "kind = \"codex\"\nversion = 7\n[[rule]]\nid = \"mine\"\nstate = \"blocked\"\ndetail = \"custom\"\nany = [\"approve me\"]\n";
     write(&dir, "codex.toml", custom);
-    write(&dir, "gemini.toml", "kind = \"gemini\"\n");
+    write(&dir, "cursor.toml", "kind = \"cursor\"\n");
     assert_eq!(detection.manifest(SessionKind::Codex).version, 1);
     expire(&detection);
     let codex = detection.manifest(SessionKind::Codex);
@@ -453,7 +453,7 @@ fn overrides_win_bad_ones_are_reported_and_changes_reload() {
     );
     let problems = detection.problems();
     assert_eq!(problems.len(), 1, "{problems:?}");
-    assert_eq!(problems[0].path, dir.join("gemini.toml"));
+    assert_eq!(problems[0].path, dir.join("cursor.toml"));
     assert!(problems[0].error.contains("no such kind"));
 
     write(&dir, "codex.toml", &custom.replace("blocked", "stuck!"));
@@ -612,4 +612,22 @@ fn fw_hub_explain_reads_a_saved_screen_against_local_overrides() {
         crate::cli::run(&["explain".to_owned()], &mut out, &mut err),
         2
     );
+}
+
+#[test]
+fn gemini_rules_read_captured_agy_screens() {
+    for (name, state, rule) in [
+        ("gemini-idle", Idle, "prompt"),
+        ("gemini-interrupted", Idle, "prompt"),
+        ("gemini-working", Working, "turn_spinner"),
+        ("gemini-trust", Blocked, "folder_trust"),
+        ("gemini-approval-command", Blocked, "permission_prompt"),
+        ("gemini-approval-edit", Blocked, "permission_prompt"),
+        ("gemini-approval-mcp", Blocked, "permission_prompt"),
+        ("gemini-approval-subagent", Blocked, "subagent_permission"),
+        ("gemini-question", Blocked, "question"),
+        ("gemini-mcp-screen", Hold, "mcp_screen"),
+    ] {
+        assert_reads(SessionKind::Gemini, name, Some(state), Some(rule));
+    }
 }

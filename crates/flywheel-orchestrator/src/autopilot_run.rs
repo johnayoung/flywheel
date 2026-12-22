@@ -47,13 +47,13 @@ pub const USAGE: &str = "usage: flywheel autopilot [-h] [--tasks-dir TASKS_DIR] 
                           [--target-depth TARGET_DEPTH] [--interval INTERVAL]
                           [--once] [--dry-run] [--activity-file ACTIVITY_FILE]
                           [--pause] [--resume] [--agent AGENT]
-                          [--account ACCOUNT]";
+                          [--account ACCOUNT] [--effort EFFORT]";
 
 const HELP: &str = "usage: flywheel autopilot [-h] [--tasks-dir TASKS_DIR] [--model MODEL]
                           [--target-depth TARGET_DEPTH] [--interval INTERVAL]
                           [--once] [--dry-run] [--activity-file ACTIVITY_FILE]
                           [--pause] [--resume] [--agent AGENT]
-                          [--account ACCOUNT]
+                          [--account ACCOUNT] [--effort EFFORT]
 
 Keep the work queue full with verifiable, tier-prioritized tasks. Runs as a
 neverending daemon by default; --once runs a single refill pass and exits.
@@ -79,10 +79,11 @@ options:
   --agent AGENT         The agent adapter discovery and authoring run on
                         (claude-code default, codex, or gemini).
   --account ACCOUNT     Run under this account of the --agent (fw hub
-                        account ls). Discovery always runs on Claude Code:
-                        with --agent codex it keeps the CLI's own login.";
+                        account ls).
+  --effort EFFORT       The reasoning effort discovery and authoring run at, as
+                        the agent names it (default: the agent's own).";
 
-const LONG_OPTIONS: [&str; 12] = [
+const LONG_OPTIONS: [&str; 13] = [
     "--help",
     "--tasks-dir",
     "--model",
@@ -95,6 +96,7 @@ const LONG_OPTIONS: [&str; 12] = [
     "--resume",
     "--agent",
     "--account",
+    "--effort",
 ];
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -110,6 +112,7 @@ pub struct AutopilotArgs {
     pub dry_run: bool,
     pub agent: Option<String>,
     pub account: Option<String>,
+    pub effort: Option<String>,
     pub help: bool,
 }
 
@@ -251,6 +254,10 @@ pub fn parse_args(argv: &[String]) -> Result<AutopilotArgs, String> {
             "--model" => args.model = Some(take_value(option, inline, &mut iter)?),
             "--agent" => args.agent = Some(take_value(option, inline, &mut iter)?),
             "--account" => args.account = Some(take_value(option, inline, &mut iter)?),
+            "--effort" => {
+                let raw = take_value(option, inline, &mut iter)?;
+                args.effort = Some(crate::policy::parse_effort(&raw)?);
+            }
             "--dry-run" => {
                 reject_inline(option, inline)?;
                 args.dry_run = true;
@@ -473,6 +480,7 @@ pub struct SinglePassSpec {
     pub model: Option<String>,
     pub deadlines: Option<DeadlineConfig>,
     pub agent_id: Option<String>,
+    pub effort: Option<String>,
     pub agent_transport: Option<String>,
     pub credential: Option<AgentCredential>,
     pub authoring_concurrency: usize,
@@ -491,6 +499,7 @@ impl SinglePassSpec {
             model: None,
             deadlines: None,
             agent_id: None,
+            effort: None,
             agent_transport: None,
             credential: None,
             authoring_concurrency: usize::try_from(DEFAULT_AUTOPILOT_AUTHORING_CONCURRENCY)
@@ -513,6 +522,7 @@ pub async fn run_single_pass(
     options.queue_depth = queue_depth;
     options.deadlines = spec.deadlines.clone();
     options.agent_id = spec.agent_id.clone();
+    options.effort = spec.effort.clone();
     options.agent_transport = spec.agent_transport.clone();
     options.credential = spec.credential.clone();
     options.authoring_concurrency = spec.authoring_concurrency.max(1);
@@ -1275,6 +1285,7 @@ pub fn run_main(argv: &[String], host: &dyn AutopilotHost) -> i32 {
         model,
         deadlines: policy.map(|p| p.deadlines.clone()),
         agent_id: policy.and_then(|p| p.agent_id.clone()),
+        effort: args.effort.clone(),
         agent_transport: None,
         credential: policy.and_then(|p| p.agent_credential.clone()),
         authoring_concurrency: policy
@@ -1563,6 +1574,7 @@ mod tests {
                 dry_run: false,
                 agent: Some("codex".into()),
                 account: Some("work".into()),
+                effort: None,
                 help: false,
             }
         );

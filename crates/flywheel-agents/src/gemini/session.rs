@@ -326,11 +326,11 @@ impl SessionNormalizer {
             Voice::Text => {
                 self.spoke = true;
                 self.denied = None;
-                AgentEvent::with_native(
-                    EventType::AssistantMessage,
-                    "agent_message_chunk",
-                    json!({"text": message.text}),
-                )
+                let mut payload = json!({"text": message.text});
+                if !self.running_tools.is_empty() {
+                    payload["interim"] = json!(true);
+                }
+                AgentEvent::with_native(EventType::AssistantMessage, "agent_message_chunk", payload)
             }
             Voice::Thought => AgentEvent::with_native(
                 EventType::Thought,

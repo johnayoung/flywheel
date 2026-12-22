@@ -137,6 +137,7 @@ Secrets live in the environment or your user `config.toml`, never in a committed
 |----------|----------|-------|
 | `FLYWHEEL_HOME` | the flywheel home | default `~/.flywheel` |
 | `FLYWHEEL_PG_DSN` | Postgres DSN | sets the effective `store` (source `env`, above personal/repo/user); an empty value is unset |
+| `FLYWHEEL_CONTAINER_CODEX_HOME` | Codex login for containers | the directory mounted as Codex's home under `--sandbox container` ([container-backend.md](container-backend.md#codex-and-gemini)) |
 | `FLYWHEEL_DB` | SQLite store path fallback | the audit stream's `--db` fallback outside the shell's resolution (`crates/flywheel-core/src/audit.rs`) |
 | `ANTHROPIC_API_KEY` | raw API-key agent auth | `crates/flywheel-container/src/auth.rs` |
 | `CLAUDE_CODE_OAUTH_TOKEN` | container backend auth | preferred by the detected auth mode |
@@ -149,4 +150,4 @@ Connections are bounded unless the DSN says otherwise: `connect_timeout` default
 
 ## What `fw init` does
 
-Writes nothing into the repo tree (beyond the `.git/config` project id): resolves the project, creates `$FLYWHEEL_HOME/config.toml` (every key commented) when missing, installs the fw-* skills under `$CLAUDE_CONFIG_DIR/skills` (`--no-skills` skips), runs the Postgres preflight when `store` is a DSN (`--provision`, `--allow-unverified`), detects a verify command (`Cargo.toml` -> `cargo test`, `package.json` test script -> `npm test`, pytest config -> `pytest`, `go.mod` -> `go test ./...`, Makefile `test:` -> `make test`), and prints a suggested `.flywheel.toml` to commit and `fw trust`.
+Writes nothing into the repo tree (beyond the `.git/config` project id): resolves the project, creates `$FLYWHEEL_HOME/config.toml` (every key commented) when missing, installs the fw-* skills under `$CLAUDE_CONFIG_DIR/skills` and, for Codex and agy, `~/.agents/skills` (`--no-skills` skips), checks the `--agent` CLI, runs the Postgres preflight when `store` is a DSN (`--provision`, `--allow-unverified`), detects a verify command (`Cargo.toml` -> `cargo test`, `package.json` test script -> `npm test`, pytest config -> `pytest`, `go.mod` -> `go test ./...`, Makefile `test:` -> `make test`), and prints a suggested `.flywheel.toml` to commit and `fw trust`.

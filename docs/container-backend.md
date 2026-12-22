@@ -1,10 +1,10 @@
 # Container execution backend
 
-With `fw worker --sandbox container --image IMAGE`, the agent's own CLI runs **inside a Docker container** — headless `claude --print --output-format stream-json`, prompt on stdin — against a **bind-mounted worktree**. Because the worktree lives on the host, the agent's edits are already on the host when the run finishes, so the merge/park landing path is unchanged: landing still runs host-side, backend-agnostic.
+With `fw worker --sandbox container --image IMAGE`, the agent's own CLI (`claude`, `codex` or `agy`, by the worker's `--agent`) runs **inside a Docker container** against a **bind-mounted worktree**. Because the worktree lives on the host, the agent's edits are already on the host when the run finishes, so the merge/park landing path is unchanged: landing still runs host-side, backend-agnostic.
 
-Status: SHIPPED and live-verified (spec 00044 increment G, config switch 00045). See [sandbox.md](sandbox.md) for the sandbox model and [strategy.md](strategy.md) for the `SandboxHandle` seam this backend hangs on.
+Status: SHIPPED; live-verified with Claude Code (spec 00044 increment G, config switch 00045). Codex and Gemini are covered by tests of the launch and login only, not yet by a run in a real container. See [sandbox.md](sandbox.md) for the sandbox model and [strategy.md](strategy.md) for the `SandboxHandle` seam this backend hangs on.
 
-**The `flywheel-container` crate links no vendor SDK.** The agent runs as its own CLI in the image; the crate only shells out to `docker` (`crates/flywheel-container/src/lib.rs`). The invocation rides the flywheel-agents claude-code CLI transport: the agent command is executed as direct argv via `docker exec` (`DockerExecHost`, `crates/flywheel-agents/src/hosts.rs`, no `sh -c`), including the same `--settings '{"includeCoAuthoredBy": false}'` layer the host path injects, and its stream-json stdout is normalized into events and folded into the `IterationResult` by the core `AgentsInvoker` (`crates/flywheel-core/src/agents_invoke.rs`; [agent-harness.md](agent-harness.md) section 15.4). The worker wraps its landing strategy only under `--sandbox container` (`wrap_for_backend`, `crates/flywheel-worktree/src/daemon.rs`, delegating to `maybe_wrap_for_backend`, `crates/flywheel-container/src/config.rs`).
+**The `flywheel-container` crate links no vendor SDK.** The agent runs as its own CLI in the image; the crate only shells out to `docker` (`crates/flywheel-container/src/lib.rs`). The invocation rides the agent's own flywheel-agents transport: the agent command is executed as direct argv via `docker exec` (`DockerExecHost`, `crates/flywheel-agents/src/hosts.rs`, no `sh -c`), including, for Claude Code, the same `--settings '{"includeCoAuthoredBy": false}'` layer the host path injects, and its stdout is normalized into events and folded into the `IterationResult` by the core `AgentsInvoker` (`crates/flywheel-core/src/agents_invoke.rs`; [agent-harness.md](agent-harness.md) section 15.4). The worker wraps its landing strategy only under `--sandbox container` (`wrap_for_backend`, `crates/flywheel-worktree/src/daemon.rs`, delegating to `maybe_wrap_for_backend`, `crates/flywheel-container/src/config.rs`).
 
 `ContainerSubmitStrategy` (`crates/flywheel-container/src/submit.rs`) does not replace landing — it **composes an inner landing strategy** (the git-worktree merge/PR submitter). The inner strategy provisions and lands the worktree host-side; this layer starts the container, runs the agent CLI in it, and tears the container down.
 
@@ -23,10 +23,10 @@ No driver script is needed: build the image, then pass `--sandbox container --im
    The image contract (`examples/container/Dockerfile`):
    - **The baked `USER` UID must equal the host uid.** Bind-mounted files must come back host-owned. The strategy pre-flights this (`Docker::check_image_uid`, `crates/flywheel-container/src/docker.rs`); a mismatch fails fast with a `--build-arg AGENT_UID=...` hint. This is the #1 bind-mount gotcha.
    - **`ENTRYPOINT ["sleep", "infinity"]`** — the container stays alive so the orchestrator can `docker exec` the agent CLI into it.
-   - **The `claude` CLI must be on PATH** (the Dockerfile installs `@anthropic-ai/claude-code` globally as root before dropping privileges).
+   - **The selected agent's CLI must be on PATH** (`claude`, `codex`, `agy`; the Dockerfile installs all three as root before dropping privileges).
    - For tasks whose agent needs project tooling (compilers, package managers), add it to the image. Command graders run host-side (see Limitations), so they use the host toolchain.
 
-2. **Authenticate (subscription-first).** Mint a long-lived subscription token and export it:
+2. **Authenticate (subscription-first).** For Codex and Gemini see [Codex and Gemini](#codex-and-gemini). For Claude Code, mint a long-lived subscription token and export it:
 
    ```bash
    claude setup-token
@@ -43,7 +43,7 @@ See [cli.md](cli.md) for `flywheel worker` / `fw worker`.
 
 ## Auth modes
 
-The in-container CLI's auth mode is detected (`auto`, `detect_auth_mode`): `oauth` when `CLAUDE_CODE_OAUTH_TOKEN` is set, else `session` when `~/.claude/.credentials.json` exists, else `api_key` when `ANTHROPIC_API_KEY` is set, else the worker refuses to start (`ConfigError::NoCredential`) (`ClaudeAuth`, `crates/flywheel-container/src/auth.rs`, resolved by `resolve_auth`, `crates/flywheel-container/src/config.rs`). The token is read from a named env var **at run time** and never written to any file. The container env (the token included) reaches `docker run` through a private `--env-file` (mode 0600, removed once the client exits; `Docker::start_container`, `crates/flywheel-container/src/docker.rs`), never as `-e KEY=VALUE` on the argv, which every local user can read via `ps`. An env entry the env-file format cannot carry (a value with a line break or NUL, a malformed name) fails the container start with `DockerError::InvalidEnv`, naming only the key.
+Claude Code's auth mode is detected (`auto`, `detect_auth_mode`): `oauth` when `CLAUDE_CODE_OAUTH_TOKEN` is set, else `session` when `~/.claude/.credentials.json` exists, else `api_key` when `ANTHROPIC_API_KEY` is set, else the worker refuses to start (`ConfigError::NoCredential`) (`ContainerAuth`, `crates/flywheel-container/src/auth.rs`, resolved by `resolve_auth`, `crates/flywheel-container/src/config.rs`). The token is read from a named env var **at run time** and never written to any file. The container env (the token included) reaches `docker run` through a private `--env-file` (mode 0600, removed once the client exits; `Docker::start_container`, `crates/flywheel-container/src/docker.rs`), never as `-e KEY=VALUE` on the argv, which every local user can read via `ps`. An env entry the env-file format cannot carry (a value with a line break or NUL, a malformed name) fails the container start with `DockerError::InvalidEnv`, naming only the key.
 
 | Mode | How | Subscription | Notes |
 | --- | --- | --- | --- |
@@ -54,7 +54,28 @@ The in-container CLI's auth mode is detected (`auto`, `detect_auth_mode`): `oaut
 
 An unset or empty token var is a clear `ConfigError::MissingToken`, never a silent unauthenticated run.
 
-**Security: a subscription mode refuses to coexist with `ANTHROPIC_API_KEY` in the container env.** `ANTHROPIC_API_KEY` takes precedence over the subscription token in the CLI's auth order, so the key would silently win and the session would never be used. `ClaudeAuth::resolve` fails with `AuthError::ApiKeyConflict` if a subscription mode (`oauth`/`session`) finds the key in the container env. Remove the key to authenticate with the subscription.
+**Security: a subscription mode refuses to coexist with `ANTHROPIC_API_KEY` in the container env.** `ANTHROPIC_API_KEY` takes precedence over the subscription token in the CLI's auth order, so the key would silently win and the session would never be used. `ContainerAuth::resolve` fails with `AuthError::ApiKeyConflict` if a subscription mode (`oauth`/`session`) finds the key in the container env. Remove the key to authenticate with the subscription.
+
+## Codex and Gemini
+
+Your own `~/.codex` and agy's Google login are never mounted or copied. Set one of these for the worker (`resolve_agent_auth`, `crates/flywheel-container/src/config.rs`); the first that is set wins, and with none the worker refuses to start and says what to set.
+
+| Agent | Set | Billing |
+| --- | --- | --- |
+| Codex | `FLYWHEEL_CONTAINER_CODEX_HOME=DIR`, a login made for containers | ChatGPT plan |
+| Codex | `OPENAI_API_KEY`, else `CODEX_API_KEY` | API |
+| Gemini | `GEMINI_API_KEY` | API |
+| Gemini | `AGY_ADC_AUTH=true` and `GOOGLE_APPLICATION_CREDENTIALS=FILE` (mounted read-only; `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` pass through) | Google Cloud |
+
+```bash
+mkdir -p ~/.codex-container && CODEX_HOME=~/.codex-container codex login
+export FLYWHEEL_CONTAINER_CODEX_HOME=~/.codex-container
+fw worker --agent codex --sandbox container --image flywheel-agent:latest
+```
+
+- The Codex directory is mounted read-write at `/home/agent/.codex`, so the agent can read that login. Use a separate login, not a copy of `~/.codex`: two copies invalidate each other's refresh token.
+- With an API key, Codex is started with a model provider that reads the key from the environment, because `codex app-server` ignores the variable by itself. agy ignores `GEMINI_API_KEY` until its settings say `"modelProvider": "gemini"`, so that file is written in the container when the image has none.
+- A run parked on a usage limit continues its conversation only if the conversation outlives the container: with the mounted Codex directory. Otherwise it starts fresh from the worktree as it was left.
 
 ## Network policy
 
@@ -91,7 +112,7 @@ Containers are started without `--rm` so a dead sandbox stays inspectable (`dock
 
 ## Limitations operators must know
 
-1. **The host environment does not reach the in-container agent.** The policy bridge builds the container config with an empty `env` (`container_config_from_policy`), so only the auth token and an operator-constructed `ContainerConfig.env` reach the container. Capabilities do not reach it either: the in-container agent configuration carries only model and permission policy (`container_agent_configuration`, `crates/flywheel-worktree/src/daemon.rs`). Closing this is a follow-on, not shipped.
+1. **The host environment does not reach the in-container agent.** The policy bridge builds the container config with an empty `env` (`container_config_from_policy`), so only the auth token and an operator-constructed `ContainerConfig.env` reach the container. Capabilities and the promoted harness overlay do not reach it either: the in-container agent configuration carries only model, effort, permission policy and login (`container_agent_configuration`, `crates/flywheel-worktree/src/daemon.rs`). Closing this is a follow-on, not shipped.
 
 2. **Command graders run host-side.** The agent runs in the container, but command graders run on the host against the **bind-mounted worktree**. Running them inside the container is the known "grade-outside-container" gap, out of scope for v1.
 
@@ -102,7 +123,8 @@ Containers are started without `--rm` so a dead sandbox stays inspectable (`dock
 | backend | `fw worker --sandbox container` |
 | image | `fw worker --image IMAGE` (required) |
 | model | `--model`, else the `model` config key; neither is `ConfigError::MissingModel` (the CLI is invoked with an explicit `--model`) |
-| auth | detected: `oauth`, else `session`, else `api_key` (above) |
+| agent, effort | `--agent`, `--effort` |
+| auth | detected per agent (above) |
 | exec timeout | 1800s |
 | network | `allow` |
 

@@ -14,13 +14,17 @@ pub use options::{CodexOptions, Transport};
 pub use probe::{probe_codex, probe_codex_in};
 
 use crate::BoxFuture;
-use crate::adapter::{AdapterServices, AgentAdapter, AgentOptions, DiscoveryContext, RunningAgent};
+use crate::adapter::{
+    AdapterServices, AgentAdapter, AgentOptions, COMMIT_INSTRUCTIONS, DiscoveryContext,
+    RunningAgent,
+};
 use crate::capabilities::AgentCapabilities;
 use crate::errors::AgentError;
 use crate::hosts::LocalHost;
 use crate::models::{
     AdapterCompatibility, AgentDescriptor, AgentFault, AgentProbeResult, FaultEvidence, RunRequest,
 };
+use crate::setup::SetupGuide;
 
 pub const AGENT_ID: &str = "codex";
 
@@ -28,6 +32,7 @@ fn capabilities() -> AgentCapabilities {
     AgentCapabilities {
         native_resume: true,
         native_fork: true,
+        continues_conversations: true,
         cancellation: true,
         mid_turn_interrupt: true,
         mid_turn_model_change: true,
@@ -47,6 +52,8 @@ fn capabilities() -> AgentCapabilities {
         ..AgentCapabilities::default()
     }
 }
+
+const MINIMUM_VERSION: &str = "0.151.0";
 
 #[derive(Debug, Clone)]
 pub struct CodexAdapter {
@@ -70,7 +77,10 @@ impl CodexAdapter {
                 vendor: Some("OpenAI".into()),
                 executable_names: vec![probe::EXECUTABLE.into()],
                 capabilities: capabilities(),
-                compatibility: AdapterCompatibility::default(),
+                compatibility: AdapterCompatibility {
+                    minimum_version: Some(MINIMUM_VERSION.into()),
+                    ..AdapterCompatibility::default()
+                },
             },
             command: vec![probe::EXECUTABLE.into()],
         }
@@ -113,6 +123,20 @@ impl AgentAdapter for CodexAdapter {
 
     fn reports_every_turn_end(&self) -> bool {
         true
+    }
+
+    fn worker_instructions(&self) -> Option<&'static str> {
+        Some(COMMIT_INSTRUCTIONS)
+    }
+
+    fn setup_guide(&self) -> SetupGuide {
+        SetupGuide {
+            install: "npm install -g @openai/codex",
+            update: "npm install -g @openai/codex@latest",
+            sign_in: "codex login, or for an API key: printenv OPENAI_API_KEY | codex login --with-api-key",
+            sign_in_check: &["login", "status"],
+            reads_shared_skills: true,
+        }
     }
 
     fn classify_fault(&self, evidence: &FaultEvidence) -> Option<AgentFault> {

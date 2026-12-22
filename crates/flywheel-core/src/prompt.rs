@@ -5,6 +5,10 @@ use crate::task::Seconds;
 use crate::task::{Grader, Task};
 use serde::{Deserialize, Serialize};
 
+pub const CONTINUE_CONVERSATION_PREAMBLE: &str = "You were interrupted partway through this task. \
+This is the same conversation and the same worktree. Check what is already done (`git status`, \
+`git log`), do not redo it, and finish what is left. The task and the reply format follow again.";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RubricFindings {
     pub grader_name: String,

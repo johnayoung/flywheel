@@ -1,6 +1,10 @@
-use crate::auth::{API_KEY_ENV, AuthError, ClaudeAuth, OAUTH_TOKEN_ENV};
+use crate::auth::{
+    API_KEY_ENV, AuthError, CODEX_API_KEY_ENV, CODEX_LOGIN_DIR_ENV, ContainerAuth, GEMINI_ADC_ENV,
+    GEMINI_API_KEY_ENV, GOOGLE_CREDENTIALS_ENV, OAUTH_TOKEN_ENV, OPENAI_API_KEY_ENV,
+};
 use crate::submit::{ContainerConfig, ContainerLog, ContainerSubmitStrategy, HostInvokeBuilder};
 use flywheel_core::deadline_config::DeadlineClass;
+use flywheel_core::harness::DEFAULT_AGENT_ID;
 use flywheel_orchestrator::policy::WorkPolicy;
 use flywheel_orchestrator::strategy::SubmitStrategy;
 use std::collections::BTreeMap;
@@ -16,6 +20,22 @@ pub enum ConfigError {
          (`claude setup-token`), run `claude login`, or set ANTHROPIC_API_KEY"
     )]
     NoCredential,
+    #[error(
+        "the container backend found no Codex credential: export {OPENAI_API_KEY_ENV}, or sign in \
+         to a directory of its own (`CODEX_HOME=DIR codex login`) and export \
+         {CODEX_LOGIN_DIR_ENV}=DIR. Your own Codex login is never mounted unasked"
+    )]
+    NoCodexCredential,
+    #[error("{CODEX_LOGIN_DIR_ENV}={dir:?} {why}: sign in with `CODEX_HOME=DIR codex login`")]
+    CodexLoginDir { dir: String, why: &'static str },
+    #[error(
+        "the container backend found no Gemini credential: export {GEMINI_API_KEY_ENV}, or \
+         {GEMINI_ADC_ENV}=true with {GOOGLE_CREDENTIALS_ENV} naming a credentials file. agy's \
+         Google sign-in cannot be used in a container"
+    )]
+    NoGeminiCredential,
+    #[error("--sandbox container cannot run agent {0:?}")]
+    UnsupportedAgent(String),
     #[error("unknown container auth mode {0:?}")]
     UnknownAuthMode(String),
     #[error(transparent)]
@@ -64,13 +84,13 @@ pub fn resolve_auth(
     mode: &str,
     env: &BTreeMap<String, String>,
     token_env: Option<&str>,
-) -> Result<Option<ClaudeAuth>, ConfigError> {
+) -> Result<Option<ContainerAuth>, ConfigError> {
     if mode == AUTO_AUTH {
         return resolve_auth(detect_auth_mode(env)?, env, None);
     }
     match mode {
         "none" => Ok(None),
-        "session" => Ok(Some(ClaudeAuth::session(None))),
+        "session" => Ok(Some(ContainerAuth::session(None))),
         "oauth" | "api_key" => {
             let var = token_env
                 .filter(|name| !name.is_empty())
@@ -84,13 +104,73 @@ pub fn resolve_auth(
                     var: var.to_owned(),
                 })?;
             let auth = if mode == "oauth" {
-                ClaudeAuth::oauth_token(token.clone())?
+                ContainerAuth::oauth_token(token.clone())?
             } else {
-                ClaudeAuth::api_key(token.clone())?
+                ContainerAuth::api_key(token.clone())?
             };
             Ok(Some(auth))
         }
         other => Err(ConfigError::UnknownAuthMode(other.to_owned())),
+    }
+}
+
+fn set<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    env.get(name).map(String::as_str).filter(|v| !v.is_empty())
+}
+
+fn codex_auth(env: &BTreeMap<String, String>) -> Result<ContainerAuth, ConfigError> {
+    if let Some(dir) = set(env, CODEX_LOGIN_DIR_ENV) {
+        let path = std::path::Path::new(dir);
+        let refused = |why| ConfigError::CodexLoginDir {
+            dir: dir.to_owned(),
+            why,
+        };
+        if !path.is_absolute() {
+            return Err(refused("is not an absolute path"));
+        }
+        if !path.join("auth.json").is_file() {
+            return Err(refused("holds no Codex login"));
+        }
+        return Ok(ContainerAuth::codex_login(dir));
+    }
+    let key = set(env, OPENAI_API_KEY_ENV)
+        .or_else(|| set(env, CODEX_API_KEY_ENV))
+        .ok_or(ConfigError::NoCodexCredential)?;
+    Ok(ContainerAuth::codex_key(key)?)
+}
+
+fn gemini_auth(env: &BTreeMap<String, String>) -> Result<ContainerAuth, ConfigError> {
+    if let Some(key) = set(env, GEMINI_API_KEY_ENV) {
+        return Ok(ContainerAuth::gemini_key(key)?);
+    }
+    let credentials = set(env, GOOGLE_CREDENTIALS_ENV)
+        .filter(|path| std::path::Path::new(path).is_absolute())
+        .filter(|path| std::path::Path::new(path).is_file());
+    match credentials {
+        Some(path) if set(env, GEMINI_ADC_ENV) == Some("true") => {
+            let project = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"]
+                .into_iter()
+                .filter_map(|name| Some((name.to_owned(), set(env, name)?.to_owned())))
+                .collect();
+            Ok(ContainerAuth::gemini_adc(path, project))
+        }
+        _ => Err(ConfigError::NoGeminiCredential),
+    }
+}
+
+pub fn resolve_agent_auth(
+    agent_id: &str,
+    mode: &str,
+    env: &BTreeMap<String, String>,
+    token_env: Option<&str>,
+) -> Result<Option<ContainerAuth>, ConfigError> {
+    match (agent_id, mode) {
+        (DEFAULT_AGENT_ID, _) => resolve_auth(mode, env, token_env),
+        ("codex", AUTO_AUTH) => codex_auth(env).map(Some),
+        ("gemini", AUTO_AUTH) => gemini_auth(env).map(Some),
+        ("codex" | "gemini", "none") => Ok(None),
+        ("codex" | "gemini", other) => Err(ConfigError::UnknownAuthMode(other.to_owned())),
+        (other, _) => Err(ConfigError::UnsupportedAgent(other.to_owned())),
     }
 }
 
@@ -102,7 +182,7 @@ pub fn build_container_config(
     network_policy: Option<&str>,
     allow_hosts: &[String],
     egress_network: Option<&str>,
-    auth: Option<ClaudeAuth>,
+    auth: Option<ContainerAuth>,
     env: BTreeMap<String, String>,
     management_timeout: Option<Duration>,
 ) -> ContainerConfig {
@@ -138,12 +218,14 @@ pub fn container_config_from_policy(
         Some(container.model.as_str())
     }
     .ok_or(ConfigError::MissingModel)?;
-    let auth = resolve_auth(
+    let agent_id = policy.agent_id.as_deref().unwrap_or(DEFAULT_AGENT_ID);
+    let auth = resolve_agent_auth(
+        agent_id,
         &container.auth,
         env,
         Some(container.auth_env.as_str()).filter(|name| !name.is_empty()),
     )?;
-    Ok(Some(build_container_config(
+    let config = build_container_config(
         &container.image,
         resolved_model,
         Some(container.exec_timeout),
@@ -155,7 +237,12 @@ pub fn container_config_from_policy(
         policy
             .deadlines
             .duration_for_class(DeadlineClass::DockerManagement),
-    )))
+    );
+    Ok(Some(ContainerConfig {
+        agent_id: agent_id.to_owned(),
+        effort: policy.effort.clone(),
+        ..config
+    }))
 }
 
 pub fn maybe_wrap_for_backend(
@@ -356,6 +443,119 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    fn for_agent(agent: &str, pairs: &[(&str, &str)]) -> Result<ContainerConfig, ConfigError> {
+        let mut policy = with_auth(AUTO_AUTH);
+        policy.agent_id = Some(agent.into());
+        policy.effort = Some("low".into());
+        container_config_from_policy(&policy, Some("m"), &env(pairs)).map(Option::unwrap)
+    }
+
+    #[test]
+    fn codex_uses_only_a_key_or_the_login_directory_the_operator_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().display().to_string();
+        std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+        std::fs::write(tmp.path().join(".codex/auth.json"), "{}").unwrap();
+        let own_login = [("HOME", home.as_str()), (OAUTH_TOKEN_ENV, "claude")];
+        assert_eq!(
+            for_agent("codex", &own_login).unwrap_err(),
+            ConfigError::NoCodexCredential
+        );
+
+        let cfg = for_agent("codex", &[(CODEX_API_KEY_ENV, "sk")]).unwrap();
+        assert_eq!(
+            (cfg.agent_id.as_str(), cfg.effort.as_deref()),
+            ("codex", Some("low"))
+        );
+        let auth = cfg.auth.unwrap();
+        let (resolved, mounts) = auth.resolve(&BTreeMap::new()).unwrap();
+        assert_eq!(resolved, env(&[(OPENAI_API_KEY_ENV, "sk")]));
+        assert!(mounts.is_empty());
+        assert!(auth.launch().extra_cli_args[3].contains(OPENAI_API_KEY_ENV));
+
+        let dir = tmp.path().join("container-codex");
+        let named = dir.display().to_string();
+        let err = for_agent("codex", &[(CODEX_LOGIN_DIR_ENV, &named)]).unwrap_err();
+        assert!(err.to_string().contains("holds no Codex login"), "{err}");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), "{}").unwrap();
+        let cfg = for_agent(
+            "codex",
+            &[(CODEX_LOGIN_DIR_ENV, &named), (OPENAI_API_KEY_ENV, "sk")],
+        )
+        .unwrap();
+        let (resolved, mounts) = cfg.auth.unwrap().resolve(&BTreeMap::new()).unwrap();
+        assert_eq!(resolved, env(&[("CODEX_HOME", "/home/agent/.codex")]));
+        assert_eq!(mounts[0].to_flag(), format!("{named}:/home/agent/.codex"));
+    }
+
+    #[test]
+    fn gemini_uses_only_a_key_or_a_named_credentials_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().display().to_string();
+        std::fs::create_dir_all(tmp.path().join(".gemini/antigravity-cli")).unwrap();
+        for refused in [
+            vec![("HOME", home.as_str())],
+            vec![("HOME", home.as_str()), (GEMINI_ADC_ENV, "true")],
+        ] {
+            assert_eq!(
+                for_agent("gemini", &refused).unwrap_err(),
+                ConfigError::NoGeminiCredential
+            );
+        }
+        let auth = for_agent("gemini", &[(GEMINI_API_KEY_ENV, "k")])
+            .unwrap()
+            .auth
+            .unwrap();
+        let (resolved, mounts) = auth.resolve(&BTreeMap::new()).unwrap();
+        assert_eq!(resolved, env(&[(GEMINI_API_KEY_ENV, "k")]));
+        assert!(mounts.is_empty());
+
+        let file = tmp.path().join("adc.json");
+        std::fs::write(&file, "{}").unwrap();
+        let named = file.display().to_string();
+        let given = [
+            (GEMINI_ADC_ENV, "true"),
+            (GOOGLE_CREDENTIALS_ENV, named.as_str()),
+            ("GOOGLE_CLOUD_PROJECT", "p"),
+        ];
+        let auth = for_agent("gemini", &given).unwrap().auth.unwrap();
+        let (resolved, mounts) = auth.resolve(&BTreeMap::new()).unwrap();
+        assert_eq!(resolved["GOOGLE_CLOUD_PROJECT"], "p");
+        assert_eq!(resolved[GEMINI_ADC_ENV], "true");
+        assert!(mounts[0].readonly);
+        assert_eq!(mounts[0].sandbox_path, resolved[GOOGLE_CREDENTIALS_ENV]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agy_is_told_to_use_the_key_unless_the_image_has_its_own_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/echo", bin.join("agy")).unwrap();
+        let auth = ContainerAuth::gemini_key("k").unwrap();
+        let command = auth.launch().command.clone().unwrap();
+        let run = || {
+            let output = std::process::Command::new(&command[0])
+                .args(&command[1..])
+                .args(["acp", "--flag"])
+                .env("HOME", tmp.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(run(), "acp --flag\n");
+        let settings = tmp.path().join(".gemini/antigravity-cli/settings.json");
+        let written = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(written, "{\"modelProvider\":\"gemini\"}\n");
+        std::fs::write(&settings, "{}").unwrap();
+        run();
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{}");
     }
 
     #[test]

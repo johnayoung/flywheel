@@ -1008,6 +1008,10 @@ while IFS= read -r line; do
   esac
 done
 case "$line" in
+*"discovery agent for the repository"*)
+  did=discovery
+  text='```json\n{\"verdicts\": [{\"tier\": 6, \"relevant\": true, \"reason\": \"the parser has no tests\", \"findings\": [{\"id\": \"parser-tests\", \"title\": \"Cover the parser\", \"detail\": \"no tests\", \"evidence\": [\"src/parser.sh:1\"], \"urgency\": 4, \"importance\": 6, \"blocks\": 1, \"effort\": 2, \"ready\": true}]}, {\"tier\": 4, \"relevant\": true, \"reason\": \"a README was promised\", \"findings\": [{\"id\": \"readme\", \"title\": \"Write the promised README\", \"urgency\": 5, \"importance\": 5, \"effort\": 1}]}]}\n```'
+  ;;
 *"headless authoring agent"*"Cover the parser"*)
   did=authoring
   : > "$FAKE_STATE/authored"
@@ -1079,19 +1083,19 @@ fn a_full_autopilot_run_authors_and_works_on_the_chosen_codex_login() {
     let calls = log("codex.log");
     assert_eq!(
         calls.lines().collect::<Vec<_>>(),
-        [on_login("authoring"), on_login("authoring")],
+        [
+            on_login("discovery"),
+            on_login("authoring"),
+            on_login("authoring")
+        ],
         "{authored}"
     );
-    let discovery = log("claude.log");
-    assert!(
-        discovery.lines().count() == 1 && discovery.starts_with("discovery"),
-        "{discovery}"
-    );
+    assert_eq!(log("claude.log"), "", "nothing falls back to Claude");
 
     let worked = run(&["worker", "--once"]);
     let calls = log("codex.log");
     assert!(
-        calls.lines().skip(2).all(|call| call == on_login("worker")) && calls.lines().count() > 2,
+        calls.lines().skip(3).all(|call| call == on_login("worker")) && calls.lines().count() > 3,
         "{calls}\n{worked}"
     );
     assert!(

@@ -42,6 +42,7 @@ pub fn non_harness_differences(a: &ResolvedVariant, b: &ResolvedVariant) -> Vec<
         }
     };
     differ(a.agent == b.agent, "agent");
+    differ(a.effort == b.effort, "effort");
     differ(a.env == b.env, "env");
     differ(a.fw_sha256 == b.fw_sha256, "fw binary");
     differ(a.permission_mode == b.permission_mode, "permission_mode");
@@ -357,6 +358,7 @@ mod tests {
         ResolvedVariant {
             name: name.into(),
             agent: "claude-code".into(),
+            effort: None,
             model: Some("opus".into()),
             fw_path: "/bin/fw".into(),
             fw_sha256: "f".repeat(64),

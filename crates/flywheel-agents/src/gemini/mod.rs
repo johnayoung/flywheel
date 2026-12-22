@@ -12,13 +12,17 @@ pub use options::GeminiOptions;
 pub use probe::{probe_gemini, probe_gemini_in};
 
 use crate::BoxFuture;
-use crate::adapter::{AdapterServices, AgentAdapter, AgentOptions, DiscoveryContext, RunningAgent};
+use crate::adapter::{
+    AdapterServices, AgentAdapter, AgentOptions, COMMIT_INSTRUCTIONS, DiscoveryContext,
+    RunningAgent,
+};
 use crate::capabilities::AgentCapabilities;
 use crate::errors::AgentError;
 use crate::hosts::LocalHost;
 use crate::models::{
     AdapterCompatibility, AgentDescriptor, AgentFault, AgentProbeResult, FaultEvidence, RunRequest,
 };
+use crate::setup::SetupGuide;
 
 pub const AGENT_ID: &str = "gemini";
 
@@ -26,9 +30,10 @@ fn capabilities() -> AgentCapabilities {
     AgentCapabilities {
         native_resume: true,
         native_fork: true,
+        continues_conversations: true,
         cancellation: true,
         mid_turn_interrupt: true,
-        mid_turn_model_change: true,
+        mid_turn_model_change: false,
         mid_turn_prompt_injection: true,
         approvals: true,
         model_selection: true,
@@ -44,6 +49,8 @@ fn capabilities() -> AgentCapabilities {
         ..AgentCapabilities::default()
     }
 }
+
+const MINIMUM_VERSION: &str = "1.5.28";
 
 #[derive(Debug, Clone)]
 pub struct GeminiAdapter {
@@ -67,7 +74,10 @@ impl GeminiAdapter {
                 vendor: Some("Google".into()),
                 executable_names: vec![probe::EXECUTABLE.into()],
                 capabilities: capabilities(),
-                compatibility: AdapterCompatibility::default(),
+                compatibility: AdapterCompatibility {
+                    minimum_version: Some(MINIMUM_VERSION.into()),
+                    ..AdapterCompatibility::default()
+                },
             },
             command: vec![probe::EXECUTABLE.into()],
         }
@@ -105,6 +115,20 @@ impl AgentAdapter for GeminiAdapter {
 
     fn reports_every_turn_end(&self) -> bool {
         true
+    }
+
+    fn worker_instructions(&self) -> Option<&'static str> {
+        Some(COMMIT_INSTRUCTIONS)
+    }
+
+    fn setup_guide(&self) -> SetupGuide {
+        SetupGuide {
+            install: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+            update: "agy update",
+            sign_in: "agy login",
+            sign_in_check: &["login", "--status"],
+            reads_shared_skills: true,
+        }
     }
 
     fn classify_fault(&self, evidence: &FaultEvidence) -> Option<AgentFault> {

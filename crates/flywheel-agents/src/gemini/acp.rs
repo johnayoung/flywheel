@@ -572,7 +572,7 @@ impl AcpAgent {
         self.queue.push_back(AgentEvent::with_native(
             EventType::Warning,
             method,
-            json!({"message": message, "detail": params}),
+            json!({"message": message}),
         ));
         self.answer(id, method, Err(RpcError::method_not_found(message)));
         Ok(())

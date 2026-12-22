@@ -1059,9 +1059,6 @@ fn report_main(
         return 0;
     }
     if let Some(cwd) = read_only {
-        if let Err(message) = sent {
-            let _ = writeln!(err, "fw hub report: {message}");
-        }
         let artifacts = env
             .var(crate::reports::ARTIFACTS_ENV)
             .map(std::path::PathBuf::from);
@@ -1072,18 +1069,24 @@ fn report_main(
         } else {
             judged.claude_decision()
         };
-        if let Some(answer) = answer {
-            let _ = writeln!(out, "{answer}");
-            let _ = out.flush();
+        let written = answer.map_or(Ok(()), |answer| {
+            writeln!(out, "{answer}").and_then(|()| out.flush())
+        });
+        if written.is_err() {
+            return REFUSE_CALL;
         }
-        if let Some(body) = judged
+        let told = judged
             .refusal()
             .filter(|_| gemini)
             .zip(input.as_deref())
             .and_then(|(reason, body)| crate::perms::read_only::refused_report(body, reason))
-            && let Err(message) = send_report(refused, &mut body.as_slice(), env, &mut None)
-        {
-            let _ = writeln!(err, "fw hub report: {message}");
+            .map_or(Ok(None), |body| {
+                send_report(refused, &mut body.as_slice(), env, &mut None)
+            });
+        for message in [sent, told].into_iter().filter_map(Result::err) {
+            if writeln!(err, "fw hub report: {message}").is_err() {
+                break;
+            }
         }
         return 0;
     }
@@ -1135,6 +1138,8 @@ fn status_line_text(chain: Option<&str>, input: Option<&[u8]>) -> Vec<u8> {
     line.push(b'\n');
     line
 }
+
+const REFUSE_CALL: i32 = 2;
 
 fn send_report(
     args: ReportArgs,

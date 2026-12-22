@@ -58,7 +58,7 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-choice:has(input:checked) .sp-effect { color: var(--ink); border-left-color: var(--signal); background: var(--signal-soft); }
 .sp-owntext { width: 100%; border: 0; padding: 0; background: transparent; font: 400 13px var(--mono); color: var(--ink); outline: none; }
 .sp-owntext::placeholder { color: var(--ink-3); }
-.sp-actions { display: flex; align-items: center; gap: .5rem; margin-top: .2rem; }
+.sp-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .2rem; }
 .sp-spacer { flex: 1; }
 .sp-endnote { margin: -.4rem 0 0; text-align: right; }
 .sp-wait-line { margin: 0; display: flex; gap: .7rem; align-items: center; font: 400 12.5px/1.5 var(--mono); color: var(--ink-2); }
@@ -90,7 +90,7 @@ body.sp-specs #sp-main { display: flex; flex-direction: column; flex: 1; min-hei
 .sp-dc-text { margin: 0; font: 400 13px/1.55 var(--mono); color: var(--ink); }
 .sp-scope { grid-template-columns: 1fr 1fr; gap: .9rem !important; }
 .sp-scope ul { margin: .35rem 0 0; padding-left: 1rem; font: 400 11.5px/1.55 var(--mono); color: var(--ink-2); }
-.sp-foot { display: grid; gap: .7rem; padding-top: .4rem; }
+.sp-foot { display: grid; grid-template-columns: minmax(0, 1fr); gap: .7rem; padding-top: .4rem; }
 
 .sp-task-sess, .sp-task-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-size: 11px; }
 .sp-review { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); grid-template-rows: 1.5em 1.5em; gap: .1rem .6rem; align-items: center; font: 400 12px/1.45 var(--mono); }

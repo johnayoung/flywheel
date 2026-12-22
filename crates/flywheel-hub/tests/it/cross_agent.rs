@@ -7,22 +7,18 @@ const GEMINI: &str = "gemini";
 const START: &str = "start_session";
 
 async fn trio() -> TestHub {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
-    for sub in ["repo", "bin", "log"] {
-        std::fs::create_dir_all(root.join(sub)).unwrap();
-    }
-    let repo = root.join("repo");
+    let hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
     git(&repo, &["init", "-q", "-b", "main"]);
     for n in 0..2 {
-        std::fs::write(repo.join("f"), format!("{n}\n")).unwrap();
+        support::write(&repo.join("f"), &format!("{n}\n"));
         git(&repo, &["add", "f"]);
         git(&repo, &["commit", "-q", "-m", &format!("c{n}")]);
     }
     for name in ["no-codex", "no-agy"] {
-        fake_agent(&root.join("bin"), name, &root.join("log"));
+        fake_agent(&hub.root.join("bin"), name, &hub.root.join("log"));
     }
-    TestHub::open(dir, root, None).await
+    hub
 }
 
 async fn member(hub: &mut TestHub, kind: &str, name: &str, extra: Value) -> Agent {
@@ -33,11 +29,11 @@ async fn member(hub: &mut TestHub, kind: &str, name: &str, extra: Value) -> Agen
                 json!({ "name": "ws", "folders": [hub.root.join("repo")] }),
             )
             .await;
-        hub.workspace = Some(ws["id"].as_str().unwrap().to_owned());
+        hub.workspace = Some(support::text(&ws, "id").to_owned());
     }
     let mut body = json!({ "workspace_id": hub.workspace, "kind": kind, "name": name,
                            "cols": 100, "rows": 30 });
-    for (key, value) in extra.as_object().unwrap() {
+    for (key, value) in extra.as_object().into_iter().flatten() {
         body[key] = value.clone();
     }
     let view = hub.post("/api/sessions", body).await;
@@ -48,8 +44,8 @@ async fn member(hub: &mut TestHub, kind: &str, name: &str, extra: Value) -> Agen
 
 fn as_agent(hub: &TestHub, view: &Value) -> Agent {
     Agent {
-        name: view["name"].as_str().unwrap().to_owned(),
-        id: view["id"].as_str().unwrap().to_owned(),
+        name: support::text(view, "name").to_owned(),
+        id: support::text(view, "id").to_owned(),
         log: hub.root.join("log"),
         transcript: PathBuf::new(),
         hub: format!("http://{}", hub.addr),
@@ -61,7 +57,7 @@ async fn argv(hub: &TestHub, view: &Value) -> Vec<String> {
     let agent = as_agent(hub, view);
     agent.env(None).await;
     std::fs::read_to_string(agent.path("argv"))
-        .unwrap()
+        .unwrap_or_default()
         .split('\0')
         .map(str::to_owned)
         .collect()
@@ -69,8 +65,8 @@ async fn argv(hub: &TestHub, view: &Value) -> Vec<String> {
 
 async fn first_prompt(hub: &TestHub, view: &Value) -> String {
     let argv = argv(hub, view).await.join("\n");
-    let queue = hub.queue(view["id"].as_str().unwrap()).await;
-    let queued = queue["items"].as_array().unwrap().iter();
+    let queue = hub.queue(support::text(view, "id")).await;
+    let queued = queue["items"].as_array().into_iter().flatten();
     let queued: Vec<&str> = queued.filter_map(|i| i["text"].as_str()).collect();
     format!("{argv}\n{}", queued.join("\n"))
 }
@@ -289,14 +285,7 @@ async fn a_session_is_replaced_by_one_of_another_agent() {
         .await;
     assert!(said.contains("It runs on Codex"), "{said}");
     old.turn().await;
-    let deadline = Instant::now() + WAIT;
-    let new = loop {
-        if let Some(view) = hub.named("new").await {
-            break view;
-        }
-        assert!(Instant::now() < deadline, "no successor started");
-        sleep(Duration::from_millis(50)).await;
-    };
+    let new = support::eventually_async("the successor to start", WAIT, || hub.named("new")).await;
     let mut has = expected(CLAUDE, CODEX);
     has["model"] = json!("gpt-6-luna");
     assert_eq!(new["kind"], CODEX);

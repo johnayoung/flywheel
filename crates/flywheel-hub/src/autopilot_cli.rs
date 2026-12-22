@@ -125,13 +125,13 @@ pub(crate) fn worker_main(args: &WorkerArgs, out: &mut dyn Write, err: &mut dyn 
             0
         }
         Ok(session) => {
-            let _ = writeln!(
+            let said = writeln!(
                 out,
                 "started {} ({}): fw worker in {folder}",
                 str_field(&session, "name"),
                 str_field(&session, "id")
             );
-            0
+            i32::from(said.is_err())
         }
         Err(message) => fail(err, &message),
     }

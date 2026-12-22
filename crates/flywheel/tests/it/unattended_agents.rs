@@ -1,7 +1,9 @@
 #![cfg(target_os = "linux")]
 
 use crate::script;
-use crate::support::{confine, descendants_of, git, project_id_of, project_repo, signal, wait_for};
+use crate::support::{
+    confine, descendants_of, git, project_id_of, project_repo, signal, wait_for, wait_until_or,
+};
 use flywheel_core::lifecycle::{Lifecycle, Status, StopReason};
 use flywheel_core::store::{LifecycleFilter, LifecycleStore};
 use flywheel_core::store_sqlite::SqliteStore;
@@ -130,18 +132,17 @@ struct Env {
 }
 
 impl Env {
-    fn new(agent: Agent, scenario: &str) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().canonicalize().unwrap();
+    fn new(agent: Agent, scenario: &str) -> std::io::Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().canonicalize()?;
         for sub in ["bin", "control"] {
-            std::fs::create_dir_all(home.join(sub)).unwrap();
+            std::fs::create_dir_all(home.join(sub))?;
         }
-        std::fs::write(home.join("control/scenario"), scenario).unwrap();
+        std::fs::write(home.join("control/scenario"), scenario)?;
         std::fs::write(
             home.join(".gitconfig"),
             "[user]\nname = unattended\nemail = unattended@example.invalid\n",
-        )
-        .unwrap();
+        )?;
         script::write_script(
             &home.join("bin").join(agent.program),
             &format!("#!/bin/sh\n{COMMON}\n{}", agent.body),
@@ -149,28 +150,26 @@ impl Env {
         let repo = home.join("repo");
         let project = project_repo(&repo, &home, &home.join("flywheel-home"));
         let phase = project.join("tasks/active/01-unattended");
-        std::fs::create_dir_all(&phase).unwrap();
+        std::fs::create_dir_all(&phase)?;
         std::fs::write(
             phase.join("work.json"),
             r#"{"id": "work", "goal": "Add done.txt.", "graders": [{"type": "command", "name": "unit", "run": "test -f done.txt"}]}"#,
-        )
-        .unwrap();
-        Self {
+        )?;
+        Ok(Self {
             _dir: dir,
             home,
             repo,
             project,
             agent,
             workers: Vec::new(),
-        }
+        })
     }
 
-    fn start(&mut self) -> u32 {
+    fn start(&mut self) -> std::io::Result<u32> {
         let log = std::fs::File::options()
             .create(true)
             .append(true)
-            .open(self.home.join("worker.log"))
-            .unwrap();
+            .open(self.home.join("worker.log"))?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_fw"));
         command
             .args(["worker", "--agent", self.agent.id, "--effort", "low"])
@@ -178,7 +177,7 @@ impl Env {
             .args(["--lease-seconds", "3", "--reconcile-seconds", "1"])
             .current_dir(&self.repo)
             .stdin(Stdio::null())
-            .stdout(log.try_clone().unwrap())
+            .stdout(log.try_clone()?)
             .stderr(log);
         confine(
             &mut command,
@@ -186,8 +185,10 @@ impl Env {
             &self.home.join("flywheel-home"),
             &[&self.home.join("bin")],
         );
-        self.workers.push(command.spawn().unwrap());
-        self.workers.last().unwrap().id()
+        let worker = command.spawn()?;
+        let id = worker.id();
+        self.workers.push(worker);
+        Ok(id)
     }
 
     fn stop(&mut self) {
@@ -197,7 +198,7 @@ impl Env {
             for pid in pids {
                 signal(pid, libc::SIGKILL);
             }
-            let _ = worker.wait();
+            drop(worker.wait());
         }
     }
 
@@ -214,22 +215,20 @@ impl Env {
     }
 
     fn wait_status(&self, status: Status) -> Lifecycle {
-        let deadline = std::time::Instant::now() + WITHIN;
-        loop {
-            if let Some(run) = self.run().filter(|run| run.status == status) {
-                return run;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{} never {status:?}: {:?}\n{}\n{}",
-                self.agent.id,
-                self.run(),
-                self.log(),
-                std::fs::read_to_string(self.home.join("control/received.jsonl"))
-                    .unwrap_or_default()
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        wait_until_or(
+            &format!("{} to be {status:?}", self.agent.id),
+            WITHIN,
+            || self.run().filter(|run| run.status == status),
+            || {
+                format!(
+                    "{:?}\n{}\n{}",
+                    self.run(),
+                    self.log(),
+                    std::fs::read_to_string(self.home.join("control/received.jsonl"))
+                        .unwrap_or_default()
+                )
+            },
+        )
     }
 
     fn received(&self, method: &str) -> Vec<Value> {
@@ -270,10 +269,14 @@ impl Drop for Env {
     }
 }
 
-fn on_each_agent(check: fn(Agent)) {
+fn on_each_agent(check: fn(Agent) -> std::io::Result<()>) {
     std::thread::scope(|scope| {
         for agent in AGENTS {
-            scope.spawn(move || check(agent));
+            scope.spawn(move || {
+                if let Err(failure) = check(agent) {
+                    panic!("{}: {failure}", agent.id);
+                }
+            });
         }
     });
 }
@@ -281,14 +284,13 @@ fn on_each_agent(check: fn(Agent)) {
 #[test]
 fn a_usage_limit_parks_until_the_reset_and_continues_the_same_conversation() {
     on_each_agent(|agent| {
-        let mut env = Env::new(agent, "limit");
-        env.start();
+        let mut env = Env::new(agent, "limit")?;
+        env.start()?;
         let run = env.assert_continued_and_landed();
-        let reset: i64 = std::fs::read_to_string(env.home.join("control/reset"))
-            .unwrap()
+        let reset: i64 = std::fs::read_to_string(env.home.join("control/reset"))?
             .trim()
             .parse()
-            .unwrap();
+            .map_err(std::io::Error::other)?;
         assert_eq!(
             run.attempts[0].stop_reason,
             Some(StopReason::ProviderRateLimited)
@@ -299,14 +301,15 @@ fn a_usage_limit_parks_until_the_reset_and_continues_the_same_conversation() {
             agent.id
         );
         assert!(env.log().contains("session limit reached"), "{}", env.log());
+        Ok(())
     });
 }
 
 #[test]
 fn a_limit_nobody_can_date_waits_a_bounded_time_and_says_so() {
     on_each_agent(|agent| {
-        let mut env = Env::new(agent, "limit_unknown");
-        env.start();
+        let mut env = Env::new(agent, "limit_unknown")?;
+        env.start()?;
         let run = env.wait_status(Status::Interrupted);
         assert_eq!(
             run.attempts[0].stop_reason,
@@ -320,20 +323,22 @@ fn a_limit_nobody_can_date_waits_a_bounded_time_and_says_so() {
             env.log().contains("pausing pool-wide claiming until")
         });
         assert!(env.received(agent.resume).is_empty());
+        Ok(())
     });
 }
 
 #[test]
 fn a_killed_worker_continues_the_same_conversation_when_restarted() {
     on_each_agent(|agent| {
-        let mut env = Env::new(agent, "hang");
-        env.start();
+        let mut env = Env::new(agent, "hang")?;
+        env.start()?;
         wait_for("the agent to be working", WITHIN, || {
             env.home.join("control/stopped").exists()
                 && env.run().is_some_and(|run| run.session_id == "talk-1")
         });
         env.stop();
-        env.start();
+        env.start()?;
         env.assert_continued_and_landed();
+        Ok(())
     });
 }

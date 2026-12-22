@@ -368,7 +368,7 @@ impl Hub {
         taken
     }
 
-    fn take_report(
+    pub(super) fn take_report(
         &self,
         kind: SessionKind,
         generation: u64,

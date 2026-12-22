@@ -1,7 +1,9 @@
 use super::event::{Draft, What};
 use super::summary;
+use crate::report::LOST_AFTER;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 pub const RESUMED: &str = "TurnResumed";
 pub const BACKGROUND: &str = "BackgroundStarted";
@@ -51,6 +53,7 @@ pub struct Track {
     open: Vec<Open>,
     background: Vec<String>,
     compaction: Option<(PathBuf, u64)>,
+    idle_since: Option<Instant>,
 }
 
 fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -200,6 +203,19 @@ impl Track {
         Some(self.step("SubagentStart", Some(id), json!({ "agent_type": kind })))
     }
 
+    pub fn lost_end(&mut self, now: Instant) -> Vec<Step> {
+        let lost = self
+            .idle_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= LOST_AFTER);
+        if !lost {
+            return Vec::new();
+        }
+        self.idle_since = None;
+        self.running = false;
+        self.open.retain(|o| o.agent.is_some());
+        vec![self.end_turn(json!({}))]
+    }
+
     fn end_turn(&mut self, extra: Value) -> Step {
         self.turn = false;
         self.waiting = false;
@@ -217,6 +233,7 @@ impl Track {
                 ..Self::default()
             };
         }
+        self.idle_since = None;
         let agent = (conversation != root).then_some(conversation.as_str());
         match event {
             "SessionStart" => match agent {
@@ -386,6 +403,7 @@ impl Track {
             .and_then(Value::as_bool)
             == Some(true);
         if pending {
+            self.idle_since = None;
             if std::mem::replace(&mut self.waiting, true) {
                 return Vec::new();
             }
@@ -409,6 +427,8 @@ impl Track {
         if state == "idle" && self.turn && !self.running && !self.child_running() {
             return vec![self.end_turn(json!({}))];
         }
+        let settling = state == "idle" && self.turn && !self.child_running();
+        self.idle_since = settling.then(|| self.idle_since.unwrap_or_else(Instant::now));
         if std::mem::take(&mut self.waiting) {
             return vec![self.step(RESUMED, None, json!({}))];
         }

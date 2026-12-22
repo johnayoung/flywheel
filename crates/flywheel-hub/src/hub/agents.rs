@@ -7,8 +7,9 @@ use super::telemetry::{mark_relayed, name_session};
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::conversations::Conversation;
 use crate::pty::PtySession;
-use crate::report::Report;
+use crate::report::{LOST_AFTER, Report};
 use crate::state::SessionRecord;
+use crate::status::AgentStatus;
 use crate::telemetry::{Draft, What};
 use std::path::Path;
 use std::sync::Arc;
@@ -186,6 +187,38 @@ impl Hub {
             self.arm_rate_limit_resume(session);
         } else if prompt.is_some() {
             self.drop_rate_limit_resume(session);
+        }
+    }
+
+    pub(super) fn recover_lost_end(&self, record: &SessionRecord, read: &[Draft]) {
+        let generation = self.board().generation(&record.id);
+        let status =
+            generation.and_then(|generation| self.board().raw_status(&record.id, generation));
+        let open = generation.filter(|_| {
+            matches!(
+                status,
+                Some((AgentStatus::Working | AgentStatus::Blocked, ..))
+            )
+        });
+        let lost = match record.kind {
+            SessionKind::Codex => self.codex_lost_end(record, read, open.is_some()),
+            SessionKind::Gemini if open.is_some() => self.gemini_lost_end(record),
+            SessionKind::Gemini | SessionKind::Claude | SessionKind::Shell => Vec::new(),
+        };
+        let Some(generation) = open else {
+            return;
+        };
+        for report in lost {
+            eprintln!(
+                "fw hub: session {}: its turn ended and no hook said so in {} s: taking it as a \
+                 lost {} report",
+                record.id,
+                LOST_AFTER.as_secs(),
+                report.event
+            );
+            if let Err(e) = self.take_report(record.kind, generation, &report) {
+                eprintln!("fw hub: session {}: lost report not taken: {e}", record.id);
+            }
         }
     }
 

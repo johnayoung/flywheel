@@ -1,4 +1,5 @@
 use super::{TestHub, support};
+use crate::specs::{Work, draft, question, spec_id};
 use flywheel_hub::accounts::codex;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -29,10 +30,12 @@ async fn start() -> (TestHub, String) {
              at='{root}/launches/'$FLYWHEEL_HUB_SESSION\n\
              printf '%s\\0' \"$@\" > \"$at.args\"\n\
              env -0 > \"$at.tmp\" && mv \"$at.tmp\" \"$at.env\"\n\
+             [ -e '{root}/screen' ] && cat '{root}/screen'\n\
              exec sleep 600\n",
             root = root.display()
         ),
     );
+    std::fs::copy(root.join("codex"), root.join("gemini")).unwrap();
     let wid = hub.workspace().await;
     (hub, wid)
 }
@@ -410,5 +413,376 @@ async fn each_login_shows_the_quota_its_own_sessions_read() {
     }
     let home = hub.ok(Method::GET, "/api/accounts/codex/home", None).await;
     assert!(home.get("quota").is_none(), "{home}");
+    hub.stop().await;
+}
+
+async fn new_on(hub: &TestHub, wid: &str, account: &str, prompt: &str) -> (Value, Launch) {
+    let session = hub
+        .ok(
+            Method::POST,
+            "/api/sessions",
+            Some(
+                json!({"workspace_id": wid, "kind": "codex", "account": account,
+                        "prompt": prompt, "cols": 80, "rows": 24}),
+            ),
+        )
+        .await;
+    let launch = launch_of(hub, &session).await;
+    (session, launch)
+}
+
+async fn tool(hub: &TestHub, launch: &Launch, tool: &str, arguments: Value) -> String {
+    let answer: Value = hub
+        .http
+        .post(format!("http://{}/api/telemetry/mcp", hub.addr))
+        .header(
+            flywheel_hub::agent::SESSION_HEADER,
+            &launch.env[flywheel_hub::report::SESSION_ENV],
+        )
+        .header(
+            flywheel_hub::agent::SECRET_HEADER,
+            &launch.env[flywheel_hub::report::SECRET_ENV],
+        )
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": tool, "arguments": arguments}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let result = &answer["result"];
+    assert_ne!(result["isError"], true, "{tool}: {answer}");
+    result["content"][0]["text"].as_str().unwrap().to_owned()
+}
+
+async fn hook(launch: &Launch, event: &str, extra: Value) {
+    let mut payload = json!({"session_id": THREAD, "hook_event_name": event});
+    payload
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    reported(launch, "codex", event, payload).await;
+}
+
+async fn reported(launch: &Launch, source: &str, event: &str, payload: Value) {
+    let socket = launch.env[flywheel_hub::report::SOCKET_ENV].clone();
+    let report = flywheel_hub::report::Report {
+        session: launch.env[flywheel_hub::report::SESSION_ENV].clone(),
+        secret: launch.env[flywheel_hub::report::SECRET_ENV].clone(),
+        source: source.into(),
+        event: event.into(),
+        detail: None,
+        payload: Some(payload),
+    };
+    tokio::task::spawn_blocking(move || {
+        flywheel_hub::report::send(std::path::Path::new(&socket), &report)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+async fn session_where(hub: &TestHub, what: &str, is: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let listed = hub.ok(Method::GET, "/api/sessions", None).await;
+        let rows = listed.as_array().or_else(|| listed["sessions"].as_array());
+        if let Some(found) = rows.unwrap().iter().find(|s| is(s)) {
+            return found.clone();
+        }
+        assert!(Instant::now() < deadline, "no {what}: {listed}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+fn runs_on(hub: &TestHub, launch: &Launch, account: &str) {
+    assert_eq!(
+        launch.env.get("CODEX_HOME").map(String::as_str),
+        login_home(hub, account).to_str(),
+    );
+}
+
+fn allow_starts(hub: &TestHub) {
+    let mut tunables = hub.hub.tunables();
+    tunables.agent_starts.policy = flywheel_hub::state::StartPolicy::Allowed;
+    hub.hub.set_tunables(tunables);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_an_agent_starts_runs_on_the_callers_login_or_the_one_it_names() {
+    let (hub, wid) = start().await;
+    allow_starts(&hub);
+    add(&hub, "work", true).await;
+    add(&hub, "home", true).await;
+    let (_, lead) = new_on(&hub, &wid, "work", "lead").await;
+    for (name, asked, want) in [
+        ("inherits", None, Some("work")),
+        ("named", Some("home"), Some("home")),
+        ("own", Some("default"), None),
+    ] {
+        let mut arguments = json!({"name": name, "prompt": "do it"});
+        if let Some(asked) = asked {
+            arguments["account"] = asked.into();
+        }
+        tool(&hub, &lead, "start_session", arguments).await;
+        let session = session_where(&hub, name, |s| s["name"] == name).await;
+        assert_eq!(session["account"].as_str(), want, "{session}");
+        let launch = launch_of(&hub, &session).await;
+        match want {
+            Some(want) => runs_on(&hub, &launch, want),
+            None => assert_ne!(
+                launch.env.get("CODEX_HOME"),
+                lead.env.get("CODEX_HOME"),
+                "the CLI's own login"
+            ),
+        }
+    }
+    hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_spec_keeps_its_authors_login_when_resumed_and_when_built() {
+    let (hub, wid) = start().await;
+    allow_starts(&hub);
+    add(&hub, "work", true).await;
+    let (lead, launch) = new_on(&hub, &wid, "work", "lead").await;
+    tool(
+        &hub,
+        &launch,
+        "spec_start",
+        json!({"request": "add a dark mode"}),
+    )
+    .await;
+    let author = session_where(&hub, "spec author", |s| {
+        s["kind"] == "codex" && s["id"] != lead["id"]
+    })
+    .await;
+    let launch = launch_of(&hub, &author).await;
+    runs_on(&hub, &launch, "work");
+    let said = tool(
+        &hub,
+        &launch,
+        "spec_ask",
+        json!({"name": "dark-mode", "request": "add a dark mode",
+               "questions": [question("q1", "default")]}),
+    )
+    .await;
+    let spec = spec_id(&said);
+    hub.ok(
+        Method::POST,
+        &format!("/api/specs/{spec}/answer"),
+        Some(json!({"qid": "q1", "choice": 0})),
+    )
+    .await;
+
+    let author = author["id"].as_str().unwrap();
+    hub.ok(Method::POST, &format!("/api/sessions/{author}/kill"), None)
+        .await;
+    hub.wait_exited(author).await;
+    let resumed = hub
+        .ok(
+            Method::POST,
+            &format!("/api/specs/{spec}/resume"),
+            Some(json!({})),
+        )
+        .await;
+    let launch = launch_of(&hub, &resumed["session"]).await;
+    runs_on(&hub, &launch, "work");
+
+    hub.ok(
+        Method::POST,
+        &format!("/api/specs/{spec}/submit"),
+        Some(json!({})),
+    )
+    .await;
+    tool(&hub, &launch, "spec_draft", json!({ "draft": draft() })).await;
+    let (owner, work) = (std::sync::Arc::clone(&hub.hub), Work::new(hub.dir.path()));
+    let approved = tokio::task::spawn_blocking(move || owner.spec_approve(&spec, &work).unwrap())
+        .await
+        .unwrap();
+    assert!(approved.get("build_error").is_none(), "{approved}");
+    let build = session_where(&hub, "build session", |s| s["name"] == "build-dark-mode").await;
+    let launch = launch_of(&hub, &build).await;
+    runs_on(&hub, &launch, "work");
+    hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_auto_handoff_keeps_the_login() {
+    let (hub, wid) = start().await;
+    let mut tunables = hub.hub.tunables();
+    tunables.handoff.soft_pct = 50;
+    tunables.handoff.hard_pct = 75;
+    hub.hub.set_tunables(tunables);
+    add(&hub, "work", true).await;
+    let hint = "Ask Codex to do anything";
+    let idle = include_str!("../../../detect/fixtures/codex-idle.txt")
+        .replace(hint, &format!("\x1b[2m{hint}\x1b[0m"));
+    std::fs::write(hub.dir.path().join("screen"), idle).unwrap();
+    let (session, launch) = new_on(&hub, &wid, "work", "land the parser").await;
+    write_rollout(&hub, THREAD);
+    let rollout = hub.dir.path().join(format!(
+        "codex-home/sessions/2026/11/02/rollout-2026-11-02T10-00-00-{THREAD}.jsonl"
+    ));
+    hook(&launch, "SessionStart", json!({"source": "startup"})).await;
+    hook(
+        &launch,
+        "UserPromptSubmit",
+        json!({"prompt": "land the parser"}),
+    )
+    .await;
+    let count = json!({"timestamp": chrono::Utc::now().to_rfc3339(), "type": "event_msg",
+        "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": 90_000, "output_tokens": 10},
+            "last_token_usage": {"input_tokens": 90_000, "total_tokens": 90_010},
+            "model_context_window": 100_000}}});
+    let before = std::fs::read_to_string(&rollout).unwrap();
+    std::fs::write(&rollout, format!("{before}{count}\n")).unwrap();
+    hook(
+        &launch,
+        "Stop",
+        json!({"last_assistant_message": "half done"}),
+    )
+    .await;
+    let warned = queue_delivers(&hub, &session).await;
+    hook(&launch, "UserPromptSubmit", json!({ "prompt": warned })).await;
+    hook(
+        &launch,
+        "Stop",
+        json!({"last_assistant_message": "state saved"}),
+    )
+    .await;
+    let next = session_where(&hub, "successor", |s| s["continues"] == session["id"]).await;
+    assert_eq!(next["account"], "work", "{next}");
+    let launch = launch_of(&hub, &next).await;
+    runs_on(&hub, &launch, "work");
+    hub.stop().await;
+}
+
+async fn queue_delivers(hub: &TestHub, session: &Value) -> String {
+    let path = format!("/api/sessions/{}/queue", session["id"].as_str().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let queue = hub.ok(Method::GET, &path, None).await;
+        let mut items = queue["items"].as_array().into_iter().flatten();
+        if let Some(item) = items.find(|i| i["state"] == "delivered") {
+            return item["text"].as_str().unwrap().to_owned();
+        }
+        assert!(Instant::now() < deadline, "never delivered: {queue}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn status_is(hub: &TestHub, session: &Value, want: &str) -> Value {
+    let id = session["id"].as_str().unwrap().to_owned();
+    session_where(hub, &format!("{want} status"), |s| {
+        s["id"] == id.as_str() && s["agent"]["status"] == want
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_turn_whose_stop_report_was_lost_ends_from_its_rollout() {
+    let (hub, wid) = start().await;
+    let (session, launch) = new_on(&hub, &wid, "default", "fix it").await;
+    write_rollout(&hub, THREAD);
+    let rollout = hub.dir.path().join(format!(
+        "codex-home/sessions/2026/11/02/rollout-2026-11-02T10-00-00-{THREAD}.jsonl"
+    ));
+    let ends = |payload: Value| {
+        let line = json!({"timestamp": chrono::Utc::now().to_rfc3339(), "type": "event_msg",
+                          "payload": payload});
+        let before = std::fs::read_to_string(&rollout).unwrap();
+        std::fs::write(&rollout, format!("{before}{line}\n")).unwrap();
+    };
+    hook(&launch, "SessionStart", json!({"source": "startup"})).await;
+    hook(&launch, "UserPromptSubmit", json!({"prompt": "fix it"})).await;
+    status_is(&hub, &session, "working").await;
+    ends(json!({"type": "task_complete", "last_agent_message": "Fixed it."}));
+    let done = status_is(&hub, &session, "done").await;
+    assert_eq!(done["answer"]["text"], "Fixed it.", "{done}");
+
+    hook(
+        &launch,
+        "Stop",
+        json!({"last_assistant_message": "Fixed it."}),
+    )
+    .await;
+    hook(&launch, "UserPromptSubmit", json!({"prompt": "again"})).await;
+    status_is(&hub, &session, "working").await;
+    tokio::time::sleep(flywheel_hub::report::LOST_AFTER + Duration::from_secs(2)).await;
+    status_is(&hub, &session, "working").await;
+    ends(json!({"type": "turn_aborted", "reason": "interrupted"}));
+    status_is(&hub, &session, "idle").await;
+    hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gemini_turn_whose_stop_report_was_lost_ends_from_its_status_line() {
+    const CONVERSATION: &str = "3e7043a5-65fe-47b0-beeb-e65c36376721";
+    let (hub, wid) = start().await;
+    let session = hub
+        .ok(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({"workspace_id": wid, "kind": "gemini", "cols": 80, "rows": 24})),
+        )
+        .await;
+    let launch = launch_of(&hub, &session).await;
+    let of = |extra: Value| {
+        let mut payload =
+            json!({"conversationId": CONVERSATION, "rootConversationId": CONVERSATION});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        payload
+    };
+    reported(&launch, "gemini", "SessionStart", of(json!({}))).await;
+    reported(
+        &launch,
+        "gemini",
+        "PreInvocation",
+        of(json!({"invocationNum": 0, "lastUserInput": "fix it"})),
+    )
+    .await;
+    status_is(&hub, &session, "working").await;
+    reported(
+        &launch,
+        "gemini",
+        "statusline",
+        json!({"agent_state": "idle", "conversation_id": CONVERSATION}),
+    )
+    .await;
+    status_is(&hub, &session, "working").await;
+    status_is(&hub, &session, "done").await;
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn gemini_says_it_has_no_accounts_wherever_one_is_asked_for() {
+    let (hub, wid) = start().await;
+    let listed = hub.ok(Method::GET, "/api/accounts", None).await;
+    let gemini = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "gemini")
+        .unwrap();
+    assert_eq!(gemini["supported"], false, "{gemini}");
+    let why = "Gemini has no accounts here";
+    let said = refused(
+        &hub,
+        "/api/sessions",
+        json!({"workspace_id": wid, "kind": "gemini", "account": "work", "cols": 80, "rows": 24}),
+    )
+    .await;
+    assert!(said.contains(why), "{said}");
+    let state = hub.dir.path().join("state");
+    let (code, out, err) = super::cli(&hub, &["account", "ls"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(why), "{out}");
+    assert!(!state.join("gemini-accounts").exists());
     hub.stop().await;
 }

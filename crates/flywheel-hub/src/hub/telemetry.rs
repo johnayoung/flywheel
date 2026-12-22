@@ -16,6 +16,7 @@ pub(super) struct Capture {
     ended_by: Mutex<std::collections::HashMap<String, String>>,
     pub(super) token: Mutex<Option<String>>,
     pub(super) gemini: Mutex<std::collections::HashMap<String, crate::telemetry::gemini::Track>>,
+    pub(super) codex_ends: Mutex<std::collections::HashMap<String, Draft>>,
     pub(super) connecting: Mutex<HashSet<String>>,
 }
 
@@ -97,6 +98,7 @@ impl Hub {
         self.telemetry.record(&record.id, ends);
         let hooked = self.telemetry.hooked(&record.id);
         if hooked {
+            self.recover_lost_end(record, &drafts);
             let now = self.telemetry.snapshot(&record.id);
             drafts = crate::telemetry::codex::beside_hooks(
                 drafts,
@@ -185,6 +187,11 @@ impl Hub {
     pub(super) fn record_exit(&self, id: &str, reason: &str, by: Option<String>) {
         self.capture
             .status_lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        self.capture
+            .codex_ends
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);

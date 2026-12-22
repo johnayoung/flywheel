@@ -28,6 +28,7 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_SOCKET_PATH: usize = 100;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(4);
 const KEEP_ANSWERED: Duration = IO_TIMEOUT.saturating_mul(2);
+pub const LOST_AFTER: Duration = Duration::from_secs(10);
 const REPLY_MARGIN: Duration = Duration::from_millis(500);
 const MAX_ANSWERED: usize = 4096;
 
@@ -1219,6 +1220,7 @@ mod tests {
         let hook = Duration::from_secs(crate::agent::claude::HOOK_TIMEOUT_SECS);
         assert!(IO_TIMEOUT * 2 < hook, "{IO_TIMEOUT:?} x2 vs {hook:?}");
         assert!(KEEP_ANSWERED >= IO_TIMEOUT * 2);
+        assert!(LOST_AFTER > IO_TIMEOUT * 2);
         assert!(REPLY_MARGIN < IO_TIMEOUT);
     }
 

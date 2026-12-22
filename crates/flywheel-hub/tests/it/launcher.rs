@@ -3,12 +3,13 @@ mod logins;
 use crate::support;
 
 use flywheel_hub::remote::RuntimeInfo;
-use flywheel_hub::{HubOptions, ServerOptions, serve};
+use flywheel_hub::{Hub, HubOptions, ServerOptions, serve};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout};
@@ -17,6 +18,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 struct TestHub {
     dir: tempfile::TempDir,
+    hub: Arc<Hub>,
     addr: SocketAddr,
     token: String,
     http: reqwest::Client,
@@ -85,10 +87,13 @@ impl TestHub {
         }
         let claude = fake_agent(dir.path(), "claude", claude);
         let codex = fake_agent(dir.path(), "codex", codex);
+        let gemini = fake_agent(dir.path(), "gemini", "exec sleep 600");
         let mut options = HubOptions::new(dir.path().join("state"));
         options.default_shell = vec!["/bin/sh".into()];
         options.agents.claude = claude.to_string_lossy().into_owned();
         options.agents.codex = codex.to_string_lossy().into_owned();
+        options.agents.gemini = gemini.to_string_lossy().into_owned();
+        options.gemini_home = Some(dir.path().join("gemini-home"));
         options.report_command = Some(vec!["/opt/flywheel/bin/fw".into(), "hub".into()]);
         options.claude_config_dir = Some(dir.path().join("claude-config"));
         options.codex_home = Some(dir.path().join("codex-home"));
@@ -107,11 +112,17 @@ impl TestHub {
         .write(&dir.path().join("state"))
         .unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
-        let server = tokio::spawn(serve(listener, hub, ServerOptions::default(), async {
-            let _ = stopped.await;
-        }));
+        let server = tokio::spawn(serve(
+            listener,
+            Arc::clone(&hub),
+            ServerOptions::default(),
+            async {
+                let _ = stopped.await;
+            },
+        ));
         Self {
             dir,
+            hub,
             addr,
             token,
             http: reqwest::Client::new(),

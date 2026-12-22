@@ -7,7 +7,7 @@ use crate::pty::PtySession;
 use crate::queue::input_line::unsent_on_screen;
 use crate::report::Report;
 use crate::state::SessionRecord;
-use crate::telemetry::gemini::{self, Track};
+use crate::telemetry::gemini::{self, Step, Track};
 use crate::telemetry::{Draft, What, claude, now_ms};
 use crate::vt::TextSource;
 use serde_json::{Value, json};
@@ -154,6 +154,24 @@ impl Hub {
             }
             steps
         };
+        self.gemini_reports(report, steps)
+    }
+
+    pub(super) fn gemini_lost_end(&self, record: &SessionRecord) -> Vec<Report> {
+        let steps = self.with_track(&record.id, |track| track.lost_end(Instant::now()));
+        let blank = Report {
+            session: record.id.clone(),
+            secret: String::new(),
+            source: record.kind.as_str().to_owned(),
+            event: String::new(),
+            detail: None,
+            payload: None,
+        };
+        self.gemini_reports(&blank, steps)
+    }
+
+    fn gemini_reports(&self, report: &Report, steps: Vec<Step>) -> Vec<Report> {
+        let session = &report.session;
         let (tasks, steps): (Vec<_>, Vec<_>) = steps
             .into_iter()
             .partition(|s| matches!(s.event, gemini::BACKGROUND | gemini::BACKGROUND_END));

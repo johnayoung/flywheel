@@ -3,8 +3,9 @@ use crate::agent::codex::{self as cli, hooks};
 use crate::agent::{self, SessionKind};
 use crate::conversations::{self, Conversation};
 use crate::hub::loops::UNTRUSTED;
+use crate::report::{LOST_AFTER, Report};
 use crate::state::SessionRecord;
-use crate::telemetry::{claude, codex, now_ms};
+use crate::telemetry::{Draft, What, claude, codex, now_ms};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
@@ -143,6 +144,59 @@ impl Hub {
             return;
         }
         self.record_hook(session, SessionKind::Codex, event, payload, drafts);
+    }
+
+    pub(super) fn codex_lost_end(
+        &self,
+        record: &SessionRecord,
+        read: &[Draft],
+        open: bool,
+    ) -> Vec<Report> {
+        let mut ends = self
+            .capture
+            .codex_ends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for draft in read {
+            match draft.what {
+                What::TurnStarted { .. } => ends.remove(&record.id),
+                What::TurnFinished { .. } => ends.insert(record.id.clone(), draft.clone()),
+                _ => None,
+            };
+        }
+        let Some(end) = ends.get(&record.id) else {
+            return Vec::new();
+        };
+        let turn = self
+            .telemetry
+            .snapshot(&record.id)
+            .and_then(|snap| snap.turn_started);
+        let still_open = open && turn.is_some_and(|started| started <= end.ts);
+        if still_open && now_ms() - end.ts < LOST_AFTER.as_millis() as i64 {
+            return Vec::new();
+        }
+        let Some(end) = ends.remove(&record.id).filter(|_| still_open) else {
+            return Vec::new();
+        };
+        let What::TurnFinished { ending, .. } = end.what else {
+            return Vec::new();
+        };
+        let event = if ending.is_some() {
+            "Stop"
+        } else {
+            "Interrupt"
+        };
+        vec![Report {
+            session: record.id.clone(),
+            secret: String::new(),
+            source: record.kind.as_str().to_owned(),
+            event: event.to_owned(),
+            detail: None,
+            payload: Some(serde_json::json!({
+                "session_id": record.agent_session_id,
+                "last_assistant_message": ending,
+            })),
+        }]
     }
 
     pub(super) fn codex_rollout_exists(&self, thread: &str) -> bool {

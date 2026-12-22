@@ -311,3 +311,26 @@ fn agys_tool_names_become_the_ones_the_hub_groups_by() {
     );
     assert_eq!(call("send_message", &json!({})).0, "send_message");
 }
+
+#[test]
+fn an_idle_line_no_stop_follows_ends_the_turn_and_newer_work_does_not() {
+    let mut track = Track::default();
+    prompted(&mut track, "fix it");
+    assert!(feed(&mut track, &status("idle", false)).is_empty());
+    let late = Instant::now() + LOST_AFTER;
+    assert!(track.clone().lost_end(Instant::now()).is_empty());
+    assert_eq!(names(&track.clone().lost_end(late)), ["Stop"]);
+
+    let mut working = track.clone();
+    feed(&mut working, &status("working", false));
+    assert!(working.lost_end(late).is_empty());
+    let mut asking = track.clone();
+    feed(&mut asking, &status("idle", true));
+    assert!(asking.lost_end(late).is_empty());
+    let mut stopped = track.clone();
+    feed(&mut stopped, &hook("Stop", ROOT, json!({})));
+    assert!(stopped.lost_end(late).is_empty());
+
+    assert_eq!(names(&track.lost_end(late)), ["Stop"]);
+    assert!(track.lost_end(late).is_empty(), "once");
+}

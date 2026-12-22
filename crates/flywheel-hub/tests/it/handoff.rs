@@ -61,6 +61,10 @@ struct TestHub {
 
 impl TestHub {
     async fn start(codex: bool) -> Self {
+        Self::start_with(codex, None).await
+    }
+
+    async fn start_with(codex: bool, report: Option<Vec<String>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let repo = root.join("code/app");
@@ -71,10 +75,19 @@ impl TestHub {
         std::fs::write(repo.join("README"), "one\ntwo\n").unwrap();
         git(&repo, &["add", "README"]);
         git(&repo, &["commit", "-q", "-m", "init"]);
-        Self::open(dir, root, codex).await
+        Self::open_with(dir, root, codex, report).await
     }
 
     async fn open(dir: tempfile::TempDir, root: PathBuf, codex: bool) -> Self {
+        Self::open_with(dir, root, codex, None).await
+    }
+
+    async fn open_with(
+        dir: tempfile::TempDir,
+        root: PathBuf,
+        codex: bool,
+        report: Option<Vec<String>>,
+    ) -> Self {
         flywheel_hub::install_crypto_provider();
         let mut options = HubOptions::new(root.join("state"));
         options.default_shell = vec!["/bin/sh".into()];
@@ -95,6 +108,7 @@ impl TestHub {
         options.gemini_home = Some(root.join("gemini-home"));
         options.claude_config_dir = Some(root.join("claude-config"));
         options.codex_home = Some(root.join("codex-home"));
+        options.report_command = report;
         let hub = support::open_hub(options);
         hub.restore_sessions();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -819,9 +833,16 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gemini_never_reviews_by_name_by_setting_or_as_the_last_agent_installed() {
-    let hub = TestHub::start(false).await;
+async fn gemini_reviews_only_behind_the_read_only_hook_however_it_is_chosen() {
+    let hub = TestHub::start_with(
+        false,
+        Some(vec!["/opt/flywheel/bin/fw".into(), "hub".into()]),
+    )
+    .await;
     let wid = hub.workspace().await;
+    let mut tunables = hub.hub.tunables();
+    tunables.agent_defaults.gemini.permission_mode = Some("dangerously-skip-permissions".into());
+    hub.hub.set_tunables(tunables);
     let (author, _) = hub
         .spawn(json!({
             "workspace_id": wid, "kind": "gemini", "worktree": { "task": "solo" },
@@ -830,9 +851,26 @@ async fn gemini_never_reviews_by_name_by_setting_or_as_the_last_agent_installed(
     let (_, worktree) = hub.started("gemini", &author).await;
     commit(&worktree, &[("a.txt", "a\n")], "a");
     let path = format!("/api/sessions/{author}/review/reviewer");
-    let (status, why) = hub.refused(&path, json!({ "kind": "gemini" })).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(why.contains("gemini cannot review"), "{why}");
+    let held = |view: &Value| {
+        assert_eq!(view["kind"], "gemini", "{view}");
+        assert_eq!(view["launch"]["permission_mode"], "read-only", "{view}");
+        let id = support::text(view, "id");
+        let hooks = std::fs::read_to_string(
+            hub.root
+                .join("state/gemini")
+                .join(id)
+                .join("hub/.agents/hooks.json"),
+        )
+        .unwrap();
+        assert!(hooks.contains("--read-only "), "{hooks}");
+        id.to_owned()
+    };
+
+    let named = hub.post(&path, json!({ "kind": "gemini" })).await;
+    let first = held(&named["reviewer"]);
+    let said = support::text(&named, "read_only");
+    assert!(said.contains("hook refuses edits"), "{said}");
+    hub.started("gemini", &first).await;
     hub.as_running();
     let (code, _, err) = run_cli(&[
         "ask-review",
@@ -843,20 +881,47 @@ async fn gemini_never_reviews_by_name_by_setting_or_as_the_last_agent_installed(
         &hub.state_dir(),
     ])
     .await;
-    assert_eq!(code, 2, "{err}");
-    assert!(err.contains("gemini cannot review"), "{err}");
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("hook refuses edits"), "{err}");
 
     let mut tunables = hub.hub.tunables();
     tunables.reviewer = flywheel_hub::config::ReviewerChoice::Same;
-    hub.hub.set_tunables(tunables);
-    let planned = hub.post(&path, json!({ "dry_run": true })).await;
-    assert_eq!(planned["kind"], "claude", "{planned}");
-    let fallback = support::text(&planned, "fallback");
-    assert!(fallback.contains("gemini cannot review"), "{fallback}");
+    hub.hub.set_tunables(tunables.clone());
+    let same = hub.post(&path, json!({ "dry_run": true })).await;
+    assert_eq!(same["kind"], "gemini", "{same}");
+    assert_eq!(same["reused"], true, "{same}");
 
+    let (closed, said) = hub
+        .call(
+            reqwest::Method::DELETE,
+            &format!("/api/sessions/{first}"),
+            None,
+        )
+        .await;
+    assert!(closed.is_success(), "{said}");
+    tunables.reviewer = flywheel_hub::config::ReviewerChoice::Other;
+    hub.hub.set_tunables(tunables);
     std::fs::remove_file(hub.root.join("bin/claude")).unwrap();
-    let (_, why) = hub.refused(&path, json!({ "dry_run": true })).await;
-    assert!(why.contains("neither claude nor codex"), "{why}");
+    let last = hub.post(&path, json!({})).await;
+    let fallback = support::text(&last, "fallback");
+    assert!(fallback.contains("claude is not installed"), "{fallback}");
+    assert_ne!(held(&last["reviewer"]), first);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gemini_review_is_refused_where_no_hook_can_hold_it() {
+    let hub = TestHub::start(false).await;
+    let wid = hub.workspace().await;
+    let (author, _) = hub
+        .spawn(json!({
+            "workspace_id": wid, "kind": "gemini", "worktree": { "task": "solo" },
+        }))
+        .await;
+    let (_, worktree) = hub.started("gemini", &author).await;
+    commit(&worktree, &[("a.txt", "a\n")], "a");
+    let path = format!("/api/sessions/{author}/review/reviewer");
+    let (_, why) = hub.refused(&path, json!({ "kind": "gemini" })).await;
+    assert!(why.contains("cannot be held read-only"), "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

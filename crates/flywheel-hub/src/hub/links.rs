@@ -1,5 +1,5 @@
 use super::{Hub, HubError, HubEvent};
-use crate::agent;
+use crate::agent::{self, SessionKind};
 use crate::queue::Delivery;
 use crate::state::{
     PendingHandoff, SessionRecord, SessionState, StateError, new_id, validate_name,
@@ -39,6 +39,7 @@ impl Hub {
         prompt: &str,
         name: Option<&str>,
         reason: Option<&str>,
+        wanted: &super::Wanted<'_>,
     ) -> Result<(PendingHandoff, Vec<PendingHandoff>), HubError> {
         let from = self.store().session(id)?.clone();
         if !from.runs_agent() {
@@ -59,10 +60,14 @@ impl Hub {
         let reason = reason
             .map(crate::telemetry::summary::text)
             .filter(|r| !r.is_empty());
+        let choice = self.choose_agent(&from, from.kind, wanted)?;
+        self.agent_program(choice.kind)?;
         let handoff = PendingHandoff {
             id: new_id(),
             name,
             reason,
+            kind: (choice.kind != from.kind).then_some(choice.kind),
+            model: super::starts::trimmed(wanted.model),
             prompt,
             created_at: Utc::now(),
         };
@@ -83,7 +88,7 @@ impl Hub {
         prompt: Option<&str>,
         handoff: Option<&str>,
         name: Option<&str>,
-        account: Option<&str>,
+        wanted: &super::Wanted<'_>,
         another: bool,
     ) -> Result<SessionView, HubError> {
         let _gate = self
@@ -98,10 +103,6 @@ impl Hub {
             ))
             .into());
         }
-        let account = match account.map(str::trim).filter(|a| !a.is_empty()) {
-            Some(asked) => self.chosen_account(from.kind, Some(asked))?,
-            None => from.account.clone(),
-        };
         let prompt = prompt.filter(|p| !p.trim().is_empty());
         let chosen = match handoff.map(str::trim).filter(|h| !h.is_empty()) {
             Some(wanted) => Some(
@@ -130,6 +131,31 @@ impl Hub {
                     .into());
                 }
             },
+        };
+        let offered = chosen.as_ref().map(|h| h.kind.unwrap_or(from.kind));
+        let named = wanted.agent.map(str::trim).filter(|a| !a.is_empty());
+        let agent = named.or_else(|| chosen.as_ref()?.kind.map(|k| k.as_str()));
+        let same = named.is_none_or(|n| SessionKind::parse(n) == offered);
+        let model = wanted
+            .model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .or_else(|| chosen.as_ref()?.model.as_deref().filter(|_| same));
+        let choice = self.choose_agent(
+            &from,
+            from.kind,
+            &super::Wanted {
+                agent,
+                model,
+                account: wanted.account,
+            },
+        )?;
+        let launch = if choice.kind == from.kind {
+            choice.launch
+        } else {
+            self.tunables()
+                .agent_defaults
+                .fill(choice.kind, &choice.launch)
         };
         let legacy = || {
             self.telemetry()
@@ -199,7 +225,7 @@ impl Hub {
             }
         }
         let command = vec![
-            self.agent_program(from.kind)?
+            self.agent_program(choice.kind)?
                 .to_string_lossy()
                 .into_owned(),
         ];
@@ -215,20 +241,20 @@ impl Hub {
             id: new_id(),
             workspace_id: from.workspace_id.clone(),
             name,
-            kind: from.kind,
+            kind: choice.kind,
             cwd: from.cwd.clone(),
             command,
-            agent_session_id: from.kind.new_conversation(),
+            agent_session_id: choice.kind.new_conversation(),
             created_at: Utc::now(),
             state: SessionState::Running,
             fallback_command: None,
             worktree: from.worktree.clone(),
             companion_of: None,
-            launch: from.launch.clone(),
+            launch: (!launch.is_empty()).then_some(launch),
             reviewer: None,
             review_of: None,
             reviewing: from.reviewing.clone(),
-            account,
+            account: choice.account,
             continues: Some(from.id.clone()),
             opened_by: None,
             handoffs: Vec::new(),

@@ -1,3 +1,4 @@
+use crate::agent::SessionKind;
 use crate::autopilot::{AutopilotView, GateDecided, GateDecision, GateRefused};
 use crate::fanout::promote::{TaskDraft, TaskFilePlan, TaskSeed, TaskWritten};
 use crate::hub::{Hub, SessionView};
@@ -577,7 +578,7 @@ pub trait FlywheelProvider: Send + Sync + 'static {
         Err("this hub exports no specs".into())
     }
 
-    fn autopilot_command(&self, folder: &Path) -> Vec<String>;
+    fn autopilot_command(&self, folder: &Path, scope: &WorkerScope) -> Vec<String>;
 
     fn set_autopilot_paused(&self, folder: &Path, paused: bool) -> Result<bool, String>;
 
@@ -1039,8 +1040,17 @@ pub const WORKER_SESSION_NAME: &str = "fw worker";
 pub struct WorkerScope {
     pub tasks: Vec<String>,
     pub with_prereqs: bool,
-    pub agent: Option<String>,
+    pub agent: Option<SessionKind>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub account: Option<String>,
+}
+
+fn adapter_of(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::Claude => "claude-code",
+        SessionKind::Codex | SessionKind::Gemini | SessionKind::Shell => kind.as_str(),
+    }
 }
 
 impl WorkerScope {
@@ -1070,18 +1080,37 @@ impl WorkerScope {
         Ok(Self {
             tasks: unique,
             with_prereqs,
-            agent: None,
-            account: None,
+            ..Self::default()
         })
     }
 
-    pub fn with_agent(mut self, kind: crate::agent::SessionKind) -> Self {
-        use crate::agent::SessionKind;
-        self.agent = match kind {
-            SessionKind::Codex | SessionKind::Gemini => Some(kind.as_str().to_owned()),
-            SessionKind::Claude | SessionKind::Shell => None,
-        };
+    pub fn with_agent(mut self, kind: SessionKind) -> Self {
+        self.agent = kind.is_agent().then_some(kind);
         self
+    }
+
+    pub fn with_model(mut self, kind: Option<SessionKind>, model: &str) -> Result<Self, String> {
+        match kind {
+            Some(kind) => crate::agent::crossing::check_model(kind, model)?,
+            None => crate::agent::validate_model(model)?,
+        }
+        self.model = Some(model.to_owned());
+        Ok(self)
+    }
+
+    pub fn with_effort(mut self, effort: &str) -> Result<Self, String> {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if effort.is_empty()
+            || effort.starts_with('-')
+            || effort.len() > Self::MAX_ID
+            || !effort.chars().all(word)
+        {
+            return Err(format!(
+                "{effort:?} is not an effort: name a level the agent offers, such as low, medium or high"
+            ));
+        }
+        self.effort = Some(effort.to_owned());
+        Ok(self)
     }
 
     pub fn with_account(mut self, account: &str) -> Result<Self, String> {
@@ -1096,7 +1125,13 @@ impl WorkerScope {
             flags.push("--with-prereqs".to_owned());
         }
         if let Some(agent) = &self.agent {
-            flags.extend(["--agent".to_owned(), agent.clone()]);
+            flags.extend(["--agent".to_owned(), adapter_of(*agent).to_owned()]);
+        }
+        if let Some(model) = &self.model {
+            flags.extend(["--model".to_owned(), model.clone()]);
+        }
+        if let Some(effort) = &self.effort {
+            flags.extend(["--effort".to_owned(), effort.clone()]);
         }
         if let Some(account) = &self.account {
             flags.extend(["--account".to_owned(), account.clone()]);
@@ -1105,7 +1140,13 @@ impl WorkerScope {
     }
 
     pub fn of_command(command: &[String]) -> Option<Self> {
-        let at = command.iter().position(|a| a == WORKER_MARKER)?;
+        Self::choices_of(command).filter(|scope| !scope.tasks.is_empty())
+    }
+
+    pub fn choices_of(command: &[String]) -> Option<Self> {
+        let at = command
+            .iter()
+            .position(|a| a == WORKER_MARKER || a == AUTOPILOT_MARKER)?;
         let mut scope = Self::default();
         let mut args = command[at + 1..].iter();
         while let Some(arg) = args.next() {
@@ -1116,12 +1157,18 @@ impl WorkerScope {
             } else if arg == "--with-prereqs" {
                 scope.with_prereqs = true;
             } else if arg == "--agent" {
-                scope.agent = args.next().cloned();
+                scope.agent = args
+                    .next()
+                    .and_then(|id| SessionKind::agents().find(|k| adapter_of(*k) == id));
+            } else if arg == "--model" {
+                scope.model = args.next().cloned();
+            } else if arg == "--effort" {
+                scope.effort = args.next().cloned();
             } else if arg == "--account" {
                 scope.account = args.next().cloned();
             }
         }
-        (!scope.tasks.is_empty()).then_some(scope)
+        Some(scope)
     }
 
     pub fn members(&self, panel: &FlywheelPanel) -> Vec<String> {
@@ -1556,13 +1603,38 @@ mod tests {
         assert_eq!(WorkerScope::of_command(&argv), Some(scoped));
         let codex = WorkerScope::new(vec!["d".into()], false)
             .unwrap()
-            .with_agent(crate::agent::SessionKind::Codex)
+            .with_agent(SessionKind::Codex)
+            .with_model(Some(SessionKind::Codex), "gpt-6-luna")
+            .unwrap()
+            .with_effort("low")
+            .unwrap()
             .with_account("work")
             .unwrap();
         assert_eq!(
             codex.flags(),
-            ["--task=d", "--agent", "codex", "--account", "work"]
+            [
+                "--task=d",
+                "--agent",
+                "codex",
+                "--model",
+                "gpt-6-luna",
+                "--effort",
+                "low",
+                "--account",
+                "work"
+            ]
         );
+        let whole = WorkerScope::default().with_agent(SessionKind::Claude);
+        assert_eq!(whole.flags(), ["--agent", "claude-code"]);
+        let argv: Vec<String> = [WORKER_MARKER.to_owned()]
+            .into_iter()
+            .chain(whole.flags())
+            .collect();
+        assert_eq!(WorkerScope::of_command(&argv), None);
+        assert_eq!(WorkerScope::choices_of(&argv), Some(whole));
+        let gemini = Some(SessionKind::Gemini);
+        let refused = WorkerScope::default().with_model(gemini, "haiku");
+        assert!(refused.unwrap_err().contains("gemini-4-hydrogen-low"));
         let argv: Vec<String> = [WORKER_MARKER.to_owned()]
             .into_iter()
             .chain(codex.flags())
@@ -1572,6 +1644,9 @@ mod tests {
         assert_eq!(gemini.flags(), ["--agent", "gemini"]);
         let all = WorkerScope::default().with_account("me_2").unwrap();
         assert_eq!(all.flags(), ["--account", "me_2"]);
+        for bad in ["", "-x", "a b", "--once"] {
+            assert!(WorkerScope::default().with_effort(bad).is_err(), "{bad:?}");
+        }
         for bad in ["", "-x", "Work", "a b", "--once"] {
             assert!(WorkerScope::default().with_account(bad).is_err(), "{bad:?}");
         }

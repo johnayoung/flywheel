@@ -22,7 +22,7 @@ window.FwHubFlywheel = function (ctx) {
     seq: 0,
     run: null,
     pillSession: undefined,
-    accounts: null,
+    runs: null,
     pauseReasons: new Map(),
   };
 
@@ -506,6 +506,8 @@ window.FwHubFlywheel = function (ctx) {
     ago, span,
     pathOf, machineOfKey, labelFor, workspaceFor,
     section, outputButton,
+    runPickers: (key, disabled) => runPickers(key, "autopilot", disabled),
+    chosenRun: (key) => chosenRun(key, "autopilot"),
     termSize: () => (ctx.termSize ? ctx.termSize() : {}),
     refresh: () => ctx.refresh(),
     close: () => close(),
@@ -574,8 +576,7 @@ window.FwHubFlywheel = function (ctx) {
     }
     try {
       const request = { folder, workspace_id: workspace.id, another };
-      const account = where ? null : chosenAccount(folder);
-      if (account) Object.assign(request, account);
+      if (!where) Object.assign(request, chosenRun(folder, "worker"));
       if (scoped) {
         request.tasks = [taskId];
         request.with_prereqs = withPrereqs;
@@ -857,7 +858,7 @@ window.FwHubFlywheel = function (ctx) {
       icon("plus"),
       untrusted ? "Run fw trust first" : broken ? "Fix the config first" : panel.worker.live ? "Start another worker" : "Start worker here",
     );
-    const accountPick = accountSelect(folder, broken || !!untrusted);
+    const picks = runPickers(folder, "worker", broken || !!untrusted);
     const goto = workers.length
       ? el("button", {
         type: "button",
@@ -872,7 +873,7 @@ window.FwHubFlywheel = function (ctx) {
       el(
         "div",
         { className: "fw-daemons" },
-        daemonRow("worker", panel.worker, el("span", { className: "fw-daemon-actions" }, goto, accountPick, start)),
+        daemonRow("worker", panel.worker, el("span", { className: "fw-daemon-actions" }, goto, picks, start)),
         panel.intake ? pilot.row(folder, panel, daemonRow) : daemonRow("autopilot", panel.autopilot),
         el("div", { className: "fw-where" }, el("span", { textContent: panel.source }), el("span", { textContent: panel.store })),
       ),
@@ -942,6 +943,8 @@ window.FwHubFlywheel = function (ctx) {
 
   const workerAccountKey = (workspaceId) => `fw-hub.worker-account.${workspaceId}`;
 
+  const modelText = (kind) => (kind ? `default ${window.FwHubAgents.label(kind)} model` : "project's model");
+
   async function loadAccounts(key) {
     const workspace = (ui.workspaceId && workspaceById(ui.workspaceId)) || workspaceFor(key);
     const workspaceId = workspace ? workspace.id : null;
@@ -949,57 +952,94 @@ window.FwHubFlywheel = function (ctx) {
     const agents = (await shared.agents(api, via(key))).filter((a) => a.supported);
     if (ui.folder !== key) return;
     const remembered = workspaceId ? shared.read(workerAccountKey(workspaceId)) ?? `claude/${shared.remembered(workspaceId)}` : "";
-    ui.accounts = { folder: key, workspaceId, agents, pick: "" };
-    const picked = accountOf(ui.accounts, remembered);
-    if (picked && shared.ready(picked.account)) ui.accounts.pick = remembered;
+    const worker = { run: "", model: "", effort: "" };
+    ui.runs = { folder: key, workspaceId, agents, worker, autopilot: { run: "", model: "", effort: "" } };
+    const picked = runOf(remembered);
+    if (picked && (!picked.account || shared.ready(picked.account))) worker.run = remembered;
     renderDrawer();
   }
 
-  function accountOf(a, value) {
+  function runOf(value) {
     const [kind, name] = String(value || "").split("/");
-    const agent = a.agents.find((x) => x.kind === kind);
+    if (!window.FwHubAgents.is(kind)) return null;
+    if (!name) return String(value).includes("/") ? null : { kind, account: null };
+    const agent = ui.runs && ui.runs.agents.find((x) => x.kind === kind);
     const account = agent && agent.accounts.find((x) => x.name === name);
-    return account ? { agent, account } : null;
+    return account ? { kind, account, note: agent.note } : null;
   }
 
-  function chosenAccount(key) {
-    const a = ui.accounts;
-    const picked = a && a.folder === key ? accountOf(a, a.pick) : null;
-    return picked ? { agent: picked.agent.kind, account: picked.account.name } : null;
+  function chosenRun(key, daemon) {
+    const pick = ui.runs && ui.runs.folder === key ? ui.runs[daemon] : null;
+    const run = pick && runOf(pick.run);
+    const effort = pick && pick.effort ? { effort: pick.effort } : {};
+    if (!run) return effort;
+    return {
+      ...effort,
+      agent: run.kind,
+      ...(run.account ? { account: run.account.name } : {}),
+      ...(pick.model ? { model: pick.model } : {}),
+    };
   }
 
-  function accountSelect(key, disabled) {
+  function runPickers(key, daemon, disabled) {
     const shared = window.FwHubAccounts;
-    const a = ui.accounts && ui.accounts.folder === key ? ui.accounts : { agents: [], pick: "", workspaceId: null };
-    const base = "Account the worker's agents run under (fw worker --account); a Codex login runs them on Codex. CLI login is Claude's own";
-    const select = el(
+    const runs = ui.runs && ui.runs.folder === key ? ui.runs : null;
+    const pick = runs ? runs[daemon] : { run: "", model: "", effort: "" };
+    const accounts = (kind) => (runs && runs.agents.find((a) => a.kind === kind) || { accounts: [] }).accounts;
+    const base = `The agent and login the ${daemon} runs its tasks on (fw ${daemon} --agent, --account)`;
+    const run = el(
       "select",
-      { className: "fw-account", disabled, "aria-label": "Worker account" },
-      el("option", { value: "", textContent: "CLI login" }),
-      ...a.agents.filter((agent) => agent.accounts.length).map((agent) => el(
+      { className: "fw-account", disabled, "aria-label": `${daemon} agent and account` },
+      el("option", { value: "", textContent: "project's agent" }),
+      ...window.FwHubAgents.list.map(({ kind, label }) => el(
         "optgroup",
-        { label: agent.label },
-        ...agent.accounts.map((account) => el("option", {
-          value: `${agent.kind}/${account.name}`,
+        { label },
+        el("option", { value: kind, textContent: `${label}, CLI login` }),
+        ...accounts(kind).map((account) => el("option", {
+          value: `${kind}/${account.name}`,
           textContent: shared.ready(account) ? account.name : `${account.name} (signed out)`,
           disabled: !shared.ready(account),
         })),
       )),
     );
-    select.setAttribute("data-fw-worker-account", "");
-    select.value = a.pick;
+    run.setAttribute(`data-fw-${daemon}-account`, "");
+    run.value = pick.run;
+    const model = el("select", { className: "fw-account", "aria-label": `${daemon} model`, title: `The model of that agent (fw ${daemon} --model)` });
+    model.setAttribute(`data-fw-${daemon}-model`, "");
     const sync = () => {
-      const picked = accountOf(a, select.value);
-      select.title = picked && picked.agent.note ? `${base}. ${picked.agent.note}` : base;
-      select.classList.toggle("fw-account-token", !!picked);
+      const picked = runOf(run.value);
+      run.title = picked && picked.note ? `${base}. ${picked.note}` : base;
+      run.classList.toggle("fw-account-token", !!(picked && picked.account));
+      const agent = picked && window.FwHubAgents.of(picked.kind);
+      model.disabled = disabled || !agent;
+      model.replaceChildren(
+        el("option", { value: "", textContent: modelText(picked && picked.kind) }),
+        ...(agent ? agent.models.map((name) => el("option", { value: name, textContent: name })) : []),
+      );
+      model.value = pick.model;
     };
-    select.addEventListener("change", () => {
-      a.pick = select.value;
-      if (a.workspaceId) shared.write(workerAccountKey(a.workspaceId), select.value);
+    run.addEventListener("change", () => {
+      pick.run = run.value;
+      pick.model = "";
+      if (daemon === "worker" && runs && runs.workspaceId) shared.write(workerAccountKey(runs.workspaceId), run.value);
       sync();
     });
+    model.addEventListener("change", () => {
+      pick.model = model.value;
+    });
+    const effort = el(
+      "select",
+      { className: "fw-account", disabled, "aria-label": `${daemon} effort`, title: `How hard the agent thinks (fw ${daemon} --effort)` },
+      el("option", { value: "", textContent: "default effort" }),
+      ...["low", "medium", "high"].map((level) => el("option", { value: level, textContent: `${level} effort` })),
+    );
+    effort.setAttribute(`data-fw-${daemon}-effort`, "");
+    effort.value = pick.effort;
+    effort.addEventListener("change", () => {
+      pick.effort = effort.value;
+    });
     sync();
-    return select;
+    return [run, model, effort];
   }
 
   function pausesSection(folder, pauses) {

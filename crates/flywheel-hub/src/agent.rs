@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod codex;
+pub mod crossing;
 pub mod gemini;
 
 use crate::status::Signal;
@@ -41,6 +42,7 @@ pub struct Traits {
     pub screen_file: &'static str,
     pub screen_rules: &'static str,
     pub install: &'static str,
+    pub models: &'static str,
     pub expected: bool,
     pub update_args: Option<&'static [&'static str]>,
 }
@@ -65,6 +67,7 @@ const SHELL: Traits = Traits {
     screen_file: "shell.toml",
     screen_rules: include_str!("../detect/shell.toml"),
     install: "",
+    models: "",
     expected: false,
     update_args: None,
 };
@@ -336,13 +339,26 @@ impl AgentLaunch {
         }
     }
 
-    pub fn read_only(kind: SessionKind) -> Result<Self, &'static str> {
+    pub fn read_only(kind: SessionKind) -> Self {
         match kind {
-            SessionKind::Claude => Ok(claude::read_only_launch()),
-            SessionKind::Codex => Ok(codex::read_only_launch()),
-            SessionKind::Gemini => Err(gemini::NO_READ_ONLY),
-            SessionKind::Shell => Err("a shell reviews nothing"),
+            SessionKind::Claude => claude::read_only_launch(),
+            SessionKind::Codex => codex::read_only_launch(),
+            SessionKind::Gemini => gemini::read_only_launch(),
+            SessionKind::Shell => Self::default(),
         }
+    }
+
+    pub fn reviewer(kind: SessionKind) -> Self {
+        match kind {
+            SessionKind::Claude => claude::reviewer_launch(),
+            SessionKind::Codex | SessionKind::Gemini | SessionKind::Shell => Self::read_only(kind),
+        }
+    }
+
+    pub fn same_permissions(&self, other: &Self) -> bool {
+        self.permission_mode == other.permission_mode
+            && self.approval == other.approval
+            && self.sandbox == other.sandbox
     }
 
     pub fn bypasses_permissions(&self) -> bool {

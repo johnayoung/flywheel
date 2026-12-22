@@ -567,9 +567,10 @@ async fn a_spec_keeps_its_authors_login_when_resumed_and_when_built() {
     .await;
     tool(&hub, &launch, "spec_draft", json!({ "draft": draft() })).await;
     let (owner, work) = (std::sync::Arc::clone(&hub.hub), Work::new(hub.dir.path()));
-    let approved = tokio::task::spawn_blocking(move || owner.spec_approve(&spec, &work).unwrap())
-        .await
-        .unwrap();
+    let approved =
+        tokio::task::spawn_blocking(move || owner.spec_approve(&spec, &work, None).unwrap())
+            .await
+            .unwrap();
     assert!(approved.get("build_error").is_none(), "{approved}");
     let build = session_where(&hub, "build session", |s| s["name"] == "build-dark-mode").await;
     let launch = launch_of(&hub, &build).await;

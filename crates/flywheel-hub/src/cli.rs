@@ -310,6 +310,9 @@ enum HubCommand {
     /// deny the manual gates its work waits on (`fw approve` / `fw
     /// reject`, pinned to the gate shown).
     Autopilot(crate::autopilot_cli::AutopilotArgs),
+    /// Run `fw worker` in a new hub shell session in an adopted folder, on
+    /// the agent, model and account you choose.
+    Worker(crate::autopilot_cli::WorkerArgs),
     /// Fast-forward a worktree session's base onto its branch in the main
     /// checkout (git merge --ff-only), after printing exactly what runs.
     /// Refused when the main checkout is not on the base or has
@@ -381,7 +384,7 @@ struct TokenArgs {
     state: StateDirArg,
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 struct ReportArgs {
     /// The agent sending it.
     #[arg(long, value_parser = crate::agent::agent_parser())]
@@ -399,6 +402,11 @@ struct ReportArgs {
     /// run with the same input for the line that is shown.
     #[arg(long, value_name = "COMMAND")]
     chain: Option<String>,
+    /// With Claude Code's or agy's `PreToolUse`: answer the call as a
+    /// read-only session working in this folder would (reads pass, writes
+    /// are refused).
+    #[arg(long, value_name = "DIR")]
+    read_only: Option<std::path::PathBuf>,
     /// The event's JSON payload (Codex passes it as the last argument).
     payload: Option<String>,
 }
@@ -989,6 +997,7 @@ fn dispatch_verb(
         HubCommand::Verdict(args) => crate::verdict_cli::main(&args, out, err),
         HubCommand::Pr(args) => crate::pr_cli::main(&args, out, err),
         HubCommand::Autopilot(args) => crate::autopilot_cli::main(&args, out, err),
+        HubCommand::Worker(args) => crate::autopilot_cli::worker_main(&args, out, err),
     }
 }
 
@@ -1037,10 +1046,48 @@ fn report_main(
     let chain = cli.args.chain.clone();
     let event = cli.args.event.clone();
     let source = cli.args.source.clone();
+    let read_only = cli.args.read_only.clone();
     let mut input = None;
+    let refused = ReportArgs {
+        event: "PostToolUse".to_owned(),
+        stdin: true,
+        ..cli.args.clone()
+    };
     let sent = send_report(cli.args, stdin, env, &mut input);
     if status_line {
         let _ = out.write_all(&status_line_text(chain.as_deref(), input.as_deref()));
+        return 0;
+    }
+    if let Some(cwd) = read_only {
+        let artifacts = env
+            .var(crate::reports::ARTIFACTS_ENV)
+            .map(std::path::PathBuf::from);
+        let judged = crate::perms::read_only::verdict(input.as_deref(), &cwd, artifacts.as_deref());
+        let gemini = source == crate::agent::gemini::TRAITS.name;
+        let answer = if gemini {
+            judged.decision()
+        } else {
+            judged.claude_decision()
+        };
+        let written = answer.map_or(Ok(()), |answer| {
+            writeln!(out, "{answer}").and_then(|()| out.flush())
+        });
+        if written.is_err() {
+            return REFUSE_CALL;
+        }
+        let told = judged
+            .refusal()
+            .filter(|_| gemini)
+            .zip(input.as_deref())
+            .and_then(|(reason, body)| crate::perms::read_only::refused_report(body, reason))
+            .map_or(Ok(None), |body| {
+                send_report(refused, &mut body.as_slice(), env, &mut None)
+            });
+        for message in [sent, told].into_iter().filter_map(Result::err) {
+            if writeln!(err, "fw hub report: {message}").is_err() {
+                break;
+            }
+        }
         return 0;
     }
     match sent {
@@ -1091,6 +1138,8 @@ fn status_line_text(chain: Option<&str>, input: Option<&[u8]>) -> Vec<u8> {
     line.push(b'\n');
     line
 }
+
+const REFUSE_CALL: i32 = 2;
 
 fn send_report(
     args: ReportArgs,

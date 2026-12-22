@@ -800,7 +800,7 @@ impl Hub {
                 },
                 &mut argv,
                 &mut env,
-            );
+            )?;
             if let Some(prompt) = prompt.filter(|_| !resuming) {
                 argv.extend(agent::prompt_args(kind, prompt));
             }

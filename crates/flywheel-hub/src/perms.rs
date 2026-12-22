@@ -2,6 +2,7 @@ pub mod claude;
 pub mod codex;
 pub mod edit;
 pub mod journal;
+pub mod read_only;
 pub mod rule;
 pub mod shell;
 pub mod synth;

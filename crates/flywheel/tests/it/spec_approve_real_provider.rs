@@ -106,7 +106,9 @@ fn spec_approve_real_provider_exports_the_spec_and_writes_no_tasks() {
     let f = fixture();
     let id = ready_spec(&f);
     let hub = hub(&f);
-    let view = hub.spec_approve(&id, &ViaProvider(&f.provider)).unwrap();
+    let view = hub
+        .spec_approve(&id, &ViaProvider(&f.provider), None)
+        .unwrap();
     assert_eq!(view["spec"]["state"], "approved", "{view}");
     let export = PathBuf::from(view["spec"]["export_path"].as_str().unwrap());
     let markdown = std::fs::read_to_string(&export).unwrap();

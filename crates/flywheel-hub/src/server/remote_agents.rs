@@ -125,8 +125,9 @@ pub(super) fn start(
                      worktree there cut from your pushed branch. Its report (its closing \
                      message) wakes you through your children watch once {machine} forwards its \
                      telemetry here ([telemetry] upstream); message, check, or end it by its id. \
-                     It pushes its branch to origin for you to merge.",
+                     It pushes its branch to origin for you to merge.{note}",
                     machine = m.name(),
+                    note = hub.choice_note(caller, start.agent.as_deref()),
                 ));
             }
             Ok((status, json)) => {

@@ -20,7 +20,7 @@ fw hub commands "$id" --last > next.sh  # its newest shell block
   - Codex: `add work --agent codex` prints the `CODEX_HOME=... codex login` to run; `account check` says if it took. Settings, conversations, skills and rules stay the ones in `~/.codex`; plugins and MCP logins are the login's own.
   - A Codex conversation resumes only under its own login; for another, `continue SESSION --prompt TEXT --account NAME`.
 - **First prompt** (`--prompt`, 32 KiB): create only. **Model**: `claude --model` / `codex -m` / `agy --model` (effort is in agy's names).
-- **Permissions**: Claude `--permission-mode` (`bypassPermissions` warns, marks it `unchecked`); Codex `-a` approval, `-s` sandbox; Gemini `default` (asks), `accept-edits`, `auto`, `plan`, `dangerously-skip-permissions` (unset, agy itself approves edits and safe commands); reapplied on relaunch and restore.
+- **Permissions**: Claude `--permission-mode` (`bypassPermissions` warns, marks it `unchecked`); Codex `-a` approval, `-s` sandbox; Gemini `default` (asks), `accept-edits`, `auto`, `plan` (an instruction, not enforced), `read-only` (the hub's hook, below), `dangerously-skip-permissions` (unset, agy itself approves edits and safe commands); reapplied on relaunch and restore.
 - **Templates** (per workspace): kind, prompt, model, permissions, worktree; a taken name needs `--replace` or `--edit`. Launch: palette, `new --template NAME` (flags win). Defaults: `[agents.*]`.
 
 ## Suggested commands
@@ -81,7 +81,8 @@ A branch with a PR: a badge on its row (`#7`, checks), a PR section in Review, `
 
 - **Send to agent** (`fw hub handoff FROM TO`, `handoff.send`): a selection, message, block, or diff to another agent (any workspace or machine), one editable prompt.
 - **Shell output to agent** (`Alt O`, a shell's header **to <agent>**, pane menu, `fw hub handoff SHELL AGENT --output`): the last command's output, else the last 200 lines; a companion shell: its own agent.
-- **Ask for a review** (`fw hub ask-review`, Review drawer, `review.ask`): a read-only reviewer of the other kind (`review.reviewer`; Claude `plan`, Codex `-a never -s read-only`; never Gemini, whose `plan` can write) in the author's worktree, given `git diff <base>...HEAD`; one per author. Model: `--model` > author's > `agents.<kind>.model`.
+- **Ask for a review** (`fw hub ask-review`, Review drawer, `review.ask`): a read-only reviewer of the other kind (`review.reviewer`; Claude `plan`, Codex `-a never -s read-only`, Gemini `read-only`) in the author's worktree, given `git diff <base>...HEAD`; one per author. Model: `--model` > author's > `agents.<kind>.model`.
+- **Gemini `read-only`**: agy has no enforced mode, so the hub's `PreToolUse` hook refuses edits (its artifacts dir excepted), unknown tools, and any command not known to only read; reads in the work run, others ask. No hook (none written, `report_command` off): not started.
 - **Send findings to <author>** pastes the reviewer's latest reply back; closing the author closes its reviewers.
 
 ## Verified fan-out
@@ -122,8 +123,8 @@ fw hub fanout new demo --from-task fix-retry --agent claude:opus --agent claude:
 Repos flywheel knows (project id) get the verified loop, read-only (`--no-flywheel`: off); state: `$FLYWHEEL_HOME/projects/<id>/`. Untrusted `.flywheel.toml`: shows `fw trust`. **Postgres DSN:** `store`, else hub env.
 
 - Phases, tasks, `plans` (verified/total, spend), live runs, 12 newest runs + receipts, worker and autopilot liveness, claims, alerts (**Needs you** until **Mark seen**). Open: chip badge, `Alt F`, palette.
-- **Start worker here**: `fw worker` in a split; a task's **run**: `fw worker --task <id>` (offers unmet prereqs); `queued in <session>`: a scoped worker runs it. **Output**: `fw show`, redacted.
-- **Autopilot** (`fw hub autopilot`): **Start** (confirmed: lands unattended) = `fw autopilot` in a session; stop = Ctrl-C; pause/resume = `--pause|--resume`.
+- **Start worker here**: `fw worker` in a split; a task's **run**: `fw worker --task <id>` (offers unmet prereqs); pick its agent, login, model, effort (`fw hub worker FOLDER --agent --model --effort --account`; default: project's); `queued in <session>`: a scoped worker runs it. **Output**: `fw show`, redacted.
+- **Autopilot** (`fw hub autopilot`): **Start** (confirmed: lands unattended; same picks) = `fw autopilot` in a session; stop = Ctrl-C; pause/resume = `--pause|--resume`.
 - Shown: tier verdicts, newest deciding cycle (emitted, dropped + why), 20 newest decisions, parked gates. **Approve** / **Deny** = `fw approve` / `fw reject` pinned to the gate (one per gate; deny takes feedback), each an audit row.
 - **Evals** (`fw eval`): runs, progress, spend; **open**: each variant vs baseline (interval, MDE, verdict), the task x variant grid, a trial (verdict, trace, diff, oracle log).
 - A linked worktree reads its own store; `github*` sources: unlisted. Watcher per folder (stat 2s, re-read 15s).
@@ -191,13 +192,24 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 - **Fencing**: while a successor runs, the old session may only read, message it, hand off, end; messages to it go there.
 - **Rulings** (`record_ruling`: `topic` replaces, `retire` drops, `scope` `once` never passes on, `link`+`enforced_by`+`pointer` names the check; unlinked: debt (inspector, `fw hub rulings`)) and **saved state** (`save_state`: 1500 chars) pass on handoff.
 - **Asks**: `decide`, approvals need `context`, `recommendation`; several: typed `questions` (1-8; `choice` `multi` `confirm` `text` `output`), not numbered prose (refused; a closing message's: `text`).
-- **Agent starts**: `start_session`: a linked session as the caller (kind, perms; `account`; `top_level`: a root; `folder`: a workspace folder or a git worktree of one; `workspace`: another (name or id; its first folder)); `session_status`, `list_sessions`. A child does one job, reports via a `children` watch, is ended (idle `close_idle_after`: hub).
+- **Agent starts**: `start_session`: a linked session as the caller (agent, perms; `agent`: another, see Across agents; `account`; `top_level`: a root; `folder`: a workspace folder or a git worktree of one; `workspace`: another (name or id; its first folder)); `session_status`, `list_sessions`. A child does one job, reports via a `children` watch, is ended (idle `close_idle_after`: hub).
   Policy (pane menu, `fw hub starts --policy`, `agent_starts.policy`): `ask`, `allowed`, `off`; `[agent_starts]` limits; `fw hub new` in an agent obeys it. Account quota: refused at 95% of a window, noted from 80% (`session_status`).
-- **Agent ends**: `end_session` (`graceful`: `final_prompt` at turn end; `at_rest`; `to` itself: `at_rest` after this turn; caller (or owner) told only of surprises); `replace_session` (successor first; only `model` changes; itself: no `final_prompt`, successor takes owner/children/watches/rulings/state). Never mid-flight or over another's `ask_operator`; past `wait_minutes` (20; 120 max): off.
+- **Across agents**: `agent` (`claude`, `codex`, `gemini`) on `start_session`, `handoff`, `replace_session`, `request_review`, `fw hub continue`. The other agent gets its own default login and model (one of another agent's is refused), and the nearest permissions not wider; the reply names them:
+
+  | Starter's level | Claude | Codex | Gemini |
+  |---|---|---|---|
+  | read-only: `plan`; `never`+`read-only`; `read-only` | `plan` | `never`, `read-only` | `read-only` |
+  | asks: unset, `manual`, `dontAsk`; `untrusted`, `read-only`; `default` | `manual` | `on-request`, `read-only` | `default` |
+  | edits: `acceptEdits`; `workspace-write`; `accept-edits` | `acceptEdits` | `on-request`, `read-only` (narrower) | `accept-edits` |
+  | auto: `auto`; `danger-full-access`; `auto` | `auto` | `on-request`, `workspace-write` | `auto` |
+  | unchecked: `bypassPermissions`; `never`+`danger-full-access`; `dangerously-skip-permissions` | same | same | same |
+
+  A reviewer of another agent, and any Gemini one, is always read-only and records its verdict without a report file: Claude (`read-only`: no edit tools, never asks) and Gemini by the hook, Codex by its sandbox.
+- **Agent ends**: `end_session` (`graceful`: `final_prompt` at turn end; `at_rest`; `to` itself: `at_rest` after its turn; caller told only of surprises); `replace_session` (successor first; `agent`, `model` may change; itself: no `final_prompt`, successor takes owner/children/watches/rulings/state). Never mid-flight or over another's `ask_operator`; past `wait_minutes` (20, max 120): off.
 - **Close** (`end_session` `dry_run`/`close`, `fw hub close`, Close dialog) checklist (merged?, dirty, untracked, `target/` present, sharers): `remove` if clean and unshared (branch kept unless merged); `clean` own `target/`, `report` kept; `session` remove (default unless work at risk, a refused step, an open ask, a failed exit, or a kill; agent ends also dropped at hub start); rechecked.
 - **Specs** (tools `spec_start` `spec_ask` `spec_draft`, Specs view): `spec_start` `{request, folder?}` (Agent starts rules) shows its poster. `spec_ask`: one question per ambiguity (none: straight to `spec_draft`), each with a recommended and a simplest option; answers and discussion come as prompts. **Scrap** (before Approve) ends its session and deletes it; "start over" refills the request.
   A spec session runs with skills and slash commands off (`--disable-slash-commands`), no auto-memory, and no lead instructions.
-- **Draft** (`spec_draft`): a short what-doc: `name`, `outcome`, `scope_in`, `scope_out`, `criteria` `{id, text}` in the operator's terms; a new call adds a version. **Revise** restarts an authorless unapproved spec.
+- **Draft** (`spec_draft`): a short what-doc: `name`, `outcome`, `scope_in`, `scope_out`, `criteria` `{id, text}` in the operator's terms; a new call adds a version. Its author and builder can be any agent (builder default: the author's). **Revise** restarts an authorless unapproved spec.
 - **Approve** asks once, exports `NNNNN-FEATURE-<name>.md`, and starts one top-level session `build-<name>` in the spec's folder: it plans, uses workers, lands through the repo's normal path, and reports to the operator. The Specs view links it; **Start build** starts another when none runs; **Reopen** while none runs.
 - **Adopt** (`adopt_worktree`, `fw hub change`): a plain-git worktree tracked as if started (base: reflog, upstream, or the repo's branch).
 - **While ending**: its queue is held (senders told), then passed to a successor (else dropped); answers name what dies and dirty work (kept).

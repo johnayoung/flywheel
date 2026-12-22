@@ -331,11 +331,9 @@ impl Serialize for ReviewerChoice {
 
 impl ReviewerChoice {
     pub fn all() -> impl Iterator<Item = Self> {
-        [Self::Other, Self::Same].into_iter().chain(
-            SessionKind::agents()
-                .filter(|kind| crate::agent::AgentLaunch::read_only(*kind).is_ok())
-                .map(Self::Agent),
-        )
+        [Self::Other, Self::Same]
+            .into_iter()
+            .chain(SessionKind::agents().map(Self::Agent))
     }
 
     pub fn as_str(self) -> &'static str {
@@ -2131,7 +2129,7 @@ default_expiry = "1h"
 max_expiry = "30d"
 
 [review]
-reviewer = "other"         # other | same | claude | codex
+reviewer = "other"         # other | same | claude | codex | gemini
 
 [queue]
 typing_quiet = "8s"        # no typing this long before a queue delivers

@@ -648,10 +648,21 @@
       <span class="field-label">Name</span>
       <input type="text" id="sc-name" maxlength="100" spellcheck="false" autocomplete="off">
     </label>
-    <label class="field" id="sc-account-field" hidden>
-      <span class="field-label">Account <span class="field-hint">the old session's, unless you change it</span></span>
-      <select id="sc-account"></select>
-    </label>
+    <div class="ho-runs" id="sc-runs">
+      <label class="field">
+        <span class="field-label">Agent</span>
+        <select id="sc-agent"></select>
+      </label>
+      <label class="field">
+        <span class="field-label">Model</span>
+        <select id="sc-model"></select>
+      </label>
+      <label class="field" id="sc-account-field">
+        <span class="field-label">Account</span>
+        <select id="sc-account"></select>
+      </label>
+      <p class="field-hint" id="sc-runs-hint"></p>
+    </div>
     <label class="field ho-prompt">
       <span class="field-label">Prompt <span class="field-hint" id="sc-size"></span></span>
       <textarea id="sc-text" rows="20" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>

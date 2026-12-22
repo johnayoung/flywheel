@@ -283,7 +283,7 @@ window.FwHubHandoff = function (ctx) {
       const launched = await api("POST", `/api/sessions/${author.id}/review/reviewer`, kind ? { kind } : {});
       const reviewer = launched.reviewer;
       const how = launched.reused ? "Asked" : "Launched";
-      toast(`${how} ${reviewer ? reviewer.name : "the reviewer"} (${launched.kind}, read-only: ${launched.flags.join(" ")}) on ${launched.branch || "HEAD"} vs ${launched.base}.${launched.fallback ? ` ${launched.fallback}.` : ""}${launched.model_note ? ` ${launched.model_note}.` : ""}${launched.diff_truncated ? " The diff in its prompt is cut; it reads the rest itself." : ""}`);
+      toast(`${how} ${reviewer ? reviewer.name : "the reviewer"} (${launched.kind}) on ${launched.branch || "HEAD"} vs ${launched.base}.${launched.fallback ? ` ${launched.fallback}.` : ""}${launched.model_note ? ` ${launched.model_note}.` : ""}${launched.diff_truncated ? " The diff in its prompt is cut; it reads the rest itself." : ""} ${launched.read_only}`);
       const panel = panels.get(author.id);
       if (panel) panel.data = null;
       if (launched.replaced) toast(`${launched.replaced.name} (${launched.replaced.kind}) is replaced by ${reviewer ? reviewer.name : "the new reviewer"}: it is closed.`);
@@ -411,9 +411,9 @@ window.FwHubHandoff = function (ctx) {
     const data = panel.data;
     const kindPick = el(
       "select",
-      { className: "ho-kind", "aria-label": "Reviewer kind", title: "Which agent reviews (default: the other kind)" },
-      el("option", { value: "", textContent: "other kind" }),
-      window.FwHubAgents.list.filter((agent) => agent.reviews).map(({ kind }) => el("option", { value: kind, textContent: kind })),
+      { className: "ho-kind", "aria-label": "Reviewer kind", title: "Which agent reviews (default: Settings, review.reviewer)" },
+      el("option", { value: "", textContent: "default reviewer" }),
+      window.FwHubAgents.list.map(({ kind, label }) => el("option", { value: kind, textContent: label })),
     );
     kindPick.value = panel.kind || (reviewer ? reviewer.kind : "");
     kindPick.addEventListener("change", () => {

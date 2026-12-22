@@ -19,8 +19,10 @@ pub struct AgentStart {
     pub prompt: String,
     pub folder: Option<PathBuf>,
     pub worktree: Option<WorktreeRequest>,
+    pub agent: Option<String>,
     pub model: Option<String>,
     pub account: Option<String>,
+    pub read_only: bool,
     pub top_level: bool,
     pub reviewing: Option<String>,
     pub workspace: Option<String>,
@@ -252,6 +254,29 @@ impl Hub {
         Ok(view)
     }
 
+    fn choice_for(
+        &self,
+        from: &SessionRecord,
+        start: &AgentStart,
+    ) -> Result<super::choice::Choice, HubError> {
+        let mut choice = self.choose_agent(
+            from,
+            from.kind,
+            &super::Wanted {
+                agent: start.agent.as_deref(),
+                model: start.model.as_deref(),
+                account: start.account.as_deref(),
+            },
+        )?;
+        if start.read_only {
+            choice.launch = AgentLaunch {
+                model: choice.launch.model.take(),
+                ..AgentLaunch::reviewer(choice.kind)
+            };
+        }
+        Ok(choice)
+    }
+
     pub fn agent_start(
         self: &Arc<Self>,
         caller: &str,
@@ -272,8 +297,8 @@ impl Hub {
                 from.name
             )));
         }
-        let account = self.start_account(&from, start.account.as_deref())?;
-        self.quota_gate(from.kind, account.as_deref())?;
+        let choice = self.choice_for(&from, &start)?;
+        self.quota_gate(choice.kind, choice.account.as_deref())?;
         let name = trimmed(Some(&start.name))
             .ok_or_else(|| refused("give the new session a short name"))?;
         let name = validate_name(&name)?;
@@ -311,9 +336,9 @@ impl Hub {
             }),
             None => None,
         };
-        let mut launch: AgentLaunch = from.launch.clone().unwrap_or_default();
+        let mut launch = choice.launch;
         if let Some(model) = start_model(
-            from.kind,
+            choice.kind,
             start.model.as_deref(),
             start.top_level,
             self.tunables().worker_model.as_deref(),
@@ -324,13 +349,13 @@ impl Hub {
             id: new_id(),
             workspace_id: workspace.id.clone(),
             name: Some(self.unique_session_name(&name)),
-            kind: from.kind,
+            kind: choice.kind,
             prompt: Some(prompt),
             folder,
             worktree,
             in_worktree,
             launch: (!launch.is_empty()).then_some(launch),
-            account,
+            account: choice.account,
             created_at: Utc::now(),
             labels: Default::default(),
             build_budget: from.no_build_budget.then_some(false),
@@ -1004,7 +1029,8 @@ impl Hub {
                 "account and top_level are for a start on this machine (drop machine)",
             ));
         }
-        self.quota_gate(from.kind, from.account.as_deref())?;
+        let choice = self.choice_for(&from, start)?;
+        self.quota_gate(choice.kind, choice.account.as_deref())?;
         self.check_start_limits(caller)?;
         let name = trimmed(Some(&start.name))
             .ok_or_else(|| refused("give the new session a short name"))?;
@@ -1061,9 +1087,9 @@ impl Hub {
             .as_ref()
             .and_then(|w| trimmed(Some(&w.task)))
             .unwrap_or_else(|| name.clone());
-        let mut launch: AgentLaunch = from.launch.clone().unwrap_or_default();
+        let mut launch = choice.launch;
         if let Some(model) = start_model(
-            from.kind,
+            choice.kind,
             start.model.as_deref(),
             start.top_level,
             self.tunables().worker_model.as_deref(),
@@ -1072,7 +1098,7 @@ impl Hub {
         }
         let mut body = serde_json::json!({
             "origin": origin,
-            "kind": from.kind.as_str(),
+            "kind": choice.kind.as_str(),
             "name": name,
             "prompt": started_prompt(
                 &from,

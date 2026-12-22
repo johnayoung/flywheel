@@ -69,6 +69,7 @@ const GEMINI_MODES: &[&str] = &[
     "accept-edits",
     "auto",
     "plan",
+    "read-only",
     "dangerously-skip-permissions",
 ];
 const SANDBOXES: &[&str] = &["", "read-only", "workspace-write", "danger-full-access"];

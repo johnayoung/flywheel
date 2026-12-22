@@ -26,8 +26,8 @@ Desktop:
 - **Sign in.** Run the `CODEX_HOME=... codex login` that `fw hub account ls` prints, then `click --name check --exact`: the row reads `signed in`.
 - **Launch.** `press Alt+n`, pick Codex with `eval 'document.querySelector("input[type=radio][value=codex]").click()'`, `select work --css "#agent-account"`, `click --name Launch --role button`; `fw hub ls --json` shows `account: work`. Reopen the form: `work` is still picked.
 - **Resume.** With a conversation held under `work`, `select "CLI login" --css "#agent-account"`: its row in `Conversation` ends `(held under @work)` and is disabled.
-- **Handoff.** From a handoff card, `Review` opens the prompt with `Account`; pick another login and `Start session`.
-- **Worker.** Needs a hub with Flywheel on, its state dir `$FLYWHEEL_HOME/hub` and an `fw init` repo: `eval "flywheel.open('/path/to/repo')"`, `select work --css "[data-fw-worker-account]"`, `Start worker here`; the session's command ends `worker --agent codex --account work`.
+- **Handoff.** From a handoff card, `Review` opens the prompt with `Agent`, `Model` and `Account`: `select Codex --css "#sc-agent"` refills the other two with that agent's own; `Start session`.
+- **Worker.** Needs a hub with Flywheel on, its state dir `$FLYWHEEL_HOME/hub` and an `fw init` repo: `eval "flywheel.open('/path/to/repo')"`, `select work --css "[data-fw-worker-account]"` (a login, or `"Gemini, CLI login"`; default `project's agent`), then `[data-fw-worker-model]` and `[data-fw-worker-effort]`, `Start worker here`; the session's command ends `worker --agent codex --account work`. Autopilot's pickers are `[data-fw-autopilot-*]`. `fw init` writes skills to the real home: pass `--no-skills`.
 - **Remove.** `remove` twice within 4 s; refused with the pid while a session runs on the login.
 
 Phone (`fw hub drive viewport phone`): the settings rows, the launcher's `Account` and the worker's picker all fit without sideways scroll.

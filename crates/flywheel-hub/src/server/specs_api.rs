@@ -65,6 +65,8 @@ pub(super) struct ActBody {
     own: Option<String>,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    agent: Option<SessionKind>,
 }
 
 pub(super) async fn act(
@@ -90,7 +92,7 @@ pub(super) async fn act(
         "resume" => hub.spec_resume(&id),
         "scrap" => hub.spec_scrap(&id),
         "reopen" => hub.spec_reopen(&id),
-        "build" => hub.spec_build(&id),
+        "build" => hub.spec_build(&id, body.agent),
         "approve" => {
             hub.spec_approvable(&id)?;
             let Some(flywheel) = flywheel else {
@@ -100,7 +102,11 @@ pub(super) async fn act(
                         .into(),
                 )));
             };
-            hub.spec_approve(&id, &crate::hub::ViaProvider(flywheel.provider().as_ref()))
+            hub.spec_approve(
+                &id,
+                &crate::hub::ViaProvider(flywheel.provider().as_ref()),
+                body.agent,
+            )
         }
         other => Err(HubError::from(StateError::NotFound(format!(
             "spec action {other:?} (answer, discuss, submit, approve, build, resume, scrap, \

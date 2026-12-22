@@ -91,6 +91,7 @@ impl TestHub {
         let mut options = HubOptions::new(dir.path().join("state"));
         options.default_shell = vec!["/bin/sh".into()];
         options.agents.claude = fake_claude(dir.path()).to_string_lossy().into_owned();
+        options.agents.codex.clone_from(&options.agents.claude);
         options.report_command = Some(vec!["/opt/flywheel/bin/fw".into(), "hub".into()]);
         options.claude_config_dir = Some(dir.path().join("claude-config"));
         options.codex_home = Some(dir.path().join("codex-home"));
@@ -456,7 +457,7 @@ async fn a_killed_spec_session_resumes_with_every_answer_and_approval_locks_the_
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let work = Work::new(hub.dir.path());
-    let approved = hub.hub.spec_approve(&id, &work).unwrap();
+    let approved = hub.hub.spec_approve(&id, &work, None).unwrap();
     assert_eq!(approved["spec"]["state"], "approved");
     let path = PathBuf::from(approved["spec"]["export_path"].as_str().unwrap());
     let written = std::fs::read(&path).unwrap();
@@ -1054,7 +1055,7 @@ impl TestHub {
         self.fresh();
         let view = self
             .hub
-            .spec_approve(id, &Work::new(self.dir.path()))
+            .spec_approve(id, &Work::new(self.dir.path()), None)
             .unwrap();
         (view, self.launched().await)
     }
@@ -1838,13 +1839,33 @@ async fn a_build_session_that_hands_off_stays_the_specs_build() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_operator_picks_the_agent_that_builds_an_approved_spec() {
+    use flywheel_hub::agent::SessionKind;
+    let hub = TestHub::start().await;
+    let (id, _, _) = hub.ready_spec("other-builder").await;
+    let work = Work::new(hub.dir.path());
+    let refused = hub
+        .hub
+        .spec_approve(&id, &work, Some(SessionKind::Shell))
+        .unwrap_err();
+    assert!(refused.to_string().contains("claude, codex or gemini"));
+    let view = hub
+        .hub
+        .spec_approve(&id, &work, Some(SessionKind::Codex))
+        .unwrap();
+    let build = hub.hub.session(view["build"]["id"].as_str().unwrap());
+    assert_eq!(build.unwrap().record.kind, SessionKind::Codex, "{view}");
+    hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn approve_says_why_its_build_did_not_start() {
     let hub = TestHub::start().await;
     let (id, _, _) = hub.ready_spec("no-folder").await;
     std::fs::remove_dir_all(&hub.repo).unwrap();
     let view = hub
         .hub
-        .spec_approve(&id, &Work::new(hub.dir.path()))
+        .spec_approve(&id, &Work::new(hub.dir.path()), None)
         .unwrap();
     assert_eq!(view["spec"]["state"], "approved", "{view}");
     assert!(

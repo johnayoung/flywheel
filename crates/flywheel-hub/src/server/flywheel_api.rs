@@ -289,6 +289,8 @@ pub(super) struct WorkerRequest {
     #[serde(default)]
     with_prereqs: bool,
     agent: Option<SessionKind>,
+    model: Option<String>,
+    effort: Option<String>,
     account: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
@@ -317,6 +319,44 @@ fn account_refusal(hub: &crate::hub::Hub, kind: SessionKind, account: &str) -> O
         .map(|e| e.to_string())
 }
 
+pub(super) async fn chosen_scope(
+    app: &AppState,
+    mut scope: WorkerScope,
+    agent: Option<SessionKind>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    account: Option<&str>,
+) -> Result<WorkerScope, String> {
+    if let Some(kind) = agent {
+        if !kind.is_agent() {
+            return Err(format!(
+                "a worker runs {}, not a shell",
+                crate::agent::agents_or()
+            ));
+        }
+        scope = scope.with_agent(kind);
+    }
+    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        scope = scope.with_model(agent, model)?;
+    }
+    if let Some(effort) = effort.map(str::trim).filter(|e| !e.is_empty()) {
+        scope = scope.with_effort(effort)?;
+    }
+    if let Some(account) = account.map(str::trim).filter(|a| !a.is_empty()) {
+        let hub = Arc::clone(&app.hub);
+        let name = account.to_owned();
+        let kind = agent.unwrap_or(SessionKind::DEFAULT_AGENT);
+        let refused = tokio::task::spawn_blocking(move || account_refusal(&hub, kind, &name))
+            .await
+            .unwrap_or_else(|join| Some(format!("checking the account failed: {join}")));
+        if let Some(why) = refused {
+            return Err(why);
+        }
+        scope = scope.with_account(account)?;
+    }
+    Ok(scope)
+}
+
 enum StartRefused {
     Running { id: String, name: String },
     Hub(crate::hub::HubError),
@@ -330,32 +370,23 @@ pub(super) async fn start_worker(
         Ok(m) => m,
         Err(refusal) => return refusal.into_response(),
     };
-    let mut scope = match WorkerScope::new(std::mem::take(&mut request.tasks), request.with_prereqs)
+    let scope = match WorkerScope::new(std::mem::take(&mut request.tasks), request.with_prereqs) {
+        Ok(scope) => scope,
+        Err(why) => return error_response(StatusCode::BAD_REQUEST, &why),
+    };
+    let scope = match chosen_scope(
+        &app,
+        scope,
+        request.agent,
+        request.model.as_deref(),
+        request.effort.as_deref(),
+        request.account.as_deref(),
+    )
+    .await
     {
         Ok(scope) => scope,
         Err(why) => return error_response(StatusCode::BAD_REQUEST, &why),
     };
-    let kind = request.agent.unwrap_or(SessionKind::DEFAULT_AGENT);
-    if !kind.is_agent() {
-        return error_response(StatusCode::BAD_REQUEST, "a worker runs agents, not a shell");
-    }
-    scope = scope.with_agent(kind);
-    if let Some(account) = request.account.as_deref().map(str::trim)
-        && !account.is_empty()
-    {
-        let hub = Arc::clone(&app.hub);
-        let name = account.to_owned();
-        let refused = tokio::task::spawn_blocking(move || account_refusal(&hub, kind, &name))
-            .await
-            .unwrap_or_else(|join| Some(format!("checking the account failed: {join}")));
-        if let Some(why) = refused {
-            return error_response(StatusCode::BAD_REQUEST, &why);
-        }
-        scope = match scope.with_account(account) {
-            Ok(scope) => scope,
-            Err(why) => return error_response(StatusCode::BAD_REQUEST, &why),
-        };
-    }
     let (path, workspaces) = match adopted_folder(&app, &monitor, request.folder).await {
         Ok(found) => found,
         Err(refusal) => return refusal.into_response(),

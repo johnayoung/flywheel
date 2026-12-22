@@ -48,6 +48,7 @@ pub struct ReviewLaunch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_note: Option<String>,
     pub flags: Vec<String>,
+    pub read_only: &'static str,
     pub base: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -83,21 +84,24 @@ fn reviewer_model(
     request: &ReviewRequest,
     author: &SessionRecord,
     kind: SessionKind,
-) -> Option<String> {
+) -> Result<Option<String>, StateError> {
     let named = request
         .model
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty());
-    match named {
-        Some(model) => Some(model.to_owned()),
+    Ok(match named {
+        Some(model) => {
+            agent::crossing::check_model(kind, model).map_err(StateError::Invalid)?;
+            Some(model.to_owned())
+        }
         None if author.kind == kind => author
             .launch
             .as_ref()
             .and_then(|l| l.model.clone())
             .filter(|m| !m.trim().is_empty()),
         None => None,
-    }
+    })
 }
 
 fn claude_alias(model: &str) -> Option<&str> {
@@ -265,9 +269,6 @@ impl Hub {
                 StateError::Invalid(format!("a reviewer is {}", agent::agents_or())).into(),
             );
         }
-        if let Some(Err(why)) = request.kind.map(AgentLaunch::read_only) {
-            return Err(StateError::Invalid(why.into()).into());
-        }
         let review = crate::review::read(tools, &target).map_err(StateError::Conflict)?;
         let diff =
             crate::review::branch_diff(tools, &target, None, None).map_err(StateError::Conflict)?;
@@ -291,33 +292,25 @@ impl Hub {
             }
             None => {
                 let preferred = self.tunables().reviewer.preferred(author.record.kind);
-                let reviewers =
-                    || SessionKind::agents().filter(|kind| AgentLaunch::read_only(*kind).is_ok());
-                let why = match AgentLaunch::read_only(preferred) {
-                    Err(why) => Some(why.to_owned()),
-                    Ok(_) if installed(preferred) => None,
-                    Ok(_) => Some(format!("{} is not installed here", preferred.as_str())),
-                };
-                match why {
-                    None => (preferred, None),
-                    Some(why) => {
-                        let Some(other) =
-                            reviewers().find(|kind| *kind != preferred && installed(*kind))
-                        else {
-                            return Err(StateError::Invalid(format!(
-                                "neither {} is installed on this hub's PATH",
-                                reviewers()
-                                    .map(SessionKind::as_str)
-                                    .collect::<Vec<_>>()
-                                    .join(" nor ")
-                            ))
-                            .into());
-                        };
-                        (
-                            other,
-                            Some(format!("{why}: the reviewer is {}", other.as_str())),
-                        )
-                    }
+                if installed(preferred) {
+                    (preferred, None)
+                } else if let Some(other) =
+                    SessionKind::agents().find(|kind| *kind != preferred && installed(*kind))
+                {
+                    (
+                        other,
+                        Some(format!(
+                            "{} is not installed here: the reviewer is {}",
+                            preferred.as_str(),
+                            other.as_str()
+                        )),
+                    )
+                } else {
+                    return Err(StateError::Invalid(format!(
+                        "neither {} is installed on this hub's PATH",
+                        agent::agent_names().collect::<Vec<_>>().join(" nor ")
+                    ))
+                    .into());
                 }
             }
         };
@@ -331,9 +324,8 @@ impl Hub {
             REVIEW_DIFF_BYTES,
         );
         let tunables = self.tunables();
-        let mut read_only =
-            AgentLaunch::read_only(kind).map_err(|why| StateError::Invalid(why.into()))?;
-        read_only.model = reviewer_model(request, &author.record, kind);
+        let mut read_only = AgentLaunch::read_only(kind);
+        read_only.model = reviewer_model(request, &author.record, kind)?;
         let mut launch = tunables
             .agent_defaults
             .fill(kind, &read_only)
@@ -352,6 +344,10 @@ impl Hub {
             .and_then(|r| self.session(r).ok())
             .filter(|r| {
                 r.record.kind == kind
+                    && r.record
+                        .launch
+                        .as_ref()
+                        .is_some_and(|l| l.same_permissions(&launch))
                     && r.record.review_of.as_deref() == Some(author.record.id.as_str())
                     && self.pair_ref(r).running
             });
@@ -374,6 +370,7 @@ impl Hub {
             replaced,
             model_note,
             flags,
+            read_only: agent::crossing::read_only_words(kind),
             base: diff.base.clone(),
             branch: branch.clone(),
             prompt,
@@ -669,7 +666,7 @@ mod tests {
     fn a_plan_mode_reviewer_s_model_alias_is_pinned_to_the_author_s_id() {
         let plan = |model: &str| AgentLaunch {
             model: Some(model.to_owned()),
-            ..AgentLaunch::read_only(SessionKind::Claude).unwrap()
+            ..AgentLaunch::read_only(SessionKind::Claude)
         };
         let mut launch = plan("haiku");
         let note = pin_plan_model(
@@ -695,7 +692,7 @@ mod tests {
 
         let mut launch = plan("claude-haiku-5-5");
         assert_eq!(pin_plan_model(SessionKind::Claude, &mut launch, &[]), None);
-        let mut launch = AgentLaunch::read_only(SessionKind::Claude).unwrap();
+        let mut launch = AgentLaunch::read_only(SessionKind::Claude);
         assert_eq!(pin_plan_model(SessionKind::Claude, &mut launch, &[]), None);
         let mut launch = AgentLaunch {
             model: Some("haiku".into()),
@@ -708,27 +705,27 @@ mod tests {
     #[test]
     fn reviewers_launch_read_only() {
         assert_eq!(
-            AgentLaunch::read_only(SessionKind::Claude)
-                .unwrap()
-                .args(SessionKind::Claude),
+            AgentLaunch::read_only(SessionKind::Claude).args(SessionKind::Claude),
             ["--permission-mode", "plan"]
         );
         assert_eq!(
-            AgentLaunch::read_only(SessionKind::Codex)
-                .unwrap()
-                .args(SessionKind::Codex),
+            AgentLaunch::read_only(SessionKind::Codex).args(SessionKind::Codex),
             ["-a", "never", "-s", "read-only"]
         );
-        for kind in [SessionKind::Claude, SessionKind::Codex] {
-            let launch = AgentLaunch::read_only(kind).unwrap();
+        assert_eq!(
+            AgentLaunch::read_only(SessionKind::Gemini)
+                .permission_mode
+                .as_deref(),
+            Some("read-only")
+        );
+        for kind in SessionKind::agents() {
+            let launch = AgentLaunch::read_only(kind);
             assert!(!launch.bypasses_permissions());
             launch.validated(kind).unwrap();
+            assert_eq!(
+                ReviewerChoice::parse(kind.as_str()),
+                Ok(ReviewerChoice::Agent(kind))
+            );
         }
-        assert!(
-            AgentLaunch::read_only(SessionKind::Gemini)
-                .unwrap_err()
-                .contains("cannot review")
-        );
-        assert!(ReviewerChoice::parse("gemini").is_err());
     }
 }

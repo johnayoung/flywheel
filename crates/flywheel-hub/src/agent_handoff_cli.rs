@@ -1,4 +1,3 @@
-use crate::agent::{AgentLaunch, SessionKind};
 use crate::commands_cli::visible_controls;
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{find_session, session_label};
@@ -71,15 +70,15 @@ pub(crate) struct AskReviewArgs {
     /// The session whose work is reviewed (a worktree agent, its
     /// companion shell, or its reviewer: asks again).
     session: String,
-    /// The reviewer's kind, claude or codex (default: hub.toml
+    /// The reviewer's kind, always read-only (default: hub.toml
     /// review.reviewer, "other": Claude work gets Codex, any other gets
-    /// Claude; the other kind when that is not installed).
-    #[arg(long, value_parser = reviewer_kind)]
+    /// Claude; an installed one when that is not).
+    #[arg(long, value_parser = crate::agent::agent_parser())]
     kind: Option<String>,
     /// Compare against REF instead of the session's base.
     #[arg(long, value_name = "REF")]
     base: Option<String>,
-    /// The reviewer's model (claude --model / codex -m) [default: the
+    /// The reviewer's model (claude --model / codex -m / agy --model) [default: the
     /// author's when the reviewer is the same kind of agent, else hub.toml
     /// agents.<kind>.model, else the agent CLI's own]
     #[arg(long, conflicts_with_all = ["findings", "send_findings"])]
@@ -99,14 +98,6 @@ pub(crate) struct AskReviewArgs {
     json: bool,
     #[command(flatten)]
     endpoint: EndpointArgs,
-}
-
-fn reviewer_kind(raw: &str) -> Result<String, String> {
-    let kind = SessionKind::parse(raw)
-        .filter(|kind| kind.is_agent())
-        .ok_or_else(|| "a reviewer is claude or codex".to_owned())?;
-    AgentLaunch::read_only(kind)?;
-    Ok(raw.to_owned())
 }
 
 fn shown(text: &str) -> String {
@@ -365,7 +356,7 @@ fn run_ask_review(
                 "dry_run": args.dry_run,
             })),
         )?;
-        for key in ["fallback", "model_note"] {
+        for key in ["read_only", "fallback", "model_note"] {
             if let Some(note) = launched.get(key).and_then(Value::as_str) {
                 let _ = writeln!(err, "fw hub: {note}");
             }

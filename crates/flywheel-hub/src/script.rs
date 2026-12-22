@@ -1657,6 +1657,15 @@ pub(crate) struct ContinueArgs {
     /// session's numbered on (`docs` -> `docs 2`).
     #[arg(long)]
     name: Option<String>,
+    /// The agent that takes the work on. Default: the handoff's, else the
+    /// old session's. Another agent starts on its own default login and
+    /// model, with the nearest permissions that are not wider.
+    #[arg(long, value_parser = crate::agent::agent_parser())]
+    agent: Option<String>,
+    /// The new session's model. Default: the handoff's, else the old
+    /// session's.
+    #[arg(long)]
+    model: Option<String>,
     /// The account the new session runs under (`fw hub account ls`;
     /// `default`: the CLI's own login). Default: the old session's.
     #[arg(long, value_name = "NAME")]
@@ -1695,6 +1704,8 @@ pub(crate) fn continue_session(
                 "prompt": prompt,
                 "handoff": args.handoff,
                 "name": args.name,
+                "agent": args.agent,
+                "model": args.model,
                 "account": args.account,
                 "another": args.another,
             })),

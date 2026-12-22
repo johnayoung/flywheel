@@ -1,11 +1,11 @@
 use super::super::telemetry::{CLAUDE_VERSION_FILE, assumed_window};
-use super::{Hub, Wiring, options_of};
+use super::{Hub, HubError, Wiring, options_of};
 use crate::agent::{self, SessionKind, claude as cli};
 use crate::conversations::{self, Conversation};
 use crate::hub::loops::UNTRUSTED;
 use crate::queue::Submit;
 use crate::report::{self, Report};
-use crate::state::SessionRecord;
+use crate::state::{SessionRecord, StateError};
 use crate::telemetry::{Draft, What, claude, now_ms};
 use std::path::Path;
 use std::sync::PoisonError;
@@ -17,7 +17,19 @@ impl Hub {
         wiring: &Wiring<'_>,
         argv: &mut Vec<String>,
         env: &mut Vec<(String, String)>,
-    ) -> bool {
+    ) -> Result<bool, HubError> {
+        let options = options_of(record);
+        let held = options.permission_mode.as_deref() == Some(cli::READ_ONLY_MODE);
+        let hooked = record.agent_session_id.is_some()
+            && wiring.report.is_some_and(|report| !report.is_empty());
+        if held && !hooked {
+            return Err(StateError::Invalid(
+                "Claude cannot be held read-only here (this hub runs no hooks), so it was not \
+                 started"
+                    .into(),
+            )
+            .into());
+        }
         if wiring.spec_author {
             env.push((cli::NO_AUTO_MEMORY_ENV.to_owned(), "1".to_owned()));
         }
@@ -44,14 +56,15 @@ impl Hub {
                     autocompact: takes(cli::AUTOCOMPACT_SINCE).then_some(cli::AUTOCOMPACT_WINDOW),
                     artifacts: wiring.artifacts,
                     lead_instructions: wiring.lead,
+                    read_only: held.then_some(record.cwd.as_path()),
                 },
             ));
         }
         if wiring.spec_author {
             argv.push(cli::NO_SKILLS_FLAG.to_owned());
         }
-        argv.extend(options_of(record).args(record.kind));
-        resuming
+        argv.extend(options.args(record.kind));
+        Ok(resuming)
     }
 
     pub(super) fn claude_transcript_exists(

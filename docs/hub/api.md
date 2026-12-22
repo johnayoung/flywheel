@@ -42,7 +42,7 @@ Routes, WebSockets, plugins; [every mounted route](#route-index) and the event l
 | POST | `/api/sessions/{id}/relaunch` | `{"cols"?,"rows"?}`: an ended session, same id; 409 running. `{"never"}`: no upgrade relaunches |
 | POST | `/api/sessions/{id}/restart` | old `/relaunch` |
 | POST | `/api/sessions/relaunch-all` | `{"update"?,"kinds"?,"ids"?,"now"?}`: agents at their next safe point; `update`: each agent's CLI first; one that fails keeps its sessions (`updates[].kept`) |
-| POST | `/api/sessions/{id}/continue` | `{"handoff"?,"prompt"?,"name"?,"account"?,"another"?}` (default: pending): linked successor, 201; 409 one runs |
+| POST | `/api/sessions/{id}/continue` | `{"handoff"?,"prompt"?,"name"?,"agent"?,"model"?,"account"?,"another"?}` (default: pending): linked successor, 201; 409 one runs |
 | DELETE | `/api/sessions/{id}/handoffs/{handoff}` | dismiss a pending one (204) |
 | POST/DELETE | `/api/sessions/{id}/starts/{start}` | start `{"prompt"?,"name"?}` (201) / decline (204) a waiting start |
 | POST/DELETE | `/api/sessions/{id}/ends/{end}` | approve (200) / decline (204) an agent's end |
@@ -123,7 +123,7 @@ A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_sessio
 | GET | `/api/flywheel/task?folder=&task=` | as a fan-out seed |
 | POST | `/api/flywheel/tasks` | `{"folder","task_id","goal","phase"?,"prerequisites"?,"checks":[{"run","name"?}]}`, two-step; 400 invalid |
 | GET | `/api/flywheel/autopilot?folder=` | `intake` (+ 20 newest decisions), its sessions here |
-| POST | `/api/flywheel/autopilot/start` | `{"folder","confirm":true}` -> 201 its session; 409 running |
+| POST | `/api/flywheel/autopilot/start` | `{"folder","confirm":true,"agent"?,"model"?,"account"?}` -> 201 its session; 409 running |
 | POST | `/api/flywheel/autopilot/stop` | `{"folder"}` -> 202 (Ctrl-C) |
 | POST | `/api/flywheel/autopilot/pause` | `{"folder"}` -> `{"paused","changed"}` |
 | POST | `/api/flywheel/autopilot/resume` | as `pause` |
@@ -132,7 +132,7 @@ A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_sessio
 | POST | `/api/flywheel/steer/interrupt` | `{"folder","run"}`: as `say`, for `fw interrupt` |
 | POST | `/api/flywheel/pauses/clear` | `{"folder","ids"?\|"account"?\|"all"?,"reason"}` -> `{"cleared":[id]}`; 409 no match |
 | POST | `/api/flywheel/reland` | `{"folder","task","workspace_id"?,"cols"?,"rows"?}` -> 201 its session; 409 nothing to re-land or running |
-| POST | `/api/flywheel/worker` | `{"folder","workspace_id"?,"another"?,"tasks"?,"with_prereqs"?,"agent"?,"account"?,"cols"?,"rows"?}` -> 201 its session; 409 running, unless `another` |
+| POST | `/api/flywheel/worker` | `{"folder","workspace_id"?,"another"?,"tasks"?,"with_prereqs"?,"agent"?,"model"?,"effort"?,"account"?,"cols"?,"rows"?}` -> 201 its session; 409 running, unless `another` |
 
 Fan-outs off: 503.
 
@@ -382,7 +382,7 @@ Every event:
 | POST | `/api/sessions/{id}/answer` | open ask: `{"answers":[{index\|indices\|yes\|text\|skipped}],"note"?,"since"?,"preview"?}` / `{"text"}` -> `text` + broadcast's |
 | GET/POST | `/api/specs` | list / start `{"request","folder","kind"?}` -> 201 `session`; poster: credential |
 | GET | `/api/specs/{id}` | `spec` (`posted_by`, `build_session_id`), `reopenable`, `batches`, `questions`, `draft`, `session`, `build` |
-| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` (exports, starts `build-<name>`), `build` (when none runs), `resume`, `scrap` (deletes the spec, ends its session; `{id}` may be a spec session that has not asked; 409 once approved), `reopen` (409 while a build session runs); not peers |
+| POST | `/api/specs/{id}/{action}` | `answer` `{"qid","choice"\|"own"}`, `discuss` `{"qid","text"}`, `submit`, `approve` `{"agent"?}` (exports, starts `build-<name>`), `build` `{"agent"?}` (none runs), `resume`, `scrap` (deletes it, ends its session; `{id}` may be one that has not asked; 409 once approved), `reopen` (409 while a build session runs); not peers |
 
 ## Prompt queues
 

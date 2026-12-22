@@ -165,12 +165,15 @@ struct AgentHost {
 }
 
 impl AgentHost {
-    fn quota_note(&self, account: Option<&str>) -> String {
-        let caller = self.hub.store().session(&self.session).ok().cloned();
-        caller
-            .and_then(|c| self.hub.quota_gate(c.kind, account).ok().flatten())
+    fn start_note(&self, agent: Option<&str>, view: &crate::hub::SessionView) -> String {
+        let quota = self
+            .hub
+            .quota_gate(view.record.kind, view.record.account.as_deref())
+            .ok()
+            .flatten()
             .map(|n| format!(" {n}"))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        format!("{}{quota}", self.hub.choice_note(&self.session, agent))
     }
 }
 
@@ -196,8 +199,10 @@ impl mcp::Host for AgentHost {
                     base: base.clone(),
                     at: None,
                 }),
+            agent: args.agent.clone(),
             model: args.model.clone(),
             account: args.account.clone(),
+            read_only: false,
             top_level: args.top_level,
             reviewing: None,
             workspace: args.workspace.clone(),
@@ -228,7 +233,7 @@ impl mcp::Host for AgentHost {
                  list_sessions.{note}",
                 name = view.record.name,
                 id = view.record.id,
-                note = self.quota_note(view.record.account.as_deref()),
+                note = self.start_note(args.agent.as_deref(), &view),
             )),
             crate::hub::Opened::Started(view) => Ok(format!(
                 "Started {name} (id {id}), opened by you. It shows in list_sessions. Its report \
@@ -236,12 +241,13 @@ impl mcp::Host for AgentHost {
                  wait instead of polling session_status.{note}",
                 name = view.record.name,
                 id = view.record.id,
-                note = self.quota_note(view.record.account.as_deref()),
+                note = self.start_note(args.agent.as_deref(), &view),
             )),
             crate::hub::Opened::Waiting { request, .. } => Ok(format!(
                 "Waiting for the operator (request {rid}). You will get a message when it starts \
-                 or is declined. Keep working.",
+                 or is declined. Keep working.{note}",
                 rid = request.id,
+                note = self.hub.choice_note(&self.session, args.agent.as_deref()),
             )),
         }
     }
@@ -329,6 +335,7 @@ impl mcp::Host for AgentHost {
             name: args.name.clone(),
             prompt: args.prompt.clone(),
             final_prompt: args.final_prompt.clone(),
+            agent: args.agent.clone(),
             model: args.model.clone(),
             folder: args.folder.as_deref().map(std::path::PathBuf::from),
             worktree: args
@@ -476,10 +483,11 @@ impl mcp::Host for AgentHost {
         prompt: &str,
         name: Option<&str>,
         reason: Option<&str>,
+        wanted: &crate::hub::Wanted<'_>,
     ) -> Result<String, String> {
         let (kept, replaced) = self
             .hub
-            .propose_handoff(&self.session, prompt, name, reason)
+            .propose_handoff(&self.session, prompt, name, reason, wanted)
             .map_err(|e| e.to_string())?;
         let replaced = match replaced.as_slice() {
             [] => String::new(),
@@ -494,12 +502,13 @@ impl mcp::Host for AgentHost {
         let composed = self.hub.handoff_prompt(&self.session, &kept.prompt);
         Ok(format!(
             "Handoff {hid} is saved on the operator's Needs-you list; they start the new session \
-             from it.{replaced} If it does not show in Needs you, the operator can run: fw hub \
+             from it.{replaced}{note} If it does not show in Needs you, the operator can run: fw hub \
              continue {session} --handoff {hid}\n\nThe new session's first prompt as it stands \
              now ({chars} chars; the hub adds your current rulings, saved state, plan, and \
              watches when it starts). If it carries what no longer holds, retire those rulings \
              or save a shorter state now; then end your turn.\n\n{composed}",
             hid = kept.id,
+            note = self.hub.choice_note(&self.session, wanted.agent),
             session = self.session,
             chars = composed.chars().count(),
         ))

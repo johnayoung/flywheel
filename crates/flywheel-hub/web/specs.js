@@ -22,6 +22,8 @@ window.FwHubSpecs = function (ctx) {
     focusThread: false,
     request: "",
     folder: null,
+    author: window.FwHubAgents.fallback.kind,
+    builder: {},
     busy: false,
   };
 
@@ -272,6 +274,8 @@ window.FwHubSpecs = function (ctx) {
     return `<div class="sp-trouble"><span class="dot blocked"></span><span><b>Session stopped</b> before it asked anything.</span><button type="button" class="text-btn" data-sp-restart>start again</button><button type="button" class="text-btn" data-sp-drop>dismiss</button></div>`;
   }
 
+  const agentOptions = (pairs, value) => pairs.map(([v, text]) => `<option value="${v}"${v === value ? " selected" : ""}>${esc(text)}</option>`).join("");
+
   function newSpec() {
     const folders = ctx.folders() || [];
     if (!ui.folder || !folders.some((f) => f.path === ui.folder)) ui.folder = ctx.defaultFolder() || (folders[0] && folders[0].path) || null;
@@ -292,6 +296,7 @@ window.FwHubSpecs = function (ctx) {
       ${
         folders.length
           ? `<div class="sp-row"><label class="field sp-ws"><span class="field-label">Folder</span><select id="sp-folder">${options}</select></label>
+        <label class="field"><span class="field-label">Written by</span><select id="sp-author">${agentOptions(window.FwHubAgents.list.map((a) => [a.kind, a.label]), ui.author)}</select></label>
         <button type="button" class="slab" data-sp-start${ui.busy ? " disabled" : ""}>Start spec ${svg("send")}</button></div>`
           : `<p class="sp-note">Add a workspace with a folder first: the spec session works in one.</p>`
       }
@@ -389,6 +394,7 @@ window.FwHubSpecs = function (ctx) {
     </details>`;
   }
 
+  const built = (r) => (ui.builder[r.spec.id] ? { agent: ui.builder[r.spec.id] } : undefined);
   const sessionLink = (s) => (s ? `<button type="button" class="text-btn" data-sp-session="${esc(s.id)}">${esc(s.name)}</button> <span class="pm-kind">${esc(s.model || "default model")}</span>` : "");
   const buildLive = (r) => !!r.build && !!r.build.live && sessionLive(r.build.id, true);
 
@@ -412,14 +418,15 @@ window.FwHubSpecs = function (ctx) {
     const list = (xs) => `<ul>${xs.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>`;
     const critRows = crit.map((c) => `<li class="sp-dc"><span class="sp-doc-id">${esc(c.id)}</span><div><p class="sp-dc-text">${esc(c.text)}</p></div></li>`).join("");
     const off = (ok) => (ok && !ui.busy ? "" : " disabled");
+    const builder = `<select class="sp-builder" id="sp-builder" aria-label="Agent that builds it" title="The agent that builds it">${agentOptions([["", "Built by its author's agent"], ...window.FwHubAgents.list.map((a) => [a.kind, `Built by ${a.label}`])], ui.builder[r.spec.id] || "")}</select>`;
     let foot;
     if (ph === "approved") {
       const build = r.build ? `<div class="sp-review"><span class="field-label">Build session</span><span class="sp-task-note">${buildLive(r) ? "working" : "not running"}</span><span class="sp-task-sess">${sessionLink(r.build)}</span></div>` : "";
       foot = `${r.spec.export_path ? `<p class="sp-note">Exported to <code>${esc(r.spec.export_path)}</code>.</p>` : ""}${build}
-        <div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab ghost" data-sp-reopen${off(r.reopenable)}>Reopen</button><button type="button" class="slab" data-sp-build${off(r.buildable && !buildLive(r))}>Start build</button></div>`;
+        <div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab ghost" data-sp-reopen${off(r.reopenable)}>Reopen</button>${builder}<button type="button" class="slab" data-sp-build${off(r.buildable && !buildLive(r))}>Start build</button></div>`;
     } else if (ph === "ready") {
       foot = `<p class="sp-note">Approving locks the spec, writes it to the project's specs, and starts one build session that plans it, uses workers, and lands it.</p>
-        <div class="sp-actions"><button type="button" class="slab ghost" data-sp-edit>Edit answers</button><span class="sp-spacer"></span><button type="button" class="slab" data-sp-approve${off(true)}>Approve spec</button></div>`;
+        <div class="sp-actions"><button type="button" class="slab ghost" data-sp-edit>Edit answers</button><span class="sp-spacer"></span>${builder}<button type="button" class="slab" data-sp-approve${off(true)}>Approve spec</button></div>`;
     } else {
       foot = `<div class="sp-actions"><span class="sp-spacer"></span><button type="button" class="slab" data-sp-pane="interview">Back to the questions</button></div>`;
     }
@@ -530,7 +537,7 @@ window.FwHubSpecs = function (ctx) {
     ui.busy = true;
     render();
     try {
-      const out = await rawApi("POST", "/api/specs", { request: text, folder });
+      const out = await rawApi("POST", "/api/specs", { request: text, folder, kind: ui.author });
       ui.request = "";
       if (out && out.id) {
         setActive(out.id);
@@ -667,6 +674,8 @@ window.FwHubSpecs = function (ctx) {
 
   main.addEventListener("change", (e) => {
     if (e.target.id === "sp-folder") ui.folder = e.target.value;
+    if (e.target.id === "sp-author") ui.author = e.target.value;
+    if (e.target.id === "sp-builder" && record()) ui.builder[record().spec.id] = e.target.value;
   });
 
   let ownTimer = null;
@@ -758,7 +767,7 @@ window.FwHubSpecs = function (ctx) {
         if (!yes) return;
         ui.busy = true;
         render();
-        return act(r, "approve", undefined, (out) => {
+        return act(r, "approve", built(r), (out) => {
           if (out && out.build_error) toast(`${r.spec.name} approved, but its build did not start: ${out.build_error}`, { timeout: 6000, tone: "bad" });
           else toast(out && out.build ? `${r.spec.name} approved: ${out.build.name} is building it.` : `${r.spec.name} approved.`);
           loadList();
@@ -769,7 +778,7 @@ window.FwHubSpecs = function (ctx) {
         });
       });
     } else if ("spBuild" in ds) {
-      act(r, "build", undefined, (out) => {
+      act(r, "build", built(r), (out) => {
         toast(out && out.build ? `${r.spec.name}: ${out.build.name} is building it.` : `${r.spec.name}: build started.`);
         if (ctx.refresh) ctx.refresh();
       });

@@ -1,10 +1,12 @@
-use super::flywheel_api::{Refusal, adopted_folder, monitor, off_runtime, still_reading};
+use super::flywheel_api::{
+    Refusal, adopted_folder, chosen_scope, monitor, off_runtime, still_reading,
+};
 use super::{ApiJson, ApiQuery, AppState, error_response};
 use crate::autopilot::{
     AutopilotView, GateDecision, GateRefused, MAX_FEEDBACK_CHARS, autopilot_session_command,
     autopilot_session_name, gate_decided_event, with_history,
 };
-use crate::flywheel::{FlywheelMonitor, runs_autopilot, valid_run_id};
+use crate::flywheel::{FlywheelMonitor, WorkerScope, runs_autopilot, valid_run_id};
 use crate::hub::CreateSession;
 use axum::Json;
 use axum::extract::State;
@@ -105,6 +107,10 @@ pub(super) struct StartRequest {
     workspace_id: Option<String>,
     #[serde(default)]
     confirm: bool,
+    agent: Option<crate::agent::SessionKind>,
+    model: Option<String>,
+    effort: Option<String>,
+    account: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
 }
@@ -126,6 +132,19 @@ pub(super) async fn start(
              confirm to start it (\"confirm\": true)",
         );
     }
+    let scope = match chosen_scope(
+        &app,
+        WorkerScope::default(),
+        request.agent,
+        request.model.as_deref(),
+        request.effort.as_deref(),
+        request.account.as_deref(),
+    )
+    .await
+    {
+        Ok(scope) => scope,
+        Err(why) => return error_response(StatusCode::BAD_REQUEST, &why),
+    };
     let (monitor, path, workspaces) = match resolve(&app, request.folder).await {
         Ok(found) => found,
         Err(response) => return response,
@@ -162,7 +181,8 @@ pub(super) async fn start(
             return Err(StartRefused::Elsewhere { pid: view.pid });
         }
         let name = autopilot_session_name(sessions.iter().map(|s| s.record.name.as_str()));
-        let command = autopilot_session_command(&starter.provider().autopilot_command(&folder));
+        let command =
+            autopilot_session_command(&starter.provider().autopilot_command(&folder, &scope));
         hub.create_session(CreateSession {
             workspace_id: workspace.id,
             repo: Some(folder),

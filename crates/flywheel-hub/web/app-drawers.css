@@ -102,7 +102,7 @@
 }
 .fw-daemon {
   display: grid;
-  grid-template-columns: auto 5.5rem minmax(0, 1fr) auto;
+  grid-template-columns: auto 5.5rem minmax(0, 1fr);
   align-items: center;
   gap: .55rem;
   min-height: 1.9rem;
@@ -115,7 +115,7 @@
 }
 .fw-daemon.live b { color: var(--ink); }
 .fw-daemon-detail { min-width: 0; overflow-wrap: anywhere; color: var(--ink-2); line-height: 1.35; }
-.fw-daemon-actions { display: inline-flex; align-items: center; gap: .7rem; }
+.fw-daemon-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .4rem .7rem; }
 .fw-start { padding: .35rem .65rem; }
 .fw-account, .fw-pause-clear input {
   max-width: 9rem;
@@ -366,7 +366,6 @@
 @media (max-width: 760px) {
   .fw-drawer { border-top-color: var(--fw-ok); }
   .fw-daemon { grid-template-columns: auto 5rem minmax(0, 1fr); }
-  .fw-daemon-actions { grid-column: 1 / -1; justify-content: flex-end; }
   .fw-task, .fw-alert { grid-template-columns: 5rem minmax(0, 1fr) auto; }
   .fw-run-line { grid-template-columns: 5.6rem minmax(0, 1fr) auto; }
   .fw-run-line .fw-run-when { display: none; }

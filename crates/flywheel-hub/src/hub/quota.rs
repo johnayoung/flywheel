@@ -1,6 +1,5 @@
 use super::{Hub, HubError};
 use crate::agent::SessionKind;
-use crate::state::SessionRecord;
 use crate::telemetry::reduce::RateWindow;
 
 pub const REFUSE_PCT: f64 = 95.0;
@@ -80,35 +79,30 @@ impl Hub {
         )))
     }
 
-    pub(crate) fn start_account(
+    pub(crate) fn login_named(
         &self,
-        from: &SessionRecord,
-        asked: Option<&str>,
+        kind: SessionKind,
+        asked: &str,
     ) -> Result<Option<String>, HubError> {
-        let Some(asked) = asked.map(str::trim).filter(|a| !a.is_empty()) else {
-            return Ok(from.account.clone());
-        };
-        let known: Vec<String> = crate::accounts::of(from.kind, self.state_dir())
+        let known: Vec<String> = crate::accounts::of(kind, self.state_dir())
             .into_iter()
             .map(|a| a.name)
             .collect();
         if known.iter().any(|k| k == asked) {
-            self.check_account(from.kind, asked)?;
+            self.check_account(kind, asked)?;
             return Ok(Some(asked.to_owned()));
         }
         if asked == super::accounts::DEFAULT_LOGIN {
             return Ok(None);
         }
-        if !from.kind.traits().takes_account {
-            return Err(super::starts::refused(crate::accounts::unsupported(
-                from.kind,
-            )));
+        if !kind.traits().takes_account {
+            return Err(super::starts::refused(crate::accounts::unsupported(kind)));
         }
         let mut listed = vec!["default (the CLI's own login)".to_owned()];
         listed.extend(known);
         Err(super::starts::refused(format!(
             "no {} account {asked:?} on this hub: known are {}",
-            from.kind.as_str(),
+            kind.as_str(),
             listed.join(", ")
         )))
     }

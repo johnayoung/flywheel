@@ -6,7 +6,6 @@ window.FwHubAgents = (() => {
     label: "Claude",
     product: "Claude Code",
     icon: "claude",
-    reviews: true,
     models: ["opus", "sonnet", "haiku", "fable", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"],
     update: "claude update",
     options: [
@@ -71,7 +70,6 @@ window.FwHubAgents = (() => {
     label: "Codex",
     product: "Codex",
     icon: "codex",
-    reviews: true,
     models: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
     update: "codex update",
     estimatesCost: true,
@@ -155,7 +153,8 @@ window.FwHubAgents = (() => {
     ["default", "default: ask before edits and commands"],
     ["accept-edits", "accept-edits: edits without asking, commands ask"],
     ["auto", "auto: agy approves what it judges safe"],
-    ["plan", "plan: read and plan, change nothing"],
+    ["plan", "plan: told to plan and change nothing, not held to it"],
+    ["read-only", "read-only: the hub refuses edits and any command it cannot tell only reads"],
     ["dangerously-skip-permissions", "dangerously-skip-permissions: no checks at all"],
   ];
 

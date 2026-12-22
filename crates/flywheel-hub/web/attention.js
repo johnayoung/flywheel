@@ -409,7 +409,12 @@ window.FwHubAttention = function (ctx) {
       if (pending) body.handoff = pending.id;
       if (edits && edits.prompt != null && (!pending || edits.prompt !== pending.prompt)) body.prompt = edits.prompt;
       if (edits && edits.name && (!pending || edits.name !== (pending.name || ""))) body.name = edits.name;
-      if (edits && edits.account && edits.account !== (session.account || "default")) body.account = edits.account;
+      if (edits && edits.agent) {
+        const crosses = edits.agent !== session.kind;
+        body.agent = crosses || (pending && pending.kind) ? edits.agent : undefined;
+        if (edits.model) body.model = edits.model;
+        if (edits.account && edits.account !== ((!crosses && session.account) || "default")) body.account = edits.account;
+      }
       const url = `/api/sessions/${encodeURIComponent(session.id)}/continue`;
       let next;
       try {

@@ -1,3 +1,5 @@
+use crate::accounts::{Store, store_of};
+use crate::agent::{AgentPrograms, SessionKind, claude, codex, gemini};
 use crate::config::{Apply, EXAMPLE, KEYS};
 use crate::settings::keys::ACTIONS;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +19,7 @@ pub const SECTIONS: &[&str] = &[
     "plugin-events",
     "activity-kinds",
     "telemetry-kinds",
+    "agents",
 ];
 
 pub const REMOTE_FLAGS: &[&str] = &["url", "token", "fingerprint"];
@@ -185,6 +188,7 @@ fn render_with(name: &str, tree: &clap::Command) -> Option<String> {
         "plugin-events" => code_list(crate::plugins::EVENTS),
         "activity-kinds" => code_list(crate::activity::EXTRA_KINDS),
         "telemetry-kinds" => code_list(crate::telemetry::event::KINDS),
+        "agents" => agent_table(),
         _ => return None,
     })
 }
@@ -597,6 +601,63 @@ fn code_list(items: &[&str]) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     out.push('\n');
+    out
+}
+
+fn choices(values: &[&str]) -> String {
+    values
+        .iter()
+        .map(|value| code(value))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn permission_choices(kind: SessionKind) -> String {
+    match kind {
+        SessionKind::Claude => choices(claude::PERMISSION_MODES),
+        SessionKind::Codex => format!(
+            "approval {}; sandbox {}",
+            choices(codex::APPROVALS),
+            choices(codex::SANDBOXES)
+        ),
+        SessionKind::Gemini => choices(gemini::PERMISSION_MODES),
+        SessionKind::Shell => String::new(),
+    }
+}
+
+fn read_in_full_since(kind: SessionKind) -> String {
+    let since = match kind {
+        SessionKind::Codex => codex::hooks::SINCE,
+        SessionKind::Gemini => gemini::TESTED_SINCE,
+        SessionKind::Claude | SessionKind::Shell => return "any".to_owned(),
+    };
+    codex::hooks::version_text(since)
+}
+
+fn login_store(kind: SessionKind) -> &'static str {
+    match store_of(kind) {
+        Some(Store::Token) => "a token each",
+        Some(Store::Home) => "a home each",
+        None => "one login only",
+    }
+}
+
+pub fn agent_table() -> String {
+    let programs = AgentPrograms::default();
+    let kinds: Vec<SessionKind> = SessionKind::agents().collect();
+    let row = |name: &str, value: &dyn Fn(SessionKind) -> String| {
+        let values: Vec<String> = kinds.iter().map(|kind| cell(&value(*kind))).collect();
+        format!("| {name} | {} |\n", values.join(" | "))
+    };
+    let mut out = row("Hub facts", &|kind| kind.traits().label.to_owned());
+    out.push_str(&format!("|---{}|\n", "|---".repeat(kinds.len())));
+    out.push_str(&row("Program", &|kind| {
+        code(programs.program(kind).unwrap_or_default())
+    }));
+    out.push_str(&row("Models", &|kind| kind.traits().models.to_owned()));
+    out.push_str(&row("Permission choices", &permission_choices));
+    out.push_str(&row("Oldest version read in full", &read_in_full_since));
+    out.push_str(&row("More logins", &|kind| login_store(kind).to_owned()));
     out
 }
 

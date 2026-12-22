@@ -40,8 +40,9 @@ Driving many tasks over a prerequisite DAG, landing the results, and isolating t
 - [eval.md](eval.md) — `fw eval`: frozen task sets from past work, replayed under agent-setup variants, judged by held-out oracles, reported with the measured noise.
 - [workflow.md](workflow.md) — how flywheel develops itself: the spec-driven authoring pipeline (the `fw-*` skills) and the runtime loop.
 - [hub.md](hub.md) — `fw hub`: the web workspace of server-owned agent terminals. Front door: security, quickstart, feature map, verbs. Details:
+  - [hub/agents.md](hub/agents.md) — every feature, in the hub and unattended, against Claude Code, Codex and Gemini, with the cause of each gap.
   - [hub/reference.md](hub/reference.md) — every verb and flag, serve flags, `hub.toml`, `notify.toml`, `plugin.toml`, keys, state-dir files.
-  - Verb, flag, `hub.toml`, key, route, and event tables are rendered from code (`crates/flywheel-hub/src/reference.rs`) at `<!-- generated: NAME -->` markers: read them with `fw docs hub-reference` / `fw docs hub-api`.
+  - Verb, flag, `hub.toml`, key, route, event, and agent tables are rendered from code (`crates/flywheel-hub/src/reference.rs`) at `<!-- generated: NAME -->` markers: read them with `fw docs hub-reference` / `fw docs hub-api`.
   - [hub/api.md](hub/api.md) — REST routes, terminal and events WebSockets, plugin payloads.
   - [hub/security.md](hub/security.md) — auth, remote access, built-in TLS, machines and peers, share links.
   - [hub/workflows.md](hub/workflows.md) — scripting, launcher, suggested commands, usage, worktrees, review, handoff, fan-out, Flywheel panel.

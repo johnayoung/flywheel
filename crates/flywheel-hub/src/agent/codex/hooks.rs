@@ -283,8 +283,8 @@ fn list(program: &Path, home: Option<&OsStr>, args: &[String]) -> Result<Value, 
         .spawn()
         .map_err(|e| format!("cannot run {}: {e}", program.display()))?;
     let answer = converse(&mut child);
-    let _ = child.kill();
-    let _ = child.wait();
+    child.kill().ok();
+    child.wait().ok();
     answer
 }
 

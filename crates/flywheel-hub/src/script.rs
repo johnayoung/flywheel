@@ -962,7 +962,7 @@ fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
     if args.account.is_some()
         && let Some(store) = SessionKind::parse(&kind).and_then(crate::accounts::store_of)
     {
-        let _ = writeln!(err, "fw hub: {}", store.note());
+        writeln!(err, "fw hub: {}", store.note()).ok();
     }
     if let Some(worktree) = view.get("worktree") {
         let _ = writeln!(
@@ -1562,7 +1562,7 @@ fn relaunch_running(
     err: &mut dyn Write,
 ) -> i32 {
     if args.update {
-        let _ = writeln!(out, "updating the agent CLIs ...");
+        writeln!(out, "updating the agent CLIs ...").ok();
     }
     let body = json!({ "update": args.update, "kinds": args.kinds, "ids": ids, "now": args.now });
     let done = match conn.blocking_call("POST", "/api/sessions/relaunch-all", Some(&body)) {
@@ -1588,7 +1588,7 @@ fn relaunch_running(
     for update in &failed {
         let tail = str_field(update, "output");
         if !tail.is_empty() {
-            let _ = writeln!(err, "{}", crate::search_cli::plain(tail));
+            writeln!(err, "{}", crate::search_cli::plain(tail)).ok();
         }
     }
     let code = i32::from(!failed.is_empty());
@@ -1615,7 +1615,7 @@ fn relaunch_running(
             } else {
                 "every other"
             };
-            let _ = writeln!(out, "{which} session was relaunched");
+            writeln!(out, "{which} session was relaunched").ok();
             return code;
         }
         let line = format!(

@@ -819,7 +819,10 @@ impl Hub {
                 ));
                 (true, "answered Yes".into())
             }
-            other => (false, format!("could not type the answer ({other:?})")),
+            other
+            @ (WriteOutcome::Closed | WriteOutcome::Backlogged | WriteOutcome::HandingOff) => {
+                (false, format!("could not type the answer ({other:?})"))
+            }
         }
     }
 

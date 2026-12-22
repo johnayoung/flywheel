@@ -452,11 +452,12 @@ fn new(args: &NewArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, 
         ),
     ] {
         if mode.as_deref() == Some(bypass) {
-            let _ = writeln!(
+            writeln!(
                 err,
                 "fw hub: warning: the {} agents run with every permission check off",
                 who.as_str()
-            );
+            )
+            .ok();
         }
     }
     let view = conn.blocking_call("POST", "/api/fanouts", Some(&body))?;

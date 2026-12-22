@@ -1072,6 +1072,15 @@ async fn an_input_line_the_screen_shows_empty_holds_nothing() {
     agent.typed_becomes(&want).await;
 }
 
+async fn stalled(hub: &TestHub, id: &str) -> String {
+    support::eventually_async("the queue to stall", ACK + WAIT, async || {
+        let queue = hub.queue(id).await;
+        let reason = queue["stalled"]["reason"].as_str().map(str::to_owned);
+        reason.ok_or(queue)
+    })
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_typed_in_message_the_agent_never_takes_up_is_sent_again_then_stalls() {
     let hub = TestHub::start_with(ACK).await;
@@ -1090,28 +1099,20 @@ async fn a_typed_in_message_the_agent_never_takes_up_is_sent_again_then_stalls()
     let mut want = pasted(text);
     agent.typed_becomes(&want).await;
     want.extend(pasted(text));
-    let deadline = Instant::now() + ACK + WAIT;
-    while agent.typed() != want {
-        assert!(
-            Instant::now() < deadline,
-            "not sent again: typed {:?}",
-            String::from_utf8_lossy(&agent.typed())
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
-    let deadline = Instant::now() + ACK + WAIT;
-    loop {
-        let queue = hub.queue(&agent.id).await;
-        if let Some(reason) = queue["stalled"]["reason"].as_str() {
-            assert!(
-                reason.contains("did not start a turn") && reason.contains("sent twice"),
-                "{queue}"
-            );
-            break;
+    support::eventually_async("the second paste", ACK + WAIT, async || {
+        let typed = agent.typed();
+        if typed == want {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&typed).into_owned())
         }
-        assert!(Instant::now() < deadline, "never stalled: {queue}");
-        sleep(Duration::from_millis(100)).await;
-    }
+    })
+    .await;
+    let reason = stalled(&hub, &agent.id).await;
+    assert!(
+        reason.contains("did not start a turn") && reason.contains("sent twice"),
+        "{reason}"
+    );
     agent.stays(&want).await;
 }
 
@@ -1136,15 +1137,7 @@ async fn a_typed_in_message_the_transcript_has_is_never_sent_again() {
         .unwrap();
     let want = pasted(text);
     agent.typed_becomes(&want).await;
-    let deadline = Instant::now() + ACK + WAIT;
-    let reason = loop {
-        let queue = hub.queue(&agent.id).await;
-        if let Some(reason) = queue["stalled"]["reason"].as_str() {
-            break reason.to_owned();
-        }
-        assert!(Instant::now() < deadline, "never judged: {queue}");
-        sleep(Duration::from_millis(100)).await;
-    };
+    let reason = stalled(&hub, &agent.id).await;
     assert!(
         reason.contains("did not start a turn") && !reason.contains("sent twice"),
         "{reason}"

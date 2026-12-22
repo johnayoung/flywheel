@@ -145,11 +145,10 @@ async fn past_soft_a_session_is_warned_once_and_handed_off_after_a_finished_step
     assert_eq!(next["cwd"], cwd);
     let argv = std::fs::read_to_string(hub.agent(&next).path("argv")).unwrap();
     assert!(
-        argv.contains(
-            "automatic context handoff from worker (at 120k tokens, 60% of its context window)"
-        ),
+        argv.contains("From the flywheel hub: you continue worker's work in a fresh context."),
         "{argv:?}"
     );
+    assert!(!argv.contains("120k tokens"), "{argv:?}");
     assert!(argv.contains("Next: land B on main."), "{argv:?}");
 
     let events = handoff_events(&hub).await;
@@ -419,7 +418,7 @@ async fn a_session_that_saved_nothing_hands_its_first_prompt_on_shortened() {
     }
     let argv = argv_of(&short, "short-2").await;
     assert!(
-        argv.contains("short saved no state, plan or rulings; its first prompt, for the goal:"),
+        argv.contains("No state, plan or rulings to pass on; the first prompt, for the goal:"),
         "{argv:?}"
     );
     assert!(argv.contains("Goal: port the parser."), "{argv:?}");
@@ -879,15 +878,12 @@ async fn a_chained_auto_successor_hands_on_the_original_goal() {
     let argv = std::fs::read_to_string(hub.agent(&third).path("argv")).unwrap();
     assert!(
         argv.contains(
-            "first-2 saved no state, plan or rulings; its first prompt, for the goal:\nGoal: port \
-             the parser."
+            "No state, plan or rulings to pass on; the first prompt, for the goal:\nGoal: port the \
+             parser."
         ),
         "{argv:?}"
     );
-    assert!(
-        !argv.contains("automatic context handoff from first "),
-        "{argv:?}"
-    );
+    assert!(!argv.contains("you continue first's work"), "{argv:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

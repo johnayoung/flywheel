@@ -2852,7 +2852,10 @@ async fn a_session_replaces_itself_and_its_successor_takes_its_place() {
     assert_eq!(worker2["owner"], lead.id.as_str());
     assert_eq!(worker2["opened_by"], lead.id.as_str());
     let argv = std::fs::read_to_string(hub.agent(&worker2).path("argv")).unwrap();
-    assert!(argv.contains("You were started by lead"), "{argv:?}");
+    assert!(
+        argv.contains(&format!("id {} started this agent session", lead.id)),
+        "{argv:?}"
+    );
     assert_eq!(worker2["continues"], worker.id.as_str());
     parent_is(
         &hub,
@@ -3030,16 +3033,13 @@ async fn a_successor_is_woken_with_the_default_children_prompt_and_told_who_arme
         "{argv}"
     );
     assert!(!argv.contains(&worker.id), "{argv}");
-    assert!(argv.contains("lead's watches, now yours"), "{argv}");
     assert!(
-        argv.contains(": \"Production moved: look. Then page"),
+        argv.contains("Watches (each wakes you with its prompt): w"),
         "{argv}"
     );
-    assert_eq!(
-        argv.matches("Then page the on-call.").count(),
-        4,
-        "a watch prompt is capped in the brief: {argv}"
-    );
+    assert!(argv.contains(" check every 1m"), "{argv}");
+    assert!(!argv.contains("cat state.txt"), "{argv}");
+    assert!(!argv.contains("Production moved"), "{argv}");
     assert!(!argv.contains("40 session starts"), "{argv}");
     assert!(argv.contains("Decided: land batch 17 first."), "{argv}");
 
@@ -3278,7 +3278,10 @@ async fn ownership_passes_on_and_any_agent_ends_or_gives_any_session() {
         lead2.id.as_str(),
         "{watches}"
     );
-    assert!(argv.contains("no need to tell them you lead now"), "{argv}");
+    assert!(
+        argv.contains("their reports arrive by themselves"),
+        "{argv}"
+    );
     let (refused, why) = lead
         .tool("message_session", json!({"to": "worker", "text": "stop"}))
         .await;
@@ -3837,7 +3840,10 @@ async fn a_replacement_starts_its_successor_then_ends_the_old_one() {
     assert!(status.contains("\nmodel: claude-sonnet-5-5\n"), "{status}");
     let argv = std::fs::read_to_string(successor.path("argv")).unwrap();
     assert!(argv.contains("Goal: carry on from old."), "{argv:?}");
-    assert!(argv.contains("You were started by lead"), "{argv:?}");
+    assert!(
+        argv.contains(&format!("id {} started this agent session", lead.id)),
+        "{argv:?}"
+    );
     hub.told(&lead, "old (id ").await;
     hub.told(&lead, "is replaced by new").await;
     let kinds = hub.kinds(&old.id).await;
@@ -4886,17 +4892,12 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
         "{compacted}"
     );
     assert!(
-        compacted.contains("r3 [schema] \"Phase 2 moves to schema v2.\""),
+        compacted.contains("\n- r2 \"Never merge without a review.\" -- covers workers too"),
         "{compacted}"
     );
-    assert!(
-        compacted.contains("[hook: scripts/guard.sh:3]") && compacted.contains("[judgment]"),
-        "{compacted}"
-    );
-    assert!(
-        compacted.contains("\"Never merge without a review.\" -- covers workers too (lead,"),
-        "{compacted}"
-    );
+    for dropped in ["(lead,", "[judgment]", "[hook:", "schema v2", "left out"] {
+        assert!(!compacted.contains(dropped), "{dropped}: {compacted}");
+    }
     assert!(!compacted.contains("old schema"), "{compacted}");
 
     top.ok(
@@ -4911,7 +4912,11 @@ async fn a_leads_rulings_survive_its_compaction_and_pass_to_its_successor() {
     let next = hub.agent(&next);
     next.env(None).await;
     let prompt = argv(&next).join(" ");
-    assert!(prompt.contains("Phase 2 moves to schema v2."), "{prompt}");
+    assert!(
+        prompt.contains("- r2 \"Never merge without a review.\" -- covers workers too"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("schema v2"), "{prompt}");
     next.turn().await;
     let held = next.ok(ruling, json!({})).await;
     assert!(held.starts_with("Your rulings (2):"), "{held}");
@@ -5333,10 +5338,7 @@ async fn a_saved_state_is_one_snapshot_restored_after_compaction_and_inherited()
     let next = hub.agent(&next);
     next.env(None).await;
     let prompt = argv(&next).join(" ");
-    assert!(
-        prompt.contains("lead's saved state (now yours)"),
-        "{prompt}"
-    );
+    assert!(prompt.contains("Saved state (just now):"), "{prompt}");
     assert!(prompt.contains("In flight: w1 migrates."), "{prompt}");
     next.turn().await;
     let held = next.ok(save, json!({})).await;
@@ -5376,16 +5378,46 @@ async fn a_handover_note_stays_short_drops_once_rulings_and_is_shown_to_the_one_
     let listed = lead.ok(ruling, json!({})).await;
     assert!(listed.starts_with("Your rulings (40):"), "{listed}");
     assert!(listed.contains("- r1 (once) \"Skip the flaky"), "{listed}");
-    lead.ok("save_state", json!({"text": "s".repeat(1500)}))
+    std::fs::write(hub.root.join("repo").join("guard.sh"), "").unwrap();
+    lead.ok(
+        ruling,
+        json!({"link": "r40", "enforced_by": "hook", "pointer": "guard.sh"}),
+    )
+    .await;
+    let state = format!("STOPPED by r3. {}", "s".repeat(1485));
+    lead.ok("save_state", json!({"text": state})).await;
+    for n in 0..10 {
+        lead.ok(
+            "watch",
+            json!({"check": format!("cat secret-{n}.txt"), "every": "5m", "prompt": "Look."}),
+        )
         .await;
+    }
     lead.hook(
         "PreToolUse",
         json!({"tool_name": "mcp__flywheel__report_progress", "tool_use_id": "p1",
                "tool_input": {"items": [
                    {"title": "Write the parser", "status": "completed"},
                    {"title": "Wire the CLI", "status": "in_progress"},
-                   {"title": "Land it", "status": "pending"}]}}),
+                   {"title": "Land it", "status": "pending"},
+                   {"title": "z".repeat(400), "status": "pending"}]}}),
     )
+    .await;
+    lead.hook(
+        "Stop",
+        json!({"last_assistant_message": format!("Ready. Should I deploy {}?", "it now ".repeat(80))}),
+    )
+    .await;
+    support::eventually_async("the ask", WAIT, async || {
+        let snap = hub
+            .get(&format!("/api/telemetry/sessions/{}", lead.id))
+            .await;
+        if snap["session"]["ask"].is_null() {
+            Err(snap)
+        } else {
+            Ok(())
+        }
+    })
     .await;
 
     let (refused, why) = lead
@@ -5416,12 +5448,23 @@ async fn a_handover_note_stays_short_drops_once_rulings_and_is_shown_to_the_one_
     );
     assert!(!note.contains("Write the parser"), "{note}");
     assert!(!note.contains("flaky"), "{note}");
-    assert!(note.contains("\"Rule 40: keep it so."), "{note}");
-    assert!(note.contains("older left out: record_ruling"), "{note}");
+    assert!(note.contains(&format!("\n{state}\n")), "{note}");
+    assert!(note.contains("- r3 \"Rule 3: keep it so."), "{note}");
+    assert!(!note.contains("Rule 40:"), "{note}");
     assert!(
-        note.contains("save_state with history: 1 reads it in full"),
+        note.contains("shortened: record_ruling with no arguments lists them.)"),
         "{note}"
     );
+    assert!(
+        note.contains("Waiting on the operator, whose answer comes to you: "),
+        "{note}"
+    );
+    assert!(note.contains(" check every 5m; "), "{note}");
+    assert!(
+        note.contains(" more (session_status on yourself lists them)"),
+        "{note}"
+    );
+    assert!(!note.contains("secret-"), "{note}");
 
     let next = hub
         .post(&format!("/api/sessions/{}/continue", lead.id), json!({}))
@@ -5429,14 +5472,15 @@ async fn a_handover_note_stays_short_drops_once_rulings_and_is_shown_to_the_one_
     let lead2 = hub.agent(&next);
     lead2.env(None).await;
     let prompt = argv(&lead2).join("\n");
-    assert!(prompt.contains("older left out: record_ruling"), "{prompt}");
+    assert!(prompt.contains(&state), "{prompt}");
+    assert!(prompt.contains("- r3 \"Rule 3:"), "{prompt}");
     assert!(!prompt.contains("flaky"), "{prompt}");
     lead2.turn().await;
     let held = lead2.ok(ruling, json!({})).await;
     assert!(held.starts_with("Your rulings (39):"), "{held}");
     assert!(!held.contains("flaky"), "{held}");
     let state = lead2.ok("save_state", json!({"history": 1})).await;
-    assert!(state.contains(&"s".repeat(1500)), "{state}");
+    assert!(state.contains(&"s".repeat(1485)), "{state}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7088,7 +7132,7 @@ async fn an_operator_owned_leads_successor_started_by_another_agent_launches_as_
     assert!(system.ends_with(&format!("\n\n{LEAD_TEXT}")), "{argv:?}");
     assert!(
         argv.iter()
-            .any(|a| a.contains("started you as a top-level session")),
+            .any(|a| a.contains("You are a top-level session")),
         "{argv:?}"
     );
     assert_eq!(model_of(&argv), None, "{argv:?}");

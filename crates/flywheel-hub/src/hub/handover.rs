@@ -3,10 +3,11 @@ use crate::state::SessionState;
 
 const BRIEF_TITLE_CHARS: usize = 120;
 pub const HANDOVER_MAX_CHARS: usize = 3000;
-const ASK_CHARS: usize = 300;
-const WATCHES_CHARS: usize = 700;
-const PLAN_CHARS: usize = 400;
-const STATE_MIN_TEXT: usize = 80;
+const ASK_CHARS: usize = 240;
+const WATCHES_CHARS: usize = 160;
+const TRIGGER_CHARS: usize = 60;
+const PLAN_CHARS: usize = 300;
+const RULINGS_CHARS: usize = 800;
 const GOAL_CHARS: usize = 1500;
 
 pub(crate) fn goal_of(prompt: &str) -> String {
@@ -28,41 +29,6 @@ fn clip(text: &str, max: usize) -> String {
 
 fn section_chars(lines: &[String]) -> usize {
     lines.iter().map(|l| l.chars().count() + 1).sum()
-}
-
-fn split(room: usize, first: usize, second: usize) -> (usize, usize) {
-    if first + second <= room {
-        return (first, second);
-    }
-    let half = room / 2;
-    if first <= half {
-        (first, room - first)
-    } else if second <= half {
-        (room - second, second)
-    } else {
-        (half, room - half)
-    }
-}
-
-fn state_section(heading: String, text: &str, room: usize) -> Vec<String> {
-    let pointer = "(Shortened to fit: save_state with history: 1 reads it in full.)";
-    if heading.chars().count() + text.chars().count() + 2 <= room {
-        return vec![heading, text.to_owned()];
-    }
-    let fixed = heading.chars().count() + pointer.chars().count() + 3;
-    let left = room.saturating_sub(fixed);
-    if left < STATE_MIN_TEXT {
-        let short = format!(
-            "A saved state ({} chars) is now yours: save_state with no arguments reads it.",
-            text.chars().count()
-        );
-        return if short.chars().count() < room {
-            vec![short]
-        } else {
-            Vec::new()
-        };
-    }
-    vec![heading, clip(text, left), pointer.to_owned()]
 }
 
 fn watch_line(watch: &crate::watch::Watch) -> String {
@@ -90,6 +56,35 @@ fn trigger(watch: &crate::watch::Watch) -> String {
     }
 }
 
+fn brief_trigger(watch: &crate::watch::Watch) -> String {
+    match &watch.time {
+        Some(time) if watch.check.is_some() => format!("check {}", time.words()),
+        Some(time) => time.words(),
+        None => format!("on `{}`", clip(&watch.filter.to_string(), TRIGGER_CHARS)),
+    }
+}
+
+fn watches_line(watches: &[crate::watch::Watch]) -> String {
+    let mut shown: Vec<String> = Vec::new();
+    let mut used = 0;
+    for watch in watches {
+        let item = format!("{} {}", watch.short(), brief_trigger(watch));
+        used += item.chars().count() + 2;
+        if used > WATCHES_CHARS {
+            shown.push(format!(
+                "{} more (session_status on yourself lists them)",
+                watches.len() - shown.len()
+            ));
+            break;
+        }
+        shown.push(item);
+    }
+    format!(
+        "Watches (each wakes you with its prompt): {}",
+        shown.join("; ")
+    )
+}
+
 impl Hub {
     fn controlled_by(&self, from: &str) -> Vec<crate::state::SessionRecord> {
         let store = self.store();
@@ -113,10 +108,15 @@ impl Hub {
     pub(crate) fn handover_brief(
         &self,
         from: &str,
+        prompt: &str,
         filters_move: bool,
         with_goal: bool,
     ) -> Option<String> {
-        let name = self.store().session(from).ok()?.name.clone();
+        let (name, state, first_prompt) = self
+            .store()
+            .session(from)
+            .map(|r| (r.name.clone(), r.work_state.clone(), r.first_prompt.clone()))
+            .ok()?;
         let children = self.controlled_by(from).len();
         let ask = self
             .telemetry()
@@ -128,116 +128,69 @@ impl Hub {
             .into_iter()
             .filter(|w| w.filter.children.is_none() && (filters_move || w.time.is_some()))
             .collect();
-        let plan = self.open_steps(from);
-        let passed: Vec<_> = self.rulings(from).into_iter().filter(|r| !r.once).collect();
-        let (state, first_prompt) = self
-            .store()
-            .session(from)
-            .map(|r| (r.work_state.clone(), r.first_prompt.clone()))
-            .unwrap_or_default();
+        let plan = self.open_steps(from).join("; ");
+        let passed: Vec<_> = self
+            .rulings(from)
+            .into_iter()
+            .filter(|r| !r.once && !r.mechanical())
+            .collect();
         let goal = first_prompt
             .filter(|_| with_goal && plan.is_empty() && passed.is_empty() && state.is_none());
-        if children == 0
-            && ask.is_none()
-            && watches.is_empty()
-            && plan.is_empty()
-            && passed.is_empty()
-            && state.is_none()
-            && goal.is_none()
-        {
-            return None;
-        }
         let mut lines = vec![format!("--- Handed over by the hub from {name} ---")];
-        if children > 0 {
-            lines.push(Self::leads_line(
-                children,
-                &format!(
-                    "their reports reach you through your children watch (end your turn to \
-                     wait) and their messages to {name} reach you: no need to tell them you \
-                     lead now."
-                ),
-            ));
-        }
         if let Some(ask) = ask {
             lines.push(format!(
-                "{name} was waiting on the operator for: {} (their answer comes to you).",
+                "Waiting on the operator, whose answer comes to you: {}",
                 clip(&ask.text, ASK_CHARS)
             ));
         }
-        if !watches.is_empty() {
-            lines.push(format!(
-                "{name}'s watches, now yours (each wakes you with its prompt; unwatch a stale one):"
+        if children > 0 {
+            lines.push(Self::leads_line(
+                children,
+                "their reports arrive by themselves.",
             ));
-            let mut used = 0;
-            for (n, watch) in watches.iter().enumerate() {
-                let line = watch_line(watch);
-                used += line.chars().count() + 1;
-                if used > WATCHES_CHARS {
-                    lines.push(format!(
-                        "- {} more (session_status on yourself lists them)",
-                        watches.len() - n
-                    ));
-                    break;
-                }
-                lines.push(line);
-            }
+        }
+        if !watches.is_empty() {
+            lines.push(watches_line(&watches));
         }
         if !plan.is_empty() {
             lines.push(clip(
-                &format!(
-                    "{name}'s plan, steps not done (now yours; report_progress it): {}",
-                    plan.join("; ")
-                ),
+                &format!("Open steps (report_progress them): {plan}"),
                 PLAN_CHARS,
             ));
         }
         if let Some(goal) = goal {
-            lines.push(format!(
-                "{name} saved no state, plan or rulings; its first prompt, for the goal:"
-            ));
+            lines.push(
+                "No state, plan or rulings to pass on; the first prompt, for the goal:".to_owned(),
+            );
             lines.push(goal);
         }
-        let room = HANDOVER_MAX_CHARS.saturating_sub(section_chars(&lines));
-        let rulings_heading =
-            format!("The operator's rulings {name} recorded (now yours; they still hold):");
-        let rulings_full = if passed.is_empty() {
-            0
-        } else {
-            section_chars(&crate::rulings::lines_within(&passed, usize::MAX))
-                + rulings_heading.chars().count()
-                + 1
-        };
-        let state_heading = state.as_ref().map(|state| {
-            format!(
-                "{name}'s saved state (now yours), saved {} by {}:",
-                crate::workstate::ago(state.at, chrono::Utc::now()),
-                state.by
-            )
-        });
-        let state_full = match (&state, &state_heading) {
-            (Some(state), Some(heading)) => {
-                heading.chars().count() + state.text.chars().count() + 2
-            }
-            _ => 0,
-        };
-        let (rulings_room, state_room) = split(room, rulings_full, state_full);
+        let mut citing = format!("{prompt}\n{plan}");
+        if let Some(state) = state {
+            lines.push(format!(
+                "Saved state ({}):",
+                crate::workstate::ago(state.at, chrono::Utc::now())
+            ));
+            citing.push('\n');
+            citing.push_str(&state.text);
+            lines.push(state.text);
+        }
         if !passed.is_empty() {
-            let budget = rulings_room.saturating_sub(rulings_heading.chars().count() + 1);
-            let shown = crate::rulings::lines_within(&passed, budget);
+            let heading = "The operator's rulings:".to_owned();
+            let budget = HANDOVER_MAX_CHARS
+                .saturating_sub(section_chars(&lines))
+                .min(RULINGS_CHARS)
+                .saturating_sub(heading.chars().count() + 1);
+            let shown = crate::rulings::compact_lines(&passed, &citing, budget);
             if !shown.is_empty() {
-                lines.push(rulings_heading);
+                lines.push(heading);
                 lines.extend(shown);
             }
         }
-        if let (Some(state), Some(heading)) = (state, state_heading) {
-            lines.extend(state_section(heading, &state.text, state_room));
-        }
-        let brief = lines.join("\n");
-        Some(clip(&brief, HANDOVER_MAX_CHARS))
+        (lines.len() > 1).then(|| clip(&lines.join("\n"), HANDOVER_MAX_CHARS))
     }
 
     pub(crate) fn handoff_prompt(&self, from: &str, prompt: &str) -> String {
-        match self.handover_brief(from, true, false) {
+        match self.handover_brief(from, prompt, true, false) {
             Some(brief) => format!("{}\n\n{brief}", prompt.trim_end()),
             None => prompt.to_owned(),
         }
@@ -314,8 +267,8 @@ impl Hub {
         }
         lines.extend(self.ruling_lines(
             id,
-            "The operator's rulings you recorded (verbatim; they still hold, whatever the \
-             summary above says):",
+            "The operator's rulings you recorded (they still hold, whatever the summary above \
+             says):",
         ));
         lines.extend(self.state_lines(
             id,

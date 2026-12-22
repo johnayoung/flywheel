@@ -142,12 +142,18 @@ impl Hub {
     }
 
     pub(crate) fn ruling_lines(&self, id: &str, heading: &str) -> Vec<String> {
-        let held = self.rulings(id);
-        if held.is_empty() {
-            return Vec::new();
+        let citing = self
+            .store()
+            .session(id)
+            .ok()
+            .and_then(|r| r.work_state.as_ref().map(|s| s.text.clone()))
+            .unwrap_or_default();
+        let shown = rulings::compact_lines(&self.rulings(id), &citing, rulings::BRIEF_MAX_CHARS);
+        if shown.is_empty() {
+            return shown;
         }
         let mut lines = vec![heading.to_owned()];
-        lines.extend(rulings::lines(&held));
+        lines.extend(shown);
         lines
     }
 

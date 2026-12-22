@@ -9,7 +9,9 @@ pub const MAX_NOTE_CHARS: usize = 200;
 pub const MAX_TOPIC_CHARS: usize = 64;
 pub const BRIEF_MAX_CHARS: usize = 6000;
 pub const SHORT_CHARS: usize = 100;
-const LEFT_OUT_ROOM: usize = 160;
+const COMPACT_CHARS: usize = 500;
+const COMPACT_NOTED_CHARS: usize = 200;
+const LEFT_OUT_ROOM: usize = 100;
 pub const MAX_POINTER_CHARS: usize = 200;
 pub const RECORDED_EVENT: &str = "ruling.recorded";
 pub const LINKED_EVENT: &str = "ruling.linked";
@@ -138,6 +140,14 @@ pub struct Ruling {
     pub enforced_by: Option<Enforcement>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub once: bool,
+}
+
+impl Ruling {
+    pub fn mechanical(&self) -> bool {
+        self.enforced_by
+            .as_ref()
+            .is_some_and(|e| e.kind != EnforcementKind::Judgment)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -333,7 +343,7 @@ pub fn inherit(rulings: &mut Vec<Ruling>, inherited: &[Ruling]) -> usize {
     added
 }
 
-fn line(ruling: &Ruling, chars: Option<usize>) -> String {
+fn words(ruling: &Ruling, chars: Option<usize>) -> String {
     let topic = ruling
         .topic
         .as_ref()
@@ -352,13 +362,17 @@ fn line(ruling: &Ruling, chars: Option<usize>) -> String {
         .as_ref()
         .map(|n| format!(" -- {n}"))
         .unwrap_or_default();
+    format!("- {}{topic}{once} \"{text}\"{note}", ruling.id)
+}
+
+fn line(ruling: &Ruling, chars: Option<usize>) -> String {
     let enforced = ruling
         .enforced_by
         .as_ref()
         .map_or_else(|| "[unenforced]".to_owned(), Enforcement::tag);
     format!(
-        "- {}{topic}{once} \"{text}\"{note} ({}, {}) {enforced}",
-        ruling.id,
+        "{} ({}, {}) {enforced}",
+        words(ruling, chars),
         ruling.by,
         ruling.at.format("%Y-%m-%d %H:%M UTC")
     )
@@ -394,34 +408,52 @@ fn chars(lines: &[String]) -> usize {
     lines.iter().map(|l| l.chars().count() + 1).sum()
 }
 
-pub fn lines_within(rulings: &[Ruling], budget: usize) -> Vec<String> {
-    let full: Vec<String> = rulings.iter().map(|r| line(r, None)).collect();
-    if chars(&full) <= budget {
-        return full;
+pub fn compact_lines(rulings: &[Ruling], citing: &str, budget: usize) -> Vec<String> {
+    let cited: std::collections::HashSet<&str> = citing
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .collect();
+    let held: Vec<(&Ruling, usize)> = rulings
+        .iter()
+        .filter(|r| !r.mechanical())
+        .map(|r| {
+            let most = if r.note.is_some() {
+                COMPACT_NOTED_CHARS
+            } else {
+                COMPACT_CHARS
+            };
+            (r, most)
+        })
+        .collect();
+    let whole: Vec<String> = held.iter().map(|(r, most)| words(r, Some(*most))).collect();
+    let clipped = |(r, most): (&Ruling, usize)| r.text.chars().count() > most;
+    if chars(&whole) <= budget && !held.iter().any(|h| clipped(*h)) {
+        return whole;
     }
     let room = budget.saturating_sub(LEFT_OUT_ROOM);
-    let mut out = Vec::new();
+    let (first, rest): (Vec<usize>, Vec<usize>) = (0..held.len())
+        .rev()
+        .partition(|&at| cited.contains(held[at].0.id.as_str()));
+    let mut out: Vec<(usize, String)> = Vec::new();
     let mut used = 0;
     let mut shortened = 0;
-    for ruling in rulings.iter().rev() {
-        let whole = line(ruling, None);
-        let short = line(ruling, Some(SHORT_CHARS));
-        let chosen = if used + whole.chars().count() < room {
-            whole
-        } else if used + short.chars().count() < room {
-            shortened += 1;
-            short
-        } else {
-            break;
+    for at in first.into_iter().chain(rest) {
+        let (ruling, most) = held[at];
+        let Some((most, line)) = [most, SHORT_CHARS]
+            .into_iter()
+            .map(|n| (n, words(ruling, Some(n))))
+            .find(|(_, l)| used + l.chars().count() < room)
+        else {
+            continue;
         };
-        used += chosen.chars().count() + 1;
-        out.push(chosen);
+        used += line.chars().count() + 1;
+        shortened += usize::from(clipped((ruling, most)));
+        out.push((at, line));
     }
-    out.reverse();
-    let left_out = rulings.len() - out.len();
+    out.sort_by_key(|(at, _)| *at);
+    let left_out = held.len() - out.len();
+    let mut out: Vec<String> = out.into_iter().map(|(_, line)| line).collect();
     let tail = format!(
-        "({shortened} shortened, {left_out} older left out: record_ruling with no arguments lists \
-         them all in full; retire the ones that no longer hold.)"
+        "({left_out} left out, {shortened} shortened: record_ruling with no arguments lists them.)"
     );
     if used + tail.chars().count() < budget {
         out.push(tail);
@@ -619,24 +651,67 @@ mod tests {
     }
 
     #[test]
-    fn lines_within_never_pass_the_budget_and_say_what_is_left_out() {
+    fn compact_lines_never_pass_the_budget_and_say_what_is_left_out() {
         let mut rulings = Vec::new();
         for n in 0..MAX_RULINGS as u32 {
             let text = format!("{n} {}", "y".repeat(900));
             record(&mut rulings, &new(&text, None), "lead", at(n % 60)).unwrap();
         }
-        for budget in [0, 50, 200, 1200, 2500] {
-            let shown = lines_within(&rulings, budget);
+        for budget in [0, 50, 200, 800, 2500] {
+            let shown = compact_lines(&rulings, "", budget);
             assert!(chars(&shown) <= budget, "{budget}: {}", chars(&shown));
         }
-        let shown = lines_within(&rulings, 2500);
+        let shown = compact_lines(&rulings, "", 800);
         let newest = &shown[shown.len() - 2];
-        assert!(newest.starts_with("- r40 \"39 yyy"), "{newest}");
-        assert!(!newest.contains("(shortened)"), "{newest}");
-        assert!(shown[0].contains("(shortened)"), "{}", shown[0]);
-        assert!(shown.last().unwrap().contains("older left out"));
-        let few = &rulings[..2];
-        assert_eq!(lines_within(few, usize::MAX), lines(few));
+        assert_eq!(
+            *newest,
+            format!("- r40 \"39 {}... (shortened)\"", "y".repeat(497))
+        );
+        assert!(shown[0].starts_with("- r39 \"38 yyy"), "{}", shown[0]);
+        assert_eq!(
+            shown.last().unwrap(),
+            "(38 left out, 2 shortened: record_ruling with no arguments lists them.)"
+        );
+        let cited = compact_lines(&rulings, "STOPPED by r3, not xr5 or r6_b or r404.", 800);
+        assert!(cited[0].starts_with("- r3 \"2 yyy"), "{}", cited[0]);
+        assert!(cited[1].starts_with("- r40 "), "{}", cited[1]);
+        assert_eq!(cited.len(), 3, "{cited:?}");
+    }
+
+    #[test]
+    fn a_compact_line_has_no_author_and_mechanical_rulings_are_neither_shown_nor_counted() {
+        let mut rulings = Vec::new();
+        let noted = NewRuling {
+            note: Some("why".into()),
+            ..new(&"n".repeat(300), Some("style"))
+        };
+        record(&mut rulings, &new("plain", None), "lead", at(1)).unwrap();
+        for kind in [
+            EnforcementKind::Hook,
+            EnforcementKind::Lint,
+            EnforcementKind::Test,
+            EnforcementKind::Structure,
+            EnforcementKind::Judgment,
+        ] {
+            let linked = NewRuling {
+                enforced_by: Some(enforced(kind, Some("scripts/guard.sh"))),
+                ..new(kind.as_str(), None)
+            };
+            record(&mut rulings, &linked, "lead", at(2)).unwrap();
+        }
+        assert_eq!(
+            compact_lines(&rulings, "r2", usize::MAX),
+            ["- r1 \"plain\"", "- r6 \"judgment\""]
+        );
+        record(&mut rulings, &noted, "lead", at(3)).unwrap();
+        let shown = compact_lines(&rulings, "", 800);
+        assert_eq!(
+            shown[2..],
+            [
+                format!("- r7 [style] \"{}... (shortened)\" -- why", "n".repeat(200)),
+                "(0 left out, 1 shortened: record_ruling with no arguments lists them.)".to_owned()
+            ]
+        );
     }
 
     fn enforced(kind: EnforcementKind, pointer: Option<&str>) -> Enforcement {

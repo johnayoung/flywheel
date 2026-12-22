@@ -202,9 +202,15 @@ window.FwHubPrompt = (function () {
     }
     const permission = kind === "gemini" && !asked
       && !lines.slice(Math.max(0, run[0].index - 12), run[0].index).some((text) => /^\s*Question \d+\/\d+:/.test(text));
+    if (permission) {
+      for (const option of run) {
+        option.text = `${option.text} ${option.detail}`.trim();
+        option.detail = "";
+      }
+    }
     return {
       question,
-      options: run.filter(({ text, detail }) => !permission || !geminiLasts(`${text} ${detail}`.trim())).map(({ n, text, detail }) => {
+      options: run.filter(({ text }) => !permission || !geminiLasts(text)).map(({ n, text, detail }) => {
         const hotkey = HOTKEY.exec(text);
         const label = text.replace(HOTKEY, "").replace(HINT, "").trim();
         return { label: `${n}  ${label}`, detail, seq: hotkey ? hotkey[1].toLowerCase() : String(n) };

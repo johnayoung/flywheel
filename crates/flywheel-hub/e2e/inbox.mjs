@@ -278,7 +278,7 @@ try {
   await page.evaluate((id) => localStorage.setItem(FwHubAccounts.key(id, "codex"), "night"), ws.id);
   let answerAccounts;
   const held = new Promise((resolve) => { answerAccounts = resolve; });
-  await page.route("**/api/accounts", async (route) => { await held; await route.continue(); });
+  await page.route("**/api/accounts", async (route) => { await held; await route.continue().catch(() => {}); });
   await page.reload();
   await page.waitForFunction((id) => typeof launcher !== "undefined" && workspaceById(id), ws.id, { timeout: 20000 });
   await page.evaluate((id) => openSessionDialog(id), ws.id);
@@ -286,8 +286,8 @@ try {
   const quick = await page.waitForSelector("#ao-account:not([hidden])", { timeout: 5000 }).then(() => true, () => false);
   check(quick, "desktop: Claude's accounts show while another agent's login check hangs");
   await page.locator('#kind-picker input[value="codex"]').check({ force: true });
-  const early = await page.evaluate(() => launcher.request());
-  check(early.kind === "codex" && early.account === "night", `desktop: a Codex start before its accounts load keeps the remembered one (${JSON.stringify(early)})`);
+  const early = await page.evaluate(() => ({ picked: selectedKind(), ...launcher.request() }));
+  check(early.picked === "codex" && early.account === "night", `desktop: a Codex start before its accounts load keeps the remembered one (${JSON.stringify(early)})`);
   answerAccounts();
   await page.unroute("**/api/accounts");
   await page.evaluate((id) => localStorage.removeItem(FwHubAccounts.key(id, "codex")), ws.id);

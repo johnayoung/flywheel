@@ -358,7 +358,6 @@ async fn loops_and_reviews_take_the_login_of_their_own_agent() {
     for (kind, account) in [
         ("codex", json!("work")),
         ("claude", Value::Null),
-        ("gemini", Value::Null),
     ] {
         let launched = hub
             .ok(

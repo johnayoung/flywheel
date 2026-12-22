@@ -89,6 +89,10 @@ impl TestHub {
         } else {
             root.join("bin/no-codex").to_string_lossy().into_owned()
         };
+        options.agents.gemini = fake_agent(&root.join("bin"), &log, "gemini")
+            .to_string_lossy()
+            .into_owned();
+        options.gemini_home = Some(root.join("gemini-home"));
         options.claude_config_dir = Some(root.join("claude-config"));
         options.codex_home = Some(root.join("codex-home"));
         let hub = support::open_hub(options);
@@ -812,6 +816,47 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
     assert!(status.is_success(), "{body}");
     assert!(hub.session(&reviewer).await.is_null());
     hub.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gemini_never_reviews_by_name_by_setting_or_as_the_last_agent_installed() {
+    let hub = TestHub::start(false).await;
+    let wid = hub.workspace().await;
+    let (author, _) = hub
+        .spawn(json!({
+            "workspace_id": wid, "kind": "gemini", "worktree": { "task": "solo" },
+        }))
+        .await;
+    let (_, worktree) = hub.started("gemini", &author).await;
+    commit(&worktree, &[("a.txt", "a\n")], "a");
+    let path = format!("/api/sessions/{author}/review/reviewer");
+    let (status, why) = hub.refused(&path, json!({ "kind": "gemini" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(why.contains("gemini cannot review"), "{why}");
+    hub.as_running();
+    let (code, _, err) = run_cli(&[
+        "ask-review",
+        &author,
+        "--kind",
+        "gemini",
+        "--state-dir",
+        &hub.state_dir(),
+    ])
+    .await;
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("gemini cannot review"), "{err}");
+
+    let mut tunables = hub.hub.tunables();
+    tunables.reviewer = flywheel_hub::config::ReviewerChoice::Same;
+    hub.hub.set_tunables(tunables);
+    let planned = hub.post(&path, json!({ "dry_run": true })).await;
+    assert_eq!(planned["kind"], "claude", "{planned}");
+    let fallback = support::text(&planned, "fallback");
+    assert!(fallback.contains("gemini cannot review"), "{fallback}");
+
+    std::fs::remove_file(hub.root.join("bin/claude")).unwrap();
+    let (_, why) = hub.refused(&path, json!({ "dry_run": true })).await;
+    assert!(why.contains("neither claude nor codex"), "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

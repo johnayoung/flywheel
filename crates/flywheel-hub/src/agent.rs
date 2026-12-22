@@ -336,12 +336,12 @@ impl AgentLaunch {
         }
     }
 
-    pub fn read_only(kind: SessionKind) -> Self {
+    pub fn read_only(kind: SessionKind) -> Result<Self, &'static str> {
         match kind {
-            SessionKind::Claude => claude::read_only_launch(),
-            SessionKind::Codex => codex::read_only_launch(),
-            SessionKind::Gemini => gemini::read_only_launch(),
-            SessionKind::Shell => Self::default(),
+            SessionKind::Claude => Ok(claude::read_only_launch()),
+            SessionKind::Codex => Ok(codex::read_only_launch()),
+            SessionKind::Gemini => Err(gemini::NO_READ_ONLY),
+            SessionKind::Shell => Err("a shell reviews nothing"),
         }
     }
 

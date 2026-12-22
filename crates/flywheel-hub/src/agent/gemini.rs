@@ -33,6 +33,9 @@ pub const BYPASS_MODE: &str = "dangerously-skip-permissions";
 
 pub const PERMISSION_MODES: &[&str] = &[ASK_MODE, "accept-edits", "auto", "plan", BYPASS_MODE];
 
+pub(super) const NO_READ_ONLY: &str = "gemini cannot review: agy's plan mode only asks the model \
+     not to change anything, so its reviewer would not be read-only";
+
 pub const NO_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
 pub const TESTED_SINCE: (u32, u32, u32) = (1, 6, 2);
@@ -354,13 +357,6 @@ pub(super) fn option_args(launch: &AgentLaunch) -> Vec<String> {
 
 pub(super) fn bypasses(launch: &AgentLaunch) -> bool {
     launch.permission_mode.as_deref() == Some(BYPASS_MODE)
-}
-
-pub(super) fn read_only_launch() -> AgentLaunch {
-    AgentLaunch {
-        permission_mode: Some("plan".into()),
-        ..AgentLaunch::default()
-    }
 }
 
 pub(super) fn read_report(event: &str, payload: &Value) -> Reading {

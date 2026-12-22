@@ -180,15 +180,8 @@ impl Hub {
                 .record(session, claude::status_line(payload, now_ms()));
             return true;
         }
-        let prompt = (event == "UserPromptSubmit")
-            .then(|| payload.get("prompt").and_then(serde_json::Value::as_str))
-            .flatten();
-        self.record_hook(
-            session,
-            SessionKind::Claude,
-            prompt,
-            claude::hook(event, payload, now_ms()),
-        );
+        let drafts = claude::hook(event, payload, now_ms());
+        self.record_hook(session, SessionKind::Claude, event, payload, drafts);
         false
     }
 

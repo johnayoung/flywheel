@@ -158,7 +158,7 @@ impl Hub {
         let agents = Self::workspace_agents(sessions, &workspace.id);
         if agents.is_empty() {
             Resolved::Refused(format!(
-                "workspace {} has no Claude Code or Codex session (exited ones aside)",
+                "workspace {} has no Claude Code, Codex or Gemini session (exited ones aside)",
                 workspace.name
             ))
         } else {

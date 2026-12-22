@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod codex;
+pub mod gemini;
 
 use super::rule::{self, Anchors, Risk, Rule, Target};
 use super::shell::{self, Part, Word};
@@ -69,6 +70,7 @@ pub fn from_hook(kind: SessionKind, payload: &serde_json::Value, cwd: &Path) -> 
     match kind {
         SessionKind::Claude => claude::from_hook(payload, cwd),
         SessionKind::Codex => codex::from_hook(payload, cwd),
+        SessionKind::Gemini => gemini::from_hook(payload, cwd),
         SessionKind::Shell => None,
     }
 }
@@ -77,6 +79,7 @@ pub fn from_screen(kind: SessionKind, rows: &[String], cwd: &Path) -> Option<Req
     match kind {
         SessionKind::Claude => claude::from_screen(rows, cwd),
         SessionKind::Codex => codex::from_screen(rows, cwd),
+        SessionKind::Gemini => gemini::from_screen(rows, cwd),
         SessionKind::Shell => None,
     }
 }

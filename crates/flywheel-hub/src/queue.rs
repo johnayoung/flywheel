@@ -7,7 +7,7 @@ use std::time::Duration;
 mod api;
 mod deciding;
 mod delivery;
-mod input_line;
+pub(crate) mod input_line;
 mod runtime;
 
 pub use api::Delivery;
@@ -435,7 +435,7 @@ pub struct QueueView {
     pub watches: Vec<crate::watch::Watch>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct NewItem {
     pub text: String,
     #[serde(default)]

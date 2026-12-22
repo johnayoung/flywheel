@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod codex;
+pub mod gemini;
 
 use crate::agent::{self, SessionKind};
 use crate::agentlog::{self, Event, Format, Role};

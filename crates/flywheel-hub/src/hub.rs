@@ -87,6 +87,7 @@ pub struct HubOptions {
     pub report_command: Option<Vec<String>>,
     pub claude_config_dir: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
+    pub gemini_home: Option<PathBuf>,
     pub agent_resume: bool,
     pub relaunch_on_upgrade: crate::state::RelaunchMode,
     pub import_root: Option<PathBuf>,
@@ -134,6 +135,7 @@ impl HubOptions {
                 std::env::var_os("HOME").as_deref(),
             ),
             codex_home: crate::accounts::codex::shared_home_from_env(),
+            gemini_home: agent::gemini::home_dir(std::env::var_os("HOME").as_deref()),
             agent_resume: true,
             relaunch_on_upgrade: crate::state::RelaunchMode::default(),
             import_root: std::env::var_os("HOME")
@@ -651,6 +653,7 @@ impl Hub {
                 options.codex_home.clone(),
                 Some(options.state_dir.join(crate::transcript::COMMANDS_DIR)),
             )
+            .with_gemini_home(options.gemini_home.clone())
             .with_archive(crate::usage::archive_path(&options.state_dir)),
             options,
             token: RwLock::new(token),

@@ -48,7 +48,7 @@ fn tool_message(
 pub fn messages_of(format: Format, line: Line) -> Vec<Extracted> {
     let joiner = match format {
         Format::Claude => "\n\n",
-        Format::Codex => "\n",
+        Format::Codex | Format::Gemini => "\n",
     };
     let mut out = Vec::new();
     for event in line.events {

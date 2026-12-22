@@ -51,7 +51,7 @@ pub fn store_of(kind: SessionKind) -> Option<Store> {
     match kind {
         SessionKind::Claude => Some(Store::Token),
         SessionKind::Codex => Some(Store::Home),
-        SessionKind::Shell => None,
+        SessionKind::Gemini | SessionKind::Shell => None,
     }
     .filter(|_| kind.traits().takes_account)
 }

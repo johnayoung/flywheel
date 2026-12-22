@@ -676,6 +676,20 @@ fn requests_are_read_off_codex_screens() {
         hub_side::yes_key(SessionKind::Claude, &fixture("claude-idle")),
         None
     );
+    for (name, key) in [
+        ("gemini-approval-command", Some("1")),
+        ("gemini-approval-edit", Some("1")),
+        ("gemini-approval-mcp", Some("1")),
+        ("gemini-approval-subagent", Some("\u{b}")),
+        ("gemini-question", None),
+        ("gemini-idle", None),
+    ] {
+        assert_eq!(
+            hub_side::yes_key(SessionKind::Gemini, &fixture(name)),
+            key,
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -695,6 +709,10 @@ fn a_folder_trust_dialog_is_answered_yes_by_arrows_from_the_cursor() {
     );
     assert_eq!(
         hub_side::trust_keys(&fixture("codex-trust")).as_deref(),
+        Some("\r")
+    );
+    assert_eq!(
+        hub_side::trust_keys(&fixture("gemini-trust")).as_deref(),
         Some("\r")
     );
     let numbered = " Do you trust the files in this folder?\n\n /tmp/repo\n\n   1. Yes, proceed\n ❯ 2. No, exit\n\n Enter to confirm · Esc to exit";
@@ -748,6 +766,10 @@ fn a_trust_phrase_outside_the_dialog_never_types_into_the_input_line() {
         "claude-done",
         "codex-idle",
         "codex-working",
+        "gemini-idle",
+        "gemini-approval-command",
+        "gemini-question",
+        "gemini-mcp-screen",
     ] {
         assert_eq!(hub_side::trust_keys(&fixture(stale)), None, "{stale}");
     }
@@ -1687,7 +1709,7 @@ fn pending_requests_survive_a_handoff_export() {
     assert!(none.handoff_import(future).unwrap_err().contains("dropped"));
     assert_eq!(none.pending_for("s1"), None);
     let mut odd = export;
-    odd.requests[0].agent = "gemini".into();
+    odd.requests[0].agent = "cursor".into();
     assert_eq!(none.handoff_import(odd), Ok(1));
     assert_eq!(none.pending_for("s1"), None);
 }

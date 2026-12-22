@@ -424,6 +424,13 @@ impl Hub {
         }
         self.live().insert(id, session);
         drop(store);
+        if let Some(text) = prompt.filter(|_| !resume && agent::prompt_waits(record.kind)) {
+            let first = crate::queue::NewItem {
+                text: text.to_owned(),
+                ..Default::default()
+            };
+            self.queue_add_from(&record.id, &first, None, false)?;
+        }
         let set: crate::labels::Change = record
             .labels
             .iter()
@@ -785,6 +792,7 @@ impl Hub {
                     report,
                     login: login.as_ref(),
                     hub_url: hub_url.as_deref(),
+                    secret: key.secret.expose(),
                     artifacts: artifacts.as_deref(),
                     lead: lead.as_deref(),
                     spec_author,
@@ -825,6 +833,7 @@ impl Hub {
         )?;
         if let Some(generation) = generation {
             self.monitor_agent(kind, &record.id, generation, &session);
+            self.connect_tools(kind, &record.id, &session);
         }
         Ok(session)
     }
@@ -889,6 +898,10 @@ impl Hub {
             .first()
             .and_then(|p| std::path::Path::new(p).file_name())
             .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| match p.as_str() {
+                crate::agent::gemini::PROGRAM => SessionKind::Gemini.as_str().to_owned(),
+                _ => p,
+            })
             .unwrap_or_else(|| "shell".into());
         let store = self.store();
         let sessions = store.sessions();
@@ -1016,6 +1029,7 @@ impl Hub {
             forget(&session);
         }
         self.commands.forget(&[id.to_owned()]);
+        self.forget_gemini(id);
         self.emit(HubEvent::Sessions);
         if let Some((workspace_id, rev)) = relaid {
             self.emit(HubEvent::Layout { workspace_id, rev });

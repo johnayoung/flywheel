@@ -1,0 +1,11 @@
+> Run the command: sleep 9 && echo slept. Then say SLEPT.
+
+○ Running (sleep 9 && echo slept) (ctrl+o to expand)
+⣯ Running command... 4s
+└ Tip: In request-review mode, file edits are shown for approval before being applied.
+▸ Also say PINEAPPLE... (alt+m to send immediately)
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Gemini Hydrogen (Low) · ctx 2%
+

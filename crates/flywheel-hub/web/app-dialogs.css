@@ -267,7 +267,7 @@
 
 .kinds {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: .5rem;
   margin: 0;
   padding: 0;
@@ -292,6 +292,7 @@
 .kind-card svg { width: 1.3rem; height: 1.3rem; --glyph-core: var(--bg); }
 .kind-card.claude svg { color: var(--signal); }
 .kind-card.codex svg { color: var(--brass); }
+.kind-card.gemini svg { color: var(--ink); }
 
 .kind-card .kind-name {
   font: 800 1.35rem/1 var(--display);

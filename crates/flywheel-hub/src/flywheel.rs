@@ -1078,7 +1078,7 @@ impl WorkerScope {
     pub fn with_agent(mut self, kind: crate::agent::SessionKind) -> Self {
         use crate::agent::SessionKind;
         self.agent = match kind {
-            SessionKind::Codex => Some("codex".to_owned()),
+            SessionKind::Codex | SessionKind::Gemini => Some(kind.as_str().to_owned()),
             SessionKind::Claude | SessionKind::Shell => None,
         };
         self

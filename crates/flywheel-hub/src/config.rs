@@ -185,6 +185,7 @@ pub struct FlywheelSection {
 pub struct AgentsSection {
     pub claude: Option<ClaudeDefaults>,
     pub codex: Option<CodexDefaults>,
+    pub gemini: Option<GeminiDefaults>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -200,6 +201,13 @@ pub struct CodexDefaults {
     pub model: Option<String>,
     pub approval: Option<String>,
     pub sandbox: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeminiDefaults {
+    pub model: Option<String>,
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -350,7 +358,7 @@ impl ReviewerChoice {
             (Self::Same | Self::Other, SessionKind::Shell) => SessionKind::DEFAULT_AGENT,
             (Self::Same, author) => author,
             (Self::Other, SessionKind::Claude) => SessionKind::Codex,
-            (Self::Other, SessionKind::Codex) => SessionKind::Claude,
+            (Self::Other, SessionKind::Codex | SessionKind::Gemini) => SessionKind::Claude,
         }
     }
 }
@@ -439,6 +447,7 @@ pub enum Apply {
 pub struct AgentDefaults {
     pub claude: AgentLaunch,
     pub codex: AgentLaunch,
+    pub gemini: AgentLaunch,
 }
 
 impl AgentDefaults {
@@ -446,6 +455,7 @@ impl AgentDefaults {
         let defaults = match kind {
             SessionKind::Claude => &self.claude,
             SessionKind::Codex => &self.codex,
+            SessionKind::Gemini => &self.gemini,
             SessionKind::Shell => return launch.clone(),
         };
         let pick = |given: &Option<String>, fallback: &Option<String>| {
@@ -554,6 +564,8 @@ pub const KEYS: &[(&str, Apply)] = &[
     ("agents.codex.model", Apply::Live),
     ("agents.codex.approval", Apply::Live),
     ("agents.codex.sandbox", Apply::Live),
+    ("agents.gemini.model", Apply::Live),
+    ("agents.gemini.permission_mode", Apply::Live),
     ("plugins.enabled", Apply::Live),
     ("plugins.max_concurrent", Apply::Restart),
     ("recordings.part_cap", Apply::Live),
@@ -668,6 +680,8 @@ impl Effective {
             "agents.codex.model" => opt(&self.agent_defaults.codex.model),
             "agents.codex.approval" => opt(&self.agent_defaults.codex.approval),
             "agents.codex.sandbox" => opt(&self.agent_defaults.codex.sandbox),
+            "agents.gemini.model" => opt(&self.agent_defaults.gemini.model),
+            "agents.gemini.permission_mode" => opt(&self.agent_defaults.gemini.permission_mode),
             "plugins.enabled" => json!(self.plugins_enabled),
             "plugins.max_concurrent" => json!(self.plugins_max_concurrent),
             "recordings.part_cap" => {
@@ -1184,6 +1198,17 @@ pub fn resolve(
         },
         &mut errors,
     );
+    let gemini_file = file.agents.gemini.clone().unwrap_or_default();
+    let gemini = launch_defaults(
+        SessionKind::Gemini,
+        AgentLaunch {
+            model: gemini_file.model,
+            permission_mode: gemini_file.permission_mode,
+            approval: None,
+            sandbox: None,
+        },
+        &mut errors,
+    );
     let field_source = |set: bool| if set { Source::File } else { Source::Default };
     sources.extend([
         ("agents.claude.model", field_source(claude.model.is_some())),
@@ -1199,6 +1224,11 @@ pub fn resolve(
         (
             "agents.codex.sandbox",
             field_source(codex.sandbox.is_some()),
+        ),
+        ("agents.gemini.model", field_source(gemini.model.is_some())),
+        (
+            "agents.gemini.permission_mode",
+            field_source(gemini.permission_mode.is_some()),
         ),
     ]);
     let plugins_enabled = pick!("plugins.enabled", None::<bool>, file.plugins.enabled, true);
@@ -1424,7 +1454,11 @@ pub fn resolve(
         worktree_branch_prefix,
         import_root,
         flywheel,
-        agent_defaults: AgentDefaults { claude, codex },
+        agent_defaults: AgentDefaults {
+            claude,
+            codex,
+            gemini,
+        },
         plugins_enabled,
         plugins_max_concurrent,
         record_limits,
@@ -2095,7 +2129,7 @@ default_expiry = "1h"
 max_expiry = "30d"
 
 [review]
-reviewer = "other"         # other (claude <-> codex) | same | claude | codex
+reviewer = "other"         # other | same | claude | codex | gemini
 
 [queue]
 typing_quiet = "8s"        # no typing this long before a queue delivers
@@ -2463,6 +2497,7 @@ max_hub = 5000
                 ..AgentLaunch::default()
             },
             codex: AgentLaunch::default(),
+            gemini: AgentLaunch::default(),
         };
         let given = AgentLaunch {
             model: Some("sonnet".into()),

@@ -13,7 +13,8 @@ fn thread_holder<'a>(
     let thread = record.agent_session_id.as_deref()?;
     sessions.iter().find(|s| {
         s.id != record.id
-            && s.kind == SessionKind::Codex
+            && s.kind == record.kind
+            && matches!(s.kind, SessionKind::Codex | SessionKind::Gemini)
             && s.agent_session_id.as_deref() == Some(thread)
             && s.state.is_running()
             && s.fallback_command.is_none()
@@ -259,6 +260,7 @@ mod tests {
         options.default_shell = vec!["/bin/sh".into()];
         options.claude_config_dir = Some(dir.path().join("claude-config"));
         options.codex_home = Some(dir.path().join("codex-home"));
+        options.gemini_home = Some(dir.path().join("gemini-home"));
         options.import_root = Some(dir.path().join("home/code"));
         let hub = Hub::open(options).unwrap();
         let workspace = hub
@@ -293,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn one_live_session_holds_a_codex_thread_whatever_its_login() {
+    fn one_live_session_holds_a_codex_or_gemini_conversation() {
         let record = |id: &str, kind: &str, state: &str, account: &str| {
             serde_json::from_value::<SessionRecord>(serde_json::json!({
                 "id": id, "workspace_id": "w", "name": id, "kind": kind, "cwd": "/r",
@@ -310,7 +312,10 @@ mod tests {
         );
         all[0].fallback_command = Some(vec!["/bin/sh".into()]);
         assert!(thread_holder(&all, &stopped).is_none());
-        all[0] = record("a", "claude", "running", "work");
+        all[0] = record("a", "gemini", "running", "");
         assert!(thread_holder(&all, &stopped).is_none());
+        assert!(thread_holder(&all, &record("b", "gemini", "running", "")).is_some());
+        all[0] = record("a", "claude", "running", "work");
+        assert!(thread_holder(&all, &record("b", "claude", "running", "")).is_none());
     }
 }

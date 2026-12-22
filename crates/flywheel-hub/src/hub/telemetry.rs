@@ -15,6 +15,8 @@ pub(super) struct Capture {
     limits: Mutex<std::collections::HashMap<String, String>>,
     ended_by: Mutex<std::collections::HashMap<String, String>>,
     pub(super) token: Mutex<Option<String>>,
+    pub(super) gemini: Mutex<std::collections::HashMap<String, crate::telemetry::gemini::Track>>,
+    pub(super) connecting: Mutex<HashSet<String>>,
 }
 
 pub const CLAUDE_VERSION_FILE: &str = "claude-version";
@@ -73,7 +75,7 @@ impl Hub {
             super::endings::effective_parent(record, store.sessions())
         };
         let (plain, urgent) = match record.kind {
-            SessionKind::Codex => (Some(Submit::Enter), Some(Submit::Enter)),
+            SessionKind::Codex | SessionKind::Gemini => (Some(Submit::Enter), Some(Submit::Enter)),
             SessionKind::Claude => self.claude_submits(record, model),
             SessionKind::Shell => return None,
         };

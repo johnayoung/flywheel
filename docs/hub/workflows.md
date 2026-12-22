@@ -14,20 +14,20 @@ fw hub commands "$id" --last > next.sh  # its newest shell block
 
 ## Agent launcher
 
-- **Resume** (`--resume ID`, `--continue`, the dialog's **Conversation**): a new session resumes a folder's Claude Code or Codex conversation (`fw hub conversations WS --kind K`) none has open; relaunch, restarts resume their own.
-- **Accounts**: Settings > Agents or `fw hub account add work`, then `--account work` or the dialog's **Account** (per workspace and agent; rows: `@work`). An account is one agent's only.
+- **Resume** (`--resume ID`, `--continue`, the dialog's **Conversation**): a new session resumes a folder's Claude Code, Codex or Gemini conversation (`fw hub conversations WS --kind K`) none has open; relaunch, restarts resume their own.
+- **Accounts**: Settings > Agents or `fw hub account add work`, then `--account work` or the dialog's **Account** (per workspace and agent; rows: `@work`). An account is one agent's only; agy cannot switch, so Gemini has none.
   - Claude: a token from `claude setup-token`, run as the other account; Claude's `env` setting outranks it.
   - Codex: `add work --agent codex` prints the `CODEX_HOME=... codex login` to run; `account check` says if it took. Settings, conversations, skills and rules stay the ones in `~/.codex`; plugins and MCP logins are the login's own.
   - A Codex conversation resumes only under its own login; for another, `continue SESSION --prompt TEXT --account NAME`.
-- **First prompt** (`--prompt`, 32 KiB): create only. **Model**: `claude --model` / `codex -m`.
-- **Permissions**: Claude `--permission-mode` (`bypassPermissions` warns, marks it `unchecked`); Codex `-a` approval, `-s` sandbox; reapplied on relaunch and restore.
+- **First prompt** (`--prompt`, 32 KiB): create only. **Model**: `claude --model` / `codex -m` / `agy --model` (effort is in agy's names).
+- **Permissions**: Claude `--permission-mode` (`bypassPermissions` warns, marks it `unchecked`); Codex `-a` approval, `-s` sandbox; Gemini `default` (asks), `accept-edits`, `auto`, `plan`, `dangerously-skip-permissions` (unset, agy itself approves edits and safe commands); reapplied on relaunch and restore.
 - **Templates** (per workspace): kind, prompt, model, permissions, worktree; a taken name needs `--replace` or `--edit`. Launch: palette, `new --template NAME` (flags win). Defaults: `[agents.*]`.
 
 ## Suggested commands
 
 Fenced blocks, **exactly as written**.
 
-- Sources: Claude's transcript (or Stop hook's `last_assistant_message`), Codex's rollout, else its `notify` payload; tailed each second and hook report; newest 500 kept.
+- Sources: Claude's transcript (or Stop hook's `last_assistant_message`), Codex's rollout, else its `notify` payload, agy's `transcript_full.jsonl`; tailed each second and hook report; newest 500 kept.
 - Shell blocks: `bash sh zsh shell console fish ...`, or untagged ones starting like a command; `console` keeps only commands.
 - In-session commands (Claude Code's `!` bash mode): an inline `` `! cmd` `` or a block of `! cmd` lines is a shell command; Copy/Send drop the `!`.
 - Send pastes (bracketed if enabled), Send + Run adds Enter; multi-line without bracketed paste: 409. `--copy`: OSC 52, over SSH too (tmux: `set -g set-clipboard on`).
@@ -36,7 +36,7 @@ Fenced blocks, **exactly as written**.
 
 ## Usage and cost
 
-- From transcripts (Claude `message.usage` incl. subagents, Codex `token_count`) at list prices (unknown models: tokens only); ~1-2% under Claude's. Codex reports no cost: an estimate, shown `~$`.
+- From transcripts (Claude `message.usage` incl. subagents, Codex `token_count`, Gemini per reply) at list prices (unknown models: tokens only); ~1-2% under Claude's. Codex and Gemini report no cost: an estimate, shown `~$`.
 - Header meter, sidebar, `fw hub ls`; 62 days a session.
 
 ## Worktrees and companion shells
@@ -206,7 +206,7 @@ Per session: turns, calls, subagents, plan, waits, context, cost, rate limits (`
 - **Captured runs** (`fw hub capture install`): `claude -p`/SDK/terminal runs roll up by hub session or `FLYWHEEL_BATCH` (`fw worker`'s); over `_BUDGET`: flagged.
 - **Work** (**work** pill, `fw hub fleet SESSION --turns`): live **map** (stations open; turns replay); plan; per turn a call strip, files, commands, cost, ending. Rows: call or thinking, age.
 - **Progress**: observed (turns, subagents, calls) and declared (todo or task tools, Codex's plan, `report_progress`): a claim, no percentage.
-- **Capture**: Claude Code hooks POST to the hub (a process per event only for `SessionStart` before CLI 2.1.322, or under `allowedHttpHookUrls`); its status line: context, cost, quota. Codex: hooks, its rollout (context, cost, quota); hub tools over MCP.
+- **Capture**: Claude Code hooks POST to the hub (a process per event only for `SessionStart` before CLI 2.1.322, or under `allowedHttpHookUrls`); its status line: context, cost, quota. Codex: hooks, its rollout (context, cost, quota); Gemini: hooks, status line. Hub tools over MCP.
 - **Many hosts**: `[telemetry] upstream = "NAME"` batches events to that machine (`fw hub machine add`); its Fleet lists all hubs' sessions. `start_session` `machine` (`auto`: idlest): the child runs there from your pushed branch (`allowed`; machines both ways, its upstream yours); message, status, end it (no `force`); it starts none.
 
 ## Digests

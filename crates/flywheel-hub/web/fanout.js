@@ -855,12 +855,16 @@ window.FwHubFanout = function (ctx) {
     }
     workspace.addEventListener("change", fillFolders);
     folder.addEventListener("change", loadBases);
+    const warn = () => {
+      const text = permissions
+        .filter(({ agent }) => agent.fanout.warning)
+        .map(({ agent, fields }) => agent.fanout.warning(Object.fromEntries(fields.map((o) => [o.key, o.select.value]))))
+        .filter(Boolean)
+        .join(" ");
+      error.hidden = !text;
+      if (text) error.textContent = text;
+    };
     for (const { agent, fields } of permissions) {
-      const warn = () => {
-        const text = agent.fanout.warning(Object.fromEntries(fields.map((o) => [o.key, o.select.value])));
-        error.hidden = !text;
-        if (text) error.textContent = text;
-      };
       if (agent.fanout.warning) for (const o of fields) o.select.addEventListener("change", warn);
     }
     formNode.addEventListener("submit", (event) => {

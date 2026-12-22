@@ -75,6 +75,16 @@ pub fn steps(items: Option<&Value>, titles: &[&str]) -> Vec<PlanStep> {
         .unwrap_or_default()
 }
 
+pub fn hook_of(harness: &str, event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
+    let mut drafts = hook(event, payload, ts);
+    for draft in &mut drafts {
+        if let What::SessionStarted { harness: by, .. } = &mut draft.what {
+            harness.clone_into(by);
+        }
+    }
+    drafts
+}
+
 pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
     let agent = owned(payload, "agent_id");
     let draft = |what: What| Draft::new(ts, what).by(agent.clone());

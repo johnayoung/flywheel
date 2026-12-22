@@ -113,7 +113,9 @@ fn pin_plan_model(
 ) -> Option<String> {
     match kind {
         SessionKind::Claude if launch.permission_mode.as_deref() == Some("plan") => {}
-        SessionKind::Claude | SessionKind::Codex | SessionKind::Shell => return None,
+        SessionKind::Claude | SessionKind::Codex | SessionKind::Gemini | SessionKind::Shell => {
+            return None;
+        }
     }
     let alias = launch.model.clone()?;
     let family = claude_alias(&alias)?;

@@ -1,0 +1,26 @@
+● Called 1 MCP tool (fwA/hub_ping) (ctrl+o to expand)
+
+  Called hub_ping on MCP server fwA:
+
+  pong session=sess-A
+
+────────────────────────────────────────────────────────────
+> Run the command: touch c.txt. Then say DONE.
+
+● Ran (touch c.txt) (ctrl+o to expand)
+
+Command
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Requesting permission for:
+   touch c.txt
+
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'touch'
+  3. Yes, and always allow for commands that start with 'touch' (Persist to settings.json)
+  4. No, cancel
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+Gemini Hydrogen (Low) · ctx 2%
+

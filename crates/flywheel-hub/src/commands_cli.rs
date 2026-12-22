@@ -71,7 +71,7 @@ pub fn resolve_agent(
         .collect();
     match agents.as_slice() {
         [] => Err(format!(
-            "{name:?} is a {} session, not an agent (Claude Code or Codex) session, and its workspace has none",
+            "{name:?} is a {} session, not an agent (Claude Code, Codex or Gemini) session, and its workspace has none",
             field(session, "kind")
         )),
         [agent] => {

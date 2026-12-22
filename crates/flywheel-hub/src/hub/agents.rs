@@ -1,18 +1,23 @@
 mod claude;
 pub(super) mod codex;
+mod gemini;
 
 use super::Hub;
 use super::telemetry::{mark_relayed, name_session};
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::conversations::Conversation;
+use crate::pty::PtySession;
+use crate::report::Report;
 use crate::state::SessionRecord;
 use crate::telemetry::{Draft, What};
 use std::path::Path;
+use std::sync::Arc;
 
 pub(super) struct Wiring<'a> {
     pub report: Option<&'a [String]>,
     pub login: Option<&'a crate::accounts::Launch>,
     pub hub_url: Option<&'a str>,
+    pub secret: &'a str,
     pub artifacts: Option<&'a Path>,
     pub lead: Option<&'a str>,
     pub spec_author: bool,
@@ -34,6 +39,7 @@ impl Hub {
         match record.kind {
             SessionKind::Claude => self.wire_claude(record, wiring, argv, env),
             SessionKind::Codex => self.wire_codex(record, wiring, argv),
+            SessionKind::Gemini => self.wire_gemini(record, wiring, argv, env),
             SessionKind::Shell => wiring.resume,
         }
     }
@@ -45,6 +51,7 @@ impl Hub {
         match record.kind {
             SessionKind::Claude => self.claude_transcript_exists(record, conversation),
             SessionKind::Codex => self.codex_rollout_exists(conversation),
+            SessionKind::Gemini => self.gemini_transcript_exists(conversation),
             SessionKind::Shell => false,
         }
     }
@@ -53,6 +60,7 @@ impl Hub {
         match kind {
             SessionKind::Claude => self.claude_transcript_filed(id, cwd),
             SessionKind::Codex => self.codex_rollout_exists(id),
+            SessionKind::Gemini => self.gemini_transcript_exists(id),
             SessionKind::Shell => false,
         }
     }
@@ -66,6 +74,7 @@ impl Hub {
         match kind {
             SessionKind::Claude => Some(self.claude_conversations(folder, limit)),
             SessionKind::Codex => Some(self.codex_conversations(folder, limit)),
+            SessionKind::Gemini => Some(self.gemini_conversations(folder, limit)),
             SessionKind::Shell => None,
         }
     }
@@ -81,7 +90,37 @@ impl Hub {
                 claude::trust(self.options.claude_config_dir.as_deref(), folder, dir)
             }
             SessionKind::Codex => codex::trust(self.options.codex_home.as_deref(), folder),
+            SessionKind::Gemini => self.trust_in_gemini(folder, dir),
             SessionKind::Shell => Ok(()),
+        }
+    }
+
+    pub(super) fn translated(&self, kind: SessionKind, report: Report) -> Vec<Report> {
+        match kind {
+            SessionKind::Gemini => self.translate_gemini(&report),
+            SessionKind::Claude | SessionKind::Codex | SessionKind::Shell => vec![report],
+        }
+    }
+
+    pub(super) fn compacted(&self, report: &Report) -> bool {
+        match SessionKind::parse(&report.source) {
+            Some(SessionKind::Claude | SessionKind::Codex) => {
+                crate::agent::claude::compacted(&report.event, report.payload.as_ref())
+            }
+            Some(SessionKind::Gemini) => self.gemini_compacted(report),
+            Some(SessionKind::Shell) | None => false,
+        }
+    }
+
+    pub(super) fn connect_tools(
+        self: &Arc<Self>,
+        kind: SessionKind,
+        id: &str,
+        session: &Arc<PtySession>,
+    ) {
+        match kind {
+            SessionKind::Gemini => self.connect_gemini_tools(id, session),
+            SessionKind::Claude | SessionKind::Codex | SessionKind::Shell => {}
         }
     }
 
@@ -108,6 +147,10 @@ impl Hub {
                 self.record_codex_report(session, event, payload);
                 false
             }
+            SessionKind::Gemini => {
+                self.record_gemini_report(session, event, payload);
+                false
+            }
             SessionKind::Shell => false,
         }
     }
@@ -116,9 +159,13 @@ impl Hub {
         &self,
         session: &str,
         kind: SessionKind,
-        prompt: Option<&str>,
+        event: &str,
+        payload: &serde_json::Value,
         mut drafts: Vec<Draft>,
     ) {
+        let prompt = (event == "UserPromptSubmit")
+            .then(|| payload.get("prompt").and_then(serde_json::Value::as_str))
+            .flatten();
         if let Some(prompt) = prompt {
             if !self.note_prompt(session, prompt) {
                 mark_relayed(&mut drafts);
@@ -145,6 +192,7 @@ impl Hub {
     pub(crate) fn record_usage_fallback(&self, record: &SessionRecord) {
         match record.kind {
             SessionKind::Claude => self.claude_usage_fallback(record),
+            SessionKind::Gemini => self.gemini_usage(record),
             SessionKind::Codex | SessionKind::Shell => {}
         }
     }

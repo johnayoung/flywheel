@@ -91,21 +91,16 @@ pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
     if str_of(&payload, "agent_type") == Some("default") {
         payload["agent_type"] = "subagent".into();
     }
-    let mut drafts = claude::hook(event, &payload, ts);
+    let mut drafts = claude::hook_of("codex", event, &payload, ts);
     for draft in &mut drafts {
-        match &mut draft.what {
-            What::SessionStarted { harness, .. } => "codex".clone_into(harness),
-            What::ToolFinished { outcome, error, .. } => {
-                if let Some(code) = str_of(&payload, "tool_response")
-                    .and_then(|r| r.strip_prefix("Exit code: "))
-                    .and_then(|r| r.lines().next())
-                    .filter(|code| *code != "0")
-                {
-                    *outcome = Outcome::Error;
-                    *error = Some(format!("exit code {code}"));
-                }
-            }
-            _ => {}
+        if let What::ToolFinished { outcome, error, .. } = &mut draft.what
+            && let Some(code) = str_of(&payload, "tool_response")
+                .and_then(|r| r.strip_prefix("Exit code: "))
+                .and_then(|r| r.lines().next())
+                .filter(|code| *code != "0")
+        {
+            *outcome = Outcome::Error;
+            *error = Some(format!("exit code {code}"));
         }
     }
     if event == "PreToolUse" && tool.as_deref() == Some(QUESTION_TOOL) && !from_subagent(&payload) {

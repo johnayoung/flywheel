@@ -528,7 +528,8 @@ function defaultSessionName(workspaceId, kind) {
   const workspace = workspaceById(workspaceId);
   const kinds = (state.kindsBy && state.kindsBy[(workspace && workspace.machine) || ""]) || state.kinds || [];
   const found = kinds.find((k) => k.kind === kind);
-  const program = found && found.program ? basename(found.program) : kind;
+  const shown = (window.FwHubAgents.of(kind) || {}).sessionName;
+  const program = shown || (found && found.program ? basename(found.program) : kind);
   const machine = (workspace && workspace.machine) || "";
   const sessions = state.sessions.filter((s) => (s.machine || "") === machine);
   let n = sessions.filter((s) => s.workspace_id === workspaceId && s.name.startsWith(`${program} `)).length + 1;

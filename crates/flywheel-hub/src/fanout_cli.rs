@@ -65,8 +65,9 @@ struct NewArgs {
     /// graders, which run but are never shown to the agents.
     #[arg(long, value_name = "TASK_ID")]
     from_task: Option<String>,
-    /// One agent: claude or codex, with a model after a colon
-    /// (`claude:opus`, `codex:gpt-5.1-codex`). Give 2 to 6.
+    /// One agent: claude, codex or gemini, with a model after a colon
+    /// (`claude:opus`, `codex:gpt-5.1-codex`,
+    /// `gemini:gemini-4-carbon-high`). Give 2 to 6.
     #[arg(long = "agent", value_name = "KIND[:MODEL]", required = true)]
     agents: Vec<String>,
     /// A grader command, run with /bin/sh -c in each candidate's worktree
@@ -99,6 +100,10 @@ struct NewArgs {
     /// Claude agents: --permission-mode.
     #[arg(long, value_name = "MODE")]
     permission_mode: Option<String>,
+    /// Gemini agents: agy's mode (default, accept-edits, auto, plan,
+    /// dangerously-skip-permissions).
+    #[arg(long, value_name = "MODE")]
+    gemini_mode: Option<String>,
     /// Codex agents: --ask-for-approval.
     #[arg(long, value_name = "POLICY")]
     approval: Option<String>,
@@ -346,7 +351,12 @@ fn agent_spec(raw: &str, args: &NewArgs) -> Result<Value, String> {
     };
     let options = AgentLaunch {
         model: None,
-        permission_mode: args.permission_mode.clone(),
+        permission_mode: match agent {
+            SessionKind::Gemini => args.gemini_mode.clone(),
+            SessionKind::Claude | SessionKind::Codex | SessionKind::Shell => {
+                args.permission_mode.clone()
+            }
+        },
         approval: args.approval.clone(),
         sandbox: args.sandbox.clone(),
     };
@@ -429,11 +439,25 @@ fn new(args: &NewArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<i32, 
         "commit_instruction": !args.no_commit_instruction,
         "from_task": args.from_task,
     });
-    if args.permission_mode.as_deref() == Some("bypassPermissions") {
-        let _ = writeln!(
-            err,
-            "fw hub: warning: the claude agents run with every permission check off"
-        );
+    for (mode, bypass, who) in [
+        (
+            &args.permission_mode,
+            agent::claude::BYPASS_MODE,
+            SessionKind::Claude,
+        ),
+        (
+            &args.gemini_mode,
+            agent::gemini::BYPASS_MODE,
+            SessionKind::Gemini,
+        ),
+    ] {
+        if mode.as_deref() == Some(bypass) {
+            let _ = writeln!(
+                err,
+                "fw hub: warning: the {} agents run with every permission check off",
+                who.as_str()
+            );
+        }
     }
     let view = conn.blocking_call("POST", "/api/fanouts", Some(&body))?;
     if args.json {

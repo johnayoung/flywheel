@@ -1,0 +1,203 @@
+use super::*;
+
+pub fn from_hook(payload: &serde_json::Value, cwd: &Path) -> Option<Request> {
+    let claude = claude::from_hook(payload, cwd)?;
+    Some(Request::new(
+        SessionKind::Gemini,
+        claude.tool,
+        claude.target,
+        "hook",
+    ))
+}
+
+fn screen(tool: &str, target: Target) -> Option<Request> {
+    Some(Request::new(
+        SessionKind::Gemini,
+        tool.to_owned(),
+        target,
+        "screen",
+    ))
+}
+
+fn is_rule(row: &str) -> bool {
+    let row = row.trim();
+    row.chars().count() >= 20 && row.chars().all(|c| c == '─')
+}
+
+fn banner(rows: &[&str]) -> Option<Request> {
+    let end = rows.iter().rposition(|r| {
+        r.trim()
+            .strip_prefix('┃')
+            .is_some_and(|t| t.trim().starts_with("ctrl+k approve"))
+    })?;
+    let start = rows[..end]
+        .iter()
+        .rposition(|r| r.contains(" needs approval for "))?;
+    let tool = rows[start].rsplit(" needs approval for ").next()?.trim();
+    let body: Vec<&str> = rows[start + 1..end]
+        .iter()
+        .map(|r| r.trim().trim_start_matches('┃').trim())
+        .filter(|r| !r.is_empty() && !is_rule(r))
+        .collect();
+    if tool != "Bash" || body.is_empty() {
+        return None;
+    }
+    screen(
+        "Bash",
+        Target::Command {
+            command: body.join("\n"),
+        },
+    )
+}
+
+pub fn from_screen(rows: &[String], cwd: &Path) -> Option<Request> {
+    let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
+    let Some(ask) = rows.iter().rposition(|r| {
+        let row = r.trim();
+        row == "Run this command?" || (row.starts_with("Allow ") && row.ends_with('?'))
+    }) else {
+        return banner(&rows);
+    };
+    let top = rows[..ask].iter().rposition(|r| is_rule(r))?;
+    let title = rows[..top].last()?.trim();
+    let mut body = rows[top + 1..ask]
+        .iter()
+        .copied()
+        .filter(|r| !r.trim().is_empty());
+    match title {
+        "Command" => {
+            let command: Vec<&str> = body
+                .skip_while(|r| r.trim() != "Requesting permission for:")
+                .skip(1)
+                .map(str::trim)
+                .collect();
+            let command = command.join("\n");
+            (!command.is_empty())
+                .then(|| screen("Bash", Target::Command { command }))
+                .flatten()
+        }
+        "MCP" => {
+            let (server, tool) = body.next()?.trim().split_once('/')?;
+            let name = format!("mcp__{server}__{tool}");
+            screen(&name.clone(), Target::Tool { name })
+        }
+        title => {
+            let tool = match title {
+                "Create file" => "Write",
+                "Edit file" | "Edit files" => "Edit",
+                _ => return None,
+            };
+            let row = body.next()?.trim();
+            let path = row
+                .split_once("  ")
+                .map_or(row, |(path, _)| path)
+                .to_owned();
+            screen(
+                tool,
+                Target::Edit {
+                    path: absolute(&path, cwd),
+                },
+            )
+        }
+    }
+}
+
+pub(crate) fn yes_key(options: &[String]) -> Option<&'static str> {
+    if let Some(yes) = options
+        .iter()
+        .map(|o| o.trim_start_matches(['>', ' ']))
+        .find(|o| o.starts_with("1. Yes"))
+    {
+        return (!yes.contains("always") && !yes.contains("settings.json")).then_some("1");
+    }
+    options
+        .iter()
+        .any(|o| {
+            o.trim_start_matches('┃')
+                .trim()
+                .starts_with("ctrl+k approve")
+        })
+        .then_some("\u{b}")
+}
+
+pub(crate) fn no_key(options: &[String]) -> Option<String> {
+    options.iter().rev().find_map(|o| {
+        let (digit, label) = o.trim_start_matches(['>', ' ']).split_once(". ")?;
+        let once = label.starts_with("No") && !label.contains("always");
+        (once && digit.len() == 1 && digit.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| digit.to_owned())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(name: &str) -> Vec<String> {
+        let path = format!(
+            "{}/detect/fixtures/gemini-{name}.txt",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn a_command_is_read_off_its_dialog_and_off_a_subagents_banner() {
+        for (name, command) in [
+            ("approval-command", "touch c.txt"),
+            ("approval-subagent", "touch sub.txt"),
+        ] {
+            let ask = from_screen(&rows(name), Path::new("/r")).unwrap();
+            assert_eq!(ask.tool, "Bash", "{name}");
+            assert!(
+                matches!(&ask.target, Target::Command { command: c } if c == command),
+                "{name}"
+            );
+        }
+        assert!(from_screen(&rows("question"), Path::new("/r")).is_none());
+        assert!(from_screen(&rows("idle"), Path::new("/r")).is_none());
+    }
+
+    #[test]
+    fn an_edit_and_an_mcp_call_name_their_target() {
+        let edit = from_screen(&rows("approval-edit"), Path::new("/r")).unwrap();
+        assert!(matches!(edit.target, Target::Edit { .. }), "{}", edit.tool);
+        let mcp = from_screen(&rows("approval-mcp"), Path::new("/r")).unwrap();
+        assert!(mcp.tool.starts_with("mcp__"), "{}", mcp.tool);
+    }
+
+    #[test]
+    fn no_presses_the_dialogs_own_refusal_and_never_one_that_lasts() {
+        for (name, key) in [
+            ("approval-command", Some("4")),
+            ("approval-edit", Some("2")),
+            ("approval-mcp", Some("4")),
+            ("approval-subagent", None),
+            ("idle", None),
+        ] {
+            assert_eq!(no_key(&rows(name)).as_deref(), key, "{name}");
+        }
+    }
+
+    #[test]
+    fn yes_never_presses_an_option_that_lasts() {
+        let options = |all: &[&str]| all.iter().map(|o| (*o).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            yes_key(&options(&["1. Yes, run command", "2. No, cancel"])),
+            Some("1")
+        );
+        assert_eq!(yes_key(&options(&["1. Yes, and always allow"])), None);
+        assert_eq!(
+            yes_key(&options(&["1. Yes (Persist to settings.json)"])),
+            None
+        );
+        assert_eq!(
+            yes_key(&options(&["┃ ctrl+k approve · alt+j manage"])),
+            Some("\u{b}")
+        );
+    }
+}

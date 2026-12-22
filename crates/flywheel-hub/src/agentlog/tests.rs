@@ -335,3 +335,68 @@ fn tool_results_pair_with_their_calls() {
     assert!(matches!(&plain[0], Event::ToolResult { output, .. } if output == "Done!"));
     assert!(codex(json!({"type": "function_call_output", "output": "orphan"})).is_empty());
 }
+
+fn gemini_events(name: &str) -> Vec<Event> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/agy")
+        .join(name);
+    parse_file(&path, Format::Gemini)
+        .into_iter()
+        .flat_map(|(_, line)| line.events)
+        .collect()
+}
+
+#[test]
+fn a_gemini_transcript_gives_the_prompt_replies_and_paired_tools() {
+    let events = gemini_events("tools-resume-compact.full.jsonl");
+    let texts = |wanted: Role| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text { role, parts, .. } if *role == wanted => {
+                    Some(parts.iter().map(|p| p.text.as_str()).collect())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        texts(Role::Assistant),
+        ["DONE MANGO", "MANGO", "a.txt MANGO", "OK"]
+    );
+    let asked = texts(Role::User);
+    assert_eq!(asked[1], "Which rule word did you say earlier? One word.");
+    assert!(asked.iter().all(|t| !t.contains("ADDITIONAL_METADATA")));
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolCall { name, call, .. } => Some((name.as_str(), call.clone().unwrap())),
+            _ => None,
+        })
+        .collect();
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { call, .. } => Some(call.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1].0, "Bash");
+    assert_eq!(
+        calls.into_iter().map(|(_, call)| call).collect::<Vec<_>>(),
+        results
+    );
+}
+
+#[test]
+fn a_failed_gemini_tool_keeps_its_error() {
+    let errors: Vec<bool> = gemini_events("tool-error.full.jsonl")
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { error, .. } => Some(*error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors, [true, true]);
+}

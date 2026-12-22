@@ -81,14 +81,16 @@ window.FwHubReplyMarks = function (ctx) {
         const tool = (agent.replies.tool && agent.replies.tool.test(region[0].text)) ||
           (region[1] && TOOL_OUTPUT.test(region[1].text));
         if (tool) continue;
+        const lines = region.map((r, n) => (n === 0 ? r.text.replace(bullet, "") : r.text.replace(/^ {2}/, "")));
+        const rendered = ctx.replies.reduce(lines.join("\n"));
+        if (agent.replies.matchedOnly && !ctx.replies.match(pane.sessionId, rendered)) continue;
         const marker = t.registerMarker(region[0].y - cursor);
         if (!marker) continue;
-        const lines = region.map((r, n) => (n === 0 ? r.text.replace(bullet, "") : r.text.replace(/^ {2}/, "")));
         marks.push({
           marker,
           rows: region.reduce((n, r) => n + r.rows, 0),
           lines,
-          rendered: ctx.replies.reduce(lines.join("\n")),
+          rendered,
         });
         i = end - 1;
       }

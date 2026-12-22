@@ -90,6 +90,7 @@ window.FwHubPrompt = (function () {
     /^\s*(?:enter continue\b|press enter to continue\b)/i,
     /\benter to select\b.*\besc to cancel\s*$/i,
     /\benter to submit (?:answer|all)\b/i,
+    /\benter (?:select|confirm)\b/i,
     /\bto submit\b.*\besc to cancel\s*$/i,
   ];
   function asksPermission(detail, lines) {
@@ -119,7 +120,22 @@ window.FwHubPrompt = (function () {
     }) || null;
   }
 
+  const LASTING = /settings\.json/i;
+  const BANNER = /^\s*┃\s*ctrl\+k approve\b/;
+  function bannerPrompt(lines) {
+    const from = Math.max(0, lines.length - 20);
+    const at = lines.findIndex((text, i) => i >= from && BANNER.test(text));
+    if (at < 0) return null;
+    const title = lines.slice(from, at).filter((text) => / needs approval for /.test(text)).pop();
+    return {
+      question: title ? bare(title) : "",
+      options: [{ label: "approve once", detail: "", seq: "\x0b" }, { label: "manage", detail: "opens the subagent's own dialog", seq: "\x1bj" }],
+    };
+  }
+
   function parse(lines, questions) {
+    const banner = bannerPrompt(lines);
+    if (banner) return banner;
     const run = numberedRun(lines);
     const yn = yesNoLine(lines);
     let menu = cursorMenu(lines);
@@ -174,7 +190,7 @@ window.FwHubPrompt = (function () {
     }
     return {
       question,
-      options: run.map(({ n, text, detail }) => {
+      options: run.filter(({ text, detail }) => !LASTING.test(`${text} ${detail}`)).map(({ n, text, detail }) => {
         const hotkey = HOTKEY.exec(text);
         const label = text.replace(HOTKEY, "").replace(HINT, "").trim();
         return { label: `${n}  ${label}`, detail, seq: hotkey ? hotkey[1].toLowerCase() : String(n) };
@@ -485,6 +501,7 @@ window.FwHubMobile = function (ctx) {
   }
 
   let quickKey = "";
+  let quickFor = null;
   let answeredKey = "";
   function renderQuick() {
     const bar = $("#quick");
@@ -499,8 +516,17 @@ window.FwHubMobile = function (ctx) {
       }
       return;
     }
-    const prompt = window.FwHubPrompt.parse(screenLines(true), agent.questions);
-    const asksLeave = window.FwHubPrompt.asksPermission(agent.detail, screenLines(true));
+    const lines = screenLines(true);
+    if (window.FwHubAgents.of(session.kind)?.blankRedraw && lines.filter((line) => line.trim()).length < 2) {
+      if (!bar.hidden && quickFor !== state.attached) {
+        bar.hidden = true;
+        quickKey = "";
+        updateBar();
+      }
+      return;
+    }
+    const prompt = window.FwHubPrompt.parse(lines, agent.questions);
+    const asksLeave = window.FwHubPrompt.asksPermission(agent.detail, lines);
     const endsTurn = asksLeave && window.FwHubAgents.noEndsTurn(session.kind);
     const options = (prompt ? prompt.options : []).map((o) => (endsTurn && /^(\d+\s+)?no\b/i.test(o.label) ? { ...o, detail: "ends the turn" } : o));
     const subject = agent.detail === "permission to use Bash" ? dialogSubject(screenLines(true)) : "";
@@ -515,6 +541,7 @@ window.FwHubMobile = function (ctx) {
     }
     if (key === quickKey && !bar.hidden) return;
     quickKey = key;
+    quickFor = state.attached;
     const answer = (seq) => () => {
       if (answeredKey === key) return;
       answeredKey = key;
@@ -545,7 +572,7 @@ window.FwHubMobile = function (ctx) {
     }
     const cancel = el("button", { type: "button", className: "qa-esc", textContent: "esc", title: "Escape (cancel)", onclick: answer("\x1b") });
     holdFocus(cancel);
-    const always = ctx.allowAlways && asksLeave
+    const always = ctx.allowAlways && window.FwHubAgents.rules(session.kind) && asksLeave
       ? el("button", {
           type: "button",
           className: "qa-esc qa-always",

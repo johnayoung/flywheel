@@ -137,7 +137,57 @@ window.FwHubAgents = (() => {
     },
   };
 
-  const list = [claude, codex];
+  const geminiModels = [
+    ...["low", "medium", "high", "xhigh"].map((e) => `gemini-4-neon-${e}`),
+    ...["low", "medium", "high"].map((e) => `gemini-4-carbon-${e}`),
+    ...["low", "medium", "high", "xhigh"].map((e) => `gemini-helium-${e}`),
+    ...["low", "medium", "high", "xhigh"].map((e) => `gemini-4-hydrogen-${e}`),
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator",
+    ...["low", "medium", "high"].map((e) => `claude-opus-5-5-${e}`),
+    ...["low", "medium", "high"].map((e) => `claude-sonnet-5-5-${e}`),
+  ];
+
+  const geminiModes = [
+    ["", "CLI default: edits and safe commands without asking"],
+    ["default", "default: ask before edits and commands"],
+    ["accept-edits", "accept-edits: edits without asking, commands ask"],
+    ["auto", "auto: agy approves what it judges safe"],
+    ["plan", "plan: read and plan, change nothing"],
+    ["dangerously-skip-permissions", "dangerously-skip-permissions: no checks at all"],
+  ];
+
+  const gemini = {
+    kind: "gemini",
+    label: "Gemini",
+    product: "Gemini",
+    icon: "gemini",
+    models: geminiModels,
+    update: "agy update",
+    options: [{ key: "permission_mode", id: "agent-gemini-mode", label: "Permissions", choices: geminiModes }],
+    unchecked: (launch) => launch.permission_mode === "dangerously-skip-permissions",
+    uncheckedText: "This template runs Gemini with dangerously-skip-permissions: every tool -- shell commands, file edits, network -- runs without asking.",
+    warning: (launch) => (launch.permission_mode === "dangerously-skip-permissions"
+      ? "Skip permissions: Gemini runs every tool -- shell commands, file edits, network -- without asking. Use it only where a mistake costs nothing (a throwaway worktree or container)."
+      : ""),
+    fanout: {
+      models: geminiModels,
+      candidates: [],
+      options: [{ key: "permission_mode", label: "Gemini permissions", choices: geminiModes }],
+      warning: (launch) => (launch.permission_mode === "dangerously-skip-permissions"
+        ? "dangerously-skip-permissions: every Gemini agent runs every tool (shell, edits, network) without asking."
+        : ""),
+    },
+    replies: { bullet: /^ {2}(?=\S)/, tool: null, matchedOnly: true },
+    rules: null,
+    sessionName: "gemini",
+    blankRedraw: true,
+    estimatesCost: true,
+    noEndsTurn: true,
+    noRules: "The hub writes no permission rules for Gemini: agy keeps them in your own settings.json. Allow once, or pick an always option in agy's own dialog.",
+  };
+
+  const list = [claude, codex, gemini];
   const byKind = new Map(list.map((agent) => [agent.kind, agent]));
   const of = (kind) => byKind.get(kind) || null;
 
@@ -155,6 +205,7 @@ window.FwHubAgents = (() => {
     fallback: claude,
     estimatesCost: (kind) => !!(of(kind) && of(kind).estimatesCost),
     noEndsTurn: (kind) => !!(of(kind) && of(kind).noEndsTurn),
+    rules: (kind) => !!(of(kind) && of(kind).rules),
     glyph: (kind) => (of(kind) ? of(kind).icon : "shell"),
     label: (kind) => (of(kind) ? of(kind).label : "Shell"),
     names: (key, word) => joined(list.map((agent) => agent[key]), word),

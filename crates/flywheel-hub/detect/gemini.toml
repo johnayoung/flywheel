@@ -1,0 +1,90 @@
+kind = "gemini"
+version = 1
+description = "Antigravity CLI (agy) 1.6.x TUI"
+
+[[rule]]
+id = "mcp_screen"
+state = "hold"
+[[rule.when]]
+lines = 3
+any = ["esc exit"]
+[[rule.when]]
+lines = 40
+line = ['^\s*MCP Servers\s*$']
+
+[[rule]]
+id = "folder_trust"
+state = "blocked"
+detail = "asks whether to trust this folder"
+[[rule.when]]
+lines = 3
+any = ["enter confirm"]
+[[rule.when]]
+lines = 14
+any = ["do you trust the contents of this project"]
+line = ['(?i)^\s*(?:>\s*)?(?:\d\.\s*)?yes, i trust this folder']
+
+[[rule]]
+id = "permission_prompt"
+state = "blocked"
+detail = "asks for permission"
+detail_line = '(?i)^\s*((?:run|allow|apply|make) .{1,120}\?)\s*$'
+[[rule.when]]
+lines = 3
+any = ["↑/↓ navigate"]
+[[rule.when]]
+lines = 16
+line = ['(?i)^\s*(?:run|allow|apply|make) .+\?\s*$', '(?i)^\s*(?:>\s*)?1\.\s+yes\b']
+
+[[rule]]
+id = "question"
+state = "blocked"
+detail = "asks a question"
+detail_line = '^\s*Question \d+/\d+:\s*(.{1,120})$'
+[[rule.when]]
+lines = 3
+any = ["esc skip"]
+[[rule.when]]
+lines = 30
+line = ['^\s*Question \d+/\d+:\s*\S', '^\s*(?:>\s*)?1\.\s+\S']
+
+[[rule]]
+id = "subagent_permission"
+state = "blocked"
+detail = "a subagent asks for permission"
+detail_line = '^\s*┃\s*(.{1,120} needs approval for .{1,60})$'
+lines = 30
+line = ['^\s*┃\s*ctrl\+k approve\b', '^\s*┃\s*\S.* needs approval for \S']
+
+[[rule]]
+id = "turn_spinner"
+state = "working"
+lines = 14
+line = ['^\s*[⠁-⣿]\s+\S']
+
+[[rule]]
+id = "subagent_running"
+state = "working"
+lines = 10
+line = ['^\s*●\s+Agent\(.* · (?:\d+[hm] ?)*\d+[smh]\s*$']
+
+[[rule]]
+id = "redraw"
+state = "hold"
+lines = 100
+line = ['· ctx \d+%\s*$']
+not_line = ['^\s*[─>●○▸└?┃╭│]', '(?i)\bnavigate\b', '^\s*[⠁-⣿]\s']
+
+[[rule]]
+id = "prompt"
+state = "idle"
+lines = 10
+line = ['^>\s*(?:$|(?:Accept-edits|Auto|Plan) mode: )']
+none = ["↑/↓ navigate"]
+
+[[rule]]
+id = "draft"
+state = "hold"
+lines = 10
+line = ['^>\s+\S']
+none = ["↑/↓ navigate"]

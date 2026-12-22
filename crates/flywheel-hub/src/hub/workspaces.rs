@@ -166,6 +166,9 @@ impl Hub {
             forget(&session);
         }
         self.commands.forget(&removed);
+        for sid in &removed {
+            self.forget_gemini(sid);
+        }
         self.emit(HubEvent::Sessions);
         Ok(())
     }

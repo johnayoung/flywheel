@@ -265,13 +265,7 @@ impl Hub {
     }
 
     pub(crate) fn restores_on(&self, report: &crate::report::Report) -> Option<String> {
-        let compacted = match crate::agent::SessionKind::parse(&report.source)? {
-            crate::agent::SessionKind::Claude | crate::agent::SessionKind::Codex => {
-                crate::agent::claude::compacted(&report.event, report.payload.as_ref())
-            }
-            crate::agent::SessionKind::Shell => false,
-        };
-        compacted.then(|| report.session.clone())
+        self.compacted(report).then(|| report.session.clone())
     }
 
     pub(crate) fn compaction_brief(&self, id: &str) -> Option<String> {

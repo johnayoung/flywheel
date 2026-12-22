@@ -3,7 +3,7 @@
 ## Model
 
 - **Workspace**: unique name + 1..32 **folders** (git or plain dirs), optionally labelled; a **missing** one refuses new sessions.
-- **Session**: one PTY in one folder: `shell` (`$SHELL` or an argv), `claude`, or `codex` (on `PATH`, else 400). `running`, `exited` (code or signal; scrollback stays), or `stopped` (hub stopped; `last_cwd`, `restore_error`).
+- **Session**: one PTY in one folder: `shell` (`$SHELL` or an argv), `claude`, `codex` or `gemini` (its `agy`; on `PATH`, else 400). `running`, `exited` (code or signal; scrollback stays), or `stopped` (hub stopped; `last_cwd`, `restore_error`).
 - `state.json`: atomic, schema 6; older migrate, newer refused. Kill hangs up the leader's group and background jobs (Linux: `/proc`).
 - One terminal size (max 500x300): a pane resizes the PTY only while focused or sole viewer; others clip. Input past 4 MiB queued for a stalled terminal is dropped.
 - Env: [hub-reference](reference.md#environment), minus enclosing-agent markers (`CLAUDECODE`, `CLAUDE_CODE_*`, `AI_AGENT`, `CODEX_SANDBOX`, ...).
@@ -30,6 +30,7 @@
 | interactive shell (at most `-l`/`-i`) | same shell in its last cwd (Linux), else its folder |
 | claude with a transcript | `claude --resume <agent_session_id>`, fresh hooks |
 | codex with a rollout for its thread id | `codex <hooks> resume <thread-id>` |
+| gemini with a transcript | `agy --conversation <id>`, same runtime dir, fresh secret |
 | else, or agents under `--no-agent-resume` | a fresh shell (never re-runs the command) |
 | folder gone | stays `stopped` with `restore_error`, retried each start |
 | found `running` (crash) | not restored; `fw hub relaunch` |
@@ -63,9 +64,16 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 - Claude: `--session-id <uuid>` (`agent_session_id`), hooks via `--settings` (merged with yours) POST to the hub or run `<this binary> hub report`.
 - Codex 0.156+: 12 hooks by `-c hooks.*`, trusted by the hashes `codex app-server` lists for exactly those commands (cached per login and version in `codex-hooks.json`; never "trust all"), in one `hooks.state` with the trust a login carries over, `--no-daemon`. Older, or no hashes: `notify` and the screen only (`fw hub explain`, doctor say so). The rollout adds tokens, quota, failed turns.
 
+**Gemini** (`agy`, 1.6.2+): hooks, MCP and rules live in `<state-dir>/gemini/<session>/` (0700, reused by every resume of its conversation), passed by `--add-dir` / `--settings`; nothing goes to the repo or `~/.gemini`.
+
+- Hooks and status line are translated to Claude's events. A turn is `done` once the root and every subagent stopped; Esc and approvals show only in the status line, whose account email is dropped unread. A command still running at the stop is `background`.
+- agy connects MCP after its first prompt, so the hub opens and closes `/mcp` first; the first prompt waits in the queue.
+- Compaction has no hook: a `CHECKPOINT` transcript row counts, and the next hook reply restates saved state and rulings.
+- Not there: accounts, hub-written permission rules (agy keeps them in your `settings.json`; the hub never sends that option).
+
 ## Detection manifests
 
-Per-kind TOML rules read against the screen's **live bottom**: `crates/flywheel-hub/detect/{claude,codex,shell}.toml`, each replaced wholesale by `<state-dir>/agent-detection/<kind>.toml` (re-read within 1 s; invalid: logged, ignored).
+Per-kind TOML rules read against the screen's **live bottom**: `crates/flywheel-hub/detect/{claude,codex,gemini,shell}.toml`, each replaced wholesale by `<state-dir>/agent-detection/<kind>.toml` (re-read within 1 s; invalid: logged, ignored).
 
 Fields: `kind` (file name), `version` (`explain` shows it); `[[rule]]`s, first whose every clause holds wins: `id`, `state` (`working` | `blocked` | `idle` | `hold`: keep the status), `detail`, `detail_line` (regexes; capture 1 is the detail);
 `[[rule.when]]` clauses: `lines` (the last N non-empty rows, 1-100, 30), `line` / `not_line` (regexes), `any` / `all` / `none` (case-insensitive text).
@@ -137,5 +145,5 @@ ntfy-compatible POST when an agent becomes **blocked** or **done**. Config: [hub
 
 `fw hub doctor`: `ok | info | warn | FAIL` per finding, each with a `fix:`; read-only.
 
-Checks: `fw` / `flywheel` on PATH (a script or other program: FAIL; another build: warn), the running `hub`'s version, `claude` / `codex` and `claude hooks` / `codex hooks` (missing, no `--version`, too old, hooks refused), `codex login`, each per login,
+Checks: `fw` / `flywheel` on PATH (a script or other program: FAIL; another build: warn), the running `hub`'s version, `claude` / `codex` / `agy` and `claude hooks` / `codex hooks` (missing, no `--version`, too old, hooks refused), `codex login`, each per login, `gemini setup` (version, sign-in, first run),
 state dir and secrets (owner, 0700 / 0600), config files (`fw hub config check`), `recordings` (90%: info, past `dir_cap`: warn), `port`, `tailscale`, `browser`, `systemd` (linger, WSL, unit `Type`), `clock`, `disk` (< 2 GiB warn, < 512 MiB FAIL).

@@ -720,7 +720,7 @@ fn usage_footer(usage: &Value) -> Option<String> {
 pub(crate) struct NewArgs {
     /// Workspace id, unique id prefix, or name.
     workspace: String,
-    /// shell, claude, or codex (default: the template's, else shell).
+    /// shell, claude, codex, or gemini (default: the template's, else shell).
     #[arg(long, value_parser = crate::agent::kind_parser())]
     kind: Option<String>,
     /// Start from the workspace's launch template NAME (kind, prompt,
@@ -890,7 +890,16 @@ fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
         template_options(template, &kind, &mut body);
     }
     args.launch.apply(&mut body, args.launch.prompt_text()?);
-    if body.get("permission_mode").and_then(Value::as_str) == Some("bypassPermissions")
+    if body
+        .get("permission_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|mode| {
+            [
+                crate::agent::claude::BYPASS_MODE,
+                crate::agent::gemini::BYPASS_MODE,
+            ]
+            .contains(&mode)
+        })
         || (body.get("approval").and_then(Value::as_str) == Some("never")
             && body.get("sandbox").and_then(Value::as_str) == Some("danger-full-access"))
     {
@@ -1362,7 +1371,7 @@ pub(crate) fn kill(args: &KillArgs, out: &mut dyn Write, err: &mut dyn Write) ->
 pub(crate) struct ConversationsArgs {
     /// Workspace id, unique id prefix, or name.
     workspace: String,
-    /// claude or codex.
+    /// claude, codex or gemini.
     #[arg(long, default_value = "claude", value_parser = crate::agent::agent_parser())]
     kind: String,
     /// One of the workspace's folders (default: its first).
@@ -1464,7 +1473,7 @@ pub(crate) struct RelaunchArgs {
     /// relaunch.
     #[arg(long, conflicts_with_all = ["never", "auto"])]
     update: bool,
-    /// With --all: only sessions of this kind (claude, codex; repeatable).
+    /// With --all: only sessions of this kind (claude, codex, gemini; repeatable).
     #[arg(long = "kind", value_name = "KIND", requires = "all", value_parser = crate::agent::agent_parser())]
     kinds: Vec<String>,
     /// Wait until every relaunch at a safe point is done or held.

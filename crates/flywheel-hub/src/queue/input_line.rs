@@ -1,5 +1,6 @@
 mod claude;
 mod codex;
+mod gemini;
 
 use crate::agent::SessionKind;
 
@@ -9,6 +10,11 @@ fn dialog_up(rows: &[&str]) -> bool {
         .filter(|r| !r.trim().is_empty())
         .take(4)
         .any(|r| r.to_lowercase().contains("esc to cancel"))
+}
+
+fn is_rule(row: &str) -> bool {
+    let row = row.trim();
+    row.chars().count() >= 20 && row.chars().all(|c| c == '─')
 }
 
 fn chars<'a>(rows: impl IntoIterator<Item = &'a str>) -> usize {
@@ -24,6 +30,7 @@ pub(crate) fn unsent_on_screen(kind: SessionKind, rows: &[String]) -> Option<usi
     match kind {
         SessionKind::Claude => claude::unsent(&rows),
         SessionKind::Codex => codex::unsent(&rows),
+        SessionKind::Gemini => gemini::unsent(&rows),
         SessionKind::Shell => None,
     }
 }
@@ -99,5 +106,23 @@ mod tests {
         assert_eq!(unsent_on_screen(SessionKind::Codex, &empty), Some(0));
         let held = rows("• Done.\n› fix the tests\n  ? for shortcuts\n");
         assert_eq!(unsent_on_screen(SessionKind::Codex, &held), Some(13));
+    }
+
+    #[test]
+    fn gemini_input_is_read_between_its_rules() {
+        let unsent = |name: &str| unsent_on_screen(SessionKind::Gemini, &fixture(name));
+        assert_eq!(unsent("gemini-idle"), Some(0));
+        assert_eq!(unsent("gemini-working"), Some(0));
+        assert_eq!(unsent("gemini-approval-command"), None);
+        assert_eq!(unsent("gemini-mcp-screen"), None);
+        assert_eq!(unsent("gemini-mode-hint"), Some(0));
+        let rule = "─".repeat(40);
+        let screen = |typed: &str| rows(&format!("{rule}\n> {typed}\n{rule}\nstatus"));
+        let typed = |text: &str| unsent_on_screen(SessionKind::Gemini, &screen(text));
+        assert_eq!(
+            typed("Plan mode: research & plan only (shift+tab\n  to cycle)"),
+            Some(0)
+        );
+        assert_eq!(typed("fix it"), Some(6));
     }
 }

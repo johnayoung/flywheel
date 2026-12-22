@@ -142,10 +142,7 @@ impl Hub {
         if drafts.is_empty() {
             return;
         }
-        let prompt = (event == "UserPromptSubmit")
-            .then(|| payload.get("prompt").and_then(serde_json::Value::as_str))
-            .flatten();
-        self.record_hook(session, SessionKind::Codex, prompt, drafts);
+        self.record_hook(session, SessionKind::Codex, event, payload, drafts);
     }
 
     pub(super) fn codex_rollout_exists(&self, thread: &str) -> bool {

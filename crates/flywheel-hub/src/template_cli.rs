@@ -38,11 +38,14 @@ pub(crate) struct LaunchFlags {
     /// The agent's first user turn (`-` reads it from stdin).
     #[arg(long, value_name = "TEXT")]
     pub prompt: Option<String>,
-    /// Model: claude --model (opus, sonnet, haiku, or a full id) / codex -m.
+    /// Model: claude --model (opus, sonnet, haiku, or a full id) / codex -m /
+    /// agy --model.
     #[arg(long)]
     pub model: Option<String>,
     /// Claude: --permission-mode (manual, acceptEdits, plan, auto,
-    /// dontAsk, bypassPermissions -- the last skips every check).
+    /// dontAsk, bypassPermissions -- the last skips every check). Gemini:
+    /// agy's mode (default, which asks; accept-edits, auto, plan,
+    /// dangerously-skip-permissions).
     #[arg(long, value_name = "MODE")]
     pub permission_mode: Option<String>,
     /// Codex: --ask-for-approval (on-request, never; older versions
@@ -91,7 +94,7 @@ struct SaveArgs {
     workspace: String,
     /// Template name (unique in the workspace).
     name: String,
-    /// claude or codex (required unless --edit).
+    /// claude, codex or gemini (required unless --edit).
     #[arg(long, value_parser = crate::agent::agent_parser(), required_unless_present = "edit")]
     kind: Option<String>,
     #[command(flatten)]

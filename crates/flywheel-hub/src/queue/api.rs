@@ -111,7 +111,7 @@ impl Hub {
         let record = self.store().session(id)?.clone();
         if !record.kind.is_agent() {
             return Err(StateError::Invalid(format!(
-                "{} is a {} session: prompts queue for Claude Code and Codex sessions (fw hub send types into any)",
+                "{} is a {} session: prompts queue for Claude Code, Codex and Gemini sessions (fw hub send types into any)",
                 record.label(),
                 record.kind.as_str()
             ))
@@ -168,6 +168,9 @@ impl Hub {
             && let Some(why) = self.relaunch_hold(record)
         {
             facts.presence = Presence::Starting(why);
+        }
+        if facts.presence == Presence::Ready && self.connecting_tools(&record.id) {
+            facts.presence = Presence::Starting("connecting the hub's tools first");
         }
         facts
     }

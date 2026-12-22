@@ -71,14 +71,14 @@ pub(crate) struct AskReviewArgs {
     /// companion shell, or its reviewer: asks again).
     session: String,
     /// The reviewer's kind (default: hub.toml review.reviewer, "other":
-    /// Claude work gets Codex and back; the other kind when that is not
-    /// installed).
+    /// Claude work gets Codex, any other gets Claude; the other kind when
+    /// that is not installed).
     #[arg(long, value_parser = crate::agent::agent_parser())]
     kind: Option<String>,
     /// Compare against REF instead of the session's base.
     #[arg(long, value_name = "REF")]
     base: Option<String>,
-    /// The reviewer's model (claude --model / codex -m) [default: the
+    /// The reviewer's model (claude --model / codex -m / agy --model) [default: the
     /// author's when the reviewer is the same kind of agent, else hub.toml
     /// agents.<kind>.model, else the agent CLI's own]
     #[arg(long, conflicts_with_all = ["findings", "send_findings"])]

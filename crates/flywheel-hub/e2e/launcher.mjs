@@ -415,6 +415,17 @@ try {
     check(fit.hidden <= 0 && !fit.small.length && !fit.past.length, `phone ${kind}: no scrolling, targets of 44px, nothing cut off (${JSON.stringify(fit)})`);
     await pp.screenshot({ path: path.join(out, `phone-launcher-${kind}.png`) });
   }
+  await pp.locator("#ns-folder").tap();
+  await pp.waitForSelector("#ns-folder-pop:popover-open");
+  await pp.locator(".repo-choice", { hasText: "fjord" }).first().scrollIntoViewIfNeeded();
+  const list = await pp.evaluate(() => {
+    const r = document.querySelector("#ns-folder-pop").getBoundingClientRect();
+    return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth;
+  });
+  await pp.screenshot({ path: path.join(out, "phone-launcher-folder.png") });
+  await pp.locator(".repo-choice", { hasText: "fjord" }).first().tap();
+  await pp.waitForFunction(() => !document.querySelector("#ns-folder-pop").matches(":popover-open"));
+  check(list && /fjord/.test(await pp.locator("#ns-folder").textContent()), "phone: the folder list fits, scrolls, and a tap picks");
   await pp.locator("#agent-prompt").tap();
   await pp.setViewportSize({ width: 390, height: 480 });
   await pp.waitForFunction(() => document.querySelector("#dlg-session").getBoundingClientRect().height <= 480);
@@ -428,7 +439,7 @@ try {
   await pp.screenshot({ path: path.join(out, "phone-launcher-keyboard.png") });
   await pp.locator("#agent-prompt").fill("from the phone");
   await pp.locator("#session-submit").tap();
-  checkSame(await until("the phone launches", () => phone.net.posted, 5000), plain("gemini", { prompt: "from the phone" }), "phone: agent, prompt, Launch");
+  checkSame(await until("the phone launches", () => phone.net.posted, 5000), plain("gemini", { repo: dirs.fjord, prompt: "from the phone" }), "phone: agent, folder, prompt, Launch");
 } catch (error) {
   check(false, `suite error: ${error.stack}`);
 } finally {

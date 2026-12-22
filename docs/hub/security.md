@@ -7,6 +7,7 @@
 - **Status reports are advisory**: hooks report with a per-spawn secret for one session, over `<state-dir>/report.sock` (unix socket) or by POST to the hub from this machine (`/api/telemetry/hook`); they cannot start, stop, or change one.
 - **Telemetry** (`telemetry.db`, 0600) keeps one scrubbed line of what each tool call acts on (a path, a command's start; never output) and each prompt's start. It goes to no plugin, digest, or share link; the token, a login, or a peer reads it; `[telemetry] upstream` sends it on. A collector takes each hub's events from one peer credential only (the first to send them).
 - **Agent starts and ends**: limits, approvals bind the tools and `fw hub new`, not an agent with a shell (it reads the token): no security boundary.
+- **Codex logins** are homes in `codex-accounts/` (0700). The hub never reads or copies an `auth.json`: it asks `codex login status`. Hooks you trusted in `~/.codex` stay trusted under a login, by the same hash; no others.
 - The folder picker (`/api/fs/*`) lists directory names on the hub's machine (never files or contents) to whoever can create a workspace: token, login, peer; never a share link.
 - Share links show everything the terminal shows; plugins start disabled. Held-out graders: kept out of what the hub tells agents, not out of their reach ([hub-workflows](workflows.md#fan-outs-and-flywheel-tasks)).
 

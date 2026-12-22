@@ -986,6 +986,27 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     }
   }
 
+  let successorSeq = 0;
+  async function successorAccounts(session, start) {
+    const seq = ++successorSeq;
+    const field = ctx.$("#sc-account-field");
+    const select = ctx.$("#sc-account");
+    field.hidden = true;
+    select.replaceChildren();
+    if (start || session.machine) return;
+    const shared = window.FwHubAccounts;
+    const agent = (await shared.agents(ctx.api)).find((a) => a.kind === session.kind);
+    if (seq !== successorSeq || !agent || !agent.accounts.length) return;
+    shared.fill(select, el, agent.accounts, session.account || "");
+    select.options[0].value = "default";
+    if (!session.account) select.value = "default";
+    else if (select.value !== session.account) {
+      select.prepend(el("option", { value: "", textContent: `${session.account} (not ready)` }));
+      select.value = "";
+    }
+    field.hidden = false;
+  }
+
   function review(session, pending, start) {
     const dialog = ctx.$("#dlg-successor");
     if (!dialog) return;
@@ -1006,8 +1027,9 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     };
     size();
     text.oninput = size;
+    successorAccounts(session, start);
     go.onclick = async () => {
-      const edits = { prompt: text.value, name: name.value.trim() };
+      const edits = { prompt: text.value, name: name.value.trim(), account: ctx.$("#sc-account").value };
       if (!start && !edits.prompt.trim()) {
         ctx.toast("The prompt is empty", { tone: "bad" });
         return;

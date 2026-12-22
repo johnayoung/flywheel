@@ -373,29 +373,30 @@ window.FwHubSettings = function (ctx) {
     if (dialog.open && view.section === "plugins") renderSection();
   }
 
-  const accounts = { list: null, error: "", busy: false, note: "" };
+  const accounts = { agents: null, error: "", busy: false, note: "", at: "" };
 
   async function loadAccounts() {
     try {
-      accounts.list = (await rawApi("GET", "/api/claude-accounts")).accounts || [];
+      accounts.agents = (await rawApi("GET", "/api/accounts")).agents || [];
     } catch (error) {
-      accounts.list = [];
+      accounts.agents = [];
       accounts.error = error.message;
     }
     if (dialog.open && view.section === "agents") renderSection();
   }
 
-  async function saveAccount(name, token, replace) {
+  async function changeAccounts(kind, work, note) {
     if (accounts.busy) return false;
     accounts.busy = true;
+    accounts.at = kind;
     accounts.error = "";
+    accounts.note = "";
     try {
-      await rawApi("POST", "/api/claude-accounts", { name, token, replace });
-      accounts.note = replace ? `Replaced ${name}'s token.` : `Added ${name}: pick it in the new-session form's Account.`;
+      await work();
+      accounts.note = note;
       return true;
     } catch (error) {
       accounts.error = error.message;
-      accounts.note = "";
       return false;
     } finally {
       accounts.busy = false;
@@ -403,16 +404,23 @@ window.FwHubSettings = function (ctx) {
     }
   }
 
-  async function removeAccount(name) {
-    accounts.error = "";
-    try {
-      await rawApi("DELETE", `/api/claude-accounts/${encodeURIComponent(name)}`);
-      accounts.note = `Removed ${name}. Sessions launched with it will not relaunch until it is added again.`;
-    } catch (error) {
-      accounts.error = error.message;
-    }
-    await loadAccounts();
-  }
+  const accountPath = (kind, name) => `/api/accounts/${kind}${name ? `/${encodeURIComponent(name)}` : ""}`;
+
+  const saveAccount = (kind, name, token, replace) =>
+    changeAccounts(
+      kind,
+      () => rawApi("POST", accountPath(kind), kind === "claude" ? { name, token, replace } : { name }),
+      kind !== "claude"
+        ? `Added ${name}: run its sign-in command on the hub's machine, then check it.`
+        : replace ? `Replaced ${name}'s token.` : `Added ${name}: pick it in the new-session form's Account.`,
+    );
+
+  const removeAccount = (kind, name) =>
+    changeAccounts(
+      kind,
+      () => rawApi("DELETE", accountPath(kind, name)),
+      `Removed ${name}. Sessions launched with it will not relaunch until it is added again.`,
+    );
 
   function inputGroup(className, inputs, button, run) {
     button.addEventListener("click", run);
@@ -437,14 +445,41 @@ window.FwHubSettings = function (ctx) {
     });
   }
 
-  function accountRow(account) {
+  function removeButton(kind, account) {
+    const [idle, armed] = kind === "claude" ? ["remove", "click again to remove"] : ["remove", "click again to sign out and remove"];
+    return el("button", {
+      type: "button",
+      className: "text-btn danger",
+      textContent: idle,
+      onclick: (event) => {
+        const button = event.currentTarget;
+        if (button.dataset.armed) {
+          removeAccount(kind, account.name);
+          return;
+        }
+        button.dataset.armed = "1";
+        button.textContent = armed;
+        setTimeout(() => {
+          delete button.dataset.armed;
+          button.textContent = idle;
+        }, 4000);
+      },
+    });
+  }
+
+  function quotaHint(account) {
+    const text = window.FwHubAccounts.quotaText(account);
+    return text ? el("span", { className: "field-hint", textContent: text, title: "Used of each quota window, last read from its sessions" }) : null;
+  }
+
+  function tokenRow(kind, account) {
     const token = tokenInput(`New token for ${account.name}`);
     const replaceForm = inputGroup(
       "acct-replace",
       [token],
       el("button", { type: "button", className: "slab ghost", textContent: "Save" }),
       async () => {
-        if (await saveAccount(account.name, token.value, true)) token.value = "";
+        if (await saveAccount(kind, account.name, token.value, true)) token.value = "";
       },
     );
     replaceForm.hidden = true;
@@ -453,6 +488,7 @@ window.FwHubSettings = function (ctx) {
       { className: "acct-row" },
       el("b", { textContent: account.name }),
       el("span", { className: "field-hint", textContent: `token saved ${ctx.age ? `${ctx.age(account.updated)} ago` : account.updated}`, title: account.updated }),
+      quotaHint(account),
       el(
         "span",
         { className: "acct-actions" },
@@ -465,33 +501,78 @@ window.FwHubSettings = function (ctx) {
             if (!replaceForm.hidden) token.focus();
           },
         }),
-        el("button", {
-          type: "button",
-          className: "text-btn danger",
-          textContent: "remove",
-          onclick: (event) => {
-            const button = event.currentTarget;
-            if (button.dataset.armed) {
-              removeAccount(account.name);
-              return;
-            }
-            button.dataset.armed = "1";
-            button.textContent = "click again to remove";
-            setTimeout(() => {
-              delete button.dataset.armed;
-              button.textContent = "remove";
-            }, 4000);
-          },
-        }),
+        removeButton(kind, account),
       ),
       replaceForm,
     );
   }
 
-  function accountsSection() {
-    if (!accounts.list) {
-      loadAccounts();
-      return [el("p", { className: "sheet-body", textContent: "Loading Claude accounts…" })];
+  function loginRow(kind, account) {
+    const signedIn = account.signed_in;
+    return el(
+      "li",
+      { className: "acct-row" },
+      el("b", { textContent: account.name }),
+      el("span", { className: "field-hint", textContent: signedIn === true ? "signed in" : signedIn === false ? "signed out" : "sign-in unknown: codex did not answer" }),
+      quotaHint(account),
+      el(
+        "span",
+        { className: "acct-actions" },
+        el("button", { type: "button", className: "text-btn", textContent: "check", onclick: () => changeAccounts(kind, () => Promise.resolve(), `Checked ${account.name}.`) }),
+        removeButton(kind, account),
+      ),
+      signedIn === true
+        ? null
+        : el(
+          "div",
+          { className: "acct-login" },
+          el("code", { textContent: account.login_command }),
+          el("button", {
+            type: "button",
+            className: "text-btn",
+            textContent: "copy",
+            onclick: async () => {
+              const ok = await ctx.copyText(account.login_command);
+              ctx.toast(ok ? "Copied: run it in a terminal on the hub's machine" : "Not copied: select the command instead");
+            },
+          }),
+        ),
+    );
+  }
+
+  const ACCOUNT_STORES = {
+    claude: {
+      title: "Claude accounts",
+      about: () => [
+        "Run another Claude subscription beside your login: sign in as it, run ",
+        el("code", { textContent: "claude setup-token" }),
+        ", paste the token here. A Claude session launched with it (the new-session form's Account) bills that account; settings, MCP, and transcripts stay shared. Tokens are stored on the hub (0600) and never shown again.",
+      ],
+      none: "No accounts: sessions use the CLI's own login.",
+      add: "Add account",
+      row: tokenRow,
+      token: true,
+    },
+    codex: {
+      title: "Codex logins",
+      about: (agent) => [
+        "Run another ChatGPT plan beside your login: name it here, then run the command it shows to sign in. The hub never reads or copies the sign-in. ",
+        agent.note,
+      ],
+      none: "No logins: sessions use the CLI's own.",
+      add: "Add login",
+      row: loginRow,
+      token: false,
+    },
+  };
+
+  function agentAccounts(agent) {
+    const store = agent.supported ? ACCOUNT_STORES[agent.kind] : null;
+    if (!store) {
+      return [
+        el("h3", { className: "settings-sub", textContent: `${agent.label} accounts` }),
+        el("p", { className: "sheet-body settings-note", textContent: agent.note }),
+      ];
     }
     const name = el("input", {
       className: "acct-name",
@@ -499,35 +580,42 @@ window.FwHubSettings = function (ctx) {
       autocomplete: "off",
       spellcheck: false,
       placeholder: "work",
-      "aria-label": "Account name",
+      "aria-label": `${agent.label} account name`,
     });
-    const token = tokenInput("Token");
+    const token = store.token ? tokenInput("Token") : null;
     const add = inputGroup(
       "acct-add",
-      [name, token],
-      el("button", { type: "button", className: "slab", textContent: "Add account", disabled: accounts.busy }),
+      [name, token].filter(Boolean),
+      el("button", { type: "button", className: "slab", textContent: store.add, disabled: accounts.busy }),
       async () => {
-        if (await saveAccount(name.value.trim(), token.value, false)) {
+        if (await saveAccount(agent.kind, name.value.trim(), token ? token.value : null, false)) {
           name.value = "";
-          token.value = "";
+          if (token) token.value = "";
         }
       },
     );
+    const here = accounts.at === agent.kind;
     return [
-      el("h3", { className: "settings-sub", textContent: "Claude accounts" }),
-      el(
-        "p",
-        { className: "sheet-body settings-note" },
-        "Run another Claude subscription beside your login: sign in as it, run ",
-        el("code", { textContent: "claude setup-token" }),
-        ", paste the token here. A Claude session launched with it (the new-session form's Account) bills that account; settings, MCP, and transcripts stay shared. Tokens are stored on the hub (0600) and never shown again.",
-      ),
-      accounts.list.length
-        ? el("ul", { className: "acct-list" }, ...accounts.list.map(accountRow))
-        : el("p", { className: "sheet-body", textContent: "No accounts: sessions use the CLI's own login." }),
+      el("h3", { className: "settings-sub", textContent: store.title }),
+      el("p", { className: "sheet-body settings-note" }, ...store.about(agent)),
+      agent.accounts.length
+        ? el("ul", { className: "acct-list" }, ...agent.accounts.map((account) => store.row(agent.kind, account)))
+        : el("p", { className: "sheet-body", textContent: store.none }),
       add,
-      accounts.error ? el("p", { className: "form-error", role: "alert", textContent: accounts.error }) : null,
-      accounts.note ? el("p", { className: "tpl-note", textContent: accounts.note }) : null,
+      here && accounts.error ? el("p", { className: "form-error", role: "alert", textContent: accounts.error }) : null,
+      here && accounts.note ? el("p", { className: "tpl-note", textContent: accounts.note }) : null,
+    ];
+  }
+
+  function accountsSection() {
+    if (!accounts.agents) {
+      loadAccounts();
+      return [el("p", { className: "sheet-body", textContent: "Loading accounts…" })];
+    }
+    const failed = !accounts.agents.length && accounts.error;
+    return [
+      ...accounts.agents.flatMap(agentAccounts),
+      failed ? el("p", { className: "form-error", role: "alert", textContent: accounts.error }) : null,
     ];
   }
 

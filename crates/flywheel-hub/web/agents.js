@@ -7,7 +7,6 @@ window.FwHubAgents = (() => {
     product: "Claude Code",
     icon: "claude",
     models: ["opus", "sonnet", "haiku", "fable", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"],
-    accounts: true,
     update: "claude update",
     options: [
       {
@@ -72,7 +71,6 @@ window.FwHubAgents = (() => {
     product: "Codex",
     icon: "codex",
     models: ["gpt-5-codex", "gpt-5", "gpt-5.1-codex", "gpt-5.1"],
-    accounts: false,
     update: null,
     options: [
       {

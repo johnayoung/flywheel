@@ -800,6 +800,7 @@ window.FwHubFanout = function (ctx) {
     const permissions = Agents.list.map((agent) => ({
       agent,
       fields: agent.fanout.options.map((option) => ({ ...option, select: selectOf(option.choices, "", option.label) })),
+      account: el("select", { "aria-label": `${agent.label} account` }),
     }));
     const timeout = el("input", { type: "number", min: 1, max: 14400, value: 900, "aria-label": "Grader timeout (seconds)" });
     const protect = el("textarea", { rows: 2, placeholder: "tests/\nscripts/check.sh", spellcheck: false });
@@ -811,6 +812,16 @@ window.FwHubFanout = function (ctx) {
     const group = (label, hint, ...children) =>
       el("div", { className: "field" }, el("span", { className: "field-label" }, label, hint ? el("span", { className: "field-hint", textContent: ` ${hint}` }) : null), ...children);
     const optionFields = permissions.map(({ fields }) => fields.map((o) => field(o.label, "", o.select)));
+    const accountFields = permissions.map((p) => {
+      const row = field(`${p.agent.label} account`, "", p.account);
+      row.hidden = true;
+      return row;
+    });
+    window.FwHubAccounts.agents(api).then((agents) => permissions.forEach((p, i) => {
+      const known = agents.find((a) => a.kind === p.agent.kind);
+      window.FwHubAccounts.fill(p.account, el, known ? known.accounts : [], "");
+      accountFields[i].hidden = !known || !known.accounts.length;
+    }));
     optionFields[0].push(field("Grader timeout", "seconds, each", timeout));
     const permissionRows = optionFields.map((row) => el("div", { className: "fo-two" }, row));
     const formNode = el(
@@ -828,8 +839,9 @@ window.FwHubFanout = function (ctx) {
       group("Agents", `${MIN}-${MAX}, a model each`, cands, addCand),
       group("Graders", "run by the hub with /bin/sh -c in each worktree; not added to the prompt (a task's prompt lists its visible graders, as the worker's does). A script named by absolute path is pinned (changed, it fails every grading); one inside the repo is protected.", graders, addGrader),
       el("details", { className: "fo-more" },
-        el("summary", { textContent: "options: permissions, timeout, protected paths" }),
+        el("summary", { textContent: "options: permissions, accounts, timeout, protected paths" }),
         ...permissionRows,
+        el("div", { className: "fo-two" }, ...accountFields),
         field("Protected paths", "one per line, relative to the repo; a candidate changing one fails", protect)),
       el("label", { className: "fo-check" }, commit, el("span", { textContent: "ask the agents to commit their work when done (the winner lands as commits)" })),
       error,
@@ -876,8 +888,9 @@ window.FwHubFanout = function (ctx) {
       const { kind, model } = row.read();
       const spec = { kind };
       if (model) spec.model = model;
-      for (const { agent, fields } of f.permissions) {
+      for (const { agent, fields, account } of f.permissions) {
         if (agent.kind !== kind) continue;
+        if (account.value) spec.account = account.value;
         for (const o of fields) if (o.select.value) spec[o.key] = o.select.value;
       }
       return spec;

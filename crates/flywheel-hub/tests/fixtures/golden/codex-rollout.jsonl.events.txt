@@ -14,7 +14,7 @@
 @1778 Some("2026-11-03T05:00:04.000Z")
   ToolResult { id: "call_A1#result", call: "call_A1", output: "test result: ok\n```\nnot a reply\n```", error: false }
 @2005 Some("2026-11-03T05:00:04.500Z")
-  TokenCount { total: Some(CodexTotals { input: 4000, cached: 1000, output: 200 }), last: Some(CodexTotals { input: 4000, cached: 1000, output: 200 }) }
+  TokenCount { total: Some(CodexTotals { input: 4000, cached: 1000, cache_write: 0, output: 200 }), last: Some(CodexTotals { input: 4000, cached: 1000, cache_write: 0, output: 200 }) }
 @2431 Some("2026-11-03T05:00:05.000Z")
   ToolCall { id: "call_B2", name: "apply_patch", input: "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-a\n+b\n*** End Patch", call: Some("call_B2"), subject: None }
 @2677 Some("2026-11-03T05:00:05.500Z")
@@ -23,11 +23,11 @@
   Text { role: Assistant, id: "@2934", parts: [Part { kind: Output, text: "Tests pass. Run them with:\n\n```bash\ncargo test\n" }, Part { kind: Output, text: "```\n\nOr one crate:\n```sh\ncargo test -p demo\n```" }] }
 @3227 Some("2026-11-03T05:00:06.100Z")
 @3346 Some("2026-11-03T05:00:06.200Z")
-  TokenCount { total: Some(CodexTotals { input: 4000, cached: 1000, output: 200 }), last: Some(CodexTotals { input: 4000, cached: 1000, output: 200 }) }
+  TokenCount { total: Some(CodexTotals { input: 4000, cached: 1000, cache_write: 0, output: 200 }), last: Some(CodexTotals { input: 4000, cached: 1000, cache_write: 0, output: 200 }) }
 @3684 Some("2026-11-03T05:00:07.000Z")
   Model("gpt-5")
 @3819 Some("2026-11-03T05:00:08.000Z")
-  TokenCount { total: Some(CodexTotals { input: 9000, cached: 5000, output: 260 }), last: Some(CodexTotals { input: 5000, cached: 4000, output: 60 }) }
+  TokenCount { total: Some(CodexTotals { input: 9000, cached: 5000, cache_write: 0, output: 260 }), last: Some(CodexTotals { input: 5000, cached: 4000, cache_write: 0, output: 60 }) }
 @4156 None
   Text { role: Assistant, id: "@4156", parts: [Part { kind: Output, text: "Legacy bare item:\n```zsh\nmake check\n```" }] }
 @4281 None

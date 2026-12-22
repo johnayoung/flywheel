@@ -1,6 +1,6 @@
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{find_session, query_escape};
-use crate::util::{dollars, fail, print_json, str_field};
+use crate::util::{dollars, dollars_or_estimate, fail, print_json, str_field};
 use serde_json::Value;
 use std::io::Write;
 
@@ -228,10 +228,15 @@ fn context(session: &Value) -> String {
     }
 }
 
+fn estimated(session: &Value) -> bool {
+    session["usage"]["cost_estimated"] == true
+}
+
 fn cost(session: &Value) -> String {
-    session["usage"]["cost_usd"]
-        .as_f64()
-        .map_or_else(|| "-".to_owned(), dollars)
+    session["usage"]["cost_usd"].as_f64().map_or_else(
+        || "-".to_owned(),
+        |usd| dollars_or_estimate(usd, estimated(session)),
+    )
 }
 
 fn print_board(out: &mut dyn Write, page: &Value) {
@@ -267,7 +272,7 @@ fn print_board(out: &mut dyn Write, page: &Value) {
             String::new()
         },
         counts.join(", "),
-        dollars(spent),
+        dollars_or_estimate(spent, sessions.iter().any(estimated)),
         if hosts > 1 {
             format!(", {hosts} hubs")
         } else {
@@ -423,8 +428,9 @@ fn print_work(out: &mut dyn Write, view: &Value) {
         }
         let _ = writeln!(
             out,
-            "{}  ${:.2}",
+            "{}  {}${:.2}",
             line(&w["lead"]),
+            if w["cost_estimated"] == true { "~" } else { "" },
             w["cost_usd"].as_f64().unwrap_or(0.0)
         );
         let _ = writeln!(out, "  {}", w["headline"].as_str().unwrap_or(""));
@@ -710,7 +716,7 @@ pub(crate) fn print_turns(out: &mut dyn Write, found: &Value) {
             facts.push(format!("{errors} failed"));
         }
         if let Some(cost) = turn["cost_usd"].as_f64() {
-            facts.push(dollars(cost));
+            facts.push(dollars_or_estimate(cost, found["cost_estimated"] == true));
         }
         if turn["compacted"] == true {
             facts.push("compacted".to_owned());

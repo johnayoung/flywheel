@@ -50,6 +50,10 @@ impl Hub {
                         .as_ref()
                         .and_then(|s| s.usage.as_ref())
                         .and_then(|u| u.cost_usd),
+                    cost_estimated: snap
+                        .as_ref()
+                        .and_then(|s| s.usage.as_ref())
+                        .is_some_and(|u| u.cost_estimated),
                     last: snap
                         .as_ref()
                         .map_or_else(|| record.created_at.timestamp_millis(), |s| s.last_ts),

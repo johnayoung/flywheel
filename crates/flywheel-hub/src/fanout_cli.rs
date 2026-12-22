@@ -562,7 +562,13 @@ fn render(view: &Value, verbose: bool, out: &mut dyn Write) -> std::io::Result<(
             })
             .unwrap_or_else(|| "-".to_owned());
         let cost = match c.get("cost_usd").and_then(Value::as_f64) {
-            Some(usd) => crate::util::dollars(usd),
+            Some(usd) => crate::util::dollars_or_estimate(
+                usd,
+                c["kind"]
+                    .as_str()
+                    .and_then(crate::agent::SessionKind::parse)
+                    .is_some_and(|kind| kind.traits().cost_from_prices),
+            ),
             None if c.get("tokens").and_then(Value::as_u64).unwrap_or(0) > 0 => {
                 "unpriced".to_owned()
             }

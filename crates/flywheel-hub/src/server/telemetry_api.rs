@@ -823,10 +823,15 @@ pub(super) async fn turns(
     };
     let host = host_of(&app, params.host.as_deref());
     let telemetry = Arc::clone(app.hub.telemetry());
+    let estimated = telemetry
+        .snapshot(&id)
+        .and_then(|snap| snap.usage)
+        .is_some_and(|u| u.cost_estimated);
     match read(move || telemetry.turns(host.as_deref(), &id, limit)).await {
         Ok(Some(turns)) => Json(json!({
             "now": crate::telemetry::now_ms(),
             "turns": turns,
+            "cost_estimated": estimated,
         }))
         .into_response(),
         Ok(None) => error_response(

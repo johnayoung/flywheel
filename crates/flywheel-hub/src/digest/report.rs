@@ -1,6 +1,6 @@
 use super::schedule;
 use crate::activity::{Row, scrub};
-use crate::util::dollars;
+use crate::util::dollars_or_estimate;
 use chrono::{DateTime, Datelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,8 @@ pub struct Counts {
     pub queue_stalls: u64,
     pub spend_today_usd: f64,
     pub spend_week_usd: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spend_estimated: bool,
 }
 
 impl Counts {
@@ -50,8 +52,8 @@ impl Counts {
         if self.spend_today_usd > 0.0 || self.spend_week_usd > 0.0 {
             parts.push(format!(
                 "{} today, {} this week",
-                dollars(self.spend_today_usd),
-                dollars(self.spend_week_usd)
+                dollars_or_estimate(self.spend_today_usd, self.spend_estimated),
+                dollars_or_estimate(self.spend_week_usd, self.spend_estimated)
             ));
         }
         parts.join(", ")
@@ -282,6 +284,7 @@ fn add_counts(total: &mut Counts, part: &Counts) {
     total.queue_stalls += part.queue_stalls;
     total.spend_today_usd += part.spend_today_usd;
     total.spend_week_usd += part.spend_week_usd;
+    total.spend_estimated |= part.spend_estimated;
 }
 
 fn cents(usd: f64) -> f64 {
@@ -338,14 +341,18 @@ pub fn build(inputs: &Inputs<'_>) -> Report {
                 if row.at >= today { cost } else { 0.0 },
                 if row.at >= week { cost } else { 0.0 },
             );
+            let estimated =
+                w > 0.0 && row.data.get("cost_estimated").and_then(Value::as_bool) == Some(true);
             match b.entry(ws_id, ws_name) {
                 Some(entry) => {
                     entry.counts.spend_today_usd += t;
                     entry.counts.spend_week_usd += w;
+                    entry.counts.spend_estimated |= estimated;
                 }
                 None => {
                     unplaced.spend_today_usd += t;
                     unplaced.spend_week_usd += w;
+                    unplaced.spend_estimated |= estimated;
                 }
             }
             continue;

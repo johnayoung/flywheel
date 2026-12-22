@@ -97,7 +97,7 @@ window.FwHubWork = function (ctx) {
   }
 
   const usageTitle = (u) =>
-    `${tokens(u.input)} in, ${tokens(u.output)} out, ${tokens(u.cache_read)} cache read, ${tokens(u.cache_write)} cache write`;
+    `${tokens(u.input)} in, ${tokens(u.output)} out, ${tokens(u.cache_read)} cache read, ${tokens(u.cache_write)} cache write${u.cost_estimated ? " (cost is an estimate at list prices)" : ""}`;
 
   const WINDOW = { five_hour: "5h", seven_day: "7d" };
   const windowLabel = (name) => WINDOW[name] || String(name || "").replace(/_/g, " ");
@@ -348,7 +348,7 @@ window.FwHubWork = function (ctx) {
     if (d.usage) {
       rows.push(fact(
         "cost",
-        el("b", { className: "wk-num", textContent: d.usage.cost_usd == null ? "-" : dollars(d.usage.cost_usd) }),
+        el("b", { className: "wk-num", textContent: d.usage.cost_usd == null ? "-" : dollars(d.usage.cost_usd, d.usage.cost_estimated) }),
         el("span", { className: "wk-dim", textContent: ` ${usageTitle(d.usage)}` }),
       ));
     }
@@ -511,7 +511,7 @@ window.FwHubWork = function (ctx) {
       parts.push(el("span", { className: `wk-dg${t.commands.some((c) => c.errors) ? " bad" : ""}`, title: t.commands.map((c) => `${c.shape}: ${plural(c.calls, "call")}, ${dur(c.ms, true)}${c.errors ? `, ${c.errors} failed` : ""}`).join("\n") },
         `ran ${top.join(", ")}${t.commands.length > 3 ? ", ..." : ""}`));
     }
-    if (t.cost_usd != null) parts.push(el("span", { className: "wk-dg", textContent: dollars(t.cost_usd) }));
+    if (t.cost_usd != null) parts.push(el("span", { className: "wk-dg", textContent: dollars(t.cost_usd, !!(view.detail && view.detail.usage && view.detail.usage.cost_estimated)) }));
     if (t.compacted) parts.push(el("span", { className: "wk-dg warn", textContent: "compacted" }));
     if (t.waits) parts.push(el("span", { className: "wk-dg warn", textContent: `waited on you ${t.waits > 1 ? `${t.waits}x` : ""}`.trim() }));
     if (t.partial) parts.push(el("span", { className: "wk-dg quiet", textContent: "earlier calls not read" }));

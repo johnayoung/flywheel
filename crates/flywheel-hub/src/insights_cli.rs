@@ -1,6 +1,6 @@
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::query_escape;
-use crate::util::{dollars, fail, print_json, str_field};
+use crate::util::{dollars, dollars_or_estimate, fail, print_json, str_field};
 use serde_json::Value;
 use std::io::Write;
 
@@ -113,7 +113,7 @@ pub(crate) fn print_insights(out: &mut dyn Write, page: &Value) {
     let _ = writeln!(
         out,
         "{window}: {} spent, {} in tools",
-        dollars(spent),
+        dollars_or_estimate(spent, projects.iter().any(|p| p["cost_estimated"] == true)),
         took(tool_ms)
     );
 
@@ -132,7 +132,10 @@ pub(crate) fn print_insights(out: &mut dyn Write, page: &Value) {
             took(num(p, "tool_ms")),
             num(p, "calls"),
             num(p, "errors"),
-            dollars(p["cost_usd"].as_f64().unwrap_or(0.0))
+            dollars_or_estimate(
+                p["cost_usd"].as_f64().unwrap_or(0.0),
+                p["cost_estimated"] == true
+            )
         );
     }
 

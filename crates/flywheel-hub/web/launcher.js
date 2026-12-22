@@ -38,17 +38,18 @@ window.FwHubLauncher = function (ctx) {
 
   function costText(cost) {
     if (!cost) return "";
-    if (cost.priced) return dollars(cost.cost_usd);
-    return cost.cost_usd ? `${dollars(cost.cost_usd)}+` : `${tokens(cost.total_tokens)} tok`;
+    if (cost.priced) return dollars(cost.cost_usd, cost.cost_estimated);
+    return cost.cost_usd ? `${dollars(cost.cost_usd, cost.cost_estimated)}+` : `${tokens(cost.total_tokens)} tok`;
   }
 
   function costTitle(label, cost) {
     if (!cost) return "";
     const t = cost.tokens || {};
     const lines = [
-      `${label}: ${tokens(cost.total_tokens)} tokens${cost.priced || cost.cost_usd ? `, ${dollars(cost.cost_usd)}` : ""}`,
+      `${label}: ${tokens(cost.total_tokens)} tokens${cost.priced || cost.cost_usd ? `, ${dollars(cost.cost_usd, cost.cost_estimated)}` : ""}`,
       `  input ${tokens(t.input)} · output ${tokens(t.output)} · cache read ${tokens(t.cache_read)} · cache write ${tokens((t.cache_write_5m || 0) + (t.cache_write_1h || 0))}`,
     ];
+    if (cost.cost_estimated) lines.push("  ~ is an estimate: this agent reports no cost, so its tokens are priced at list rates");
     if (!cost.priced) lines.push(`  no price known for ${(cost.unpriced_models || []).join(", ")} (tokens only)`);
     return lines.join("\n");
   }

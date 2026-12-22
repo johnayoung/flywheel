@@ -709,6 +709,10 @@ impl Hub {
             delivered,
             commit,
             changed,
+            cost_estimated: snap
+                .as_ref()
+                .and_then(|s| s.usage.as_ref())
+                .is_some_and(|u| u.cost_estimated),
             cost_usd: snap.and_then(|s| s.usage).and_then(|u| u.cost_usd),
             quota_pct: self.loop_quota(&lp),
             receipts,
@@ -768,6 +772,7 @@ fn failed_row(lp: &Loop, cur: &Current, why: &str) -> Iteration {
         commit: None,
         changed: Vec::new(),
         cost_usd: None,
+        cost_estimated: false,
         quota_pct: None,
         receipts: crate::loops::Receipts::default(),
         note: cur.note.clone(),

@@ -38,7 +38,7 @@ window.FwHubFanout = function (ctx) {
   const shownFanout = () => (ui.full && ui.full.id === ui.open ? ui.full : byId(ui.open));
   const short = (sha) => (sha || "").slice(0, 10);
   const { tokens, dollars, pathTail } = window.FwHubFmt;
-  const money = (usd) => (usd === null || usd === undefined ? null : dollars(usd));
+  const money = (usd, estimated) => (usd === null || usd === undefined ? null : dollars(usd, estimated));
   const agentLabel = (c) => (c.model ? `${c.kind}:${c.model}` : c.kind);
 
   function sheet(id, className, label) {
@@ -308,7 +308,7 @@ window.FwHubFanout = function (ctx) {
           el("span", { textContent: `${g.diff.files} file${g.diff.files === 1 ? "" : "s"}` })),
       );
     }
-    const cost = money(c.cost_usd);
+    const cost = money(c.cost_usd, window.FwHubAgents.estimatesCost(c.kind));
     if (cost || c.tokens) meta.push(el("span", { className: "fo-cost", textContent: [cost || (c.tokens ? "unpriced" : null), c.tokens ? `${tokens(c.tokens)} tok` : null].filter(Boolean).join(" · ") }));
     if (g) {
       const rest = `${c.gradings > 1 ? ` · ${c.gradings}×` : ""}${c.fixes ? ` · ${c.fixes} fix${c.fixes === 1 ? "" : "es"} asked` : ""}`;

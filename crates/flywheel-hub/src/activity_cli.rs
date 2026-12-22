@@ -157,7 +157,7 @@ pub fn digest_lines(digest: &Value) -> Vec<String> {
                 "command suggested",
                 "commands suggested"
             ),
-            crate::util::dollars(cost),
+            crate::util::dollars_or_estimate(cost, digest["cost_estimated"] == true),
         ));
     }
     let on = |item: &Value| match item.get("machine").and_then(Value::as_str) {

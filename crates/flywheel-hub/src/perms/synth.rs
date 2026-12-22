@@ -14,6 +14,8 @@ pub struct Request {
     pub agent: SessionKind,
     pub tool: String,
     pub target: Target,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<PathBuf>,
     pub source: &'static str,
     pub key: String,
 }
@@ -42,9 +44,34 @@ impl Request {
             agent,
             tool,
             target,
+            also: Vec::new(),
             source,
             key,
         }
+    }
+
+    pub(in crate::perms) fn with_also(mut self, also: Vec<PathBuf>) -> Self {
+        if !also.is_empty() {
+            let digest = also
+                .iter()
+                .fold(Sha256::new().chain_update(&self.key), |digest, path| {
+                    digest
+                        .chain_update([0])
+                        .chain_update(path.as_os_str().as_encoded_bytes())
+                })
+                .finalize();
+            self.key = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+            self.also = also;
+        }
+        self
+    }
+
+    pub fn edited(&self, path: &Path) -> String {
+        let mut text = path.display().to_string();
+        for more in &self.also {
+            text.push_str(&format!(", {}", more.display()));
+        }
+        text
     }
 
     pub fn hook_tool(&self) -> &str {
@@ -58,7 +85,7 @@ impl Request {
     pub fn summary(&self) -> String {
         let what = match &self.target {
             Target::Command { command } => command.lines().next().unwrap_or("").to_owned(),
-            Target::Edit { path } | Target::Read { path } => path.display().to_string(),
+            Target::Edit { path } | Target::Read { path } => self.edited(path),
             Target::Fetch { url } => url.clone(),
             Target::Tool { name } => name.clone(),
         };

@@ -10,6 +10,7 @@ mod hub_side;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use hub_side::same_request;
 pub use hub_side::{AllowBody, Where};
 
 use crate::agent::SessionKind;
@@ -172,6 +173,8 @@ pub struct PendingRequestExport {
     pub agent: String,
     pub tool: String,
     pub target: rule::Target,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<PathBuf>,
     pub source: String,
     pub journaled: bool,
 }
@@ -239,6 +242,7 @@ impl Runtime {
                 agent: r.agent.as_str().to_owned(),
                 tool: r.tool.clone(),
                 target: r.target.clone(),
+                also: r.also.clone(),
                 source: r.source.to_owned(),
                 journaled: journaled.get(session) == Some(&r.key),
             })
@@ -270,6 +274,7 @@ impl Runtime {
             let Some(request) = Request::restore(&r.agent, r.tool, r.target, &r.source) else {
                 continue;
             };
+            let request = request.with_also(r.also);
             if r.journaled {
                 journaled.insert(r.session.clone(), request.key.clone());
             }

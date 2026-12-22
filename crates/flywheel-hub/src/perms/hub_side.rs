@@ -826,8 +826,13 @@ impl Hub {
         }
     }
 
-    pub(crate) fn perms_refuse(&self, record: &SessionRecord, folder: &Folder) -> (bool, String) {
-        let (request, pty, rows) = match self.perms_on_screen(record, folder, None) {
+    pub(crate) fn perms_refuse(
+        &self,
+        record: &SessionRecord,
+        folder: &Folder,
+        key: &str,
+    ) -> (bool, String) {
+        let (request, pty, rows) = match self.perms_on_screen(record, folder, Some(key)) {
             Ok(found) => found,
             Err(why) => return (false, why),
         };
@@ -964,7 +969,7 @@ fn words_of(rule: &Value) -> Option<Vec<String>> {
     )
 }
 
-fn same_request(screen: &synth::Request, request: &synth::Request) -> bool {
+pub(crate) fn same_request(screen: &synth::Request, request: &synth::Request) -> bool {
     use super::rule::Target;
     if screen.key == request.key {
         return true;
@@ -975,6 +980,7 @@ fn same_request(screen: &synth::Request, request: &synth::Request) -> bool {
             let (a, b) = (squash(a), squash(b));
             !a.is_empty() && (a == b || (a.len() >= 8 && b.starts_with(&a)))
         }
+        (Target::Edit { path }, _) if request.also.contains(path) => true,
         (a, b) => a == b,
     }
 }

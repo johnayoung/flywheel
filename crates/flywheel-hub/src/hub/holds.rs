@@ -159,7 +159,7 @@ fn request_text(request: &Request) -> (String, String) {
             )
         }
         Target::Edit { path } | Target::Read { path } => (
-            format!("{} {}", request.tool, path.display()),
+            format!("{} {}", request.tool, request.edited(path)),
             request.tool.clone(),
         ),
         Target::Fetch { url } => {
@@ -535,7 +535,7 @@ impl Hub {
             "perm" if refuses(answer) && self.no_ends_turn(session) => {
                 let record = self.store().session(session)?.clone();
                 let folder = Folder::resolve(&record.cwd).map_err(StateError::Invalid)?;
-                let (answered, note) = self.perms_refuse(&record, &folder);
+                let (answered, note) = self.perms_refuse(&record, &folder, rest);
                 if answered {
                     Ok(note)
                 } else {

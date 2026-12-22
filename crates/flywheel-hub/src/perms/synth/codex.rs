@@ -6,11 +6,22 @@ fn option_row(line: &str) -> bool {
     digits > 0 && t[digits..].starts_with(". ")
 }
 
-fn patched_file(patch: &str) -> Option<&str> {
-    patch.lines().find_map(|line| {
-        let (verb, path) = line.strip_prefix("*** ")?.split_once(" File: ")?;
-        matches!(verb, "Update" | "Add" | "Delete").then_some(path.trim())
-    })
+fn patched_files(patch: &str, cwd: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for line in patch.lines() {
+        let Some((verb, path)) = line
+            .strip_prefix("*** ")
+            .and_then(|rest| rest.split_once(": "))
+        else {
+            continue;
+        };
+        let path = absolute(path.trim(), cwd);
+        let named = matches!(verb, "Update File" | "Add File" | "Delete File" | "Move to");
+        if named && !files.contains(&path) {
+            files.push(path);
+        }
+    }
+    files
 }
 
 pub fn from_hook(payload: &serde_json::Value, cwd: &Path) -> Option<Request> {
@@ -19,6 +30,7 @@ pub fn from_hook(payload: &serde_json::Value, cwd: &Path) -> Option<Request> {
         .pointer("/tool_input/command")
         .and_then(serde_json::Value::as_str)
         .filter(|c| !c.trim().is_empty());
+    let mut also = Vec::new();
     let (tool, target) = match tool {
         "" => return None,
         "Bash" => (
@@ -27,12 +39,12 @@ pub fn from_hook(payload: &serde_json::Value, cwd: &Path) -> Option<Request> {
                 command: command?.trim().to_owned(),
             },
         ),
-        "apply_patch" => (
-            "patch",
-            Target::Edit {
-                path: absolute(patched_file(command?)?, cwd),
-            },
-        ),
+        "apply_patch" => {
+            let mut files = patched_files(command?, cwd).into_iter();
+            let path = files.next()?;
+            also.extend(files);
+            ("patch", Target::Edit { path })
+        }
         other => (
             other,
             Target::Tool {
@@ -40,12 +52,7 @@ pub fn from_hook(payload: &serde_json::Value, cwd: &Path) -> Option<Request> {
             },
         ),
     };
-    Some(Request::new(
-        SessionKind::Codex,
-        tool.to_owned(),
-        target,
-        "hook",
-    ))
+    Some(Request::new(SessionKind::Codex, tool.to_owned(), target, "hook").with_also(also))
 }
 
 fn mcp_request(rows: &[&str]) -> Option<Request> {

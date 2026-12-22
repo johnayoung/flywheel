@@ -245,7 +245,7 @@ async fn usage_limit_is_a_fault_with_a_reset_time(transport: &str) {
 }
 
 #[tokio::test]
-async fn unknown_transport_rejected_and_registry_lists_both() {
+async fn unknown_transport_rejected_and_registry_lists_all() {
     let dir = tempfile::tempdir().unwrap();
     let request = ScenarioBuilder::codex(fake_codex(dir.path()), "happy", dir.path().to_path_buf())
         .option("transport", json!("sdk"))
@@ -256,10 +256,7 @@ async fn unknown_transport_rejected_and_registry_lists_both() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), "unsupported_capability");
-    assert_eq!(
-        runtime.registry().ids(),
-        vec!["claude-code".to_string(), "codex".to_string()]
-    );
+    assert_eq!(runtime.registry().ids(), ["claude-code", "codex", "gemini"]);
 }
 
 fn request(configure: impl FnOnce(&mut AgentConfiguration)) -> RunRequest {
@@ -405,7 +402,19 @@ async fn agent_swap_changes_only_agent_id() {
         dir.path(),
     )
     .await;
-    for (agent_id, run) in [("claude-code", &claude), ("codex", &codex)] {
+    let gemini = orchestrate(
+        "gemini",
+        &common::fake_agy(dir.path()),
+        "FAKE_AGY_SCENARIO",
+        "happy",
+        dir.path(),
+    )
+    .await;
+    for (agent_id, run) in [
+        ("claude-code", &claude),
+        ("codex", &codex),
+        ("gemini", &gemini),
+    ] {
         assert_eq!(run.stop.reason, StopReason::Completed, "{agent_id}");
         assert!(!run.final_text.is_empty(), "{agent_id}");
         assert!(run.usage.is_some(), "{agent_id}");

@@ -7,7 +7,7 @@
 ![Rust 1.91+](https://img.shields.io/badge/rust-1.91%2B-orange)
 ![Platforms](https://img.shields.io/badge/platforms-linux%20%7C%20macos%20%7C%20windows-lightgrey)
 
-flywheel drives Claude Code and Codex through their own CLIs. Two halves, one binary (`fw`):
+flywheel drives Claude Code and Codex through their own CLIs, and the landing loop also runs Gemini (Google's `agy`). Two halves, one binary (`fw`):
 
 - **`fw hub`** — a web workspace whose server owns every agent terminal. Browsers, phones, and other machines come and go; sessions keep running. A fleet board, a Needs-you inbox, live work maps, and lead agents that start, watch, and review their own workers.
 - **`fw worker`** — the landing loop. Each task runs in its own git worktree, is checked by graders the agent cannot edit (including blind held-out tests), and lands by fast-forward or pull request only when they pass.
@@ -94,7 +94,7 @@ One Cargo workspace; dependencies point one way, and core imports nothing downst
 
 | Crate | Role |
 | --- | --- |
-| `flywheel-agents` | Agent adapters (Claude Code stream-json, Codex), normalized events, execution hosts. |
+| `flywheel-agents` | Agent adapters (Claude Code stream-json, Codex, Gemini), normalized events, execution hosts. |
 | `flywheel-core` | One task's lifecycle: invoke, validate the envelope, verify via graders, record attempts, retry. |
 | `flywheel-orchestrator` | Many tasks: prerequisite DAG, work sources, claims and leases, phases, autopilot intake, the landing seam. |
 | `flywheel-worktree` | Git-worktree landing (FF-merge or PR) and the worker daemon. |

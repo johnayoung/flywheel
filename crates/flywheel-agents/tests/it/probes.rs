@@ -1,5 +1,6 @@
 use flywheel_agents::claude_code::probe_claude_code_in;
 use flywheel_agents::codex::probe_codex_in;
+use flywheel_agents::gemini::probe_gemini_in;
 use flywheel_agents::{AssuranceLevel, AuthenticationKind, ProbeEnvironment};
 use std::path::{Path, PathBuf};
 
@@ -232,4 +233,39 @@ async fn codex_probe_mixed_with_shadow_warning_and_no_secrets() {
     {
         assert!(!text.contains("sk-test"));
     }
+}
+
+#[tokio::test]
+async fn gemini_probe_reads_the_login_marker_by_name_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let absent = probe_gemini_in(&environment(None, dir.path())).await;
+    assert!(!absent.installed);
+    let bin = install(dir.path(), "agy", "bash");
+    let mut env = environment(Some(&bin), dir.path());
+    let bare = probe_gemini_in(&env).await;
+    assert!(bare.installed);
+    assert_eq!(
+        bare.authentication_kind,
+        AuthenticationKind::InstallationOnly
+    );
+    assert_eq!(bare.authentication_assurance, AssuranceLevel::BestEffort);
+    assert!(bare.warnings[0].contains("keyring"));
+
+    let config = dir.path().join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("antigravity-oauth-token-unified"),
+        "ya29-secret",
+    )
+    .unwrap();
+    let login = probe_gemini_in(&env).await;
+    assert_eq!(
+        login.authentication_kind,
+        AuthenticationKind::AccountSession
+    );
+    assert_eq!(login.config_paths, [config]);
+    env.vars.insert("GEMINI_API_KEY".into(), "sk-secret".into());
+    let both = probe_gemini_in(&env).await;
+    assert_eq!(both.authentication_kind, AuthenticationKind::Mixed);
+    assert!(!format!("{both:?}").contains("secret"));
 }

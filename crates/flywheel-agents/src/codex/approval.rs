@@ -1,4 +1,6 @@
+use super::AGENT_ID;
 use crate::adapter::{ApprovalDecision, ApprovalRequest};
+use crate::approvals::refuse_changed_input;
 use serde_json::{Map, Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,19 +62,10 @@ impl ApprovalKind {
     }
 
     pub fn enforceable(self, decision: ApprovalDecision, tool_input: &Value) -> ApprovalDecision {
-        match &decision {
-            ApprovalDecision::Allow {
-                updated_input: Some(updated),
-            } if self != ApprovalKind::Elicitation && updated != tool_input => {
-                ApprovalDecision::Deny {
-                    message: format!(
-                        "codex cannot run {} with a changed input; denied",
-                        self.tool_name()
-                    ),
-                    interrupt: false,
-                }
-            }
-            ApprovalDecision::Allow { .. } | ApprovalDecision::Deny { .. } => decision,
+        if self == ApprovalKind::Elicitation {
+            decision
+        } else {
+            refuse_changed_input(AGENT_ID, self.tool_name(), tool_input, decision)
         }
     }
 

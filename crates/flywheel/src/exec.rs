@@ -27,7 +27,7 @@ Exit: 0 clean stop, 1 run failed (result still printed), 2 usage error.";
     after_help = AFTER_HELP
 )]
 struct ExecArgs {
-    /// Adapter id (claude-code, codex).
+    /// Adapter id (claude-code, codex, gemini).
     #[arg(long, value_name = "ID", default_value = claude_code::AGENT_ID)]
     agent: String,
     /// Agent model id.

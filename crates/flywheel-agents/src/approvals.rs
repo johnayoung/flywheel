@@ -32,6 +32,23 @@ pub async fn resolve_approval(
     }
 }
 
+pub fn refuse_changed_input(
+    agent: &str,
+    tool_name: &str,
+    tool_input: &Value,
+    decision: ApprovalDecision,
+) -> ApprovalDecision {
+    match &decision {
+        ApprovalDecision::Allow {
+            updated_input: Some(updated),
+        } if updated != tool_input => ApprovalDecision::Deny {
+            message: format!("{agent} cannot run {tool_name} with a changed input; denied"),
+            interrupt: false,
+        },
+        ApprovalDecision::Allow { .. } | ApprovalDecision::Deny { .. } => decision,
+    }
+}
+
 pub fn requested_event(native_type: &str, approval: &ApprovalRequest) -> AgentEvent {
     AgentEvent::with_native(
         EventType::ApprovalRequested,

@@ -1,0 +1,113 @@
+pub mod acp;
+pub mod approval;
+pub mod faults;
+pub mod options;
+pub mod probe;
+pub mod quota;
+pub mod session;
+
+pub use acp::{GeminiControl, build_acp_plan, start_acp_agent};
+pub use faults::classify_gemini_fault;
+pub use options::GeminiOptions;
+pub use probe::{probe_gemini, probe_gemini_in};
+
+use crate::BoxFuture;
+use crate::adapter::{AdapterServices, AgentAdapter, AgentOptions, DiscoveryContext, RunningAgent};
+use crate::capabilities::AgentCapabilities;
+use crate::errors::AgentError;
+use crate::hosts::LocalHost;
+use crate::models::{
+    AdapterCompatibility, AgentDescriptor, AgentFault, AgentProbeResult, FaultEvidence, RunRequest,
+};
+
+pub const AGENT_ID: &str = "gemini";
+
+fn capabilities() -> AgentCapabilities {
+    AgentCapabilities {
+        native_resume: true,
+        native_fork: true,
+        cancellation: true,
+        mid_turn_interrupt: true,
+        mid_turn_model_change: true,
+        mid_turn_prompt_injection: true,
+        approvals: true,
+        model_selection: true,
+        model_discovery: true,
+        reasoning_selection: true,
+        structured_tool_calls: true,
+        tool_result_errors: true,
+        thought_events: true,
+        context_usage: true,
+        mcp_configuration: true,
+        account_login_detection: true,
+        api_key_detection: true,
+        ..AgentCapabilities::default()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GeminiAdapter {
+    descriptor: AgentDescriptor,
+    command: Vec<String>,
+}
+
+impl Default for GeminiAdapter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GeminiAdapter {
+    pub fn new() -> Self {
+        Self {
+            descriptor: AgentDescriptor {
+                id: AGENT_ID.into(),
+                display_name: "Gemini".into(),
+                adapter_version: "0.1.0".into(),
+                vendor: Some("Google".into()),
+                executable_names: vec![probe::EXECUTABLE.into()],
+                capabilities: capabilities(),
+                compatibility: AdapterCompatibility::default(),
+            },
+            command: vec![probe::EXECUTABLE.into()],
+        }
+    }
+
+    pub fn with_command(mut self, command: Vec<String>) -> Self {
+        self.command = command;
+        self
+    }
+}
+
+impl AgentAdapter for GeminiAdapter {
+    fn descriptor(&self) -> &AgentDescriptor {
+        &self.descriptor
+    }
+
+    fn probe(&self) -> BoxFuture<'_, AgentProbeResult> {
+        Box::pin(probe_gemini())
+    }
+
+    fn discover_options(&self, context: DiscoveryContext) -> BoxFuture<'_, AgentOptions> {
+        Box::pin(async move {
+            options::discover_models(&LocalHost, self.command.clone(), context.working_directory)
+                .await
+        })
+    }
+
+    fn start(
+        &self,
+        request: RunRequest,
+        services: AdapterServices,
+    ) -> BoxFuture<'_, Result<Box<dyn RunningAgent>, AgentError>> {
+        Box::pin(async move { start_acp_agent(&request, &services).await })
+    }
+
+    fn reports_every_turn_end(&self) -> bool {
+        true
+    }
+
+    fn classify_fault(&self, evidence: &FaultEvidence) -> Option<AgentFault> {
+        classify_gemini_fault(evidence)
+    }
+}

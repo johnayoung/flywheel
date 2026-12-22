@@ -1,7 +1,8 @@
 use crate::codex::faults::{RateLimits, error_info_name, error_status, is_usage_limit};
-use crate::codex::items::{ItemNormalizer, ItemPhase, TokenCounts, exec_shaped_item};
+use crate::codex::items::{ItemNormalizer, ItemPhase, exec_shaped_item};
 use crate::events::{AgentEvent, EventType};
 use crate::models::StopReason;
+use crate::usage::TokenCounts;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 

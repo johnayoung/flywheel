@@ -200,7 +200,7 @@ fw exec --json --max-turns 1 --cwd /tmp/work \
 | Flag | Controls |
 |---|---|
 | positional `PROMPT` | the prompt; `-` or omitted reads stdin; empty exits 2 |
-| `--agent ID` | adapter id (default `claude-code`; `codex`) |
+| `--agent ID` | adapter id (default `claude-code`; `codex`, `gemini`) |
 | `--model M`, `--max-turns N` | model and turn ceiling |
 | `--timeout SECS` | wall-clock ceiling; expiry kills the agent's process group |
 | `--cwd DIR` | agent working directory (default the current dir; must exist) |
@@ -227,8 +227,8 @@ The blessed headless drain, delegated in-process to the worktree daemon (`main`,
 | `--sandbox-root` | worktree root (default `projects/<id>/worktrees`; relative paths anchor at the repo root) |
 | `--source`, `--repo`, `--label`, `--require-triage-receipt` | GitHub work sources ([configuration.md](configuration.md#verb-flags)) |
 | `--sandbox container --image IMAGE` | the container backend ([container-backend.md](container-backend.md)) |
-| `--agent ID` | agent adapter (`claude-code` default, `codex`) |
-| `--account NAME` | run every agent under that account of the `--agent` (`fw hub account add`). Claude: `$FLYWHEEL_HOME/hub/claude-accounts/NAME.token`, re-read at each agent spawn, as `CLAUDE_CODE_OAUTH_TOKEN` with `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` removed. Codex: `CODEX_HOME=$FLYWHEEL_HOME/hub/codex-accounts/NAME` with `OPENAI_API_KEY`/`CODEX_API_KEY`/`CODEX_ACCESS_TOKEN` removed. Exit 2 before any claim on an invalid name, an account the agent does not have, a signed-out login, or `--sandbox container`; pool members inherit it |
+| `--agent ID` | agent adapter (`claude-code` default, `codex`, `gemini`) |
+| `--account NAME` | run every agent under that account of the `--agent` (`fw hub account add`). Claude: `$FLYWHEEL_HOME/hub/claude-accounts/NAME.token`, re-read at each agent spawn, as `CLAUDE_CODE_OAUTH_TOKEN` with `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` removed. Codex: `CODEX_HOME=$FLYWHEEL_HOME/hub/codex-accounts/NAME` with `OPENAI_API_KEY`/`CODEX_API_KEY`/`CODEX_ACCESS_TOKEN` removed. Exit 2 before any claim on an invalid name, an account the agent does not have (gemini has none), a signed-out login, or `--sandbox container`; pool members inherit it |
 | `--base BRANCH` | cut every worktree from local `BRANCH` and land onto it instead of the checked-out branch; `git branch NAME SHA` then `--base NAME` replays a task at a past commit off your branch. Exit 2 when `BRANCH` is missing or checked out; pool members inherit it |
 | `--setting-sources LIST` | Claude Code settings layers the task agent loads (`user,project,local`; default `user,project`). `project,local` drops every user-level layer: how `fw eval` pins agent setups |
 | `--permission-mode MODE` | task agent permission mode: `bypassPermissions` (default), `plan`, `default` |
@@ -321,7 +321,7 @@ Streams the totally-ordered audit records for one run, routed by the shell (`aud
 | `--follow` | tail until terminal status (Ctrl-C exits 130) |
 | `--poll-interval` | tail cadence |
 | `--redact` | explicit opt-in (already default) |
-| `--redact-policy NAME`, `--redact-salt SALT` | redaction tuning; `NAME` is a built-in (`default`, `strict`; `strict` also blanks the inputs and results of Read/Grep/Bash/BashOutput/TaskOutput/NotebookRead, every MCP tool (`mcp__*`, codex `mcp:*`), and codex `command_execution`/`mcp_tool_call` items, including ones recorded raw; Glob and WebFetch are kept) |
+| `--redact-policy NAME`, `--redact-salt SALT` | redaction tuning; `NAME` is a built-in (`default`, `strict`; `strict` also blanks the inputs and results of Read/Grep/Bash/BashOutput/TaskOutput/NotebookRead, every MCP tool (`mcp__*`, codex `mcp:*`), and codex `command_execution`/`mcp_tool_call` items, and agy's command, file-reading and MCP tools, including ones recorded raw; Glob and WebFetch are kept) |
 | `--raw` | disable redaction (authorized forensics) |
 | `--dry-run` | coverage report only |
 

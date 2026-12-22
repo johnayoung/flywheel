@@ -83,8 +83,14 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 
 pub fn default_registry() -> AdapterRegistry {
     let mut registry = AdapterRegistry::new();
-    let _ = registry.register(Arc::new(crate::claude_code::ClaudeCodeAdapter::new()));
-    let _ = registry.register(Arc::new(crate::codex::CodexAdapter::new()));
+    let first_party: [Arc<dyn AgentAdapter>; 3] = [
+        Arc::new(crate::claude_code::ClaudeCodeAdapter::new()),
+        Arc::new(crate::codex::CodexAdapter::new()),
+        Arc::new(crate::gemini::GeminiAdapter::new()),
+    ];
+    for adapter in first_party {
+        let _ = registry.register(adapter);
+    }
     registry
 }
 
@@ -129,9 +135,9 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_contains_both_first_party_adapters() {
+    fn default_registry_contains_every_first_party_adapter() {
         let ids = default_registry().ids();
-        assert_eq!(ids, vec!["claude-code".to_string(), "codex".to_string()]);
+        assert_eq!(ids, ["claude-code", "codex", "gemini"]);
     }
 
     #[test]

@@ -77,7 +77,7 @@ options:
                         <activity file>.paused) and exit.
   --resume              Let a paused daemon run cycles again and exit.
   --agent AGENT         The agent adapter discovery and authoring run on
-                        (claude-code default, or codex).
+                        (claude-code default, codex, or gemini).
   --account ACCOUNT     Run under this account of the --agent (fw hub
                         account ls). Discovery always runs on Claude Code:
                         with --agent codex it keeps the CLI's own login.";

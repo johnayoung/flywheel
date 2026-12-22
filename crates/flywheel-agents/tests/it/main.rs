@@ -16,9 +16,14 @@ mod contract_codex;
 #[cfg(test)]
 mod contract_codex_app_server;
 #[cfg(unix)]
+#[cfg(test)]
+mod contract_gemini;
+#[cfg(unix)]
 mod hosts;
 #[cfg(test)]
 mod live_codex;
+#[cfg(test)]
+mod live_gemini;
 #[cfg(unix)]
 mod probes;
 mod process_groups;

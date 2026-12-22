@@ -393,8 +393,18 @@ impl Clone for ToolDenylistRedactor {
 }
 
 const TOOL_NAME_KEYS: [&str; 2] = ["name", "tool_name"];
-const TOOL_ID_KEYS: [&str; 2] = ["id", "tool_use_id"];
-const TOOL_DATA_KEYS: [&str; 3] = ["input", "tool_input", "content"];
+const TOOL_ID_KEYS: [&str; 3] = ["id", "tool_use_id", "toolCallId"];
+const TOOL_RESULT_ID_KEYS: [&str; 2] = ["tool_use_id", "toolCallId"];
+const TOOL_DATA_KEYS: [&str; 8] = [
+    "input",
+    "tool_input",
+    "content",
+    "args",
+    "rawInput",
+    "rawOutput",
+    "title",
+    "locations",
+];
 const CODEX_ITEM_DATA_KEYS: [&str; 5] = [
     "command",
     "aggregated_output",
@@ -501,16 +511,18 @@ impl ToolDenylistRedactor {
                         if let Some(item_type) = item_type {
                             self.redact_keys(map, &item_type, &CODEX_ITEM_DATA_KEYS);
                         }
-                        let result_of = map
-                            .get("tool_use_id")
-                            .and_then(Value::as_str)
-                            .filter(|_| map.contains_key("content"))
+                        let result_of = TOOL_RESULT_ID_KEYS
+                            .iter()
+                            .find_map(|key| map.get(*key).and_then(Value::as_str))
+                            .filter(|_| TOOL_DATA_KEYS.iter().any(|key| map.contains_key(*key)))
                             .map(|id| self.lock_calls().get(id).cloned());
                         match result_of {
                             Some(Some(origin)) if self.denies(&origin) => {
-                                self.redact_keys(map, &origin, &["content"]);
+                                self.redact_keys(map, &origin, &TOOL_DATA_KEYS);
                             }
-                            Some(None) => self.redact_keys(map, UNATTRIBUTED_TOOL, &["content"]),
+                            Some(None) => {
+                                self.redact_keys(map, UNATTRIBUTED_TOOL, &TOOL_DATA_KEYS);
+                            }
                             _ => {}
                         }
                     }
@@ -614,7 +626,7 @@ pub fn default_policy(salt: Option<&[u8]>) -> PatternRedactor {
         .expect("DEFAULT_PATTERNS are valid regexes with non-empty labels")
 }
 
-pub const CREDENTIAL_READING_TOOLS: [&str; 8] = [
+pub const CREDENTIAL_READING_TOOLS: [&str; 17] = [
     "Read",
     "NotebookRead",
     "Grep",
@@ -623,6 +635,15 @@ pub const CREDENTIAL_READING_TOOLS: [&str; 8] = [
     "TaskOutput",
     "command_execution",
     "mcp_tool_call",
+    "run_command",
+    "command_status",
+    "send_command_input",
+    "read_file",
+    "view_file",
+    "grep_search",
+    "read_resource",
+    "notebook_execution",
+    "call_mcp_tool",
 ];
 
 pub const CREDENTIAL_READING_TOOL_PREFIXES: [&str; 2] = ["mcp__", "mcp:"];
@@ -1593,6 +1614,79 @@ mod tests {
             ],
         );
         assert_eq!(redactor.redact(&other[0]), other[0]);
+    }
+
+    #[test]
+    fn strict_policy_redacts_agy_tools_normalized_and_raw() {
+        let redactor = strict_policy(None);
+        let mut normalizer = flywheel_agents::gemini::session::SessionNormalizer::new(None, false);
+        normalizer.session_opened("agy-1");
+        let call = |status: &str, name: &str, id: &str| {
+            json!({"sessionId": "agy-1", "update": {
+                "sessionUpdate": "tool_call_update", "toolCallId": id, "name": name,
+                "title": "cat .env", "status": status,
+                "args": {"CommandLine": "cat .env"}, "rawInput": {"CommandLine": "cat .env"},
+                "rawOutput": {"output": "SECRET=hunter2", "exit_code": 0},
+            }})
+        };
+        let mut unnamed = call("completed", "", "cmd-1");
+        for key in ["name", "title"] {
+            unnamed["update"].as_object_mut().unwrap().remove(key);
+        }
+        let mut without_id = call("completed", "read_file", "");
+        without_id["update"]
+            .as_object_mut()
+            .unwrap()
+            .remove("toolCallId");
+        let mut foreign = call("completed", "call_mcp_tool", "cmd-9");
+        foreign["sessionId"] = json!("other");
+        let mut events = Vec::new();
+        for params in [
+            call("in_progress", "run_command", "cmd-1"),
+            call("completed", "run_command", "cmd-1"),
+            unnamed,
+            without_id,
+            foreign,
+        ] {
+            events.extend(normalizer.update(&object(params)));
+        }
+        let messages: Vec<Value> = events
+            .iter()
+            .map(|event| {
+                let message = crate::agents_invoke::event_to_message(event);
+                payload(&redactor.redact(&sdk(message)))
+            })
+            .collect();
+        let kinds: Vec<&str> = messages.iter().filter_map(|m| m["type"].as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["tool.started", "tool.finished", "raw", "raw", "raw"]
+        );
+        let text = serde_json::to_string(&messages).unwrap();
+        assert!(
+            !text.contains("hunter2") && !text.contains(".env"),
+            "{text}"
+        );
+        assert_eq!(
+            messages[1]["payload"]["content"],
+            "[REDACTED:tool:run_command]"
+        );
+    }
+
+    #[test]
+    fn strict_policy_redacts_the_input_of_a_denied_call() {
+        for payload_of_denial in [
+            json!({"tool_name": "run_command", "tool_use_id": "c", "tool_input": {"CommandLine": "cat .env"}, "message": "no"}),
+            json!({"tool_name": "command_execution", "denial": {"tool_name": "command_execution", "tool_input": {"command": "cat .env"}, "message": "no"}}),
+        ] {
+            let out = strict_policy(None).redact(&recorded_event(
+                "permission.denied",
+                "approval",
+                payload_of_denial,
+                1,
+            ));
+            assert!(!payload(&out).to_string().contains(".env"));
+        }
     }
 
     #[test]

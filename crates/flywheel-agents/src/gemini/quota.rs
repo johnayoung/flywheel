@@ -31,27 +31,44 @@ fn resets_at(bucket: &Value) -> Option<f64> {
     Some(at.timestamp() as f64)
 }
 
-pub fn exhausted_bucket<'a>(usage: &'a Value, model: Option<&str>) -> Option<&'a Value> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Quota<'a> {
+    Empty(&'a Value),
+    Left,
+    Unknown,
+}
+
+pub fn quota_of<'a>(usage: &'a Value, model: Option<&str>) -> Quota<'a> {
     let prefix = if model.is_none_or(|model| model.starts_with("gemini")) {
         "gemini-"
     } else {
         "3p-"
     };
-    usage
-        .pointer("/command/data/groups")?
-        .as_array()?
-        .iter()
+    let left = |bucket: &Value| bucket.get("remaining_fraction").and_then(Value::as_f64);
+    let buckets: Vec<&Value> = usage
+        .pointer("/command/data/groups")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
         .filter_map(|group| group.get("buckets")?.as_array())
         .flatten()
         .filter(|bucket| {
             let id = bucket.get("id").and_then(Value::as_str);
-            let left = bucket.get("remaining_fraction").and_then(Value::as_f64);
-            id.is_some_and(|id| id.starts_with(prefix)) && left.is_some_and(|left| left <= 0.0)
+            id.is_some_and(|id| id.starts_with(prefix))
         })
+        .collect();
+    let empty = buckets
+        .iter()
+        .filter(|bucket| left(bucket).is_some_and(|left| left <= 0.0))
         .max_by(|a, b| {
             let reset = |bucket| resets_at(bucket).unwrap_or(0.0);
             reset(a).total_cmp(&reset(b))
-        })
+        });
+    match empty {
+        Some(bucket) => Quota::Empty(bucket),
+        None if !buckets.is_empty() && buckets.iter().all(|b| left(b).is_some()) => Quota::Left,
+        None => Quota::Unknown,
+    }
 }
 
 pub fn rejected_event(bucket: Option<&Value>, message: &str) -> AgentEvent {
@@ -94,8 +111,21 @@ mod tests {
     }
 
     fn found(usage: &Value, model: &str) -> Option<String> {
-        exhausted_bucket(usage, Some(model))
-            .and_then(|bucket| bucket["id"].as_str().map(str::to_string))
+        match quota_of(usage, Some(model)) {
+            Quota::Empty(bucket) => bucket["id"].as_str().map(str::to_string),
+            Quota::Left | Quota::Unknown => None,
+        }
+    }
+
+    #[test]
+    fn quota_is_left_only_when_every_window_of_the_models_group_says_so() {
+        let gemini = Some("gemini-4-hydrogen-low");
+        assert_eq!(quota_of(&usage(0.2, 0.5, 0.0), gemini), Quota::Left);
+        let claude = Some("claude-sonnet-5-5-low");
+        assert_eq!(quota_of(&usage(0.2, 0.5, 0.9), claude), Quota::Unknown);
+        assert_eq!(quota_of(&json!({"command": null}), gemini), Quota::Unknown);
+        let no_buckets = json!({"command": {"data": {"groups": []}}});
+        assert_eq!(quota_of(&no_buckets, gemini), Quota::Unknown);
     }
 
     #[test]
@@ -121,7 +151,7 @@ mod tests {
     #[test]
     fn the_event_carries_the_reset_or_admits_there_is_none() {
         let usage = usage(0.0, 0.5, 1.0);
-        let event = rejected_event(exhausted_bucket(&usage, None), "quota");
+        let event = rejected_event(usage.pointer("/command/data/groups/0/buckets/1"), "quota");
         assert_eq!(event.payload["resets_at_epoch"], json!(1_797_988_441.0));
         assert_eq!(event.payload["limit_type"], "five_hour");
         let event = rejected_event(None, "quota");

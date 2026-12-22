@@ -30,7 +30,7 @@ pub use telemetry::{
 
 use crate::deadline_config::DeadlineConfig;
 use crate::events::{DomainEventPayload, LifecycleInitialized};
-use crate::faults::BackoffPolicy;
+use crate::faults::{BackoffPolicy, ResetSource};
 use crate::grader_command::CommandGraderError;
 use crate::grader_rubric::JudgeInvoke;
 use crate::grader_transcript::{MonotonicClock, monotonic_seconds};
@@ -214,7 +214,7 @@ pub struct HarnessOutcome {
     pub lifecycle: Lifecycle,
     pub attempts: Vec<Attempt>,
     pub session_limit_reset: Option<DateTime<Utc>>,
-    pub session_limit_assumed: bool,
+    pub session_limit_source: Option<ResetSource>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -317,7 +317,7 @@ impl RecoveryState {
 #[derive(Default)]
 pub(crate) struct SessionLimitState {
     pub reset_at: Option<DateTime<Utc>>,
-    pub assumed: bool,
+    pub source: Option<ResetSource>,
 }
 
 pub async fn run_task(
@@ -388,7 +388,7 @@ pub async fn run_task(
         lifecycle: lifecycle.clone(),
         attempts,
         session_limit_reset: session_state.reset_at,
-        session_limit_assumed: session_state.assumed,
+        session_limit_source: session_state.source,
     })
 }
 

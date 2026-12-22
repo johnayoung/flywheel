@@ -24,7 +24,7 @@ use crate::task::{Grader, Task, TranscriptGrader};
 use flywheel_agents::EventType;
 use flywheel_agents::hosts::DEFAULT_KILL_GRACE;
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -60,6 +60,7 @@ pub(super) struct Driven {
     pub recovery_trigger: Option<RecoveryTrigger>,
     pub transient_exhausted: bool,
     pub session_limit: Option<SessionLimitReset>,
+    pub unopened: Option<String>,
 }
 
 fn usage_field(usage: &Value, key: &str) -> Option<i64> {
@@ -201,6 +202,10 @@ pub(super) fn envelope_protocol_error(envelope: &EnvelopeResult) -> String {
         }
         EnvelopeResult::Valid(_) => "protocol failure: unrecognized envelope".to_owned(),
     }
+}
+
+fn continuing_prompt(fresh_prompt: &str) -> String {
+    format!("{CONTINUE_CONVERSATION_PREAMBLE}\n\n{fresh_prompt}")
 }
 
 fn transient_rate_limit_reason(signals: &InvocationSignals) -> Option<String> {
@@ -538,6 +543,7 @@ pub(super) async fn drive_iterations(
         recovery_trigger: None,
         transient_exhausted: false,
         session_limit: None,
+        unopened: None,
     };
     let started_monotonic = run.monotonic();
 
@@ -556,7 +562,7 @@ pub(super) async fn drive_iterations(
             })
             .collect();
     let pending_handoff = recovery_state.pending_handoff.take();
-    let mut resume_session = recovery_state.resume_session.take();
+    let mut resume_session = recovery_state.resume_session.clone();
 
     let steering_run = Arc::new(SteeringRun {
         store: run.store.clone(),
@@ -597,14 +603,20 @@ pub(super) async fn drive_iterations(
             attempt_number,
             iteration_number,
         });
+        let conversation_opened = Arc::new(AtomicBool::new(false));
         let on_message = {
             let checker = checker.clone();
+            let opened = conversation_opened.clone();
             let sessions = config.continue_conversation.then(|| steering_run.clone());
             Arc::new(move |msg: &Value| {
                 checker.on_message(msg);
+                if msg.get("type").and_then(Value::as_str)
+                    != Some(EventType::SessionStarted.as_str())
+                {
+                    return;
+                }
+                opened.store(true, Ordering::SeqCst);
                 if let Some(run) = &sessions
-                    && msg.get("type").and_then(Value::as_str)
-                        == Some(EventType::SessionStarted.as_str())
                     && let Some(id) = msg.pointer("/payload/session_id").and_then(Value::as_str)
                 {
                     run.record_session(id, attempt_number);
@@ -632,7 +644,7 @@ pub(super) async fn drive_iterations(
         let resumed = resume_session.take();
         let mut request = InvocationRequest {
             prompt: match resumed {
-                Some(_) => format!("{CONTINUE_CONVERSATION_PREAMBLE}\n\n{fresh_prompt}"),
+                Some(_) => continuing_prompt(&fresh_prompt),
                 None => fresh_prompt.clone(),
             },
             transcript_graders: transcript_graders.to_vec(),
@@ -654,6 +666,7 @@ pub(super) async fn drive_iterations(
 
         let mut transient_retries: u32 = 0;
         let iteration_result: Option<IterationResult> = loop {
+            conversation_opened.store(false, Ordering::SeqCst);
             let result = run_invocation(
                 run,
                 invoker,
@@ -663,7 +676,11 @@ pub(super) async fn drive_iterations(
                 attempt_number,
                 iteration_number,
             )
-            .await?;
+            .await;
+            if conversation_opened.load(Ordering::SeqCst) {
+                recovery_state.resume_session = None;
+            }
+            let result = result?;
             if let Some(failure) = &result.failure {
                 if failure.error_type == FAILURE_HARNESS_RECOVERY {
                     let watch = checker.lock();
@@ -681,9 +698,11 @@ pub(super) async fn drive_iterations(
                 }
             }
 
-            if request.resume_session_id.is_some()
-                && let Some(failure) = &result.failure
-                && result.signals.session_id.is_none()
+            let unopened = result.failure.as_ref().filter(|_| {
+                request.resume_session_id.is_some() && result.signals.session_id.is_none()
+            });
+            if let Some(failure) = unopened
+                && result.signals.conversation_lost
             {
                 run.telemetry.emit(
                     "harness.conversation_lost",
@@ -697,11 +716,20 @@ pub(super) async fn drive_iterations(
                     Some(iteration_number),
                 );
                 request.resume_session_id = None;
+                recovery_state.resume_session = None;
                 request.prompt.clone_from(&fresh_prompt);
                 continue;
             }
 
-            let transient_reason = iteration_is_transient_rate_limit(&result);
+            if unopened.is_some() {
+                recovery_state
+                    .resume_session
+                    .clone_from(&request.resume_session_id);
+            }
+            driven.unopened = unopened.map(|failure| failure.message.clone());
+            let transient_reason = iteration_is_transient_rate_limit(&result).or_else(|| {
+                unopened.map(|failure| format!("conversation_not_reopened:{}", failure.error_type))
+            });
             let session_now = run.now();
             let derived = if result.envelope.as_valid().is_some() {
                 None
@@ -714,6 +742,14 @@ pub(super) async fn drive_iterations(
                 .or_else(|| {
                     (config.continue_conversation && result.signals.usage_limited)
                         .then(|| SessionLimitReset::assumed(session_now))
+                })
+                .map(|reset| {
+                    if config.continue_conversation && config.park_on_limit {
+                        let refusals = run.with_lifecycle(|lc| lc.consecutive_limit_refusals());
+                        reset.at_least_a_short_wait(session_now, refusals)
+                    } else {
+                        reset
+                    }
                 })
             };
             if let Some(derived) = derived
@@ -772,6 +808,12 @@ pub(super) async fn drive_iterations(
             match &config.transient_sleep {
                 Some(sleep) => sleep(delay).await,
                 None => tokio::time::sleep(Duration::from_secs_f64(delay)).await,
+            }
+            if config.continue_conversation
+                && let Some(session) = result.signals.session_id
+            {
+                request.resume_session_id = Some(session);
+                request.prompt = continuing_prompt(&fresh_prompt);
             }
         };
 

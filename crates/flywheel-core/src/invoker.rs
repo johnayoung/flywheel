@@ -66,6 +66,8 @@ pub struct InvocationSignals {
     pub rate_limit_events: Vec<Value>,
     #[serde(default)]
     pub usage_limited: bool,
+    #[serde(default)]
+    pub conversation_lost: bool,
     pub tool_interactions: Vec<ToolInteraction>,
     pub tool_result_blocks: Vec<ToolResultObservation>,
     pub hook_events: Vec<Value>,

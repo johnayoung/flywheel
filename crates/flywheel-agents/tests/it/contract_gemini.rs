@@ -339,6 +339,18 @@ async fn a_handshake_refusal_is_a_startup_failure() {
         (
             "unknown_session",
             "agent_startup_failed",
+            "Session not found: gone",
+            Some("conversation_lost"),
+        ),
+        (
+            "unread_session",
+            "agent_startup_failed",
+            "Failed to read session gone",
+            None,
+        ),
+        (
+            "unread_but_there",
+            "agent_startup_failed",
             "Failed to read session gone",
             None,
         ),
@@ -610,8 +622,6 @@ async fn a_quota_error_carries_the_reset_time_agy_usage_reports() {
     let new_year_2099 = 4_070_908_800.0;
     for (name, left, resets_at) in [
         ("quota", "0", Some(new_year_2099)),
-        ("quota", "0.004", None),
-        ("quota", "0.6", None),
         ("quota_unread", "0", None),
         ("unclear", "0", Some(new_year_2099)),
         ("empty", "0", Some(new_year_2099)),
@@ -626,6 +636,20 @@ async fn a_quota_error_carries_the_reset_time_agy_usage_reports() {
         let limit = &done.rate_limit_events[0];
         assert_eq!(limit.status.as_deref(), Some("rejected"));
         assert_eq!(limit.resets_at_epoch, resets_at);
+    }
+}
+
+#[tokio::test]
+async fn a_429_with_quota_left_is_transient_and_reports_no_limit() {
+    for left in ["0.004", "0.6"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (done, sink) = run(scenario(dir.path(), "quota").env("FAKE_AGY_LEFT", left)).await;
+        assert!(done.stop.is_error);
+        assert_eq!(done.fault.unwrap().kind, "infra", "{left}");
+        assert!(done.rate_limit_events.is_empty(), "{left}");
+        let ends = sink.events_of(EventType::SessionFinished);
+        assert_eq!(ends[0].payload["api_error_status"], 429, "{left}");
+        assert!(messages(&sink, EventType::Warning)[0].contains("quota left"));
     }
 }
 

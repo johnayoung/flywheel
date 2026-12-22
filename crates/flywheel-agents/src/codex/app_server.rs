@@ -520,9 +520,11 @@ impl AppServerAgent {
                 let snapshot = answer.get("rateLimits").unwrap_or(&Value::Null);
                 let events = self.normalizer.rate_limits(snapshot, RATE_LIMITS_READ);
                 self.queue.extend(events);
-                if self.phase == Phase::Running {
-                    let others = answer.get("rateLimitsByLimitId").and_then(Value::as_object);
-                    for snapshot in others.into_iter().flat_map(|map| map.values()) {
+                let others = answer.get("rateLimitsByLimitId").and_then(Value::as_object);
+                for snapshot in others.into_iter().flat_map(|map| map.values()) {
+                    if self.phase != Phase::Running {
+                        self.normalizer.remember_limits(snapshot);
+                    } else {
                         let events = self.normalizer.rate_limits(snapshot, RATE_LIMITS_READ);
                         self.queue.extend(events);
                     }
@@ -589,7 +591,7 @@ impl AppServerAgent {
             ));
         };
         let model = text_at(answer, "/model").map(str::to_string);
-        self.normalizer.thread_opened(thread);
+        self.normalizer.thread_opened(thread, model.as_deref());
         {
             let mut live = locked(&self.live);
             live.thread_id = Some(thread.to_string());

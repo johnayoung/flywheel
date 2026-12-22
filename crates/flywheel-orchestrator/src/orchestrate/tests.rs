@@ -398,7 +398,7 @@ fn outcome_of(lifecycle: Lifecycle, reset: Option<DateTime<Utc>>) -> HarnessOutc
         lifecycle,
         attempts: Vec::new(),
         session_limit_reset: reset,
-        session_limit_assumed: false,
+        session_limit_source: None,
     }
 }
 

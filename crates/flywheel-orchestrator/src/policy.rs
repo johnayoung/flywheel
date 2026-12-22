@@ -350,7 +350,7 @@ impl WorkPolicy {
         match (&self.account, AccountStore::of_agent(self.agent())) {
             (Some(name), Ok(store)) => store.pause_key(name),
             (Some(name), Err(_)) => name.clone(),
-            (None, _) => crate::claims::DEFAULT_PAUSE_ACCOUNT.to_owned(),
+            (None, _) => crate::account::default_pause_key(self.agent()),
         }
     }
 }
@@ -1033,6 +1033,16 @@ mod tests {
 
         let mut policy = WorkPolicy::default();
         RunFlags::default().apply(&mut policy).unwrap();
+        for (agent, key) in [
+            (None, ""),
+            (Some("claude-code"), ""),
+            (Some("codex"), "codex:"),
+            (Some("gemini"), "gemini:"),
+        ] {
+            policy.agent_id = agent.map(str::to_owned);
+            assert_eq!(policy.pause_account(), key, "{agent:?}");
+        }
+        policy.agent_id = None;
         assert_eq!(policy.account, None);
         policy
             .bind_account(&crate::home::Home::at("/nonexistent"))

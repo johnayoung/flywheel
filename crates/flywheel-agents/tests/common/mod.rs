@@ -361,6 +361,8 @@ counts() { echo '{"totalTokens":'"$(($1 + $3))"',"inputTokens":'"$1"',"cachedInp
 usage() { note thread/tokenUsage/updated '"tokenUsage":{"total":'"$1"',"last":'"$2"',"modelContextWindow":1000}'; }
 one_response() { usage "$(counts 11 4 3)" "$(counts 11 4 3)"; }
 ended() { note turn/completed '"turn":{"id":"'"$TURN"'","status":"'"$1"'","error":'"${2:-null}"'}'; }
+by_id() { echo '{"rateLimits":'"$1"',"rateLimitsByLimitId":{"codex":'"$1"',"codex_spark":'"$2"'}}'; }
+window() { echo '{"limitId":"'"$1"'","limitName":'"$2"',"primary":{"usedPercent":'"$3"',"windowDurationMins":300,"resetsAt":'"$4"'},"secondary":null,"rateLimitReachedType":null}'; }
 limits() { echo '{"rateLimits":{"limitId":"codex","primary":{"usedPercent":'"$1"',"windowDurationMins":300,"resetsAt":1751990400},"secondary":{"usedPercent":10,"windowDurationMins":10080,"resetsAt":1752990400},"rateLimitReachedType":null}}'; }
 
 if [ "$SCENARIO" = models ]; then
@@ -382,7 +384,12 @@ while :; do
     ;;
   initialized) ;;
   account/rateLimits/read)
-    if [ "$SCENARIO" = rate_limits ]; then ok "$(limits 34)"; else refuse "no login"; fi
+    case "$SCENARIO" in
+    rate_limits) ok "$(limits 34)" ;;
+    other_limit) ok "$(by_id "$(window codex null 40 1751990400)" "$(window codex_spark '"GPT Spark"' 100 1999990400)")" ;;
+    own_limit) ok "$(by_id "$(window codex null 100 1999990400)" "$(window codex_spark '"GPT Fake"' 100 1751990400)")" ;;
+    *) refuse "no login" ;;
+    esac
     ;;
   config/read) ok '{"config":{"mcp_servers":{"stray":{"command":"x"},"wanted":{"command":"y"}}}}' ;;
   thread/start | thread/resume | thread/fork)
@@ -436,6 +443,14 @@ turn_failed)
   ;;
 usage_limit)
   ended failed '{"message":"You'"'"'ve hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes.","codexErrorInfo":"usageLimitExceeded"}'
+  ;;
+other_limit)
+  ended failed '{"message":"You have hit your usage limit.","codexErrorInfo":"usageLimitExceeded"}'
+  next
+  ok "$(by_id "$(window codex null 40 1751990400)" "$(window codex_spark '"GPT Spark"' 100 1999990400)")"
+  ;;
+own_limit)
+  ended failed '{"message":"You have hit your usage limit.","codexErrorInfo":"usageLimitExceeded"}'
   ;;
 limit_reread | limit_undated)
   ended failed '{"message":"You have hit your usage limit.","codexErrorInfo":"usageLimitExceeded"}'
@@ -620,10 +635,16 @@ while :; do
     ok '{"protocolVersion":1,"agentCapabilities":{'"$CAPS"'}}' ;;
   session/new | session/resume | session/fork)
     [ "$SCENARIO" = signed_out ] && { refuse -32000 "Authentication required"; continue; }
-    [ "$SCENARIO" = unknown_session ] && { refuse -32603 "Failed to read session gone; retry, or load it with session/load"; continue; }
+    case "$SCENARIO" in unknown_session | unread_session | unread_but_there) refuse -32603 "Failed to read session gone; retry, or load it with session/load"; continue ;; esac
     [ "$METHOD" = session/fork ] && SESSION=agy-fork
     ok '{"sessionId":"'"$SESSION"'",'"$MODELS"'"modes":{"currentModeId":"'"$MODE"'"},"configOptions":[{"id":"model","currentValue":"gemini-4-hydrogen","options":[{"value":"gemini-4-hydrogen","name":"Gemini Hydrogen"}]},{"id":"thought_level","currentValue":"high","options":[]}]}'
     ;;
+  session/load)
+    case "$SCENARIO" in
+    unknown_session) refuse -32002 "Session not found: gone" ;;
+    unread_session) refuse -32603 "disk I/O error" ;;
+    *) say 1 "an old answer"; ok '{}' ;;
+    esac ;;
   session/set_model)
     case "$LINE" in *no-such-model*) refuse -32602 "Unknown model ID: no-such-model"; continue ;; esac
     ok '{}' ;;

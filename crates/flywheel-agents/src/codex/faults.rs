@@ -1,5 +1,5 @@
 use crate::events::{AgentEvent, EventType};
-use crate::faults::{AUTH, INFRA, QUOTA, SESSION_LIMIT};
+use crate::faults::{AUTH, CONVERSATION_LOST, INFRA, QUOTA, SESSION_LIMIT};
 use crate::models::{AgentFault, FaultEvidence};
 use crate::patterns::static_regex;
 use chrono::{DateTime, Days, Local, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
@@ -28,6 +28,10 @@ pattern!(
 pattern!(
     infra_re,
     r"(?i)stream disconnected|error sending request|exceeded retry limit|at capacity|connection (failed|refused|reset)"
+);
+pattern!(
+    lost_re,
+    r"(?i)no rollout found for (thread|conversation) id"
 );
 pattern!(status_re, r"(?i)\bstatus:?\s+(\d{3})\b");
 pattern!(reset_at_re, r"(?i)try again at ([^.\n]+)");
@@ -125,6 +129,17 @@ pub fn classify_codex_fault(evidence: &FaultEvidence) -> Option<AgentFault> {
         .api_error_status
         .or_else(|| status_in_message(message));
     let subtype = evidence.native_subtype.as_deref();
+    if evidence.native_stop.is_none()
+        && let Some(message) = [message, stderr]
+            .into_iter()
+            .find(|m| lost_re().is_match(m))
+    {
+        return Some(AgentFault {
+            kind: CONVERSATION_LOST.into(),
+            message: format!("Codex: {}", message.trim()),
+            resets_at_epoch: None,
+        });
+    }
     let (kind, message) = match kind_of(subtype, status, message) {
         Some(kind) => (kind, message),
         None if evidence.native_stop.is_none() => {
@@ -201,8 +216,11 @@ fn used_percent(window: &Value) -> f64 {
 const WARNING_PERCENT: f64 = 80.0;
 const EXHAUSTED_PERCENT: f64 = 100.0;
 
+const MAIN_LIMIT: &str = "codex";
+
 #[derive(Debug, Default)]
 pub struct RateLimits {
+    model: Option<String>,
     snapshots: Vec<(String, Value)>,
     last_emitted: Option<Value>,
 }
@@ -213,6 +231,16 @@ fn limit_id(snapshot: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    let plain = |name: &str| -> String {
+        name.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    };
+    plain(a) == plain(b)
 }
 
 fn reached(snapshot: &Value) -> bool {
@@ -249,13 +277,46 @@ fn binding_window(snapshot: &Value) -> Option<&Value> {
 }
 
 impl RateLimits {
-    pub fn observe(&mut self, snapshot: &Value, native_type: &str) -> Option<AgentEvent> {
+    pub fn set_model(&mut self, model: Option<&str>) {
+        self.model = model.map(str::to_string);
+    }
+
+    pub fn remember(&mut self, snapshot: &Value) {
         if !snapshot.is_object() {
-            return None;
+            return;
         }
         let id = limit_id(snapshot);
         self.snapshots.retain(|(known, _)| *known != id);
         self.snapshots.push((id, snapshot.clone()));
+    }
+
+    fn binding(&self) -> Option<&Value> {
+        let named = |name: &str| {
+            self.snapshots.iter().map(|(_, s)| s).find(|snapshot| {
+                ["limitName", "limitId"].iter().any(|key| {
+                    snapshot
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|known| same_name(known, name))
+                })
+            })
+        };
+        let only = || match self.snapshots.as_slice() {
+            [(_, snapshot)] => Some(snapshot),
+            _ => None,
+        };
+        self.model
+            .as_deref()
+            .and_then(named)
+            .or_else(|| named(MAIN_LIMIT))
+            .or_else(only)
+    }
+
+    pub fn observe(&mut self, snapshot: &Value, native_type: &str) -> Option<AgentEvent> {
+        if !snapshot.is_object() {
+            return None;
+        }
+        self.remember(snapshot);
         let window = binding_window(snapshot);
         let status =
             if reached(snapshot) || window.is_some_and(|w| used_percent(w) >= WARNING_PERCENT) {
@@ -285,9 +346,9 @@ impl RateLimits {
     }
 
     pub fn rejected(&self, native_type: &str, message: &str) -> AgentEvent {
-        let mut recent = self.snapshots.iter().rev().map(|(_, s)| s);
-        let snapshot = recent
-            .find(|s| reached(s) || binding_window(s).is_some_and(exhausted))
+        let snapshot = self
+            .binding()
+            .filter(|s| reached(s) || binding_window(s).is_some_and(exhausted))
             .unwrap_or(&Value::Null);
         let from_text = reset_from_message(message, Local::now());
         rate_event(

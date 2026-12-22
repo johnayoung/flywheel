@@ -3,6 +3,7 @@ use crate::held_out_gate::{GateOptions, GateOutcome, HeldOutGraderSource, gate_l
 use crate::landing_queue::LandingTicket;
 use crate::sources::{GraderReceipt, LogSink, WorkItem, WorkReport, WorkSource};
 use crate::strategy::{SandboxHandle, SubmitRequest, SubmitStrategy, submit_guarded};
+use flywheel_core::faults::ResetSource;
 use flywheel_core::harness::ShutdownSignal;
 use flywheel_core::harness::{HarnessConfig, LandabilityGate, SharedSink};
 use flywheel_core::harness::{abandon_seeded_lifecycle, seed_lifecycle};
@@ -335,10 +336,12 @@ pub(super) async fn drive_under_lease(
                 ctx.log.as_ref(),
                 format!(
                     "[orchestrate] {task_id}: session limit reached ({}); pausing pool-wide claiming until {} ({})",
-                    if outcome.session_limit_assumed {
-                        "the agent gave no reset time, so this wait is a guess".to_owned()
-                    } else {
-                        format!("reset {}", reset_at.to_rfc3339())
+                    match outcome
+                        .session_limit_source
+                        .and_then(ResetSource::chosen_wait)
+                    {
+                        Some(why) => why.to_owned(),
+                        None => format!("reset {}", reset_at.to_rfc3339()),
                     },
                     until.to_rfc3339(),
                     crate::workflow::pause_label(Some(&ctx.pause_account))

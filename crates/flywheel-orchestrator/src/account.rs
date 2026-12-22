@@ -14,6 +14,14 @@ pub const MAX_NAME_CHARS: usize = 40;
 const CODEX_PROGRAM: &str = "codex";
 const CODEX_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub fn default_pause_key(agent_id: &str) -> String {
+    if agent_id == crate::policy::CLAUDE_CODE_AGENT {
+        crate::claims::DEFAULT_PAUSE_ACCOUNT.to_owned()
+    } else {
+        format!("{agent_id}:")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountStore {
     ClaudeToken,
@@ -47,7 +55,11 @@ impl AccountStore {
     }
 }
 
-fn resolve_codex_login(home: &Home, name: &str, program: &Path) -> Result<AgentCredential, String> {
+pub fn resolve_codex_login(
+    home: &Home,
+    name: &str,
+    program: &Path,
+) -> Result<AgentCredential, String> {
     let name = validate_name(name)?;
     let dir = home.codex_login_home(name);
     if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {

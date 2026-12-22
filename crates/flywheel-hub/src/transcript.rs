@@ -701,6 +701,9 @@ impl CommandBook {
                     }
                 }
                 SessionKind::Codex => {
+                    if let Some(path) = agent::codex::named_rollout(payload) {
+                        log.hinted = Some(path);
+                    }
                     if let Some((turn, message)) = agent::codex::final_message(event, payload) {
                         let turn = turn.unwrap_or_else(|| format!("notify-{}", log.next_seq));
                         if log.notified.len() == MAX_PENDING_NOTIFY {
@@ -775,6 +778,11 @@ impl CommandBook {
             }
             SessionKind::Codex => {
                 let thread = conversation.filter(|c| is_conversation_id(c))?;
+                if let Some(path) =
+                    hinted.filter(|p| agent::codex::is_rollout_of(p, thread) && p.is_file())
+                {
+                    return Some((path.to_path_buf(), Format::Codex));
+                }
                 agent::codex::rollout(self.codex_home.as_deref()?, thread)
                     .map(|p| (p, Format::Codex))
             }

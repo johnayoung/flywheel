@@ -15,6 +15,8 @@ pub struct Look<'a> {
     pub file: &'a str,
     pub now: Instant,
     pub last_output: Option<Instant>,
+    pub hooked: bool,
+    pub dialog_due: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +29,7 @@ pub struct Decision {
 #[derive(Debug)]
 pub struct ScreenTracker {
     hooks_cover_turns: bool,
+    always_covered: bool,
     spell: Option<u64>,
     marker_seen: bool,
     dialog_seen: bool,
@@ -40,6 +43,7 @@ impl ScreenTracker {
     pub fn new(kind: SessionKind) -> Self {
         Self {
             hooks_cover_turns: kind.traits().hooks_cover_turns,
+            always_covered: kind.traits().hooks_cover_turns,
             spell: None,
             marker_seen: false,
             dialog_seen: false,
@@ -72,6 +76,7 @@ impl ScreenTracker {
             self.pending = None;
         }
         self.watch_quiet = false;
+        self.hooks_cover_turns = self.always_covered || look.hooked;
         let state = look.verdict.state;
         if state == Some(ScreenState::Hold) {
             self.pending = None;
@@ -157,6 +162,9 @@ impl ScreenTracker {
                         self.pending = None;
                         return None;
                     }
+                    if look.dialog_due {
+                        return now(Blocked);
+                    }
                     self.settle(look, Blocked, || manifest(look, Blocked))
                 }
                 Some(S::Idle) | None if self.marker_seen => {
@@ -241,6 +249,8 @@ mod tests {
         status: AgentStatus,
         reported: bool,
         spell: u64,
+        hooked: bool,
+        dialog_due: bool,
     }
 
     impl Run {
@@ -251,6 +261,8 @@ mod tests {
                 status: AgentStatus::Unknown,
                 reported: false,
                 spell: 0,
+                hooked: false,
+                dialog_due: false,
             }
         }
 
@@ -279,6 +291,8 @@ mod tests {
                 file: "x.toml",
                 now: self.t0 + Duration::from_millis(ms),
                 last_output: Some(self.t0 + Duration::from_millis(output_ms)),
+                hooked: self.hooked,
+                dialog_due: self.dialog_due,
             })?;
             self.status = decision.status;
             self.reported = false;
@@ -319,6 +333,26 @@ mod tests {
         assert_eq!(run.look(10_100, I), None);
         assert_eq!(run.look(10_100 + SETTLE - 1, I), None);
         assert_eq!(run.look(10_100 + SETTLE, I), Some(AgentStatus::Idle));
+    }
+
+    #[test]
+    fn a_hooked_codex_turn_ends_with_its_hook_and_blocks_when_the_dialog_shows() {
+        let mut run = Run::new(SessionKind::Codex);
+        run.hooked = true;
+        run.report(AgentStatus::Working);
+        assert_eq!(run.look(0, W), None);
+        run.report(AgentStatus::Done);
+        assert_eq!(run.look(100, W), None);
+        assert_eq!(run.look(100 + 2 * SETTLE, W), None);
+        run.report(AgentStatus::Working);
+        run.dialog_due = true;
+        assert_eq!(run.look(20_000, W), None);
+        assert_eq!(run.look(20_100, B), Some(AgentStatus::Blocked));
+        run.dialog_due = false;
+        assert_eq!(run.look(20_200, W), Some(AgentStatus::Working));
+        run.report(AgentStatus::Working);
+        assert_eq!(run.look(21_000, B), None);
+        assert_eq!(run.look(21_000 + SETTLE, B), Some(AgentStatus::Blocked));
     }
 
     #[test]

@@ -350,7 +350,7 @@ fn confirmed(word: &str) -> Option<usize> {
     }
 }
 
-fn choice(value: &serde_json::Value) -> Option<AskChoice> {
+pub(super) fn choice(value: &serde_json::Value) -> Option<AskChoice> {
     let (label, detail) = match value {
         serde_json::Value::String(label) => (label.as_str(), None),
         serde_json::Value::Object(map) => (

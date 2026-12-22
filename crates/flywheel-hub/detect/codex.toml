@@ -14,6 +14,17 @@ lines = 30
 any = ["trust this folder?", "do you trust the contents of this directory?"]
 
 [[rule]]
+id = "hooks_review"
+state = "blocked"
+detail = "asks to review hooks that are not the hub's (3 continues without them)"
+[[rule.when]]
+lines = 1
+line = ['(?i)^\s*enter confirm\b']
+[[rule.when]]
+lines = 12
+any = ["hooks need review"]
+
+[[rule]]
 id = "approval"
 state = "blocked"
 detail = "asks for approval"
@@ -71,6 +82,16 @@ id = "turn_status"
 state = "working"
 lines = 8
 line = ['(?i)\((?:\d+[hm] )*\d+s\s*•\s*[^)]*to interrupt\)']
+
+[[rule]]
+id = "starting"
+state = "hold"
+[[rule.when]]
+lines = 1
+line = ['^\s*\? for shortcuts\s*$']
+[[rule.when]]
+lines = 2
+line = ['^─{10,}']
 
 [[rule]]
 id = "composer"

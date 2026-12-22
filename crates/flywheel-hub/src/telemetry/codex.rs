@@ -1,5 +1,5 @@
-use super::claude::steps;
-use super::event::{Draft, Outcome, What};
+use super::claude::{self, steps};
+use super::event::{AskKind, AskQuestion, Draft, Outcome, QuestionType, What};
 use super::summary;
 use serde_json::Value;
 
@@ -32,6 +32,164 @@ fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 fn count(value: &Value, key: &str) -> u64 {
     value.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+const TEAM_TOOL: &str = "collaboration";
+
+const QUESTION_TOOL: &str = "request_user_input_async";
+
+const MAX_QUESTIONS: usize = 8;
+
+const MAX_CHOICES: usize = 6;
+
+pub fn from_subagent(payload: &Value) -> bool {
+    str_of(payload, "agent_id").is_some()
+}
+
+pub fn hook(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
+    let main_only = matches!(
+        event,
+        "SessionStart"
+            | "UserPromptSubmit"
+            | "Stop"
+            | "Interrupt"
+            | "SessionEnd"
+            | "PreCompact"
+            | "PostCompact"
+    );
+    if main_only && from_subagent(payload) {
+        return Vec::new();
+    }
+    match event {
+        "PermissionRequest" => return Vec::new(),
+        "Interrupt" => {
+            return vec![Draft::new(
+                ts,
+                What::TurnFinished {
+                    ending: None,
+                    quiet_for: None,
+                },
+            )];
+        }
+        _ => {}
+    }
+    let mut payload = payload.clone();
+    let tool = str_of(&payload, "tool_name").map(|name| {
+        name.strip_prefix(TEAM_TOOL)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(name)
+            .to_owned()
+    });
+    if let Some(tool) = &tool {
+        payload["tool_name"] = tool.as_str().into();
+    }
+    if tool.as_deref() == Some("apply_patch")
+        && let Some(patch) = payload.pointer("/tool_input/command").cloned()
+    {
+        payload["tool_input"] = serde_json::json!({ "input": patch });
+    }
+    if str_of(&payload, "agent_type") == Some("default") {
+        payload["agent_type"] = "subagent".into();
+    }
+    let mut drafts = claude::hook(event, &payload, ts);
+    for draft in &mut drafts {
+        match &mut draft.what {
+            What::SessionStarted { harness, .. } => "codex".clone_into(harness),
+            What::ToolFinished { outcome, error, .. } => {
+                if let Some(code) = str_of(&payload, "tool_response")
+                    .and_then(|r| r.strip_prefix("Exit code: "))
+                    .and_then(|r| r.lines().next())
+                    .filter(|code| *code != "0")
+                {
+                    *outcome = Outcome::Error;
+                    *error = Some(format!("exit code {code}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if event == "PreToolUse" && tool.as_deref() == Some(QUESTION_TOOL) && !from_subagent(&payload) {
+        drafts.extend(asked(&payload["tool_input"]).map(|what| Draft::new(ts, what)));
+    }
+    drafts
+}
+
+fn asked(input: &Value) -> Option<What> {
+    let questions: Vec<AskQuestion> = input
+        .get("questions")
+        .and_then(Value::as_array)?
+        .iter()
+        .take(MAX_QUESTIONS)
+        .filter_map(|q| {
+            let options: Vec<_> = q
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(super::ask::choice)
+                .take(MAX_CHOICES)
+                .collect();
+            Some(AskQuestion {
+                text: summary::capped(
+                    str_of(q, "title").or_else(|| str_of(q, "question"))?,
+                    summary::QUESTION_CAP,
+                ),
+                kind: if options.len() < 2 {
+                    QuestionType::Text
+                } else {
+                    QuestionType::Choice
+                },
+                options: if options.len() < 2 {
+                    Vec::new()
+                } else {
+                    options
+                },
+                ..AskQuestion::default()
+            })
+        })
+        .collect();
+    let text = match questions.as_slice() {
+        [] => return None,
+        [only] => only.text.clone(),
+        many => format!("Codex asks {} questions", many.len()),
+    };
+    Some(What::Asked {
+        kind: AskKind::Answer,
+        text,
+        command: None,
+        options: Vec::new(),
+        questions,
+        prompt: None,
+        hold: None,
+        cause: None,
+        recommendation: None,
+        context: None,
+        about: None,
+    })
+}
+
+pub fn beside_hooks(drafts: Vec<Draft>, turn_since: Option<i64>, last_ts: i64) -> Vec<Draft> {
+    let mut kept: Vec<Draft> = Vec::new();
+    for mut draft in drafts {
+        let same = |have: &Draft| match (&have.what, &draft.what) {
+            (What::RateLimit { window: a, .. }, What::RateLimit { window: b, .. }) => a == b,
+            (a, b) => a.kind() == b.kind(),
+        };
+        match &draft.what {
+            What::Usage { .. }
+            | What::ContextUsage { .. }
+            | What::RateLimit { .. }
+            | What::PlanSet { .. }
+            | What::SessionStarted { .. } => {}
+            What::RateLimited { .. } | What::TurnFailed { .. }
+                if turn_since.is_some_and(|since| draft.ts >= since) => {}
+            _ => continue,
+        }
+        kept.retain(|have| !same(have));
+        draft.ts = draft.ts.max(last_ts);
+        kept.push(draft);
+    }
+    kept
 }
 
 pub fn line(value: &Value, now: i64) -> Vec<Draft> {
@@ -79,6 +237,9 @@ fn event_msg(payload: &Value, ts: i64) -> Vec<Draft> {
             from: None,
             fyi: false,
         })],
+        Some("task_complete") if payload.get("error").is_some_and(|e| !e.is_null()) => {
+            failed(&payload["error"], ts)
+        }
         Some("task_complete") => vec![draft(What::TurnFinished {
             ending: str_of(payload, "last_agent_message").and_then(summary::ending),
             quiet_for: None,
@@ -123,6 +284,34 @@ fn event_msg(payload: &Value, ts: i64) -> Vec<Draft> {
     }
 }
 
+fn failed(error: &Value, ts: i64) -> Vec<Draft> {
+    let info = error.get("codex_error_info").unwrap_or(&Value::Null);
+    let name = match info {
+        Value::String(name) => name.as_str(),
+        Value::Object(fields) => fields.keys().next().map_or("error", String::as_str),
+        _ => "error",
+    };
+    let detail = str_of(error, "message").map(summary::text);
+    let mut drafts = Vec::new();
+    let limited = name == "usage_limit_exceeded";
+    if limited {
+        drafts.push(Draft::new(
+            ts,
+            What::RateLimited {
+                detail: detail.clone(),
+            },
+        ));
+    }
+    drafts.push(Draft::new(
+        ts,
+        What::TurnFailed {
+            error: if limited { "rate_limit" } else { name }.to_owned(),
+            detail,
+        },
+    ));
+    drafts
+}
+
 fn token_count(payload: &Value, ts: i64) -> Vec<Draft> {
     let mut drafts = Vec::new();
     let info = payload.get("info").unwrap_or(&Value::Null);
@@ -131,7 +320,9 @@ fn token_count(payload: &Value, ts: i64) -> Vec<Draft> {
         drafts.push(Draft::new(
             ts,
             What::Usage {
-                input: count(total, "input_tokens").saturating_sub(cached),
+                input: count(total, "input_tokens")
+                    .saturating_sub(cached)
+                    .saturating_sub(count(total, "cache_write_input_tokens")),
                 output: count(total, "output_tokens"),
                 cache_read: cached,
                 cache_write: count(total, "cache_write_input_tokens"),
@@ -144,7 +335,7 @@ fn token_count(payload: &Value, ts: i64) -> Vec<Draft> {
         drafts.push(Draft::new(
             ts,
             What::ContextUsage {
-                used: count(last, "input_tokens"),
+                used: count(last, "total_tokens").max(count(last, "input_tokens")),
                 window,
                 exact: true,
             },
@@ -276,3 +467,6 @@ fn exit_code(output: &Value) -> Option<i64> {
             .and_then(Value::as_i64),
     }
 }
+
+#[cfg(test)]
+mod tests;

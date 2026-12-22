@@ -89,10 +89,6 @@ impl StatusBoard {
         }
         board
     }
-
-    pub(crate) fn generation(&self, session_id: &str) -> Option<u64> {
-        self.entries.get(session_id).map(|e| e.key.generation)
-    }
 }
 
 #[cfg(test)]

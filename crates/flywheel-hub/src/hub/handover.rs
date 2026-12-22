@@ -266,26 +266,26 @@ impl Hub {
 
     pub(crate) fn restores_on(&self, report: &crate::report::Report) -> Option<String> {
         let compacted = match crate::agent::SessionKind::parse(&report.source)? {
-            crate::agent::SessionKind::Claude => {
+            crate::agent::SessionKind::Claude | crate::agent::SessionKind::Codex => {
                 crate::agent::claude::compacted(&report.event, report.payload.as_ref())
             }
-            crate::agent::SessionKind::Codex | crate::agent::SessionKind::Shell => false,
+            crate::agent::SessionKind::Shell => false,
         };
         compacted.then(|| report.session.clone())
     }
 
     pub(crate) fn compaction_brief(&self, id: &str) -> Option<String> {
-        self.store().session(id).ok()?;
+        let defers_tools = self.store().session(id).ok()?.kind.traits().defers_tools;
         let prefix = format!("mcp__{}", crate::telemetry::mcp::SERVER_NAME);
-        let mut lines = vec![
-            "--- Restored by the flywheel hub after compaction ---".to_owned(),
-            format!(
+        let mut lines = vec!["--- Restored by the flywheel hub after compaction ---".to_owned()];
+        if defers_tools {
+            lines.push(format!(
                 "Your hub tools ({}__*) may need their schemas loaded again: load the ones you \
                  use with ToolSearch (\"select:{}__message_session,{}__watch\", ...) before \
                  calling them.",
                 prefix, prefix, prefix
-            ),
-        ];
+            ));
+        }
         let children = self.controlled_by(id).len();
         if children > 0 {
             lines.push(Self::leads_line(

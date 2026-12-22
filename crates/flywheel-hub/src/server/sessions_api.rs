@@ -224,6 +224,8 @@ pub(super) struct ContinueRequest {
     prompt: Option<String>,
     handoff: Option<String>,
     name: Option<String>,
+    agent: Option<String>,
+    model: Option<String>,
     account: Option<String>,
     #[serde(default)]
     another: bool,
@@ -241,7 +243,11 @@ pub(super) async fn continue_session(
             request.prompt.as_deref(),
             request.handoff.as_deref(),
             request.name.as_deref(),
-            request.account.as_deref(),
+            &crate::hub::Wanted {
+                agent: request.agent.as_deref(),
+                model: request.model.as_deref(),
+                account: request.account.as_deref(),
+            },
             request.another,
         )
     })

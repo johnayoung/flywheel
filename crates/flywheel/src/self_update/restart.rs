@@ -96,8 +96,8 @@ pub fn restart(
             .clone()
             .or_else(|| process.cwd.clone())
             .unwrap_or_default();
-        let (path, verb, body) = if process.kind == Kind::HubWorker {
-            let scope = WorkerScope::of_command(&session.command).unwrap_or_default();
+        let scope = WorkerScope::choices_of(&session.command).unwrap_or_default();
+        let (path, verb, mut body) = if process.kind == Kind::HubWorker {
             (
                 "/api/flywheel/worker",
                 "worker",
@@ -120,6 +120,15 @@ pub fn restart(
                 }),
             )
         };
+        for (key, value) in [
+            ("agent", scope.agent.map(|kind| kind.as_str().to_owned())),
+            ("model", scope.model),
+            ("account", scope.account),
+        ] {
+            if let Some(value) = value {
+                body[key] = json!(value);
+            }
+        }
         match start(client, path, &body, verb) {
             Ok((session_id, pid)) => out.restarted.push(json!({
                 "kind": process.kind.name(),

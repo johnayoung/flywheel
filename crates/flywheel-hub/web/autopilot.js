@@ -70,15 +70,17 @@ window.FwHubAutopilot = function (ctx) {
   async function start(key, panel) {
     const pilot = panel.intake;
     const config = pilot.config;
+    const run = ctx.chosenRun(key);
+    const on = run.agent ? ` Its agents run on ${window.FwHubAgents.of(run.agent).product}${run.model ? `, ${run.model}` : ""}${run.account ? `, account ${run.account}` : ""}.` : "";
     const ok = await confirmDialog({
       kicker: "autopilot",
       title: `Start autopilot in ${ctx.labelFor(key)}?`,
-      body: `Runs fw autopilot, the neverending intake daemon, in a new shell session here. Every ${config.interval_seconds}s it discovers work, scores it, and writes tasks until ${config.target_depth} are queued; a worker then lands them unattended (${landingWords(config.landing)}), through: ${gates(config).join(", ")}.${pilot.paused ? " Its pause marker is set: it starts held until you resume it." : ""}`,
+      body: `Runs fw autopilot, the neverending intake daemon, in a new shell session here. Every ${config.interval_seconds}s it discovers work, scores it, and writes tasks until ${config.target_depth} are queued; a worker then lands them unattended (${landingWords(config.landing)}), through: ${gates(config).join(", ")}.${pilot.paused ? " Its pause marker is set: it starts held until you resume it." : ""}${on}`,
       ok: "Start autopilot",
     });
     if (!ok) return;
     const workspace = ctx.workspaceFor(key);
-    const view = await act(key, "start", { confirm: true, workspace_id: workspace ? workspace.id : undefined, ...ctx.termSize() });
+    const view = await act(key, "start", { confirm: true, workspace_id: workspace ? workspace.id : undefined, ...run, ...ctx.termSize() });
     if (!view) return;
     await ctx.refresh();
     ctx.close();
@@ -167,7 +169,7 @@ window.FwHubAutopilot = function (ctx) {
     }
     if (!pilot.live) {
       const broken = !!panel.problem && !panel.source;
-      out.push(el("button", {
+      out.push(...ctx.runPickers(key, broken || busy), el("button", {
         type: "button",
         className: "slab fw-start",
         disabled: broken || busy,

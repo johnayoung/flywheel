@@ -3,6 +3,9 @@ use crate::support;
 #[path = "auto_handoff.rs"]
 mod auto_handoff;
 
+#[path = "cross_agent.rs"]
+mod cross_agent;
+
 use flywheel_hub::agent::{SECRET_HEADER, SESSION_HEADER, claude::project_dir_name};
 use flywheel_hub::report;
 use flywheel_hub::{Hub, HubOptions, ServerOptions, serve};
@@ -21,7 +24,11 @@ const QUIET: Duration = Duration::from_secs(2);
 const WOULD_HAVE: Duration = Duration::from_millis(4500);
 
 fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
-    let path = bin.join("claude");
+    fake_agent(bin, "claude", log)
+}
+
+fn fake_agent(bin: &Path, name: &str, log: &Path) -> PathBuf {
+    let path = bin.join(name);
     support::write_script(
         &path,
         &format!(
@@ -68,6 +75,8 @@ impl TestHub {
             .into_owned();
         options.agents.codex = root.join("bin/no-codex").to_string_lossy().into_owned();
         options.report_command = Some(vec!["/opt/flywheel/bin/fw".into(), "hub".into()]);
+        options.agents.gemini = root.join("bin/no-agy").to_string_lossy().into_owned();
+        options.gemini_home = Some(root.join("gemini-home"));
         options.codex_home = Some(root.join("codex-home"));
         options.claude_config_dir = Some(root.join("claude-config"));
         options.queue_typing_quiet = QUIET;

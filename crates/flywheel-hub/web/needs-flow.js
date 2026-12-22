@@ -987,24 +987,52 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
   }
 
   let successorSeq = 0;
-  async function successorAccounts(session, start) {
+  async function successorAccounts(session, kind) {
     const seq = ++successorSeq;
-    const field = ctx.$("#sc-account-field");
     const select = ctx.$("#sc-account");
-    field.hidden = true;
-    select.replaceChildren();
-    if (start || session.machine) return;
+    const own = kind === session.kind ? session.account || "" : "";
+    select.replaceChildren(el("option", { value: "", textContent: own || "CLI login" }));
+    select.disabled = true;
+    if (session.machine) return;
     const shared = window.FwHubAccounts;
-    const agent = (await shared.agents(ctx.api)).find((a) => a.kind === session.kind);
+    const agent = (await shared.agents(ctx.api)).find((a) => a.kind === kind);
     if (seq !== successorSeq || !agent || !agent.accounts.length) return;
-    shared.fill(select, el, agent.accounts, session.account || "");
+    shared.fill(select, el, agent.accounts, own);
     select.options[0].value = "default";
-    if (!session.account) select.value = "default";
-    else if (select.value !== session.account) {
-      select.prepend(el("option", { value: "", textContent: `${session.account} (not ready)` }));
+    if (!own) select.value = "default";
+    else if (select.value !== own) {
+      select.prepend(el("option", { value: "", textContent: `${own} (not ready)` }));
       select.value = "";
     }
-    field.hidden = false;
+    select.disabled = false;
+  }
+
+  function successorRuns(session, pending, start) {
+    ctx.$("#sc-runs").hidden = !!start;
+    if (start) return;
+    const agents = window.FwHubAgents;
+    const agent = ctx.$("#sc-agent");
+    const model = ctx.$("#sc-model");
+    const offered = pending.kind || session.kind;
+    agent.replaceChildren(...agents.list.map(({ kind, label }) => el("option", { value: kind, textContent: label })));
+    agent.value = offered;
+    const sync = () => {
+      const kind = agent.value;
+      const same = kind === session.kind;
+      const asked = kind === offered ? pending.model || "" : "";
+      const names = agents.of(kind).models;
+      model.replaceChildren(
+        ...(asked ? [] : [el("option", { value: "", textContent: same ? "same as before" : "its default" })]),
+        ...(asked && !names.includes(asked) ? [asked, ...names] : names).map((name) => el("option", { value: name, textContent: name })),
+      );
+      model.value = asked;
+      ctx.$("#sc-runs-hint").textContent = same
+        ? "Continues with the old session's options."
+        : `${agents.label(kind)} starts on its own login and model, with permissions no wider than ${session.name}'s.`;
+      successorAccounts(session, kind);
+    };
+    agent.onchange = sync;
+    sync();
   }
 
   function review(session, pending, start) {
@@ -1027,9 +1055,9 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     };
     size();
     text.oninput = size;
-    successorAccounts(session, start);
+    successorRuns(session, pending, start);
     go.onclick = async () => {
-      const edits = { prompt: text.value, name: name.value.trim(), account: ctx.$("#sc-account").value };
+      const edits = { prompt: text.value, name: name.value.trim(), agent: ctx.$("#sc-agent").value, model: ctx.$("#sc-model").value, account: ctx.$("#sc-account").value };
       if (!start && !edits.prompt.trim()) {
         ctx.toast("The prompt is empty", { tone: "bad" });
         return;

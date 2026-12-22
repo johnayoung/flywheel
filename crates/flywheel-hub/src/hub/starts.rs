@@ -19,8 +19,10 @@ pub struct AgentStart {
     pub prompt: String,
     pub folder: Option<PathBuf>,
     pub worktree: Option<WorktreeRequest>,
+    pub agent: Option<String>,
     pub model: Option<String>,
     pub account: Option<String>,
+    pub read_only: bool,
     pub top_level: bool,
     pub reviewing: Option<String>,
     pub workspace: Option<String>,
@@ -227,7 +229,12 @@ impl Hub {
         let caller = self.check_limits(caller, review)?;
         let goal = request.prompt.take().filter(|p| !p.trim().is_empty());
         if let Some(prompt) = &goal {
-            request.prompt = Some(started_prompt(&caller, prompt, request.top_level));
+            request.prompt = Some(started_prompt(
+                &caller,
+                prompt,
+                request.top_level,
+                request.kind,
+            ));
         }
         request.opened_by = Some(caller.id.clone());
         let top_level = request.top_level;
@@ -252,6 +259,29 @@ impl Hub {
         Ok(view)
     }
 
+    fn choice_for(
+        &self,
+        from: &SessionRecord,
+        start: &AgentStart,
+    ) -> Result<super::choice::Choice, HubError> {
+        let mut choice = self.choose_agent(
+            from,
+            from.kind,
+            &super::Wanted {
+                agent: start.agent.as_deref(),
+                model: start.model.as_deref(),
+                account: start.account.as_deref(),
+            },
+        )?;
+        if start.read_only {
+            choice.launch = AgentLaunch {
+                model: choice.launch.model.take(),
+                ..AgentLaunch::read_only(choice.kind)
+            };
+        }
+        Ok(choice)
+    }
+
     pub fn agent_start(
         self: &Arc<Self>,
         caller: &str,
@@ -272,8 +302,8 @@ impl Hub {
                 from.name
             )));
         }
-        let account = self.start_account(&from, start.account.as_deref())?;
-        self.quota_gate(from.kind, account.as_deref())?;
+        let choice = self.choice_for(&from, &start)?;
+        self.quota_gate(choice.kind, choice.account.as_deref())?;
         let name = trimmed(Some(&start.name))
             .ok_or_else(|| refused("give the new session a short name"))?;
         let name = validate_name(&name)?;
@@ -321,9 +351,9 @@ impl Hub {
             }),
             None => None,
         };
-        let mut launch: AgentLaunch = from.launch.clone().unwrap_or_default();
+        let mut launch = choice.launch;
         if let Some(model) = start_model(
-            from.kind,
+            choice.kind,
             start.model.as_deref(),
             start.top_level,
             self.tunables().worker_model.as_deref(),
@@ -334,13 +364,13 @@ impl Hub {
             id: new_id(),
             workspace_id: workspace.id.clone(),
             name: Some(self.unique_session_name(&name)),
-            kind: from.kind,
+            kind: choice.kind,
             prompt: Some(prompt),
             folder,
             worktree,
             in_worktree,
             launch: (!launch.is_empty()).then_some(launch),
-            account,
+            account: choice.account,
             created_at: Utc::now(),
             labels: Default::default(),
             build_budget: from.no_build_budget.then_some(false),
@@ -1014,7 +1044,8 @@ impl Hub {
                 "account and top_level are for a start on this machine (drop machine)",
             ));
         }
-        self.quota_gate(from.kind, from.account.as_deref())?;
+        let choice = self.choice_for(&from, start)?;
+        self.quota_gate(choice.kind, choice.account.as_deref())?;
         self.check_start_limits(caller)?;
         let name = trimmed(Some(&start.name))
             .ok_or_else(|| refused("give the new session a short name"))?;
@@ -1071,9 +1102,9 @@ impl Hub {
             .as_ref()
             .and_then(|w| trimmed(Some(&w.task)))
             .unwrap_or_else(|| name.clone());
-        let mut launch: AgentLaunch = from.launch.clone().unwrap_or_default();
+        let mut launch = choice.launch;
         if let Some(model) = start_model(
-            from.kind,
+            choice.kind,
             start.model.as_deref(),
             start.top_level,
             self.tunables().worker_model.as_deref(),
@@ -1082,7 +1113,7 @@ impl Hub {
         }
         let mut body = serde_json::json!({
             "origin": origin,
-            "kind": from.kind.as_str(),
+            "kind": choice.kind.as_str(),
             "name": name,
             "prompt": started_prompt(
                 &from,
@@ -1092,6 +1123,7 @@ impl Hub {
                     lead = from.name
                 ),
                 false,
+                choice.kind,
             ),
             "worktree": { "task": task, "base": format!("origin/{branch}") },
             "parent": { "hub_id": self.telemetry().host(), "session": from.id },
@@ -1224,7 +1256,13 @@ const OPERATOR_ASKS: &str = "The operator does not know which session started yo
                              to them says what the task is and what it needs, never who asked \
                              you to do it or a session's name.";
 
-fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> String {
+fn started_prompt(
+    caller: &SessionRecord,
+    prompt: &str,
+    top_level: bool,
+    to: SessionKind,
+) -> String {
+    let tool = |name: &str| crate::telemetry::mcp::tool_for(to, name);
     let from = crate::agent_handoff::header(
         &crate::agent_handoff::Provenance {
             session_id: caller.id.clone(),
@@ -1250,12 +1288,14 @@ fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> Stri
          message: when you finish, or stop on something only {name} or the operator can \
          settle, end your turn with it (at most ~1500 characters; outcome first, then \
          branch and commit, then what {name} must do). The hub delivers it to {name} in \
-         full, so do not also send it with mcp__flywheel__message_session; send that only \
+         full, so do not also send it with {message}; send that only \
          for something {name} needs while you keep working. Ask the operator only what \
-         {name} cannot answer, with mcp__flywheel__ask_operator rather than in your closing \
+         {name} cannot answer, with {ask} rather than in your closing \
          message. {OPERATOR_ASKS}\n\n{prompt}",
         name = caller.name,
         id = caller.id,
+        message = tool("message_session"),
+        ask = tool("ask_operator"),
     )
 }
 
@@ -1426,7 +1466,7 @@ mod tests {
     #[test]
     fn the_started_prompt_names_its_starter() {
         let lead = record("lead1", None, true);
-        let prompt = started_prompt(&lead, "Goal: fix it", false);
+        let prompt = started_prompt(&lead, "Goal: fix it", false, SessionKind::Claude);
         assert!(prompt.starts_with("From s-lead1 in r: "), "{prompt}");
         assert!(prompt.contains("started by s-lead1 (id lead1)"), "{prompt}");
         assert!(prompt.contains("closing message"), "{prompt}");
@@ -1436,7 +1476,7 @@ mod tests {
             "{prompt}"
         );
         for top_level in [false, true] {
-            let prompt = started_prompt(&lead, "Goal: fix it", top_level);
+            let prompt = started_prompt(&lead, "Goal: fix it", top_level, SessionKind::Claude);
             assert!(prompt.contains(OPERATOR_ASKS), "{prompt}");
         }
     }

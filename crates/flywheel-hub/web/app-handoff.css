@@ -1,6 +1,10 @@
 #dlg-handoff, #dlg-successor { width: min(48rem, calc(100vw - 2rem)); }
 #dlg-handoff form, #dlg-successor form { display: grid; gap: .8rem; }
 #dlg-successor .ho-prompt textarea { min-height: 24rem; max-height: 65vh; }
+.ho-runs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .3rem .7rem; }
+.ho-runs[hidden] { display: none; }
+.ho-runs select { width: 100%; }
+.ho-runs .field-hint { grid-column: 1 / -1; margin: 0; min-height: 2.6em; }
 .ho-from { margin: 0; font: 600 12px var(--mono); color: var(--ink-2); }
 .ho-prompt textarea {
   width: 100%;
@@ -45,7 +49,7 @@
 .ho-review-label svg { width: .8rem; height: .8rem; }
 .ho-review-hint { font-size: 11px; color: var(--ink-3); }
 .ho-review-actions { display: inline-flex; align-items: center; gap: .4rem; margin-left: auto; }
-.ho-kind {
+.ho-kind, .sp-builder {
   padding: .3rem .4rem;
   border: 1px solid var(--rule-2);
   border-radius: 2px;

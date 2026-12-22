@@ -81,6 +81,7 @@ pub struct StartArgs {
     pub prompt: String,
     pub folder: Option<String>,
     pub worktree: Option<(String, Option<String>)>,
+    pub agent: Option<String>,
     pub model: Option<String>,
     pub machine: Option<String>,
     pub account: Option<String>,
@@ -92,6 +93,7 @@ pub struct StartArgs {
 pub struct ReplaceArgs {
     pub to: String,
     pub name: String,
+    pub agent: Option<String>,
     pub model: Option<String>,
     pub prompt: String,
     pub final_prompt: String,
@@ -167,8 +169,18 @@ pub trait Host {
         prompt: &str,
         name: Option<&str>,
         reason: Option<&str>,
+        wanted: &crate::hub::Wanted<'_>,
     ) -> Result<String, String>;
 }
+
+pub fn tool_for(kind: crate::agent::SessionKind, tool: &str) -> String {
+    if kind == crate::agent::SessionKind::Claude {
+        format!("mcp__{SERVER_NAME}__{tool}")
+    } else {
+        tool.to_owned()
+    }
+}
+
 const PROTOCOL: &str = "2025-06-18";
 
 pub fn codex_nudge() -> String {
@@ -191,7 +203,7 @@ mcp__flywheel__handoff with that session's whole prompt instead of printing one;
 fresh context without the operator's click, replace yourself (mcp__flywheel__replace_session to \
 your own name, no final_prompt), and you may end yourself (end_session to your own name, mode \
 at_rest) when you choose: either takes effect once your turn is over. To delegate \
-parallel work to a new agent session, call mcp__flywheel__start_session (handoff stays for \
+parallel work to a new agent session (Claude Code, Codex, or Gemini: its agent argument), call mcp__flywheel__start_session (handoff stays for \
 continuing your own work); to wait on the sessions you started, call mcp__flywheel__watch once \
 (for example filter \"children state=done|blocked|failed\") and end your turn instead of polling \
 session_status; to wait on something outside the hub (a deploy, production, CI), call \
@@ -370,12 +382,20 @@ fn ask_tool() -> Value {
     })
 }
 
+fn agent_arg(like: &str) -> Value {
+    json!({
+        "type": "string",
+        "enum": crate::agent::agent_names().collect::<Vec<_>>(),
+        "description": format!("Optional: the agent to run. Default: {like}. Another gets its own default model and login, and no wider permissions."),
+    })
+}
+
 fn handoff_tool() -> Value {
     json!({
         "name": HANDOFF_TOOL,
         "title": "Hand off to a new session",
         "description": format!("Propose continuing this work in a fresh agent session (same \
-                        directory, model, and account), for when this conversation is long or \
+                        directory, agent, model, and account), for when this conversation is long or \
                         the next phase deserves a clean context. Write the new session's first \
                         prompt, at most {HANDOFF_PROMPT_MAX} characters: the goal and what only \
                         you know that the hub does not add. The hub appends a short note (at \
@@ -391,7 +411,9 @@ fn handoff_tool() -> Value {
             "properties": {
                 "prompt": { "type": "string", "description": format!("The new session's first prompt, at most {HANDOFF_PROMPT_MAX} characters; the hub appends its note.") },
                 "name": { "type": "string", "description": "Optional: a short name for the new session." },
-                "reason": { "type": "string", "description": "One line: why hand off now." }
+                "reason": { "type": "string", "description": "One line: why hand off now." },
+                "agent": agent_arg("yours"),
+                "model": { "type": "string", "description": "Optional: its model. Default: yours." }
             },
             "required": ["prompt"]
         }
@@ -420,7 +442,7 @@ fn start_tool() -> Value {
     json!({
         "name": START_TOOL,
         "title": "Start an agent session",
-        "description": "Start a new agent session to work in parallel (same kind, account, and \
+        "description": "Start a new agent session to work in parallel (same agent, account, and \
                         permission options as you unless given; it is linked to you, or the \
                         operator's with top_level). Write its complete \
                         first prompt: it has none of this conversation. It starts at once, or \
@@ -455,8 +477,9 @@ fn start_tool() -> Value {
                     },
                     "required": ["task"]
                 },
-                "model": { "type": "string", "description": "Optional: its model. Default: hub.toml sessions.worker_model for a Claude worker, else yours." },
-                "account": { "type": "string", "description": "Optional: one of this hub's accounts for your kind (default: the CLI's own login). Default: yours." },
+                "agent": agent_arg("yours"),
+                "model": { "type": "string", "description": "Optional: its model, one its agent runs. Default: hub.toml sessions.worker_model for a Claude worker, else yours." },
+                "account": { "type": "string", "description": "Optional: one of this hub's accounts for its agent (default: the CLI's own login). Default: yours." },
                 "top_level": { "type": "boolean", "description": "Optional: it answers to the operator, not you (a standing lead): no parent, its report goes to the operator's board." },
                 "machine": {
                     "type": "string",
@@ -601,8 +624,8 @@ fn replace_tool() -> Value {
         "description": "Retire any running agent session and start its successor, for example on \
                         another model or with a fresh context. final_prompt winds the old one \
                         down (like end_session graceful); once that turn is over and nothing \
-                        runs, the new session starts (the old one's kind, account, and \
-                        permission options, only model may change; its folder and worktree \
+                        runs, the new session starts (the old one's agent, account, and \
+                        permission options unless you give agent or model; its folder and worktree \
                         unless you give others; opened by you, continuing the old one's work), \
                         then the old one ends. Write the new session's complete first prompt: it \
                         has none of the old conversation, so give only what it cannot deduce \
@@ -621,6 +644,7 @@ fn replace_tool() -> Value {
                 "name": { "type": "string", "description": "A short name for the new session." },
                 "prompt": { "type": "string", "description": format!("The new session's first prompt, at most {HANDOFF_PROMPT_MAX} characters; the hub appends its note.") },
                 "final_prompt": { "type": "string", "description": "The old session's last prompt, in full. Required unless you replace yourself." },
+                "agent": agent_arg("the old one's"),
                 "model": { "type": "string", "description": "Optional: the new session's model. Default: the old one's." },
                 "folder": {
                     "type": "string",
@@ -1024,6 +1048,8 @@ fn request_review_tool() -> Value {
                 "head": { "type": "string", "description": "The last commit to review (SHA or ref, e.g. a child's branch)." },
                 "focus": { "type": "string", "description": "Optional: what the change claims and what to check hardest (the author's report)." },
                 "name": { "type": "string", "description": "Optional: the reviewer's name. Default: review-<head>." },
+                "agent": agent_arg("yours"),
+                "model": { "type": "string", "description": "Optional: the reviewer's model." },
                 "extra_round": { "type": "boolean", "description": "Optional: a round past the limit of 3, only after the operator ruled to go on." }
             },
             "required": ["base", "head"]
@@ -1274,7 +1300,16 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                         true,
                     )
                 } else {
-                    match host.handoff(arg("prompt"), given("name"), given("reason")) {
+                    match host.handoff(
+                        arg("prompt"),
+                        given("name"),
+                        given("reason"),
+                        &crate::hub::Wanted {
+                            agent: given("agent"),
+                            model: given("model"),
+                            account: None,
+                        },
+                    ) {
                         Ok(said) => text_result(said, false),
                         Err(why) => text_result(format!("Not handed off: {why}"), true),
                     }
@@ -1296,6 +1331,7 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                     folder: given(Some(args), "folder"),
                     worktree: given(args.get("worktree"), "task")
                         .map(|task| (task, given(args.get("worktree"), "base"))),
+                    agent: given(Some(args), "agent"),
                     model: given(Some(args), "model"),
                     machine: given(Some(args), "machine"),
                     account: given(Some(args), "account"),
@@ -1368,6 +1404,7 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                 let replace = ReplaceArgs {
                     to: arg("to").to_owned(),
                     name: arg("name").to_owned(),
+                    agent: given(Some(args), "agent"),
                     model: given(Some(args), "model"),
                     prompt: arg("prompt").to_owned(),
                     final_prompt: arg("final_prompt").to_owned(),
@@ -1762,6 +1799,7 @@ mod tests {
             prompt: &str,
             name: Option<&str>,
             _reason: Option<&str>,
+            _wanted: &crate::hub::Wanted<'_>,
         ) -> Result<String, String> {
             if prompt.contains('\0') {
                 Err("the prompt holds a NUL byte".to_owned())

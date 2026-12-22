@@ -174,7 +174,7 @@ impl Hub {
             ))
             .into());
         }
-        let account = self.start_account(&from, None)?;
+        let account = from.account.clone();
         self.quota_gate(from.kind, account.as_deref())?;
         let folder = args
             .get("folder")
@@ -460,8 +460,10 @@ impl Hub {
         self: &Arc<Self>,
         id: &str,
         work: &dyn SpecWork,
+        builder: Option<SessionKind>,
     ) -> Result<Value, HubError> {
         let _one = spec_lock();
+        Self::check_builder(builder)?;
         let (record, draft) = self.specs.approvable(id).map_err(spec_err)?;
         let now = now_ms();
         let markdown = specs::render_markdown(&record.spec, &draft, now);
@@ -496,7 +498,7 @@ impl Hub {
             spec.session_id.as_deref(),
             &specs::approved_prompt(&spec.name, draft.version),
         );
-        let mut out = match self.start_build(id) {
+        let mut out = match self.start_build(id, builder) {
             Ok(view) => view,
             Err(e) => {
                 let mut view = self.spec_view(id)?;
@@ -508,12 +510,32 @@ impl Hub {
         Ok(out)
     }
 
-    pub fn spec_build(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
-        let _one = spec_lock();
-        self.start_build(id)
+    fn check_builder(builder: Option<SessionKind>) -> Result<(), HubError> {
+        match builder {
+            Some(kind) if !kind.is_agent() => Err(StateError::Invalid(format!(
+                "a spec is built by {}",
+                crate::agent::agents_or()
+            ))
+            .into()),
+            _ => Ok(()),
+        }
     }
 
-    fn start_build(self: &Arc<Self>, id: &str) -> Result<Value, HubError> {
+    pub fn spec_build(
+        self: &Arc<Self>,
+        id: &str,
+        builder: Option<SessionKind>,
+    ) -> Result<Value, HubError> {
+        let _one = spec_lock();
+        Self::check_builder(builder)?;
+        self.start_build(id, builder)
+    }
+
+    fn start_build(
+        self: &Arc<Self>,
+        id: &str,
+        builder: Option<SessionKind>,
+    ) -> Result<Value, HubError> {
         let record = self.specs.get(id).map_err(spec_err)?;
         if record.spec.state != SpecState::Approved {
             return Err(StateError::Invalid(format!(
@@ -546,9 +568,8 @@ impl Hub {
             .session_id
             .as_deref()
             .and_then(|s| self.store().session(s).ok().cloned());
-        let kind = author
-            .as_ref()
-            .map(|a| a.kind)
+        let kind = builder
+            .or_else(|| author.as_ref().map(|a| a.kind))
             .filter(|k| k.is_agent())
             .unwrap_or(SessionKind::DEFAULT_AGENT);
         let (workspace_id, folder) = self.spec_workspace(&record.spec.folder)?;
@@ -560,7 +581,10 @@ impl Hub {
             kind,
             prompt: Some(specs::build_prompt(&record.spec.name, &export)),
             launch: self.role_launch(kind, SpecRole::Build).unwrap_or_default(),
-            account: author.as_ref().and_then(|a| self.login_of_author(a)),
+            account: author
+                .as_ref()
+                .filter(|a| a.kind == kind)
+                .and_then(|a| self.login_of_author(a)),
             top_level: true,
             ..CreateSession::default()
         })?;

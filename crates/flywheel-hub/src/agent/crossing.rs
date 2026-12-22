@@ -131,6 +131,18 @@ pub fn cross(from: SessionKind, launch: &AgentLaunch, to: SessionKind) -> Crossi
     }
 }
 
+pub fn read_only_words(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::Claude => "Read-only: Claude Code's plan mode refuses edits.",
+        SessionKind::Codex => "Read-only: Codex's sandbox blocks every write.",
+        SessionKind::Gemini => {
+            "Read-only: the hub's hook refuses edits and any command it does not know to only read \
+             (agy has no read-only mode of its own)."
+        }
+        SessionKind::Shell => "",
+    }
+}
+
 pub fn check_model(kind: SessionKind, model: &str) -> Result<(), String> {
     super::validate_model(model)?;
     let fits = match kind {

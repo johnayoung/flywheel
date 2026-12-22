@@ -46,11 +46,100 @@ struct Plain {
 }
 
 #[derive(Debug, clap::Args)]
+pub(crate) struct RunsOn {
+    /// The agent that runs the tasks. Default: the project's.
+    #[arg(long, value_parser = crate::agent::agent_parser())]
+    agent: Option<String>,
+    /// The agent's model. Default: the project's.
+    #[arg(long)]
+    model: Option<String>,
+    /// The agent's account (`fw hub account ls`). Default: the CLI's own
+    /// login.
+    #[arg(long, value_name = "NAME")]
+    account: Option<String>,
+}
+
+impl RunsOn {
+    fn add_to(&self, body: &mut Value) {
+        for (key, value) in [
+            ("agent", &self.agent),
+            ("model", &self.model),
+            ("account", &self.account),
+        ] {
+            if let Some(value) = value {
+                body[key] = json!(value);
+            }
+        }
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub(crate) struct WorkerArgs {
+    /// The adopted folder (a workspace folder whose git repo is a flywheel
+    /// project); a relative path is resolved here for this machine's hub.
+    folder: String,
+    /// Run only this task (repeatable). Default: every active task.
+    #[arg(long = "task", value_name = "ID")]
+    tasks: Vec<String>,
+    /// With --task: run its unmet prerequisites first.
+    #[arg(long, requires = "tasks")]
+    with_prereqs: bool,
+    #[command(flatten)]
+    runs: RunsOn,
+    /// The workspace whose session it is (default: the first holding the
+    /// folder).
+    #[arg(long, value_name = "ID")]
+    workspace: Option<String>,
+    /// Start it although a worker already runs there.
+    #[arg(long)]
+    another: bool,
+    /// Print JSON instead of text.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    endpoint: EndpointArgs,
+}
+
+pub(crate) fn worker_main(args: &WorkerArgs, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let folder = folder_for(&args.folder, &args.endpoint);
+    let mut body = json!({
+        "folder": folder,
+        "tasks": args.tasks,
+        "with_prereqs": args.with_prereqs,
+        "another": args.another,
+    });
+    if let Some(workspace) = &args.workspace {
+        body["workspace_id"] = json!(workspace);
+    }
+    args.runs.add_to(&mut body);
+    let started = Endpoint::resolve(&args.endpoint)
+        .and_then(|conn| conn.blocking_call("POST", "/api/flywheel/worker", Some(&body)));
+    match started {
+        Ok(session) if args.json => {
+            print_json(out, &session);
+            0
+        }
+        Ok(session) => {
+            let _ = writeln!(
+                out,
+                "started {} ({}): fw worker in {folder}",
+                str_field(&session, "name"),
+                str_field(&session, "id")
+            );
+            0
+        }
+        Err(message) => fail(err, &message),
+    }
+}
+
+#[derive(Debug, clap::Args)]
 struct StartArgs {
     /// The workspace whose session it is (default: the first holding the
     /// folder).
     #[arg(long, value_name = "ID")]
     workspace: Option<String>,
+    #[command(flatten)]
+    runs: RunsOn,
     /// Do not ask.
     #[arg(long, short = 'y')]
     yes: bool,
@@ -162,6 +251,7 @@ fn run(args: &AutopilotArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result
             if let Some(workspace) = &a.workspace {
                 body["workspace_id"] = json!(workspace);
             }
+            a.runs.add_to(&mut body);
             let session =
                 conn.blocking_call("POST", "/api/flywheel/autopilot/start", Some(&body))?;
             if a.json {

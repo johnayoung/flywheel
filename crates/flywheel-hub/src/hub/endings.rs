@@ -41,6 +41,7 @@ pub struct AgentReplace {
     pub name: String,
     pub prompt: String,
     pub final_prompt: String,
+    pub agent: Option<String>,
     pub model: Option<String>,
     pub folder: Option<PathBuf>,
     pub worktree: Option<WorktreeRequest>,
@@ -814,8 +815,20 @@ impl Hub {
             )));
         }
         self.check_start_limits(&from.id)?;
+        let choice = self.choose_agent(
+            &target,
+            from.kind,
+            &super::Wanted {
+                agent: replace.agent.as_deref(),
+                model: replace.model.as_deref(),
+                account: None,
+            },
+        )?;
+        self.agent_program(choice.kind)?;
+        let note = choice.note.map_or_else(String::new, |n| format!(" {n}"));
         let successor = Successor {
             name,
+            kind: (choice.kind != target.kind).then_some(choice.kind),
             model: trimmed(replace.model.as_deref()),
             prompt,
             folder,
@@ -827,22 +840,24 @@ impl Hub {
         self.start_request(&target, &pending)?;
         if policy == StartPolicy::Ask {
             let owner = self.session_owner(&target.id)?;
-            return self.ask_end(
-                &from,
-                &target,
-                PendingEnd {
-                    id: new_id(),
-                    target: target.id.clone(),
-                    mode,
-                    final_prompt,
-                    wait_minutes: Some(wait),
-                    replace: Some(successor),
-                    why: ApprovalWhy::StartPolicyAsk,
-                    created_at: Utc::now(),
-                    close: close.clone(),
-                },
-                owner.as_deref(),
-            );
+            return self
+                .ask_end(
+                    &from,
+                    &target,
+                    PendingEnd {
+                        id: new_id(),
+                        target: target.id.clone(),
+                        mode,
+                        final_prompt,
+                        wait_minutes: Some(wait),
+                        replace: Some(successor),
+                        why: ApprovalWhy::StartPolicyAsk,
+                        created_at: Utc::now(),
+                        close: close.clone(),
+                    },
+                    owner.as_deref(),
+                )
+                .map(|said| said + &note);
         }
         self.begin_end(
             &target,
@@ -854,6 +869,7 @@ impl Hub {
             close,
             None,
         )
+        .map(|said| said + &note)
     }
 
     fn ask_end(
@@ -2549,7 +2565,14 @@ fn request_kind(pending: &PendingEnd) -> &'static str {
 }
 
 pub(super) fn successor_start(record: &SessionRecord, successor: &Successor) -> PendingStart {
-    let mut launch = record.launch.clone().unwrap_or_default();
+    let kind = successor.kind.unwrap_or(record.kind);
+    let own = record.launch.clone().unwrap_or_default();
+    let crosses = kind != record.kind;
+    let mut launch = if crosses {
+        crate::agent::crossing::cross(record.kind, &own, kind).launch
+    } else {
+        own
+    };
     if let Some(model) = &successor.model {
         launch.model = Some(model.clone());
     }
@@ -2557,13 +2580,13 @@ pub(super) fn successor_start(record: &SessionRecord, successor: &Successor) -> 
         id: new_id(),
         workspace_id: record.workspace_id.clone(),
         name: Some(successor.name.clone()),
-        kind: record.kind,
+        kind,
         prompt: Some(successor.prompt.clone()),
         folder: successor.folder.clone(),
         worktree: successor.worktree.clone(),
         in_worktree: None,
         launch: (!launch.is_empty()).then_some(launch),
-        account: record.account.clone(),
+        account: record.account.clone().filter(|_| !crosses),
         created_at: Utc::now(),
         build_budget: record.no_build_budget.then_some(false),
         top_level: false,

@@ -1,4 +1,5 @@
 use super::{Hub, HubError};
+use crate::agent::{SessionKind, crossing};
 use crate::git;
 use crate::reviews::{Coverage, Findings, NewReview, Review, ReviewQuery, Verdict};
 use crate::state::{SessionRecord, StateError, new_id};
@@ -383,6 +384,10 @@ pub struct ReviewRequest {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
     pub extra_round: bool,
 }
 
@@ -449,7 +454,12 @@ impl Hub {
             .filter(|n| !n.is_empty())
             .map_or_else(|| format!("review-{short}"), str::to_owned);
         let task = format!("review-{short}-{}", &new_id()[..4]);
+        let reviewer = crossing::chosen(request.agent.as_deref())
+            .map_err(StateError::Invalid)?
+            .unwrap_or(record.kind);
+        let read_only = reviewer != record.kind;
         let mut prompt = review_prompt(
+            read_only.then_some(reviewer),
             &base,
             &head,
             commits,
@@ -470,7 +480,9 @@ impl Hub {
                     base: Some(head.clone()),
                     at: None,
                 }),
-                model: None,
+                agent: request.agent.clone(),
+                model: request.model.clone(),
+                read_only,
                 reviewing: Some(head.clone()),
                 ..Default::default()
             },
@@ -484,9 +496,14 @@ impl Hub {
             ),
             None => String::new(),
         };
+        let held = if read_only {
+            format!(" {}", crossing::read_only_words(reviewer))
+        } else {
+            String::new()
+        };
         Ok(match opened {
             super::Opened::Started(view) => format!(
-                "Started reviewer {} (id {}) on {range} ({commits} commit{}).{of_rounds} Its \
+                "Started reviewer {} (id {}) on {range} ({commits} commit{}).{of_rounds}{held} Its \
                  verdict arrives as its closing message through your children watch; do not \
                  read the diff yourself. check_reviewed {range} confirms coverage once it \
                  records.",
@@ -496,7 +513,7 @@ impl Hub {
             ),
             super::Opened::Waiting { request, .. } => format!(
                 "The reviewer on {range} waits for the operator's approval (request {}); \
-                 keep working.",
+                 keep working.{held}",
                 request.id
             ),
         })
@@ -577,6 +594,7 @@ fn follow_up_prompt(prior: &Review, head: &str, round: u32) -> String {
 }
 
 pub(super) fn review_prompt(
+    crossed: Option<SessionKind>,
     base: &str,
     head: &str,
     commits: usize,
@@ -590,6 +608,27 @@ pub(super) fn review_prompt(
         .map_or_else(String::new, |f| {
             format!("\n\nWhat it claims, and what to check hardest:\n{f}")
         });
+    if let Some(kind) = crossed {
+        return format!(
+            "Review {commits} commit{s} {base}..{head}{by}. Your worktree is checked out at the \
+             head; you are the reviewer, not the author, and your session is read-only: do not \
+             edit, commit, or push, and do not ask for more permission.{focus}\n\n\
+             1. Read the change: git log --oneline {base}..{head}; git diff {base}..{head}.\n\
+             2. Check it does what it claims, and look for correctness bugs, missing or weak \
+             tests, and broken project rules (AGENTS.md, CLAUDE.md). A command that writes, such \
+             as a build or a test run, may be refused: then reason from the code and say what you \
+             could not run.\n\
+             3. Call {record} with base {base}, head {head}, verdict READY, READY_WITH_CHANGES, or \
+             NOT_READY, and findings counted by severity; leave report out. Only low or info \
+             findings: READY_WITH_CHANGES with them counted, which passes (they become \
+             follow-ups, not another round).\n\
+             4. End your turn with the verdict on the first line, then each finding that matters \
+             with file:line and why, at most ~1500 characters in all. That closing message is all \
+             your starter reads.",
+            s = if commits == 1 { "" } else { "s" },
+            record = crate::telemetry::mcp::tool_for(kind, "record_review"),
+        );
+    }
     format!(
         "Review {commits} commit{s} {base}..{head}{by}. Your worktree is checked out at the head; \
          you are the reviewer, not the author: do not edit, commit, or push.{focus}\n\n\
@@ -664,7 +703,7 @@ mod tests {
     #[test]
     fn a_reviewer_is_told_the_range_to_stay_read_only_record_and_end_with_its_verdict() {
         let (base, head) = ("a".repeat(40), "b".repeat(40));
-        let prompt = review_prompt(&base, &head, 2, Some("c1"), Some("adds X"));
+        let prompt = review_prompt(None, &base, &head, 2, Some("c1"), Some("adds X"));
         assert!(
             prompt.starts_with(&format!("Review 2 commits {base}..{head} by c1.")),
             "{prompt}"
@@ -681,7 +720,7 @@ mod tests {
             "{prompt}"
         );
         assert!(!prompt.contains("/tmp"), "{prompt}");
-        let bare = review_prompt(&base, &head, 1, None, None);
+        let bare = review_prompt(None, &base, &head, 1, None, None);
         assert!(
             bare.starts_with(&format!("Review 1 commit {base}..{head}. ")),
             "{bare}"

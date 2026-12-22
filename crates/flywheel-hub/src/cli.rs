@@ -310,6 +310,9 @@ enum HubCommand {
     /// deny the manual gates its work waits on (`fw approve` / `fw
     /// reject`, pinned to the gate shown).
     Autopilot(crate::autopilot_cli::AutopilotArgs),
+    /// Run `fw worker` in a new hub shell session in an adopted folder, on
+    /// the agent, model and account you choose.
+    Worker(crate::autopilot_cli::WorkerArgs),
     /// Fast-forward a worktree session's base onto its branch in the main
     /// checkout (git merge --ff-only), after printing exactly what runs.
     /// Refused when the main checkout is not on the base or has
@@ -993,6 +996,7 @@ fn dispatch_verb(
         HubCommand::Verdict(args) => crate::verdict_cli::main(&args, out, err),
         HubCommand::Pr(args) => crate::pr_cli::main(&args, out, err),
         HubCommand::Autopilot(args) => crate::autopilot_cli::main(&args, out, err),
+        HubCommand::Worker(args) => crate::autopilot_cli::worker_main(&args, out, err),
     }
 }
 

@@ -48,6 +48,7 @@ pub struct ReviewLaunch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_note: Option<String>,
     pub flags: Vec<String>,
+    pub read_only: &'static str,
     pub base: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
@@ -83,21 +84,24 @@ fn reviewer_model(
     request: &ReviewRequest,
     author: &SessionRecord,
     kind: SessionKind,
-) -> Option<String> {
+) -> Result<Option<String>, StateError> {
     let named = request
         .model
         .as_deref()
         .map(str::trim)
         .filter(|m| !m.is_empty());
-    match named {
-        Some(model) => Some(model.to_owned()),
+    Ok(match named {
+        Some(model) => {
+            agent::crossing::check_model(kind, model).map_err(StateError::Invalid)?;
+            Some(model.to_owned())
+        }
         None if author.kind == kind => author
             .launch
             .as_ref()
             .and_then(|l| l.model.clone())
             .filter(|m| !m.trim().is_empty()),
         None => None,
-    }
+    })
 }
 
 fn claude_alias(model: &str) -> Option<&str> {
@@ -321,7 +325,7 @@ impl Hub {
         );
         let tunables = self.tunables();
         let mut read_only = AgentLaunch::read_only(kind);
-        read_only.model = reviewer_model(request, &author.record, kind);
+        read_only.model = reviewer_model(request, &author.record, kind)?;
         let mut launch = tunables
             .agent_defaults
             .fill(kind, &read_only)
@@ -362,6 +366,7 @@ impl Hub {
             replaced,
             model_note,
             flags,
+            read_only: agent::crossing::read_only_words(kind),
             base: diff.base.clone(),
             branch: branch.clone(),
             prompt,

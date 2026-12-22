@@ -356,6 +356,7 @@ impl Hub {
         let name = crate::state::validate_name(&name)?;
         let successor = Successor {
             name,
+            kind: None,
             model: None,
             prompt: first_line(&record.name, &auto),
             folder: None,

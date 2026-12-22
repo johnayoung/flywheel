@@ -1209,6 +1209,8 @@ fn pending_handoffs_persist_until_removed_and_go_with_their_session() {
         id: id.into(),
         name: Some("docs 2".into()),
         reason: None,
+        kind: None,
+        model: None,
         prompt: format!("Goal: {id}"),
         created_at: Utc::now(),
     };

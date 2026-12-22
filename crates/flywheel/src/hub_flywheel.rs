@@ -1686,11 +1686,13 @@ impl FlywheelProvider for HubFlywheel {
         crate::hub_tasks::task_seed(self, folder, task_id)
     }
 
-    fn autopilot_command(&self, _folder: &Path) -> Vec<String> {
-        vec![
+    fn autopilot_command(&self, _folder: &Path, scope: &WorkerScope) -> Vec<String> {
+        let mut argv = vec![
             self.program.to_string_lossy().into_owned(),
             "autopilot".to_owned(),
-        ]
+        ];
+        argv.extend(scope.flags());
+        argv
     }
 
     fn set_autopilot_paused(&self, folder: &Path, paused: bool) -> Result<bool, String> {

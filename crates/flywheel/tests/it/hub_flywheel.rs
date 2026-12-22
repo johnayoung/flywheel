@@ -565,8 +565,16 @@ fn only_repos_whose_project_the_home_knows_are_adopted() {
 
     let worker = provider.worker_command(&legacy, &Default::default());
     assert_eq!(worker, ["/usr/bin/false", "worker"]);
-    let autopilot = provider.autopilot_command(&legacy);
+    let autopilot = provider.autopilot_command(&legacy, &Default::default());
     assert_eq!(autopilot, ["/usr/bin/false", "autopilot"]);
+    let kind = flywheel_hub::agent::SessionKind::Codex;
+    let chosen = flywheel_hub::flywheel::WorkerScope::default()
+        .with_agent(kind)
+        .with_model(Some(kind), "gpt-6-luna")
+        .unwrap();
+    let flags = ["--agent", "codex", "--model", "gpt-6-luna"];
+    assert_eq!(provider.autopilot_command(&legacy, &chosen)[2..], flags);
+    assert_eq!(provider.worker_command(&legacy, &chosen)[2..], flags);
 }
 
 fn git(dir: &Path, args: &[&str]) {

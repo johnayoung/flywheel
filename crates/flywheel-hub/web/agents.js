@@ -153,7 +153,8 @@ window.FwHubAgents = (() => {
     ["default", "default: ask before edits and commands"],
     ["accept-edits", "accept-edits: edits without asking, commands ask"],
     ["auto", "auto: agy approves what it judges safe"],
-    ["plan", "plan: read and plan, change nothing"],
+    ["plan", "plan: told to plan and change nothing, not held to it"],
+    ["read-only", "read-only: the hub refuses edits and any command it cannot tell only reads"],
     ["dangerously-skip-permissions", "dangerously-skip-permissions: no checks at all"],
   ];
 

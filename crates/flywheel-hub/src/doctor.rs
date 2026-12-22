@@ -205,7 +205,7 @@ fn run_checks(
             }
             SessionKind::Codex => {
                 if let Some(program) = agent::resolve_program(kind.as_str(), path) {
-                    checks.extend(codex_checks(&program, exe));
+                    checks.extend(codex_checks(&program, exe, dir));
                 }
             }
             SessionKind::Shell => {}

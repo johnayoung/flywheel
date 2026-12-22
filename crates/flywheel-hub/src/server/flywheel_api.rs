@@ -1,5 +1,6 @@
 use super::ApiQuery;
 use super::{AppState, error_response};
+use crate::agent::SessionKind;
 use crate::flywheel::{
     FlywheelEvent, FlywheelMonitor, FlywheelSummary, MAX_SAY_CHARS, PauseClearRefused, PauseTarget,
     RelandRefused, Steer, SteerRefused, WorkerScope, mark_queued, reland_session_command,
@@ -287,12 +288,14 @@ pub(super) struct WorkerRequest {
     tasks: Vec<String>,
     #[serde(default)]
     with_prereqs: bool,
+    agent: Option<SessionKind>,
     account: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
 }
 
-fn account_refusal(state_dir: &std::path::Path, account: &str) -> Option<String> {
+fn account_refusal(hub: &crate::hub::Hub, kind: SessionKind, account: &str) -> Option<String> {
+    let state_dir = hub.state_dir();
     if let Err(e) = crate::accounts::validate_name(account) {
         return Some(e.to_string());
     }
@@ -309,8 +312,9 @@ fn account_refusal(state_dir: &std::path::Path, account: &str) -> Option<String>
             ));
         }
     }
-    (!crate::accounts::exists(state_dir, account))
-        .then(|| format!("no Claude account {account:?} (`fw hub account ls` lists them)"))
+    hub.check_account(kind, account)
+        .err()
+        .map(|e| e.to_string())
 }
 
 enum StartRefused {
@@ -331,12 +335,17 @@ pub(super) async fn start_worker(
         Ok(scope) => scope,
         Err(why) => return error_response(StatusCode::BAD_REQUEST, &why),
     };
+    let kind = request.agent.unwrap_or(SessionKind::DEFAULT_AGENT);
+    if !kind.is_agent() {
+        return error_response(StatusCode::BAD_REQUEST, "a worker runs agents, not a shell");
+    }
+    scope = scope.with_agent(kind);
     if let Some(account) = request.account.as_deref().map(str::trim)
         && !account.is_empty()
     {
-        let state_dir = app.hub.state_dir().to_path_buf();
+        let hub = Arc::clone(&app.hub);
         let name = account.to_owned();
-        let refused = tokio::task::spawn_blocking(move || account_refusal(&state_dir, &name))
+        let refused = tokio::task::spawn_blocking(move || account_refusal(&hub, kind, &name))
             .await
             .unwrap_or_else(|join| Some(format!("checking the account failed: {join}")));
         if let Some(why) = refused {

@@ -1,5 +1,6 @@
 use super::ApiQuery;
 use super::{ApiJson, ApiResult, AppState, blocking, error_response};
+use crate::accounts::{AccountError, Store};
 use crate::agent::SessionKind;
 use crate::conversations::{DEFAULT_LIMIT, MAX_LIMIT};
 use axum::Json;
@@ -52,12 +53,106 @@ pub(super) struct AccountBody {
     replace: bool,
 }
 
-fn account_error(e: &crate::accounts::AccountError) -> Response {
-    use crate::accounts::AccountError;
+pub(super) async fn agent_accounts(State(app): State<AppState>) -> ApiResult<Response> {
+    let hub = Arc::clone(&app.hub);
+    let agents = blocking(move || Ok(hub.agent_accounts())).await?;
+    Ok(Json(json!({ "agents": agents })).into_response())
+}
+
+fn account_kind(name: &str) -> Result<SessionKind, AccountError> {
+    let kind = SessionKind::parse(name)
+        .filter(|k| k.is_agent())
+        .ok_or_else(|| {
+            AccountError::NotFound(format!("no agent {name:?}: {}", crate::agent::agents_or()))
+        })?;
+    if crate::accounts::store_of(kind).is_none() {
+        return Err(AccountError::Invalid(crate::accounts::unsupported(kind)));
+    }
+    Ok(kind)
+}
+
+#[derive(Deserialize)]
+pub(super) struct AgentAccountBody {
+    name: String,
+    token: Option<String>,
+    #[serde(default)]
+    replace: bool,
+}
+
+pub(super) async fn add_agent_account(
+    State(app): State<AppState>,
+    Path(kind): Path<String>,
+    ApiJson(body): ApiJson<AgentAccountBody>,
+) -> ApiResult<Response> {
+    let hub = Arc::clone(&app.hub);
+    let result = blocking(move || {
+        let name = body.name.trim();
+        Ok(account_kind(&kind).and_then(|kind| {
+            match crate::accounts::store_of(kind) {
+                Some(Store::Home) => hub.add_codex_login(name)?,
+                _ => crate::accounts::add(
+                    hub.state_dir(),
+                    name,
+                    body.token.as_deref().unwrap_or_default(),
+                    body.replace,
+                )?,
+            }
+            Ok(hub.account_named(kind, name))
+        }))
+    })
+    .await?;
+    Ok(match result {
+        Ok(account) => (StatusCode::CREATED, Json(json!(account))).into_response(),
+        Err(e) => account_error(&e),
+    })
+}
+
+pub(super) async fn agent_account(
+    State(app): State<AppState>,
+    Path((kind, name)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let hub = Arc::clone(&app.hub);
+    let result = blocking(move || {
+        Ok(account_kind(&kind).and_then(|kind| {
+            hub.account_named(kind, &name).ok_or_else(|| {
+                AccountError::NotFound(format!("no {} account {name:?}", kind.as_str()))
+            })
+        }))
+    })
+    .await?;
+    Ok(match result {
+        Ok(account) => Json(json!(account)).into_response(),
+        Err(e) => account_error(&e),
+    })
+}
+
+pub(super) async fn remove_agent_account(
+    State(app): State<AppState>,
+    Path((kind, name)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let hub = Arc::clone(&app.hub);
+    let result = blocking(move || {
+        Ok(
+            account_kind(&kind).and_then(|kind| match crate::accounts::store_of(kind) {
+                Some(Store::Home) => {
+                    crate::accounts::codex::remove(hub.state_dir(), &name, hub.codex_program())
+                }
+                _ => crate::accounts::remove(hub.state_dir(), &name),
+            }),
+        )
+    })
+    .await?;
+    Ok(match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => account_error(&e),
+    })
+}
+
+fn account_error(e: &AccountError) -> Response {
     let status = match e {
         AccountError::Invalid(_) => StatusCode::BAD_REQUEST,
         AccountError::NotFound(_) => StatusCode::NOT_FOUND,
-        AccountError::Exists(_) => StatusCode::CONFLICT,
+        AccountError::Exists(_) | AccountError::InUse(_) => StatusCode::CONFLICT,
         AccountError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };
     error_response(status, &e.to_string())

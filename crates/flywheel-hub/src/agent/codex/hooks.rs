@@ -97,31 +97,46 @@ pub struct Trust {
     hashes: BTreeMap<String, String>,
 }
 
+pub type TrustedHooks = BTreeMap<String, (String, Option<bool>)>;
+
+pub fn state_args(ours: Option<&Trust>, theirs: &TrustedHooks) -> Vec<String> {
+    let entry = |key: &str, hash: &str, enabled: Option<bool>| {
+        let enabled = enabled.map_or_else(String::new, |on| format!(",enabled={on}"));
+        format!(
+            "{}={{trusted_hash={}{enabled}}}",
+            toml_string(key),
+            toml_string(hash)
+        )
+    };
+    let ours = ours.map(|trust| &trust.hashes);
+    let entries: Vec<String> = theirs
+        .iter()
+        .filter(|(key, _)| ours.is_none_or(|o| !o.contains_key(*key)))
+        .map(|(key, (hash, enabled))| entry(key, hash, *enabled))
+        .chain(
+            ours.into_iter()
+                .flatten()
+                .map(|(key, hash)| entry(key, hash, None)),
+        )
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        "-c".to_owned(),
+        format!("hooks.state={{{}}}", entries.join(",")),
+    ]
+}
+
 impl Trust {
     pub fn covers(&self, version: (u32, u32, u32), report: &[String]) -> bool {
         self.version == version_text(version) && self.hooks == args(report)
     }
 
-    pub fn args(&self) -> Vec<String> {
-        let entries: Vec<String> = self
-            .hashes
-            .iter()
-            .map(|(key, hash)| {
-                format!(
-                    "{}={{trusted_hash={}}}",
-                    toml_string(key),
-                    toml_string(hash)
-                )
-            })
-            .collect();
-        self.hooks
-            .iter()
-            .cloned()
-            .chain([
-                "-c".to_owned(),
-                format!("hooks.state={{{}}}", entries.join(",")),
-            ])
-            .collect()
+    pub fn args(&self, theirs: &TrustedHooks) -> Vec<String> {
+        let mut args = self.hooks.clone();
+        args.extend(state_args(Some(self), theirs));
+        args
     }
 
     pub fn len(&self) -> usize {
@@ -195,7 +210,7 @@ pub fn look_up(
         hashes: hashes(&listed, report)?,
         hooks,
     };
-    let accepted = list(program, home, &trust.args())?;
+    let accepted = list(program, home, &trust.args(&TrustedHooks::new()))?;
     match untrusted(&accepted, report) {
         0 => Ok(trust),
         n => Err(format!("Codex did not accept {n} of the hub's hooks")),
@@ -405,7 +420,7 @@ mod tests {
             hooks: args(&report()),
             hashes: found,
         };
-        let last = trust.args().pop().unwrap();
+        let last = trust.args(&TrustedHooks::new()).pop().unwrap();
         let doc: toml::Table = last.parse().unwrap();
         assert_eq!(
             doc["hooks"]["state"]["/<session-flags>/config.toml:1:0:0"]["trusted_hash"].as_str(),
@@ -414,7 +429,12 @@ mod tests {
         assert!(trust.covers((0, 179, 0), &report()));
         assert!(!trust.covers((0, 180, 0), &report()));
         assert!(!trust.covers((0, 179, 0), &["fw".to_owned()]));
-        assert!(!trust.args().iter().any(|a| a.contains("bypass")));
+        assert!(
+            !trust
+                .args(&TrustedHooks::new())
+                .iter()
+                .any(|a| a.contains("bypass"))
+        );
     }
 
     #[test]

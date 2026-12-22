@@ -5,7 +5,8 @@ use crate::conversations::{self, Conversation};
 use crate::hub::loops::UNTRUSTED;
 use crate::state::SessionRecord;
 use crate::telemetry::{claude, codex, now_ms};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
@@ -15,8 +16,8 @@ const LOOKUP_RETRY: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Default)]
 pub(in crate::hub) struct KnownHooks {
-    trust: Option<hooks::Trust>,
-    failed: Option<(Instant, String)>,
+    trust: Option<BTreeMap<PathBuf, hooks::Trust>>,
+    failed: HashMap<PathBuf, (Instant, String)>,
 }
 
 impl Hub {
@@ -29,7 +30,10 @@ impl Hub {
         let home = self.options.codex_home.as_deref();
         let theirs = cli::user_instructions(home);
         let hooks = match (argv.first(), wiring.report.filter(|r| !r.is_empty())) {
-            (Some(program), Some(report)) => self.codex_hooks(program, report),
+            (Some(program), Some(report)) => {
+                let at = wiring.login.and_then(|l| l.codex_home.as_deref()).or(home);
+                self.codex_hooks(program, report, at)
+            }
             _ => Err(None),
         };
         self.note_limits(&record.id, hooks.as_ref().err().cloned().flatten());
@@ -37,6 +41,7 @@ impl Hub {
             report: wiring.report,
             hub_url: wiring.hub_url,
             hooks: hooks.as_ref().ok(),
+            trusted: wiring.login.map(|l| &l.trusted_hooks),
             theirs: theirs.as_deref(),
             artifacts: wiring.artifacts,
             lead: wiring.lead,
@@ -61,6 +66,7 @@ impl Hub {
         &self,
         program: &str,
         report: &[String],
+        home: Option<&Path>,
     ) -> Result<hooks::Trust, Option<String>> {
         let path = agent::which_agent(program).ok_or(None)?;
         let version = hooks::installed_version(&path).ok_or_else(|| {
@@ -79,23 +85,28 @@ impl Hub {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let file = self.options.state_dir.join(CODEX_HOOKS_FILE);
-        if known.trust.is_none() {
-            known.trust = std::fs::read(&file)
+        let known = &mut *known;
+        let trusts = known.trust.get_or_insert_with(|| {
+            std::fs::read(&file)
                 .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        }
-        if let Some(trust) = known.trust.as_ref().filter(|t| t.covers(version, report)) {
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default()
+        });
+        let home = home.filter(|h| h.is_dir());
+        let at = home.map(Path::to_path_buf).unwrap_or_default();
+        if let Some(trust) = trusts.get(&at).filter(|t| t.covers(version, report)) {
             return Ok(trust.clone());
         }
-        if let Some((at, why)) = &known.failed
-            && at.elapsed() < LOOKUP_RETRY
+        if let Some((when, why)) = known.failed.get(&at)
+            && when.elapsed() < LOOKUP_RETRY
         {
             return Err(Some(why.clone()));
         }
-        let home = self.options.codex_home.as_deref().filter(|h| h.is_dir());
         match hooks::look_up(&path, home.map(Path::as_os_str), version, report) {
             Ok(trust) => {
-                match serde_json::to_vec(&trust) {
+                trusts.retain(|home, _| home.is_dir());
+                trusts.insert(at.clone(), trust.clone());
+                match serde_json::to_vec(&trusts) {
                     Ok(bytes) => {
                         if let Err(e) = crate::auth::write_private(&file, &bytes) {
                             eprintln!("fw hub: cannot save {}: {e}", file.display());
@@ -103,8 +114,7 @@ impl Hub {
                     }
                     Err(e) => eprintln!("fw hub: cannot save Codex's hook hashes: {e}"),
                 }
-                known.trust = Some(trust.clone());
-                known.failed = None;
+                known.failed.remove(&at);
                 Ok(trust)
             }
             Err(e) => {
@@ -113,7 +123,7 @@ impl Hub {
                      (`fw hub doctor` checks it)"
                 );
                 eprintln!("fw hub: {why}");
-                known.failed = Some((Instant::now(), why.clone()));
+                known.failed.insert(at, (Instant::now(), why.clone()));
                 Err(Some(why))
             }
         }

@@ -384,11 +384,17 @@ impl Hub {
         if let Some(reported) = agent::reported_conversation(kind, &payload)
             && conversation.as_deref() != Some(reported.as_str())
         {
-            match self
+            let set = self
                 .store()
-                .set_agent_session_id(&report.session, &reported)
-            {
-                Ok(true) => self.emit(HubEvent::Sessions),
+                .set_agent_session_id(&report.session, &reported);
+            match set {
+                Ok(true) => {
+                    let record = self.store().session(&report.session).cloned();
+                    if let Ok(record) = record {
+                        self.note_conversation_login(&record, &reported);
+                    }
+                    self.emit(HubEvent::Sessions);
+                }
                 Ok(false) => {}
                 Err(e) => saved = Err(e.to_string()),
             }

@@ -1,9 +1,24 @@
 use super::{Hub, HubError, HubEvent, RestoreOutcome, SessionView, badge_key, forget};
+use crate::agent::SessionKind;
 use crate::restore::RestoreHow;
 use crate::state::{SessionRecord, SessionState, StateError};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+
+fn thread_holder<'a>(
+    sessions: &'a [SessionRecord],
+    record: &SessionRecord,
+) -> Option<&'a SessionRecord> {
+    let thread = record.agent_session_id.as_deref()?;
+    sessions.iter().find(|s| {
+        s.id != record.id
+            && s.kind == SessionKind::Codex
+            && s.agent_session_id.as_deref() == Some(thread)
+            && s.state.is_running()
+            && s.fallback_command.is_none()
+    })
+}
 
 impl Hub {
     pub fn restart_session(
@@ -29,6 +44,13 @@ impl Hub {
             return Err(StateError::Conflict(format!(
                 "session {:?} is still running",
                 record.name
+            ))
+            .into());
+        }
+        if resume && let Some(holder) = thread_holder(store.sessions(), &record) {
+            return Err(StateError::Conflict(format!(
+                "its conversation is open in session {}: attach to that one, or stop it first",
+                holder.label()
             ))
             .into());
         }
@@ -146,7 +168,9 @@ impl Hub {
         };
         let resume = crate::restore::Resumable {
             enabled: self.options.agent_resume,
-            conversation_exists: record.kind.is_agent() && self.conversation_exists(record),
+            conversation_exists: record.kind.is_agent()
+                && self.conversation_exists(record)
+                && thread_holder(self.store().sessions(), record).is_none(),
         };
         let plan = crate::restore::plan(record, &self.options.default_shell, resume);
         let (cwd, note) = if plan.how == RestoreHow::Resume {
@@ -197,7 +221,8 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    use crate::state::SessionState;
+    use super::thread_holder;
+    use crate::state::{SessionRecord, SessionState};
     use crate::{CreateSession, Hub, HubOptions};
     use std::sync::Arc;
     use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -265,5 +290,27 @@ mod tests {
                 .unwrap();
         });
         hub.shutdown(Duration::from_secs(5));
+    }
+
+    #[test]
+    fn one_live_session_holds_a_codex_thread_whatever_its_login() {
+        let record = |id: &str, kind: &str, state: &str, account: &str| {
+            serde_json::from_value::<SessionRecord>(serde_json::json!({
+                "id": id, "workspace_id": "w", "name": id, "kind": kind, "cwd": "/r",
+                "command": ["x"], "created_at": "2026-12-22T00:00:00Z", "state": state,
+                "agent_session_id": "t-1", "account": account,
+            }))
+            .unwrap()
+        };
+        let stopped = record("b", "codex", "running", "home");
+        let mut all = vec![record("a", "codex", "running", "work"), stopped.clone()];
+        assert_eq!(
+            thread_holder(&all, &stopped).map(|s| s.id.as_str()),
+            Some("a")
+        );
+        all[0].fallback_command = Some(vec!["/bin/sh".into()]);
+        assert!(thread_holder(&all, &stopped).is_none());
+        all[0] = record("a", "claude", "running", "work");
+        assert!(thread_holder(&all, &stopped).is_none());
     }
 }

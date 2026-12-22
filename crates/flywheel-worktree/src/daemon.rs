@@ -1457,10 +1457,12 @@ options:
   --image IMAGE         The container backend's image (required with
                         --sandbox container).
   --agent AGENT         The agent adapter: claude-code (default) or codex.
-  --account ACCOUNT     Run every Claude agent under this Claude account (its
-                        token file under $FLYWHEEL_HOME/hub/claude-accounts/,
-                        read at each agent spawn). Not with --sandbox
-                        container or --agent codex.
+  --account ACCOUNT     Run every agent under this account of the --agent
+                        (fw hub account ls): a Claude token file under
+                        $FLYWHEEL_HOME/hub/claude-accounts/, read at each
+                        agent spawn, or a Codex login's home under
+                        $FLYWHEEL_HOME/hub/codex-accounts/. Not with
+                        --sandbox container.
   --base BASE           Cut every task's worktree from this local branch and
                         land onto it, instead of the checked-out branch. A
                         branch made at a past commit (git branch NAME SHA)
@@ -2182,6 +2184,7 @@ mod tests {
     use super::*;
     use crate::submitter::merge_lock;
     use crate::submitter::test_support::{commit, git_ok, init_repo, rev, task_file};
+    use flywheel_core::agents_invoke::CredentialSource;
     use flywheel_core::envelope::{EnvelopeResult, Intent, ValidEnvelope};
     use flywheel_core::events::DomainEventPayload;
     use flywheel_core::harness::HarnessConfig;
@@ -2884,7 +2887,8 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
         fs::write(&token_file, "sk-first\n").unwrap();
         let credential = AgentCredential {
             env: "CLAUDE_CODE_OAUTH_TOKEN".into(),
-            token_file: token_file.clone(),
+            source: CredentialSource::TokenFile(token_file.clone()),
+            cli_args: Vec::new(),
             removed_env: vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_AUTH_TOKEN".into()],
         };
         let resolver = make_agents_resolve_conflict_with_credential(
@@ -2918,7 +2922,8 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
     fn worker_account_credential_reaches_the_task_agent_options() {
         let credential = AgentCredential {
             env: "CLAUDE_CODE_OAUTH_TOKEN".into(),
-            token_file: PathBuf::from("/h/hub/claude-accounts/work.token"),
+            source: CredentialSource::TokenFile(PathBuf::from("/h/hub/claude-accounts/work.token")),
+            cli_args: Vec::new(),
             removed_env: vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_AUTH_TOKEN".into()],
         };
         let store = Arc::new(flywheel_core::store_memory::InMemoryStore::new());

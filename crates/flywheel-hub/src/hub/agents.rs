@@ -11,6 +11,7 @@ use std::path::Path;
 
 pub(super) struct Wiring<'a> {
     pub report: Option<&'a [String]>,
+    pub login: Option<&'a crate::accounts::Launch>,
     pub hub_url: Option<&'a str>,
     pub artifacts: Option<&'a Path>,
     pub lead: Option<&'a str>,

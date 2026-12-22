@@ -441,10 +441,7 @@ impl Hub {
             reviewer: None,
             review_of: Some(author.id.clone()),
             reviewing: None,
-            account: author
-                .account
-                .clone()
-                .filter(|_| kind.traits().takes_account),
+            account: author.account.clone().filter(|_| kind == author.kind),
             continues: None,
             opened_by: None,
             handoffs: Vec::new(),

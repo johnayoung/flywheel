@@ -913,6 +913,51 @@ fn hub_worker_account_starts_fw_worker_under_the_named_account() {
 }
 
 #[test]
+fn a_hub_worker_starts_on_a_codex_login_and_never_on_another_agents_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    write_script(
+        &dir.join("bin/codex"),
+        "#!/bin/sh\n[ \"$1 $2\" = 'login status' ] && [ -e \"$CODEX_HOME/signed-in\" ]\n",
+    );
+    let (server, root, workspace_id) = account_hub(&dir, None);
+    let (code, added) = http(
+        &server,
+        "POST",
+        "/api/accounts/codex",
+        Some(json!({ "name": "team" })),
+    );
+    assert_eq!(code, 201, "{added}");
+    let start = |agent: &str, account: &str| {
+        let body = json!({
+            "folder": root, "workspace_id": workspace_id, "agent": agent, "account": account,
+        });
+        http(&server, "POST", "/api/flywheel/worker", Some(body))
+    };
+    for (agent, account, why) in [
+        ("codex", "team", "not signed in"),
+        ("codex", "work", "no Codex login"),
+        ("claude", "team", "no Claude account"),
+    ] {
+        let (code, refused) = start(agent, account);
+        assert_eq!(code, 400, "{refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains(why),
+            "{refused}"
+        );
+    }
+    let home = flywheel_home(&dir).join("hub/codex-accounts/team");
+    std::fs::write(home.join("signed-in"), "").unwrap();
+    let (code, worker) = start("codex", "team");
+    assert_eq!(code, 201, "{worker}");
+    assert_eq!(
+        worker_argv(&worker)[1..],
+        ["worker", "--agent", "codex", "--account", "team"]
+    );
+}
+
+#[test]
 fn hub_worker_account_refused_off_the_default_state_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().canonicalize().unwrap();

@@ -15,7 +15,10 @@ fw hub commands "$id" --last > next.sh  # its newest shell block
 ## Agent launcher
 
 - **Resume** (`--resume ID`, `--continue`, the dialog's **Conversation**): a new session resumes a folder's Claude Code or Codex conversation (`fw hub conversations WS --kind K`) none has open; relaunch, restarts resume their own.
-- **Accounts** (Claude): `claude setup-token` as the other account, Settings > Agents (or `fw hub account add work`), then `--account work` or the dialog's **Account** (per workspace). Spawns get `CLAUDE_CODE_OAUTH_TOKEN` (rows: `@work`); Claude's `env` setting outranks it.
+- **Accounts**: Settings > Agents or `fw hub account add work`, then `--account work` or the dialog's **Account** (per workspace and agent; rows: `@work`). An account is one agent's only.
+  - Claude: a token from `claude setup-token`, run as the other account; Claude's `env` setting outranks it.
+  - Codex: `add work --agent codex` prints the `CODEX_HOME=... codex login` to run; `account check` says if it took. Settings, conversations, skills and rules stay the ones in `~/.codex`; plugins and MCP logins are the login's own.
+  - A Codex conversation resumes only under its own login; for another, `continue SESSION --prompt TEXT --account NAME`.
 - **First prompt** (`--prompt`, 32 KiB): create only. **Model**: `claude --model` / `codex -m`.
 - **Permissions**: Claude `--permission-mode` (`bypassPermissions` warns, marks it `unchecked`); Codex `-a` approval, `-s` sandbox; reapplied on relaunch and restore.
 - **Templates** (per workspace): kind, prompt, model, permissions, worktree; a taken name needs `--replace` or `--edit`. Launch: palette, `new --template NAME` (flags win). Defaults: `[agents.*]`.

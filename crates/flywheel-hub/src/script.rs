@@ -751,8 +751,8 @@ pub(crate) struct NewArgs {
     /// folder's current branch).
     #[arg(long, requires = "worktree", value_name = "REF")]
     base: Option<String>,
-    /// Claude: launch under this account (`fw hub account ls`) instead of
-    /// the CLI's own login.
+    /// Agents: launch under this account of the agent (`fw hub account ls`)
+    /// instead of the CLI's own login.
     #[arg(long, value_name = "NAME")]
     account: Option<String>,
     /// Agents: resume the folder's conversation ID (`fw hub conversations`
@@ -950,8 +950,10 @@ fn new_session(args: &NewArgs, err: &mut dyn Write) -> Result<Value, String> {
         }
     }
     let view = conn.blocking_call("POST", "/api/sessions", Some(&body))?;
-    if args.account.is_some() {
-        let _ = writeln!(err, "fw hub: {}", crate::accounts::CONNECTOR_NOTE);
+    if args.account.is_some()
+        && let Some(store) = SessionKind::parse(&kind).and_then(crate::accounts::store_of)
+    {
+        let _ = writeln!(err, "fw hub: {}", store.note());
     }
     if let Some(worktree) = view.get("worktree") {
         let _ = writeln!(
@@ -1633,6 +1635,10 @@ pub(crate) struct ContinueArgs {
     /// session's numbered on (`docs` -> `docs 2`).
     #[arg(long)]
     name: Option<String>,
+    /// The account the new session runs under (`fw hub account ls`;
+    /// `default`: the CLI's own login). Default: the old session's.
+    #[arg(long, value_name = "NAME")]
+    account: Option<String>,
     /// Start it although an earlier successor of the session still runs
     /// (refused otherwise).
     #[arg(long)]
@@ -1667,6 +1673,7 @@ pub(crate) fn continue_session(
                 "prompt": prompt,
                 "handoff": args.handoff,
                 "name": args.name,
+                "account": args.account,
                 "another": args.another,
             })),
         )

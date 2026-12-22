@@ -1,4 +1,5 @@
 use super::{Check, Level, PROBE_TIMEOUT};
+use crate::accounts::codex;
 use crate::agent::{self, SessionKind};
 use crate::review::runner::{self, Spec};
 use std::ffi::OsStr;
@@ -150,16 +151,48 @@ pub(crate) fn hooks_check(claude: Option<&Path>, exe: Option<&Path>) -> Check {
     }
 }
 
-pub(crate) fn codex_checks(program: &Path, exe: Option<&Path>) -> Vec<Check> {
-    let home = agent::codex::home_dir(
-        std::env::var_os("CODEX_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
-    .filter(|h| h.is_dir());
-    vec![
-        codex_login_check(bounded(program, &["login", "status"]).as_ref()),
-        codex_hooks_check(program, home.as_deref(), exe),
-    ]
+pub(crate) fn codex_checks(program: &Path, exe: Option<&Path>, state_dir: &Path) -> Vec<Check> {
+    let shared = codex::shared_home_from_env().filter(|h| h.is_dir());
+    let inside_a_login = std::env::var_os(codex::HOME_ENV)
+        .is_some_and(|home| codex::is_login_home(Path::new(&home)));
+    let default = match shared.as_deref().filter(|_| inside_a_login) {
+        Some(home) => sign_in_check(None, codex::sign_in_at(program, home), "codex login"),
+        None => codex_login_check(bounded(program, &["login", "status"]).as_ref()),
+    };
+    let mut checks = vec![default, codex_hooks_check(program, shared.as_deref(), exe)];
+    for login in codex::list(state_dir) {
+        let home = codex::home(state_dir, &login.name);
+        let fix = codex::login_command(state_dir, &login.name);
+        checks.push(sign_in_check(
+            Some(&login.name),
+            codex::sign_in_at(program, &home),
+            &fix,
+        ));
+        let mut hooks = codex_hooks_check(program, Some(&home), exe);
+        hooks.summary = format!("login {}: {}", login.name, hooks.summary);
+        checks.push(hooks);
+    }
+    checks
+}
+
+fn sign_in_check(login: Option<&str>, state: codex::SignIn, fix: &str) -> Check {
+    let id = "codex login";
+    let who = login.map_or_else(|| "Codex".to_owned(), |name| format!("login {name}"));
+    match state {
+        codex::SignIn::In => Check::new(id, Level::Ok, format!("{who}: signed in")),
+        codex::SignIn::Out => Check::new(
+            id,
+            Level::Warn,
+            format!("{who}: not signed in, its sessions stop at a login screen"),
+        )
+        .fix(format!("run `{fix}`")),
+        codex::SignIn::Unknown => Check::new(
+            id,
+            Level::Warn,
+            format!("{who}: `codex login status` gave no answer"),
+        )
+        .fix("run it by hand: a first run may wait on a prompt"),
+    }
 }
 
 pub(crate) fn codex_login_check(out: Option<&runner::Output>) -> Check {

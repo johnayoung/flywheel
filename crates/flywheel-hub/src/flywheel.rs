@@ -1039,6 +1039,7 @@ pub const WORKER_SESSION_NAME: &str = "fw worker";
 pub struct WorkerScope {
     pub tasks: Vec<String>,
     pub with_prereqs: bool,
+    pub agent: Option<String>,
     pub account: Option<String>,
 }
 
@@ -1069,8 +1070,18 @@ impl WorkerScope {
         Ok(Self {
             tasks: unique,
             with_prereqs,
+            agent: None,
             account: None,
         })
+    }
+
+    pub fn with_agent(mut self, kind: crate::agent::SessionKind) -> Self {
+        use crate::agent::SessionKind;
+        self.agent = match kind {
+            SessionKind::Codex => Some("codex".to_owned()),
+            SessionKind::Claude | SessionKind::Shell => None,
+        };
+        self
     }
 
     pub fn with_account(mut self, account: &str) -> Result<Self, String> {
@@ -1083,6 +1094,9 @@ impl WorkerScope {
         let mut flags: Vec<String> = self.tasks.iter().map(|t| format!("--task={t}")).collect();
         if self.with_prereqs {
             flags.push("--with-prereqs".to_owned());
+        }
+        if let Some(agent) = &self.agent {
+            flags.extend(["--agent".to_owned(), agent.clone()]);
         }
         if let Some(account) = &self.account {
             flags.extend(["--account".to_owned(), account.clone()]);
@@ -1101,6 +1115,8 @@ impl WorkerScope {
                 }
             } else if arg == "--with-prereqs" {
                 scope.with_prereqs = true;
+            } else if arg == "--agent" {
+                scope.agent = args.next().cloned();
             } else if arg == "--account" {
                 scope.account = args.next().cloned();
             }
@@ -1538,6 +1554,20 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(WorkerScope::of_command(&argv), Some(scoped));
+        let codex = WorkerScope::new(vec!["d".into()], false)
+            .unwrap()
+            .with_agent(crate::agent::SessionKind::Codex)
+            .with_account("work")
+            .unwrap();
+        assert_eq!(
+            codex.flags(),
+            ["--task=d", "--agent", "codex", "--account", "work"]
+        );
+        let argv: Vec<String> = [WORKER_MARKER.to_owned()]
+            .into_iter()
+            .chain(codex.flags())
+            .collect();
+        assert_eq!(WorkerScope::of_command(&argv), Some(codex));
         let all = WorkerScope::default().with_account("me_2").unwrap();
         assert_eq!(all.flags(), ["--account", "me_2"]);
         for bad in ["", "-x", "Work", "a b", "--once"] {

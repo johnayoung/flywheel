@@ -83,6 +83,7 @@ impl Hub {
         prompt: Option<&str>,
         handoff: Option<&str>,
         name: Option<&str>,
+        account: Option<&str>,
         another: bool,
     ) -> Result<SessionView, HubError> {
         let _gate = self
@@ -97,6 +98,10 @@ impl Hub {
             ))
             .into());
         }
+        let account = match account.map(str::trim).filter(|a| !a.is_empty()) {
+            Some(asked) => self.chosen_account(from.kind, Some(asked))?,
+            None => from.account.clone(),
+        };
         let prompt = prompt.filter(|p| !p.trim().is_empty());
         let chosen = match handoff.map(str::trim).filter(|h| !h.is_empty()) {
             Some(wanted) => Some(
@@ -223,7 +228,7 @@ impl Hub {
             reviewer: None,
             review_of: None,
             reviewing: from.reviewing.clone(),
-            account: from.account.clone(),
+            account,
             continues: Some(from.id.clone()),
             opened_by: None,
             handoffs: Vec::new(),

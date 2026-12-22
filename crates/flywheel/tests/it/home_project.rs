@@ -718,9 +718,9 @@ fn account_token_path_is_the_hub_accounts_file() {
     accounts::add(&home.hub_dir(), "work", "sk-ant-oat01-pin", false).unwrap();
     assert!(home.account_token_path("work").is_file());
     let credential = account::resolve_credential(&home, "work").unwrap();
-    assert_eq!(credential.read_token().unwrap(), "sk-ant-oat01-pin");
+    assert_eq!(credential.value().unwrap(), "sk-ant-oat01-pin");
     assert_eq!(
-        credential.read_token().unwrap(),
+        credential.value().unwrap(),
         accounts::token(&home.hub_dir(), "work").unwrap()
     );
 }

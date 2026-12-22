@@ -137,3 +137,8 @@ body:not(.ligatures) :is(.tx-body, #cmd-list, #run-body, .rv-diff, #search-resul
 .acct-name { flex: 0 1 9rem; }
 .acct-token { flex: 1 1 14rem; min-width: 0; }
 .acct-name, .acct-token { padding: .45rem .55rem; border: 1px solid var(--rule-2); border-radius: 2px; background: var(--bg); color: var(--ink); font: 12px var(--term); }
+.acct-login { display: flex; flex-wrap: wrap; align-items: baseline; gap: .3rem .6rem; flex-basis: 100%; min-width: 0; }
+.acct-login code { min-width: 0; overflow-wrap: anywhere; user-select: all; }
+@media (pointer: coarse) {
+  .acct-actions .text-btn, .acct-login .text-btn { min-height: 44px; min-width: 44px; }
+}

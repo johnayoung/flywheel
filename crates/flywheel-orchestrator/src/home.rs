@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub const HOME_ENV: &str = "FLYWHEEL_HOME";
 pub const CLAUDE_ACCOUNTS_DIRNAME: &str = "claude-accounts";
+pub const CODEX_ACCOUNTS_DIRNAME: &str = "codex-accounts";
 pub const DEFAULT_HOME_DIRNAME: &str = ".flywheel";
 pub const PROJECT_ID_KEY: &str = "flywheel.projectid";
 pub const META_FILENAME: &str = "meta.json";
@@ -100,6 +101,10 @@ impl Home {
 
     pub fn account_token_path(&self, name: &str) -> PathBuf {
         self.claude_accounts_dir().join(format!("{name}.token"))
+    }
+
+    pub fn codex_login_home(&self, name: &str) -> PathBuf {
+        self.hub_dir().join(CODEX_ACCOUNTS_DIRNAME).join(name)
     }
 
     pub fn self_update_dir(&self) -> PathBuf {

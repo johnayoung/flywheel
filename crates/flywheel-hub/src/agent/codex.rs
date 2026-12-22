@@ -9,7 +9,7 @@ pub const TRAITS: Traits = Traits {
     env_markers: &["CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"],
     conversation_keys: &["session_id", "thread-id"],
     preassigned_conversation: false,
-    takes_account: false,
+    takes_account: true,
     takes_hub_models: false,
     hooks_cover_turns: false,
     hooks_ask_permission: true,
@@ -37,19 +37,22 @@ pub struct Wiring<'a> {
     pub report: Option<&'a [String]>,
     pub hub_url: Option<&'a str>,
     pub hooks: Option<&'a hooks::Trust>,
+    pub trusted: Option<&'a hooks::TrustedHooks>,
     pub theirs: Option<&'a str>,
     pub artifacts: Option<&'a Path>,
     pub lead: Option<&'a str>,
 }
 
 pub fn launch_args(wiring: &Wiring<'_>) -> Vec<String> {
+    let none = hooks::TrustedHooks::new();
+    let trusted = wiring.trusted.unwrap_or(&none);
     let Some(report) = wiring.report.filter(|r| !r.is_empty()) else {
-        return Vec::new();
+        return hooks::state_args(None, trusted);
     };
     let mut args = match wiring.hooks {
         Some(trust) => {
             let mut args = vec!["--no-daemon".to_owned()];
-            args.extend(trust.args());
+            args.extend(trust.args(trusted));
             args
         }
         None => {
@@ -59,7 +62,9 @@ pub fn launch_args(wiring: &Wiring<'_>) -> Vec<String> {
                 .chain(["report", "--source", "codex", "--event", "notify"])
                 .map(toml_string)
                 .collect();
-            vec!["-c".to_owned(), format!("notify=[{}]", argv.join(","))]
+            let mut args = vec!["-c".to_owned(), format!("notify=[{}]", argv.join(","))];
+            args.extend(hooks::state_args(None, trusted));
+            args
         }
     };
     if let Some(url) = wiring.hub_url {
@@ -381,6 +386,49 @@ mod tests {
             .find(|a| a.starts_with("developer_instructions="))
             .unwrap();
         assert!(told.contains("/state/artifacts/s1/scratch"), "{told}");
+
+        let theirs = hooks::TrustedHooks::from([(
+            "/state/codex-accounts/work/hooks.json:stop:0:0".to_owned(),
+            ("sha256:cc".to_owned(), Some(false)),
+        )]);
+        let state_of = |args: &[String]| {
+            let states: Vec<&String> = args
+                .iter()
+                .filter(|a| a.starts_with("hooks.state"))
+                .collect();
+            assert_eq!(
+                states.len(),
+                1,
+                "a second one replaces the first: {states:?}"
+            );
+            let doc: toml::Table = states[0].parse().unwrap();
+            doc["hooks"]["state"].as_table().unwrap().clone()
+        };
+        let on_a_login = Wiring {
+            trusted: Some(&theirs),
+            ..wiring
+        };
+        let both = state_of(&launch_args(&on_a_login));
+        let hash = |key: &str| both[key]["trusted_hash"].as_str().unwrap().to_owned();
+        assert_eq!(both.len(), 2);
+        assert_eq!(hash("/<session-flags>/config.toml:stop:0:0"), "sha256:ab");
+        let kept = "/state/codex-accounts/work/hooks.json:stop:0:0";
+        assert_eq!(hash(kept), "sha256:cc");
+        assert_eq!(both[kept]["enabled"].as_bool(), Some(false));
+        for unhooked in [
+            Wiring {
+                hooks: None,
+                ..on_a_login
+            },
+            Wiring {
+                report: None,
+                ..on_a_login
+            },
+        ] {
+            let only = state_of(&launch_args(&unhooked));
+            assert_eq!(only.len(), 1);
+            assert!(only.contains_key(kept));
+        }
 
         let plain = launch_args(&Wiring {
             hooks: None,

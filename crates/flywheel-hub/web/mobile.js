@@ -500,7 +500,9 @@ window.FwHubMobile = function (ctx) {
       return;
     }
     const prompt = window.FwHubPrompt.parse(screenLines(true), agent.questions);
-    const options = prompt ? prompt.options : [];
+    const asksLeave = window.FwHubPrompt.asksPermission(agent.detail, screenLines(true));
+    const endsTurn = asksLeave && window.FwHubAgents.noEndsTurn(session.kind);
+    const options = (prompt ? prompt.options : []).map((o) => (endsTurn && /^(\d+\s+)?no\b/i.test(o.label) ? { ...o, detail: "ends the turn" } : o));
     const subject = agent.detail === "permission to use Bash" ? dialogSubject(screenLines(true)) : "";
     const question = (agent.detail && subject ? `${agent.detail}: ${subject}` : agent.detail) || (prompt && prompt.question) || "waiting on you";
     const key = JSON.stringify([state.attached, question, options]);
@@ -543,7 +545,7 @@ window.FwHubMobile = function (ctx) {
     }
     const cancel = el("button", { type: "button", className: "qa-esc", textContent: "esc", title: "Escape (cancel)", onclick: answer("\x1b") });
     holdFocus(cancel);
-    const always = ctx.allowAlways && window.FwHubPrompt.asksPermission(agent.detail, screenLines(true))
+    const always = ctx.allowAlways && asksLeave
       ? el("button", {
           type: "button",
           className: "qa-esc qa-always",

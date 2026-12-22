@@ -146,7 +146,7 @@ impl Hub {
                 return;
             };
             let cwd = record.cwd.canonical().unwrap_or(record.cwd);
-            match synth::claude::from_hook(payload, &cwd) {
+            match synth::from_hook(record.kind, payload, &cwd) {
                 Some(request) => {
                     self.perms().set_pending(session, request.clone());
                     let runtime = std::sync::Arc::clone(self.perms());
@@ -753,38 +753,52 @@ impl Hub {
         Ok(ignore)
     }
 
-    pub(crate) fn perms_answer(
+    fn perms_on_screen(
         &self,
         record: &SessionRecord,
         folder: &Folder,
         key: Option<&str>,
-    ) -> (bool, String) {
-        let Some(request) = self.perms_request(record, folder) else {
-            return (
-                false,
-                "the agent is not blocked on a permission now: nothing to answer".into(),
-            );
-        };
+    ) -> Result<
+        (
+            synth::Request,
+            std::sync::Arc<crate::pty::PtySession>,
+            Vec<String>,
+        ),
+        String,
+    > {
+        let request = self
+            .perms_request(record, folder)
+            .ok_or("the agent is not blocked on a permission now: nothing to answer")?;
         if key.is_some_and(|k| k != request.key) {
-            return (
-                false,
-                "the agent now asks something else: answer it yourself".into(),
-            );
+            return Err("the agent now asks something else: answer it yourself".into());
         }
-        let Some(pty) = self.live_session(&record.id) else {
-            return (false, "the session has no terminal on this hub".into());
-        };
+        let pty = self
+            .live_session(&record.id)
+            .ok_or("the session has no terminal on this hub")?;
         let rows = pty.screen_text(TextSource::Visible).lines;
         let on_screen = synth::from_screen(record.kind, &rows, &folder.dir);
         if !on_screen
             .as_ref()
             .is_some_and(|s| same_request(s, &request))
         {
-            return (
-                false,
-                "the dialog on screen is not the request these rules were written for: answer it yourself".into(),
+            return Err(
+                "the dialog on screen is not the request these rules were written for: answer it yourself"
+                    .into(),
             );
         }
+        Ok((request, pty, rows))
+    }
+
+    pub(crate) fn perms_answer(
+        &self,
+        record: &SessionRecord,
+        folder: &Folder,
+        key: Option<&str>,
+    ) -> (bool, String) {
+        let (request, pty, rows) = match self.perms_on_screen(record, folder, key) {
+            Ok(found) => found,
+            Err(why) => return (false, why),
+        };
         let Some(keys) = yes_key(record.kind, &rows) else {
             return (
                 false,
@@ -800,6 +814,27 @@ impl Hub {
                     "yes (once)",
                 ));
                 (true, "answered Yes".into())
+            }
+            other => (false, format!("could not type the answer ({other:?})")),
+        }
+    }
+
+    pub(crate) fn perms_refuse(&self, record: &SessionRecord, folder: &Folder) -> (bool, String) {
+        let (request, pty, _) = match self.perms_on_screen(record, folder, None) {
+            Ok(found) => found,
+            Err(why) => return (false, why),
+        };
+        match pty.write(b"\x1b".to_vec()) {
+            WriteOutcome::Queued => {
+                self.perms().clear_pending(&record.id);
+                self.record_decision(crate::hub::permission_decision(record, &request, "no"));
+                (
+                    true,
+                    format!(
+                        "answered No: that ended {}'s turn, send it a message to go on",
+                        record.kind.traits().label
+                    ),
+                )
             }
             other => (false, format!("could not type the answer ({other:?})")),
         }
@@ -944,7 +979,9 @@ pub fn yes_key(kind: SessionKind, rows: &[String]) -> Option<&'static str> {
         .collect();
     match kind {
         SessionKind::Claude => synth::claude::yes_key(&options),
-        SessionKind::Codex => synth::codex::yes_key(&options),
+        SessionKind::Codex => {
+            synth::codex::yes_key(&options).or_else(|| synth::codex::form_key(rows))
+        }
         SessionKind::Shell => None,
     }
 }

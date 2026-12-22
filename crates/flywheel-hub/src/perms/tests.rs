@@ -1712,3 +1712,61 @@ fn a_secret_read_names_the_directory_it_covers() {
         "covers /srv/hub-state (the hub's state dir: its login token) and /srv/codex (Codex's config: its credentials and settings)"
     );
 }
+
+fn codex_permission_payload(capture: &str) -> serde_json::Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/codex/hooks")
+        .join(format!("{capture}.jsonl"));
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|e| e["event"] == "PermissionRequest")
+        .unwrap()["payload"]
+        .clone()
+}
+
+#[test]
+fn a_codex_permission_report_is_the_request_its_dialog_shows() {
+    let cwd = Path::new("/work/repoB");
+    for (capture, screen) in [
+        ("apply-patch-approval", "codex-approval-edit"),
+        ("mcp-approval-without-preapproval", "codex-mcp-approval"),
+    ] {
+        let hook = synth::from_hook(SessionKind::Codex, &codex_permission_payload(capture), cwd)
+            .unwrap_or_else(|| panic!("{capture}"));
+        let shown = synth::from_screen(SessionKind::Codex, &fixture(screen), cwd)
+            .unwrap_or_else(|| panic!("{screen}"));
+        assert_eq!(hook.target, shown.target, "{capture}");
+        assert_eq!(hook.key, shown.key, "{capture}");
+    }
+    let command = synth::from_hook(
+        SessionKind::Codex,
+        &codex_permission_payload("approval-answered-in-terminal"),
+        cwd,
+    )
+    .unwrap();
+    assert_eq!(
+        command.target,
+        Target::Command {
+            command: "touch made-p1.txt .".into()
+        }
+    );
+    assert_eq!(
+        hub_side::yes_key(SessionKind::Codex, &fixture("codex-approval-edit")),
+        Some("y")
+    );
+    assert_eq!(
+        hub_side::yes_key(SessionKind::Codex, &fixture("codex-mcp-approval")),
+        Some("\r")
+    );
+    assert_eq!(
+        hub_side::trust_keys(&fixture("codex-trust-current")).as_deref(),
+        Some("\r")
+    );
+    for never in ["codex-hooks-review", "codex-starting"] {
+        let rows = fixture(never);
+        assert_eq!(hub_side::yes_key(SessionKind::Codex, &rows), None);
+        assert_eq!(hub_side::trust_keys(&rows), None, "{never}");
+    }
+}

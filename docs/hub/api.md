@@ -69,7 +69,7 @@ Routes, WebSockets, plugins; [every mounted route](#route-index) and the event l
 | GET | `/api/claude-accounts` | `{accounts:[{name,updated}],note}` (no tokens); create takes `"account":NAME` |
 | POST | `/api/claude-accounts` | `{name,token,replace?}` -> 201 `{name,updated}` (taken: 409 unless `replace`) |
 | DELETE | `/api/claude-accounts/{name}` | 204 |
-| GET | `/api/workspaces/{id}/conversations` | `?kind=claude\|codex&folder?&limit?` (1-200, 30): newest first; create takes `"resume":ID\|"latest"` |
+| GET | `/api/workspaces/{id}/conversations` | `?kind=claude\|codex\|gemini&folder?&limit?` (1-200, 30): newest first; create takes `"resume":ID\|"latest"` |
 | GET | `/api/usage` | hub and per-workspace `today` / `week` / `total` |
 | GET | `/api/search?q=[&regex=&case=&ws=&session=&kind=&source=&limit=&per_session=&offset=]` | hits per session; `truncated`, `partial` ([hub-internals](internals.md#search)) |
 

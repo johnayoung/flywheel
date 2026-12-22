@@ -251,6 +251,25 @@ try {
   await page.screenshot({ path: path.join(out, "desktop-account-note.png") });
   await page.keyboard.press("Escape");
 
+  await api("POST", `/api/workspaces/${ws.id}/templates`, { name: "planner", kind: "claude", prompt: "go", model: "opus", permission_mode: "plan", worktree: true });
+  await api("POST", `/api/workspaces/${ws.id}/templates`, { name: "sandboxed", kind: "codex", approval: "never", sandbox: "danger-full-access" });
+  await page.waitForFunction((id) => (workspaceById(id).templates || []).length === 2, ws.id, { timeout: 10000 }).catch(() => {});
+  await page.evaluate((id) => openSessionDialog(id), ws.id);
+  const applied = async (name) => {
+    await page.selectOption("#tpl-select", name);
+    return page.evaluate(() => ({
+      kind: selectedKind(),
+      worktree: document.querySelector("#wt-on").checked,
+      warned: !document.querySelector("#agent-warn").hidden,
+      request: launcher.request(),
+    }));
+  };
+  const planner = await applied("planner");
+  check(planner.kind === "claude" && planner.worktree && planner.request.permission_mode === "plan" && planner.request.model === "opus", `desktop: a template sets its permissions and worktree (${JSON.stringify(planner)})`);
+  const sandboxed = await applied("sandboxed");
+  check(sandboxed.kind === "codex" && !sandboxed.worktree && sandboxed.warned && sandboxed.request.approval === "never" && sandboxed.request.sandbox === "danger-full-access" && !("permission_mode" in sandboxed.request), `desktop: a template of the other agent sets only its own options (${JSON.stringify(sandboxed)})`);
+  await page.keyboard.press("Escape");
+
   await api("PUT", `/api/sessions/${a.id}/start-policy`, { policy: "allowed" });
   const kid = (await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "a-kid", opened_by: a.id, cols: 100, rows: 30 }));
   await until("a-kid listed", async () => (await api("GET", "/api/workstreams")).workstreams.some((w) => w.members.some((m) => m.id === kid.id)));

@@ -5,7 +5,6 @@ use super::{
     ItemEdit, ItemState, ItemView, MAX_PENDING, NewItem, QueueBrief, QueueItem, QueueView,
     SessionQueue, parse_when, validate_text,
 };
-use crate::agent::SessionKind;
 use crate::hub::{Hub, HubError, HubEvent};
 use crate::state::{SessionRecord, SessionState, StateError, new_id};
 use crate::status::AgentStatus;
@@ -24,7 +23,7 @@ impl Hub {
         let ctrl_j_newline = self
             .store()
             .session(id)
-            .is_ok_and(|r| r.kind == SessionKind::Claude && r.runs_agent());
+            .is_ok_and(|r| r.kind.traits().ctrl_j_newline && r.runs_agent());
         self.queue_runtime()
             .note(id, bytes, !blocked, ctrl_j_newline);
     }

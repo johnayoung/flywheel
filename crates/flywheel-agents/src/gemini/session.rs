@@ -425,6 +425,18 @@ impl SessionNormalizer {
         events
     }
 
+    pub fn cut_off(&mut self) -> Vec<AgentEvent> {
+        let mut events: Vec<AgentEvent> = self.flush().into_iter().collect();
+        if let Some(notice) = self.notice.take() {
+            events.push(AgentEvent::with_native(
+                EventType::Error,
+                "agent_message_chunk",
+                json!({"message": notice_text(&notice)}),
+            ));
+        }
+        events
+    }
+
     pub fn prompt_answered(&mut self, answer: Option<&Value>) -> Vec<AgentEvent> {
         let reported = answer
             .and_then(|answer| answer.get("usage"))

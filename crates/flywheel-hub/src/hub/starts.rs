@@ -126,7 +126,7 @@ pub(super) fn start_model(
     worker_model: Option<&str>,
 ) -> Option<String> {
     trimmed(given).or_else(|| {
-        (!top_level && kind == SessionKind::Claude)
+        (!top_level && kind.traits().takes_hub_models)
             .then(|| trimmed(worker_model))
             .flatten()
     })

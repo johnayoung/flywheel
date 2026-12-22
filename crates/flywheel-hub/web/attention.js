@@ -516,7 +516,7 @@ window.FwHubAttention = function (ctx) {
           title: `Open ${session.name}`,
           onclick: () => openSession(session.id),
         },
-        el("span", { className: `glyph ${session.kind}` }, icon(session.kind === "codex" ? "codex" : "claude")),
+        el("span", { className: `glyph ${session.kind}` }, icon(window.FwHubAgents.glyph(session.kind))),
         el(
           "span",
           { className: "attn-text" },
@@ -783,7 +783,7 @@ window.FwHubAttention = function (ctx) {
           title: `Open ${session.name}`,
           onclick: () => openSession(session.id),
         },
-        el("span", { className: `glyph ${session.kind}` }, icon(session.kind === "codex" ? "codex" : "claude")),
+        el("span", { className: `glyph ${session.kind}` }, icon(window.FwHubAgents.glyph(session.kind))),
         el(
           "span",
           { className: "attn-text" },
@@ -848,7 +848,7 @@ window.FwHubAttention = function (ctx) {
           title: `Open ${session.name}`,
           onclick: () => openSession(session.id),
         },
-        el("span", { className: `glyph ${session.kind}` }, icon(session.kind === "codex" ? "codex" : "claude")),
+        el("span", { className: `glyph ${session.kind}` }, icon(window.FwHubAgents.glyph(session.kind))),
         el(
           "span",
           { className: "attn-text" },

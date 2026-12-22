@@ -169,6 +169,7 @@ async fn a_crash_mid_turn_is_an_agent_exit() {
     assert_eq!(failure.exit_code, Some(3));
     assert!(failure.stderr.unwrap().contains("fatal explosion"));
     assert_eq!(crashed.stop.reason, StopReason::Unknown);
+    assert_eq!(crashed.final_text, "partial");
     assert!(crashed.fault.is_none());
     let (limited, _) = run(scenario(dir.path(), "crash_limit")).await;
     assert_eq!(limited.fault.unwrap().kind, "session_limit");
@@ -235,6 +236,8 @@ async fn permission_policy_decides_the_launch_flag() {
         assert_eq!(plan.argv[2], "acp");
         let flag = "--dangerously-skip-permissions".to_string();
         assert_eq!(plan.argv.contains(&flag), bypass);
+        let own_settings = ["--cli_dir_name", "flywheel-supervised"].map(String::from);
+        assert_eq!(plan.argv.windows(2).any(|w| w == own_settings), !bypass);
         assert_eq!(plan.environment["AGY_CLI_DISABLE_AUTO_UPDATE"], "true");
     }
     for policy in [PermissionPolicy::Plan, PermissionPolicy::ReadOnly] {
@@ -260,7 +263,7 @@ async fn model_and_effort_are_set_before_the_prompt_on_every_open() {
         let mut builder = scenario(dir.path(), "resumed")
             .option("effort", json!("low"))
             .option("append_system_prompt", json!("be brief"))
-            .option("add_dirs", json!(["/extra"]));
+            .option("add_dirs", json!(["/extra", "sibling"]));
         for (key, value) in options {
             builder = builder.option(key, value);
         }
@@ -290,7 +293,10 @@ async fn model_and_effort_are_set_before_the_prompt_on_every_open() {
             opened["_meta"]["antigravity"]["systemPrompt"]["append"],
             "be brief"
         );
-        assert_eq!(opened["additionalDirectories"], json!(["/extra"]));
+        assert_eq!(
+            opened["additionalDirectories"],
+            json!(["/extra", dir.path().join("sibling")])
+        );
         if open == "session/new" {
             assert!(opened.get("sessionId").is_none());
         } else {
@@ -368,6 +374,60 @@ async fn a_handshake_refusal_is_a_startup_failure() {
             .message
             .contains("Unknown model ID: no-such-model")
     );
+}
+
+#[tokio::test]
+async fn a_clean_exit_before_the_turn_finishes_is_a_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (run, _) = run(scenario(dir.path(), "quiet_exit")).await;
+    assert_eq!(run.final_text, "half an answer");
+    assert!(!run.stop.finished);
+    let failure = run.failure.unwrap();
+    assert_eq!(failure.error_type, "agent_process_exited");
+    assert_eq!(failure.exit_code, Some(0));
+}
+
+#[tokio::test]
+async fn an_unusable_frame_fails_the_run_instead_of_hanging_it() {
+    for (name, error_type, reason) in [
+        ("no_result", "agent_protocol_error", "without a result"),
+        (
+            "prompt_no_result",
+            "agent_protocol_error",
+            "without a result",
+        ),
+        ("truncated_end", "agent_protocol_error", "cannot be read"),
+        ("silent", "agent_startup_failed", "handshake"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let grace = if name == "silent" { 0.3 } else { 60.0 };
+        let builder = scenario(dir.path(), name).option("handshake_timeout_seconds", json!(grace));
+        let (done, sink) = run(builder).await;
+        let failure = done.failure.unwrap();
+        assert_eq!(failure.error_type, error_type, "{name}");
+        assert!(failure.message.contains(reason), "{}", failure.message);
+        assert!(messages(&sink, EventType::Warning).is_empty());
+        let spoke = matches!(name, "truncated_end" | "prompt_no_result");
+        assert_eq!(done.final_text == "half an answer", spoke, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn the_handshake_deadline_does_not_bound_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let builder = scenario(dir.path(), "steer").option("handshake_timeout_seconds", json!(2.0));
+    let mut active = working(builder).await;
+    let past = tokio::time::timeout(Duration::from_millis(2500), async {
+        while let Some(event) = active.events.recv().await {
+            assert_eq!(event.kind, EventType::ContextUsage);
+        }
+    })
+    .await;
+    assert!(past.is_err(), "the run ended while the turn was open");
+    let control = active.control.clone().unwrap();
+    control.inject_message("on".into()).await.unwrap();
+    let done = active.finish().await;
+    assert!(done.failure.is_none(), "{:?}", done.failure);
 }
 
 #[tokio::test]
@@ -557,7 +617,7 @@ async fn a_quota_error_carries_the_reset_time_agy_usage_reports() {
     let new_year_2099 = 4_070_908_800.0;
     for (name, left, resets_at) in [
         ("quota", "0", Some(new_year_2099)),
-        ("quota", "0.004", Some(new_year_2099)),
+        ("quota", "0.004", None),
         ("quota", "0.6", None),
         ("quota_unread", "0", None),
         ("unclear", "0", Some(new_year_2099)),
@@ -682,10 +742,26 @@ async fn options_without_an_effect_are_reported() {
     let builder = scenario(dir.path(), "happy")
         .option("allowed_tools", json!(["Read"]))
         .option("skills", json!(["one"]))
+        .option("include_hook_events", json!(true))
         .option("no_such_option", json!(1));
-    let (_, sink) = run(builder).await;
+    let sink = MemorySink::new();
+    let mut request = builder.request();
+    request.configuration.mode_id = Some("auto".into());
+    AgentRuntime::new()
+        .run(
+            request,
+            RunOptions::default().with_sink(Arc::new(sink.clone())),
+        )
+        .await
+        .unwrap();
     let reported = messages(&sink, EventType::Warning).join("\n");
-    for key in ["allowed_tools", "skills", "no_such_option"] {
+    for key in [
+        "allowed_tools",
+        "skills",
+        "include_hook_events",
+        "no_such_option",
+        "mode",
+    ] {
         assert!(reported.contains(key), "{key} missing from {reported}");
     }
     let (_, sink) = run(scenario(dir.path(), "happy").option("skills", json!("all"))).await;

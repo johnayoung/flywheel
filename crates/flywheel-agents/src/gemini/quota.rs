@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 const USAGE_TIMEOUT: Duration = Duration::from_secs(20);
-pub const NEARLY_EMPTY: f64 = 0.01;
 
 pub async fn read_usage(
     host: &dyn ExecutionHost,
@@ -32,11 +31,7 @@ fn resets_at(bucket: &Value) -> Option<f64> {
     Some(at.timestamp() as f64)
 }
 
-pub fn exhausted_bucket<'a>(
-    usage: &'a Value,
-    model: Option<&str>,
-    at_most: f64,
-) -> Option<&'a Value> {
+pub fn exhausted_bucket<'a>(usage: &'a Value, model: Option<&str>) -> Option<&'a Value> {
     let prefix = if model.is_none_or(|model| model.starts_with("gemini")) {
         "gemini-"
     } else {
@@ -51,7 +46,7 @@ pub fn exhausted_bucket<'a>(
         .filter(|bucket| {
             let id = bucket.get("id").and_then(Value::as_str);
             let left = bucket.get("remaining_fraction").and_then(Value::as_f64);
-            id.is_some_and(|id| id.starts_with(prefix)) && left.is_some_and(|left| left <= at_most)
+            id.is_some_and(|id| id.starts_with(prefix)) && left.is_some_and(|left| left <= 0.0)
         })
         .max_by(|a, b| {
             let reset = |bucket| resets_at(bucket).unwrap_or(0.0);
@@ -99,7 +94,7 @@ mod tests {
     }
 
     fn found(usage: &Value, model: &str) -> Option<String> {
-        exhausted_bucket(usage, Some(model), 0.0)
+        exhausted_bucket(usage, Some(model))
             .and_then(|bucket| bucket["id"].as_str().map(str::to_string))
     }
 
@@ -126,7 +121,7 @@ mod tests {
     #[test]
     fn the_event_carries_the_reset_or_admits_there_is_none() {
         let usage = usage(0.0, 0.5, 1.0);
-        let event = rejected_event(exhausted_bucket(&usage, None, 0.0), "quota");
+        let event = rejected_event(exhausted_bucket(&usage, None), "quota");
         assert_eq!(event.payload["resets_at_epoch"], json!(1_797_988_441.0));
         assert_eq!(event.payload["limit_type"], "five_hour");
         let event = rejected_event(None, "quota");

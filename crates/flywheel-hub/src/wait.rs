@@ -278,10 +278,11 @@ fn ended(record: &Value) -> Option<String> {
 }
 
 fn is_agent(record: &Value) -> bool {
-    matches!(
-        record.get("kind").and_then(Value::as_str),
-        Some("claude" | "codex")
-    ) && record.get("fallback_command").is_none_or(Value::is_null)
+    record
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(crate::agent::is_agent_name)
+        && record.get("fallback_command").is_none_or(Value::is_null)
 }
 
 fn status_of(view: &Value) -> Option<(String, String)> {

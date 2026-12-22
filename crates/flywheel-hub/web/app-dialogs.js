@@ -26,6 +26,7 @@ async function relaunchAllDialog(ids) {
   const agents = all
     ? state.sessions.filter((s) => running(s) && !s.machine)
     : ids.map(sessionById).filter(running);
+  const updated = window.FwHubAgents.list.filter((a) => a.update);
   const n = agents.length;
   const skipped = all ? 0 : ids.length - n;
   const one = !all && n === 1 ? agents[0] : null;
@@ -44,6 +45,7 @@ async function relaunchAllDialog(ids) {
   $("#rla-ok").textContent = all ? "Relaunch all" : "Relaunch";
   $("#rla-ok").disabled = !n;
   $("#rla-update").checked = false;
+  $("#rla-update-what").textContent = `update ${updated.map((a) => a.product).join(", ")} first: runs ${updated.map((a) => a.update).join(", ")} on this machine`;
   dialog.returnValue = "";
   dialog.showModal();
   const ok = await new Promise((resolve) => {
@@ -51,7 +53,7 @@ async function relaunchAllDialog(ids) {
   });
   if (!ok) return;
   const update = $("#rla-update").checked;
-  if (update) commands.toast("Updating Claude Code...");
+  if (update) commands.toast(`Updating ${updated.map((a) => a.product).join(", ")}...`);
   const byMachine = new Map();
   for (const s of agents) {
     const m = s.machine || "";
@@ -431,7 +433,7 @@ function renderKinds(kinds, preferred) {
         onchange: updateSessionPlaceholder,
       }),
       icon(glyphFor(k.kind)),
-      el("span", { className: "kind-name", textContent: k.kind === "claude" ? "Claude" : k.kind === "codex" ? "Codex" : "Shell" }),
+      el("span", { className: "kind-name", textContent: window.FwHubAgents.label(k.kind) }),
       el("span", {
         className: "kind-prog",
         textContent: k.available ? k.program || k.kind : "not installed",

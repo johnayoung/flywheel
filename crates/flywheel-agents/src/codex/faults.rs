@@ -221,6 +221,10 @@ fn reached(snapshot: &Value) -> bool {
         .is_some_and(|kind| !kind.is_null())
 }
 
+fn exhausted(window: &Value) -> bool {
+    used_percent(window) >= EXHAUSTED_PERCENT
+}
+
 fn binding_window(snapshot: &Value) -> Option<&Value> {
     let windows = ["primary", "secondary"]
         .into_iter()
@@ -229,7 +233,7 @@ fn binding_window(snapshot: &Value) -> Option<&Value> {
         let rank = |w: &Value| {
             let used = used_percent(w);
             let resets = w.get("resetsAt").and_then(Value::as_f64).unwrap_or(0.0);
-            if used >= EXHAUSTED_PERCENT {
+            if exhausted(w) {
                 (EXHAUSTED_PERCENT, resets)
             } else {
                 (used, 0.0)
@@ -249,16 +253,16 @@ impl RateLimits {
         self.snapshots.retain(|(known, _)| *known != id);
         self.snapshots.push((id, snapshot.clone()));
         let window = binding_window(snapshot);
-        let status = if reached(snapshot) {
-            "rejected"
-        } else if window.is_some_and(|w| used_percent(w) >= WARNING_PERCENT) {
-            "allowed_warning"
-        } else {
-            "allowed"
-        };
+        let status =
+            if reached(snapshot) || window.is_some_and(|w| used_percent(w) >= WARNING_PERCENT) {
+                "allowed_warning"
+            } else {
+                "allowed"
+            };
         let key = json!([
             limit_id(snapshot),
             status,
+            reached(snapshot),
             window.and_then(window_type),
             window.map(|w| used_percent(w).floor()),
         ]);
@@ -266,19 +270,20 @@ impl RateLimits {
             return None;
         }
         self.last_emitted = Some(key);
-        Some(rate_event(native_type, status, snapshot, None))
+        Some(rate_event(native_type, status, snapshot, window, None))
     }
 
     pub fn rejected(&self, native_type: &str, message: &str) -> AgentEvent {
-        let exhausted = self.snapshots.iter().rev().map(|(_, s)| s).find(|s| {
-            reached(s) || binding_window(s).is_some_and(|w| used_percent(w) >= EXHAUSTED_PERCENT)
-        });
-        let empty = Value::Null;
+        let mut recent = self.snapshots.iter().rev().map(|(_, s)| s);
+        let snapshot = recent
+            .find(|s| reached(s) || binding_window(s).is_some_and(exhausted))
+            .unwrap_or(&Value::Null);
         let from_text = reset_from_message(message, Local::now());
         rate_event(
             native_type,
             "rejected",
-            exhausted.unwrap_or(&empty),
+            snapshot,
+            binding_window(snapshot).filter(|w| exhausted(w)),
             from_text,
         )
     }
@@ -288,14 +293,15 @@ fn rate_event(
     native_type: &str,
     status: &str,
     snapshot: &Value,
+    window: Option<&Value>,
     fallback_reset: Option<f64>,
 ) -> AgentEvent {
-    let window = binding_window(snapshot);
     AgentEvent::with_native(
         EventType::RateLimited,
         native_type,
         json!({
             "resets_at_epoch": window
+                .filter(|w| exhausted(w))
                 .and_then(|w| w.get("resetsAt"))
                 .and_then(Value::as_f64)
                 .or(fallback_reset),
@@ -438,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limits_report_the_binding_window_once() {
+    fn a_snapshot_reports_the_binding_window_once_and_never_rejects() {
         let snapshot = |primary: u64, reached: Value| {
             json!({
                 "limitId": "codex",
@@ -454,9 +460,36 @@ mod tests {
         let event = limits
             .observe(&snapshot(100, json!("rate_limit_reached")), "n")
             .unwrap();
+        assert_eq!(event.str_field("status"), Some("allowed_warning"));
+        let event = limits.rejected("error", "You've hit your usage limit.");
         assert_eq!(event.str_field("status"), Some("rejected"));
         assert_eq!(event.payload["resets_at_epoch"], json!(999.0));
         assert_eq!(event.str_field("limit_type"), Some("seven_day"));
+    }
+
+    #[test]
+    fn a_limit_reached_with_open_windows_takes_its_reset_from_the_message() {
+        let mut limits = RateLimits::default();
+        let seen = limits
+            .observe(
+                &json!({
+                    "limitId": "codex",
+                    "primary": {"usedPercent": 30, "windowDurationMins": 300, "resetsAt": 111},
+                    "secondary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": 999},
+                    "rateLimitReachedType": "workspace_member_credits_depleted",
+                }),
+                "account/rateLimits/read",
+            )
+            .unwrap();
+        assert_eq!(seen.str_field("status"), Some("allowed_warning"));
+        assert_eq!(seen.payload["resets_at_epoch"], Value::Null);
+        let before = Local::now().timestamp() as f64;
+        let event = limits.rejected("error", "usage limit, try again in 2 hours");
+        let wait = event.payload["resets_at_epoch"].as_f64().unwrap() - before;
+        assert!((7200.0..7300.0).contains(&wait), "{wait}");
+        assert_eq!(event.payload["limit_type"], Value::Null);
+        let event = limits.rejected("error", "You've hit your usage limit.");
+        assert_eq!(event.payload["resets_at_epoch"], Value::Null);
     }
 
     #[test]

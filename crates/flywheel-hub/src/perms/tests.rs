@@ -35,19 +35,19 @@ fn anchors(cwd: &str) -> Anchors {
 const REPO: &str = "/home/me/code/app";
 
 fn command(c: &str) -> Request {
-    synth::from_hook(
+    synth::claude::from_hook(
         &serde_json::json!({"tool_name": "Bash", "tool_input": {"command": c}}),
         Path::new(REPO),
     )
     .unwrap()
 }
 
-fn propose(c: &str) -> synth::Proposal {
-    synth::propose_claude(
+fn propose(c: &str) -> synth::claude::Proposal {
+    synth::claude::propose(
         &command(c),
         &anchors(REPO),
         Path::new(REPO),
-        synth::Anchor::Project,
+        synth::claude::Anchor::Project,
     )
 }
 
@@ -503,20 +503,20 @@ fn dangerous_requests_get_no_proposal() {
         "git -C /home/me/code/app push --force origin main",
         "cp evil.json .claude/settings.local.json",
     ] {
-        let p = synth::propose_codex(&command(c), &anchors(REPO), Path::new(REPO));
+        let p = synth::codex::propose(&command(c), &anchors(REPO), Path::new(REPO));
         assert!(p.rules.is_empty(), "{c}: proposed {:?}", p.rules);
     }
     let edit = |path: &str| {
-        let request = synth::from_hook(
+        let request = synth::claude::from_hook(
             &serde_json::json!({"tool_name": "Edit", "tool_input": {"file_path": path}}),
             Path::new(REPO),
         )
         .unwrap();
-        synth::propose_claude(
+        synth::claude::propose(
             &request,
             &anchors(REPO),
             Path::new(REPO),
-            synth::Anchor::Project,
+            synth::claude::Anchor::Project,
         )
     };
     assert!(edit("/etc/hosts").rules.is_empty());
@@ -534,7 +534,7 @@ fn dangerous_requests_get_no_proposal() {
 #[test]
 fn requests_are_read_off_captured_claude_screens() {
     let cwd = Path::new("/tmp/hub18-cap/repo");
-    let bash = synth::from_claude_screen(&fixture("claude-permission-bash"), cwd).unwrap();
+    let bash = synth::claude::from_screen(&fixture("claude-permission-bash"), cwd).unwrap();
     assert_eq!(bash.tool, "Bash");
     assert_eq!(
         bash.target,
@@ -543,33 +543,33 @@ fn requests_are_read_off_captured_claude_screens() {
         }
     );
     assert_eq!(bash.source, "screen");
-    let p = synth::propose_claude(
+    let p = synth::claude::propose(
         &bash,
         &anchors("/tmp/hub18-cap/repo"),
         cwd,
-        synth::Anchor::Project,
+        synth::claude::Anchor::Project,
     );
     assert_eq!(p.rules, ["Bash(touch /tmp/hub18-cap/marker.txt)"]);
 
-    let write = synth::from_claude_screen(&fixture("claude-permission-write"), cwd).unwrap();
+    let write = synth::claude::from_screen(&fixture("claude-permission-write"), cwd).unwrap();
     assert_eq!(
         write.target,
         Target::Edit {
             path: cwd.join("notes.txt")
         }
     );
-    let p = synth::propose_claude(
+    let p = synth::claude::propose(
         &write,
         &anchors("/tmp/hub18-cap/repo"),
         cwd,
-        synth::Anchor::Project,
+        synth::claude::Anchor::Project,
     );
     assert_eq!(p.rules, ["Edit(/notes.txt)"]);
-    let p = synth::propose_claude(
+    let p = synth::claude::propose(
         &write,
         &anchors("/tmp/hub18-cap/repo"),
         cwd,
-        synth::Anchor::User,
+        synth::claude::Anchor::User,
     );
     assert_eq!(
         p.rules,
@@ -577,7 +577,7 @@ fn requests_are_read_off_captured_claude_screens() {
         "user settings anchor `/` at ~/.claude"
     );
 
-    let hook = synth::from_hook(
+    let hook = synth::claude::from_hook(
         &serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "touch /tmp/hub18-cap/marker.txt", "description": "Create marker file"}}),
         cwd,
     )
@@ -593,12 +593,12 @@ fn requests_are_read_off_captured_claude_screens() {
         "claude-ask-question",
     ] {
         assert!(
-            synth::from_claude_screen(&fixture(quiet), cwd).is_none(),
+            synth::claude::from_screen(&fixture(quiet), cwd).is_none(),
             "{quiet}"
         );
     }
     assert!(
-        synth::from_hook(
+        synth::claude::from_hook(
             &serde_json::json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": []}}),
             cwd
         )
@@ -610,28 +610,28 @@ fn requests_are_read_off_captured_claude_screens() {
 #[test]
 fn requests_are_read_off_codex_screens() {
     let cwd = Path::new("/home/me/code/app");
-    let exec = synth::from_codex_screen(&fixture("codex-approval-exec"), cwd).unwrap();
+    let exec = synth::codex::from_screen(&fixture("codex-approval-exec"), cwd).unwrap();
     assert_eq!(
         exec.target,
         Target::Command {
             command: "cargo test -p parser".into()
         }
     );
-    let p = synth::propose_codex(&exec, &anchors(REPO), Path::new(REPO));
+    let p = synth::codex::propose(&exec, &anchors(REPO), Path::new(REPO));
     assert_eq!(p.rules.len(), 1);
     assert_eq!(p.rules[0].pattern, ["cargo", "test", "-p", "parser"]);
     assert_eq!(
         p.rules[0].text,
         r#"prefix_rule(pattern = ["cargo", "test", "-p", "parser"], decision = "allow", justification = "allowed from fw hub")"#
     );
-    let legacy = synth::from_codex_screen(&fixture("codex-legacy-allow"), cwd).unwrap();
+    let legacy = synth::codex::from_screen(&fixture("codex-legacy-allow"), cwd).unwrap();
     assert_eq!(
         legacy.target,
         Target::Command {
             command: "cargo fmt --all".into()
         }
     );
-    let long = synth::from_codex_screen(&fixture("codex-approval-long-command"), cwd).unwrap();
+    let long = synth::codex::from_screen(&fixture("codex-approval-long-command"), cwd).unwrap();
     let Target::Command { command } = &long.target else {
         panic!()
     };
@@ -641,12 +641,12 @@ fn requests_are_read_off_codex_screens() {
     );
     assert!(command.ends_with("EOT"));
     assert!(
-        synth::propose_codex(&long, &anchors(REPO), Path::new(REPO))
+        synth::codex::propose(&long, &anchors(REPO), Path::new(REPO))
             .rules
             .is_empty(),
         "a heredoc gets no rule"
     );
-    let patch = synth::from_codex_screen(&fixture("codex-approval-patch"), cwd).unwrap();
+    let patch = synth::codex::from_screen(&fixture("codex-approval-patch"), cwd).unwrap();
     assert_eq!(
         patch.target,
         Target::Edit {
@@ -654,13 +654,13 @@ fn requests_are_read_off_codex_screens() {
         }
     );
     assert!(
-        synth::propose_codex(&patch, &anchors(REPO), Path::new(REPO))
+        synth::codex::propose(&patch, &anchors(REPO), Path::new(REPO))
             .rules
             .is_empty()
     );
     for quiet in ["codex-idle", "codex-working", "codex-question"] {
         assert!(
-            synth::from_codex_screen(&fixture(quiet), cwd).is_none(),
+            synth::codex::from_screen(&fixture(quiet), cwd).is_none(),
             "{quiet}"
         );
     }
@@ -1223,7 +1223,7 @@ fn codex_view_and_writes_use_documented_keys() {
     let rules_path = codex::rules_path(false, &folder, &env);
     assert_eq!(rules_path, root.join(".codex/rules/default.rules"));
     let pattern = vec!["cargo".to_owned(), "test".to_owned()];
-    let line = synth::codex_rule_text(&pattern);
+    let line = synth::codex::rule_text(&pattern);
     let (_, new, added) =
         codex::plan_rules(&rules_path, &[(pattern.clone(), line.clone())]).unwrap();
     assert_eq!(added.len(), 1);
@@ -1404,22 +1404,30 @@ fn hub_cli_and_bare_wrappers_are_never_offered() {
         &["find"],
     ] {
         let words = pattern.iter().map(|w| w.to_string()).collect();
-        let c = synth::codex_candidate(words, "program", &a, Path::new(REPO)).unwrap();
+        let c = synth::codex::candidate(words, "program", &a, Path::new(REPO)).unwrap();
         assert!(c.risk.dangerous, "{pattern:?} not flagged");
     }
     let words = vec!["timeout".into(), "5".into(), "cargo".into(), "test".into()];
-    let c = synth::codex_candidate(words, "exact", &a, Path::new(REPO)).unwrap();
+    let c = synth::codex::candidate(words, "exact", &a, Path::new(REPO)).unwrap();
     assert!(!c.risk.dangerous);
 }
 
 #[test]
 fn no_home_means_no_user_layer_to_write() {
     let env = Env::new(None, None, None);
-    assert!(env.user_layer(false).unwrap_err().contains("HOME"));
-    assert!(env.user_layer(true).unwrap_err().contains("CODEX_HOME"));
+    assert!(
+        env.user_layer(SessionKind::Claude)
+            .unwrap_err()
+            .contains("HOME")
+    );
+    assert!(
+        env.user_layer(SessionKind::Codex)
+            .unwrap_err()
+            .contains("CODEX_HOME")
+    );
     assert!(!env.claude_dir.starts_with("/.claude"));
     let env = Env::new(None, Some(PathBuf::from("/cfg/claude")), None);
-    assert!(env.user_layer(false).is_ok());
+    assert!(env.user_layer(SessionKind::Claude).is_ok());
 }
 
 #[cfg(unix)]
@@ -1643,12 +1651,12 @@ base_url = "https://proxy.example/v1"
 fn pending_requests_survive_a_handoff_export() {
     let dir = tempfile::tempdir().unwrap();
     let old = Runtime::new(dir.path(), env_in(dir.path()));
-    let bash = synth::from_hook(
+    let bash = synth::claude::from_hook(
         &serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "cargo test -p parser" } }),
         Path::new(REPO),
     )
     .unwrap();
-    let fetch = synth::from_hook(
+    let fetch = synth::claude::from_hook(
         &serde_json::json!({ "tool_name": "WebFetch", "tool_input": { "url": "https://docs.rs/x" } }),
         Path::new(REPO),
     )

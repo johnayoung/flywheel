@@ -122,7 +122,7 @@ impl Hub {
         if status.status != AgentStatus::Blocked {
             return None;
         }
-        if record.kind == SessionKind::Claude
+        if record.kind.traits().hooks_ask_permission
             && let Some(request) = self.perms().pending_for(&record.id)
         {
             return Some(request);
@@ -131,11 +131,7 @@ impl Hub {
             .live_session(&record.id)?
             .screen_text(TextSource::Visible)
             .lines;
-        match record.kind {
-            SessionKind::Claude => synth::from_claude_screen(&rows, &folder.dir),
-            SessionKind::Codex => synth::from_codex_screen(&rows, &folder.dir),
-            SessionKind::Shell => None,
-        }
+        synth::from_screen(record.kind, &rows, &folder.dir)
     }
 
     pub(crate) fn perms_note_report(
@@ -150,7 +146,7 @@ impl Hub {
                 return;
             };
             let cwd = record.cwd.canonical().unwrap_or(record.cwd);
-            match synth::from_hook(payload, &cwd) {
+            match synth::claude::from_hook(payload, &cwd) {
                 Some(request) => {
                     self.perms().set_pending(session, request.clone());
                     let runtime = std::sync::Arc::clone(self.perms());
@@ -188,7 +184,7 @@ impl Hub {
             return;
         };
         if !record.kind.is_agent()
-            || (record.kind == SessionKind::Claude && self.perms().pending_for(id).is_some())
+            || (record.kind.traits().hooks_ask_permission && self.perms().pending_for(id).is_some())
         {
             return;
         }
@@ -207,9 +203,14 @@ impl Hub {
             .as_ref()
             .and_then(|r| r.launch.clone())
             .unwrap_or_default();
-        let is_claude_session = record
-            .as_ref()
-            .is_some_and(|r| r.kind == SessionKind::Claude);
+        let (is_claude_session, codex_launch) = match record.as_ref().map(|r| r.kind) {
+            Some(SessionKind::Claude) => (true, None),
+            Some(SessionKind::Codex) => (
+                false,
+                Some((launch.approval.as_deref(), launch.sandbox.as_deref())),
+            ),
+            Some(SessionKind::Shell) | None => (false, None),
+        };
         let (mut sources, managed_only) = claude::sources(
             &folder,
             &env,
@@ -217,10 +218,6 @@ impl Hub {
             launch.permission_mode.as_deref(),
         );
         claude::mark_overridden(&mut sources, &folder.anchors(&env, claude::File::Local));
-        let codex_launch = record
-            .as_ref()
-            .filter(|r| r.kind == SessionKind::Codex)
-            .map(|_| (launch.approval.as_deref(), launch.sandbox.as_deref()));
         let codex = codex::view(&folder, &env, codex_launch);
         let pending = record
             .as_ref()
@@ -257,16 +254,21 @@ impl Hub {
     fn perms_agent(
         body: &AllowBody,
         record: Option<&SessionRecord>,
-    ) -> Result<&'static str, HubError> {
+    ) -> Result<SessionKind, HubError> {
         match body.agent.as_deref().map(str::trim) {
-            Some("claude") => Ok("claude"),
-            Some("codex") => Ok("codex"),
-            Some(other) => Err(invalid(format!("unknown agent {other:?}: claude or codex"))),
-            None if !body.patterns.is_empty() || body.setting.is_some() => Ok("codex"),
-            None => Ok(match record.map(|r| r.kind) {
-                Some(SessionKind::Codex) => "codex",
-                _ => "claude",
-            }),
+            Some(name) => SessionKind::parse(name)
+                .filter(|kind| kind.is_agent())
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "unknown agent {name:?}: {}",
+                        crate::agent::agents_or()
+                    ))
+                }),
+            None if !body.patterns.is_empty() || body.setting.is_some() => Ok(SessionKind::Codex),
+            None => Ok(record
+                .map(|r| r.kind)
+                .filter(|kind| kind.is_agent())
+                .unwrap_or(SessionKind::DEFAULT_AGENT)),
         }
     }
 
@@ -294,17 +296,22 @@ impl Hub {
                 "give exactly one of rules (Claude), patterns (Codex rules), or setting + value (Codex)",
             ));
         }
-        let plan = if !body.rules.is_empty() {
-            if agent != "claude" {
+        let plan = match agent {
+            SessionKind::Claude if !body.rules.is_empty() => {
+                self.plan_claude(body, &folder, &env, record.as_ref())?
+            }
+            SessionKind::Codex if !body.rules.is_empty() => {
                 return Err(invalid(
                     "rules are Claude Code rules; Codex takes patterns or a setting",
                 ));
             }
-            self.plan_claude(body, &folder, &env, record.as_ref())?
-        } else if !body.patterns.is_empty() {
-            self.plan_codex_rules(body, &folder, &env)?
-        } else {
-            Self::plan_codex_setting(body, &folder, &env)?
+            SessionKind::Claude | SessionKind::Codex if !body.patterns.is_empty() => {
+                self.plan_codex_rules(body, &folder, &env)?
+            }
+            SessionKind::Claude | SessionKind::Codex => {
+                Self::plan_codex_setting(body, &folder, &env)?
+            }
+            SessionKind::Shell => return Err(invalid("a shell has no permission rules")),
         };
         Ok((plan, folder, record))
     }
@@ -321,7 +328,7 @@ impl Hub {
         }
         let file = claude::File::parse(body.file.as_deref().unwrap_or("local")).map_err(invalid)?;
         if file == claude::File::User {
-            env.user_layer(false).map_err(invalid)?;
+            env.user_layer(SessionKind::Claude).map_err(invalid)?;
         }
         let anchors = folder.anchors(env, file);
         let mut rules = Vec::new();
@@ -394,7 +401,7 @@ impl Hub {
             .map(|v| v.sentence.clone())
             .collect();
         let preview = Preview {
-            agent: "claude",
+            agent: SessionKind::Claude,
             file: file.as_str().to_owned(),
             diff: edit::unified_diff(
                 &target.path.display().to_string(),
@@ -447,7 +454,7 @@ impl Hub {
         let mut lines = Vec::new();
         for pattern in &body.patterns {
             let candidate =
-                synth::codex_candidate(pattern.clone(), "custom", &anchors, folder.repo())
+                synth::codex::candidate(pattern.clone(), "custom", &anchors, folder.repo())
                     .map_err(invalid)?;
             lines.push((candidate.pattern.clone(), candidate.text.clone()));
             views.push(RuleView {
@@ -463,7 +470,7 @@ impl Hub {
             ));
         }
         if user {
-            env.user_layer(true).map_err(invalid)?;
+            env.user_layer(SessionKind::Codex).map_err(invalid)?;
         }
         let path = codex::rules_path(user, folder, env);
         if !user {
@@ -507,7 +514,7 @@ impl Hub {
             claude::git_state(&path)
         };
         let preview = Preview {
-            agent: "codex",
+            agent: SessionKind::Codex,
             file: if user { "user" } else { "project" }.to_owned(),
             diff: edit::unified_diff(
                 &path.display().to_string(),
@@ -548,7 +555,7 @@ impl Hub {
             .filter(|v| !v.is_empty())
             .ok_or_else(|| invalid("give the setting's value"))?;
         if setting == codex::Setting::TrustLevel {
-            env.user_layer(true).map_err(invalid)?;
+            env.user_layer(SessionKind::Codex).map_err(invalid)?;
         }
         let (path, old, new_text) =
             codex::plan_setting(setting, value, folder, env).map_err(invalid)?;
@@ -581,7 +588,7 @@ impl Hub {
             claude::git_state(&path)
         };
         let preview = Preview {
-            agent: "codex",
+            agent: SessionKind::Codex,
             file: if setting == codex::Setting::TrustLevel { "user" } else { "project" }.to_owned(),
             diff: edit::unified_diff(&path.display().to_string(), old.as_deref().unwrap_or(""), &new_text),
             base: if activation == codex::Activation::default() {
@@ -685,7 +692,7 @@ impl Hub {
             preview.written = true;
             eprintln!(
                 "fw hub: perms: {} wrote {} to {} ({} file) for {}",
-                preview.agent,
+                preview.agent.as_str(),
                 preview.added.join(" | "),
                 preview.path.display(),
                 preview.file,
@@ -768,11 +775,7 @@ impl Hub {
             return (false, "the session has no terminal on this hub".into());
         };
         let rows = pty.screen_text(TextSource::Visible).lines;
-        let on_screen = match record.kind {
-            SessionKind::Claude => synth::from_claude_screen(&rows, &folder.dir),
-            SessionKind::Codex => synth::from_codex_screen(&rows, &folder.dir),
-            SessionKind::Shell => None,
-        };
+        let on_screen = synth::from_screen(record.kind, &rows, &folder.dir);
         if !on_screen
             .as_ref()
             .is_some_and(|s| same_request(s, &request))
@@ -847,16 +850,15 @@ impl Hub {
             .perms()
             .journal()
             .suggestions(&folder.key(), since, |entry| {
-                entry.rules.iter().any(|r| match (entry.agent.as_str(), r) {
-                    ("codex", Value::Array(words)) => {
-                        let words: Vec<String> = words
-                            .iter()
-                            .filter_map(|w| w.as_str().map(str::to_owned))
-                            .collect();
-                        !allowed_codex(&words)
+                let agent = SessionKind::parse(&entry.agent);
+                entry.rules.iter().any(|r| match agent {
+                    Some(SessionKind::Claude) => {
+                        r.as_str().is_some_and(|rule| !allowed_claude(rule))
                     }
-                    (_, Value::String(rule)) => !allowed_claude(rule),
-                    _ => false,
+                    Some(SessionKind::Codex) => {
+                        words_of(r).is_some_and(|words| !allowed_codex(&words))
+                    }
+                    Some(SessionKind::Shell) | None => false,
                 })
             });
         let mut out = Vec::new();
@@ -864,13 +866,9 @@ impl Hub {
             let views: Vec<Value> = s
                 .rules
                 .iter()
-                .filter_map(|r| match (s.agent.as_str(), r) {
-                    ("codex", Value::Array(words)) => {
-                        let words: Vec<String> = words.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect();
-                        let c = synth::codex_candidate(words, "suggested", &anchors, folder.repo()).ok()?;
-                        Some(json!({"pattern": c.pattern, "rule": c.text, "risk": c.risk, "sentence": c.sentence}))
-                    }
-                    (_, Value::String(raw)) => {
+                .filter_map(|r| match SessionKind::parse(&s.agent)? {
+                    SessionKind::Claude => {
+                        let raw = r.as_str()?;
                         let parsed = rule::Rule::parse(raw).ok()?;
                         Some(json!({
                             "rule": raw,
@@ -878,7 +876,12 @@ impl Hub {
                             "sentence": rule::describe(&parsed, &anchors),
                         }))
                     }
-                    _ => None,
+                    SessionKind::Codex => {
+                        let words = words_of(r)?;
+                        let c = synth::codex::candidate(words, "suggested", &anchors, folder.repo()).ok()?;
+                        Some(json!({"pattern": c.pattern, "rule": c.text, "risk": c.risk, "sentence": c.sentence}))
+                    }
+                    SessionKind::Shell => None,
                 })
                 .collect();
             if views.iter().any(|v| v["risk"]["dangerous"] == true) || views.is_empty() {
@@ -902,6 +905,15 @@ impl Hub {
             "skipped_dangerous": skipped,
         }))
     }
+}
+
+fn words_of(rule: &Value) -> Option<Vec<String>> {
+    Some(
+        rule.as_array()?
+            .iter()
+            .filter_map(|w| w.as_str().map(str::to_owned))
+            .collect(),
+    )
 }
 
 fn same_request(screen: &synth::Request, request: &synth::Request) -> bool {
@@ -931,11 +943,8 @@ pub fn yes_key(kind: SessionKind, rows: &[String]) -> Option<&'static str> {
         })
         .collect();
     match kind {
-        SessionKind::Claude => options.iter().any(|o| o == "1. Yes").then_some("1"),
-        SessionKind::Codex => options
-            .iter()
-            .any(|o| o == "1. Yes, proceed (y)" || o == "Yes (y)")
-            .then_some("y"),
+        SessionKind::Claude => synth::claude::yes_key(&options),
+        SessionKind::Codex => synth::codex::yes_key(&options),
         SessionKind::Shell => None,
     }
 }

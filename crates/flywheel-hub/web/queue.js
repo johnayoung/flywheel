@@ -69,7 +69,7 @@ window.FwHubQueue = function (ctx) {
   async function add(id, prompt, trigger) {
     const session = sessionById(id);
     if (!canQueue(session)) {
-      toast("Prompts queue for Claude Code and Codex sessions only.", { tone: "bad" });
+      toast(`Prompts queue for ${window.FwHubAgents.every} sessions only.`, { tone: "bad" });
       return null;
     }
     const answer = await api("POST", `/api/sessions/${id}/queue`, { text: prompt, when: trigger || "done" });
@@ -124,7 +124,7 @@ window.FwHubQueue = function (ctx) {
   function open(id, focusAdd) {
     const session = sessionById(id);
     if (!canQueue(session)) {
-      toast("Prompts queue for Claude Code and Codex sessions only.", { tone: "bad" });
+      toast(`Prompts queue for ${window.FwHubAgents.every} sessions only.`, { tone: "bad" });
       return;
     }
     ctx.onOpen();

@@ -77,8 +77,9 @@ impl CreateFanout {
         for (i, spec) in self.candidates.iter().enumerate() {
             if !spec.kind.is_agent() {
                 return Err(format!(
-                    "candidate {}: a fan-out runs agents (claude or codex), not a {}",
+                    "candidate {}: a fan-out runs agents ({}), not a {}",
                     i + 1,
+                    crate::agent::agents_or(),
                     spec.kind.as_str()
                 ));
             }

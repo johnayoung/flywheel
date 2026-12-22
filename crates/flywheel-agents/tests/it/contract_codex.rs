@@ -46,6 +46,7 @@ both_transports!(
     turn_failed_is_error_stop_without_failure,
     malformed_lines_become_raw_and_run_completes,
     crash_without_turn_completed_is_agent_exit,
+    a_clean_exit_before_the_turn_finishes_is_a_failure,
     working_directory_and_environment_respected,
     cancel_kills_the_process_tree,
     usage_limit_is_a_fault_with_a_reset_time,
@@ -172,6 +173,16 @@ async fn crash_without_turn_completed_is_agent_exit(transport: &str) {
             .contains("fatal explosion")
     );
     assert_eq!(run.stop.reason, StopReason::Unknown);
+}
+
+async fn a_clean_exit_before_the_turn_finishes_is_a_failure(transport: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (run, _) = drive(on(transport, "quiet_exit", dir.path())).await;
+    assert_eq!(run.final_text, "half an answer");
+    assert!(!run.stop.finished);
+    let failure = run.failure.unwrap();
+    assert_eq!(failure.error_type, "agent_process_exited");
+    assert_eq!(failure.exit_code, Some(0));
 }
 
 async fn working_directory_and_environment_respected(transport: &str) {

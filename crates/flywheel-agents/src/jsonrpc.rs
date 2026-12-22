@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 pub const PROTOCOL: &str = "jsonrpc";
 pub const METHOD_NOT_FOUND: i64 = -32601;
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcError {
@@ -78,6 +80,14 @@ pub fn parse_incoming(obj: &Map<String, Value>) -> Option<Incoming> {
         (None, _) => return None,
     };
     Some(Incoming::Response { id, result })
+}
+
+pub fn frame_id(obj: &Map<String, Value>) -> Option<u64> {
+    obj.get("id").and_then(Value::as_u64)
+}
+
+pub fn no_result(agent: &str, step: &str) -> AgentError {
+    AgentError::AgentProtocol(format!("{agent} answered {step} without a result"))
 }
 
 type Waiter = oneshot::Sender<Result<Value, String>>;
@@ -242,11 +252,18 @@ impl RpcChannel {
     }
 }
 
+struct Handshake {
+    agent: &'static str,
+    timeout: Duration,
+    deadline: Instant,
+}
+
 pub struct RpcProcess {
     process: Box<dyn RunningProcess>,
     recorder: Arc<RunRecorder>,
     rpc: Arc<RpcChannel>,
     exit_grace: Duration,
+    handshake: Option<Handshake>,
     finished: bool,
     eof: bool,
 }
@@ -263,9 +280,19 @@ impl RpcProcess {
             recorder,
             rpc,
             exit_grace,
+            handshake: None,
             finished: false,
             eof: false,
         }
+    }
+
+    pub fn with_handshake_timeout(mut self, agent: &'static str, timeout: Duration) -> Self {
+        self.handshake = Some(Handshake {
+            agent,
+            timeout,
+            deadline: Instant::now() + timeout,
+        });
+        self
     }
 
     pub fn is_finished(&self) -> bool {
@@ -291,7 +318,10 @@ impl RpcProcess {
         );
     }
 
-    pub async fn next_frame(&mut self) -> Result<Option<String>, AgentError> {
+    pub async fn next_frame(
+        &mut self,
+        awaited: Option<&str>,
+    ) -> Result<Option<String>, AgentError> {
         while !self.eof {
             let read = if self.finished {
                 match tokio::time::timeout(self.exit_grace, self.process.next_line()).await {
@@ -300,6 +330,15 @@ impl RpcProcess {
                         self.process.kill(DEFAULT_KILL_GRACE).await;
                         Ok(None)
                     }
+                }
+            } else if let Some((step, handshake)) = awaited.zip(self.handshake.as_ref()) {
+                match tokio::time::timeout_at(handshake.deadline, self.process.next_line()).await {
+                    Ok(read) => read,
+                    Err(_) => Err(AgentError::AgentStartup(format!(
+                        "{} did not finish its handshake within {}s: no usable answer to {step}",
+                        handshake.agent,
+                        handshake.timeout.as_secs_f64()
+                    ))),
                 }
             } else {
                 self.process.next_line().await

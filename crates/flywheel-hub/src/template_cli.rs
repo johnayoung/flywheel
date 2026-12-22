@@ -91,7 +91,7 @@ struct SaveArgs {
     /// Template name (unique in the workspace).
     name: String,
     /// claude or codex (required unless --edit).
-    #[arg(long, value_parser = ["claude", "codex"], required_unless_present = "edit")]
+    #[arg(long, value_parser = crate::agent::agent_parser(), required_unless_present = "edit")]
     kind: Option<String>,
     #[command(flatten)]
     launch: LaunchFlags,

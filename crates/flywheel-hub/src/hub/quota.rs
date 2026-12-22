@@ -85,7 +85,7 @@ impl Hub {
         let Some(asked) = asked.map(str::trim).filter(|a| !a.is_empty()) else {
             return Ok(from.account.clone());
         };
-        let known: Vec<String> = if from.kind == SessionKind::Claude {
+        let known: Vec<String> = if from.kind.traits().takes_account {
             crate::accounts::list(self.state_dir())
                 .into_iter()
                 .map(|a| a.name)

@@ -575,7 +575,7 @@ window.FwHubCommands = function (ctx) {
     const focusedAction = focusedCard && active.matches("button") ? [...focusedCard.querySelectorAll("button")].indexOf(active) : -1;
     let empty = null;
     if (!source) {
-      empty = "Commands appear here when a Claude Code or Codex session in this workspace suggests a code block.";
+      empty = `Commands appear here when a ${window.FwHubAgents.either} session in this workspace suggests a code block.`;
     } else if (ui.loading === source.id && !cache[source.id]) {
       empty = "Reading the transcript…";
     } else if (ui.error) {

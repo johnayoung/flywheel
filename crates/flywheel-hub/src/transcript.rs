@@ -1,6 +1,6 @@
-use crate::agent::{SessionKind, claude_transcript, codex_rollout, is_conversation_id};
+use crate::agent::{self, SessionKind, is_conversation_id};
 pub(crate) use crate::agentlog::Format;
-use crate::agentlog::{self, Event, JsonlTail, Line, PartKind, Read, Role};
+use crate::agentlog::{self, Event, JsonlTail, Line, Read, Role};
 pub use crate::agentlog::{MAX_LINE_BYTES, READ_CHUNK};
 use crate::commands::{
     Command, CommandSource, MAX_BLOCK_BYTES, bang_spans, copyable, fenced_blocks, is_shell,
@@ -128,28 +128,8 @@ impl Tail {
         let _ = log.read(None, &mut |read| match read {
             Read::Restart => codex.total = None,
             Read::Line { bytes, start } => {
-                if let Some(drafts) = telemetry
-                    .as_deref_mut()
-                    .filter(|_| *format == Format::Codex && !*usage_only)
-                    && crate::telemetry::codex::relevant(bytes)
-                    && let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
-                {
-                    drafts.extend(crate::telemetry::codex::line(
-                        &value,
-                        crate::telemetry::now_ms(),
-                    ));
-                }
-                if let Some(drafts) = telemetry
-                    .as_deref_mut()
-                    .filter(|_| *format == Format::Claude && !*usage_only)
-                    && contains(bytes, b"\"queue-operation\"")
-                    && contains(bytes, b"<task-notification>")
-                    && let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes)
-                {
-                    drafts.extend(crate::telemetry::claude::queued_background_ends(
-                        &value,
-                        crate::telemetry::now_ms(),
-                    ));
+                if let Some(drafts) = telemetry.as_deref_mut().filter(|_| !*usage_only) {
+                    drafts.extend(format.drafts(bytes));
                 }
                 line(*format, *usage_only, codex, bytes, start, each);
             }
@@ -165,19 +145,8 @@ fn line(
     start: u64,
     each: &mut dyn FnMut(Item),
 ) {
-    let text = !usage_only
-        && match format {
-            Format::Claude => {
-                contains(bytes, b"\"type\":\"text\"") && contains(bytes, b"\"type\":\"assistant\"")
-            }
-            Format::Codex => contains(bytes, b"\"output_text\""),
-        };
-    let usage = match format {
-        Format::Claude => {
-            contains(bytes, b"\"usage\"") && contains(bytes, b"\"type\":\"assistant\"")
-        }
-        Format::Codex => contains(bytes, b"token_count") || contains(bytes, b"turn_context"),
-    };
+    let text = !usage_only && format.has_reply(bytes);
+    let usage = format.has_usage(bytes);
     if !text && !usage {
         return;
     }
@@ -202,10 +171,6 @@ fn line(
     }
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 fn reply_of(format: Format, line: Line) -> Option<Reply> {
     line.events.into_iter().find_map(|event| match event {
         Event::Text {
@@ -213,20 +178,7 @@ fn reply_of(format: Format, line: Line) -> Option<Reply> {
             id,
             parts,
         } => {
-            let texts: Vec<String> = match format {
-                Format::Claude => parts.into_iter().map(|p| p.text).collect(),
-                Format::Codex => {
-                    let outputs: Vec<String> = parts
-                        .into_iter()
-                        .filter(|p| p.kind == PartKind::Output)
-                        .map(|p| p.text)
-                        .collect();
-                    if outputs.is_empty() {
-                        return None;
-                    }
-                    vec![outputs.concat()]
-                }
-            };
+            let texts = format.reply_texts(parts)?;
             Some(Reply {
                 message_id: id,
                 timestamp: line.timestamp.clone(),
@@ -744,32 +696,20 @@ impl CommandBook {
             log.missed = None;
             match kind {
                 SessionKind::Claude => {
-                    if let Some(path) = payload
-                        .get("transcript_path")
-                        .and_then(|p| p.as_str())
-                        .map(PathBuf::from)
-                        .filter(|p| p.is_absolute() && p.extension().is_some_and(|e| e == "jsonl"))
-                    {
+                    if let Some(path) = agent::claude::named_transcript(payload) {
                         log.hinted = Some(path);
                     }
                 }
-                SessionKind::Codex if event == "notify" => {
-                    let message = payload
-                        .get("last-assistant-message")
-                        .and_then(|m| m.as_str());
-                    if let Some(message) = message.filter(|m| !m.trim().is_empty()) {
-                        let turn = payload
-                            .get("turn-id")
-                            .and_then(|t| t.as_str())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("notify-{}", log.next_seq));
+                SessionKind::Codex => {
+                    if let Some((turn, message)) = agent::codex::final_message(event, payload) {
+                        let turn = turn.unwrap_or_else(|| format!("notify-{}", log.next_seq));
                         if log.notified.len() == MAX_PENDING_NOTIFY {
                             log.notified.pop_front();
                         }
-                        log.notified.push_back((turn, message.to_owned()));
+                        log.notified.push_back((turn, message));
                     }
                 }
-                _ => {}
+                SessionKind::Shell => {}
             }
         }
         self.wake();
@@ -777,33 +717,26 @@ impl CommandBook {
 
     pub fn note_stop(&self, record: &SessionRecord, payload: &serde_json::Value) -> Refreshed {
         let mut added = Refreshed::default();
-        let Some(text) = payload
-            .get("last_assistant_message")
-            .and_then(|m| m.as_str())
-            .filter(|m| !m.trim().is_empty())
-        else {
+        let last = match record.kind {
+            SessionKind::Claude => agent::claude::final_message(payload),
+            SessionKind::Codex | SessionKind::Shell => None,
+        };
+        let Some((turn, text)) = last.filter(|_| record.runs_agent()) else {
             return added;
         };
-        if !record.runs_agent() || record.kind != SessionKind::Claude {
-            return added;
-        }
         let conversation = record.agent_session_id.clone();
         let entry = self.entry(&record.id);
         let mut log = entry.log();
         if log.gone {
             return added;
         }
-        let turn = payload
-            .get("prompt_id")
-            .and_then(|p| p.as_str())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{}", log.next_seq));
+        let turn = turn.unwrap_or_else(|| format!("{}", log.next_seq));
         let reply = Reply {
             message_id: format!("stop-{turn}"),
             timestamp: Some(
                 chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             ),
-            texts: vec![text.to_owned()],
+            texts: vec![text.clone()],
         };
         log.add_reply(
             &reply,
@@ -837,11 +770,13 @@ impl CommandBook {
                     return Some((path.to_path_buf(), Format::Claude));
                 }
                 let dir = self.claude_config_dir.as_deref()?;
-                claude_transcript(dir, &record.cwd, conversation?).map(|p| (p, Format::Claude))
+                agent::claude::transcript(dir, &record.cwd, conversation?)
+                    .map(|p| (p, Format::Claude))
             }
             SessionKind::Codex => {
                 let thread = conversation.filter(|c| is_conversation_id(c))?;
-                codex_rollout(self.codex_home.as_deref()?, thread).map(|p| (p, Format::Codex))
+                agent::codex::rollout(self.codex_home.as_deref()?, thread)
+                    .map(|p| (p, Format::Codex))
             }
             SessionKind::Shell => None,
         }
@@ -937,8 +872,11 @@ impl CommandBook {
         }
         if let Some(tail) = log.tail.take() {
             let tail = log.drain(tail, &mut added);
-            if tail.format == Format::Claude {
-                log.follow_subagents(&tail.path.clone(), conversation.as_deref());
+            match tail.format {
+                Format::Claude => {
+                    log.follow_subagents(&tail.path.clone(), conversation.as_deref());
+                }
+                Format::Codex => {}
             }
             log.tail = Some(tail);
         }
@@ -1349,7 +1287,7 @@ impl Hub {
             .into());
         }
         let text = text.trim_end_matches(['\n', '\r']);
-        let bytes = if bracketed && record.kind == SessionKind::Claude && record.runs_agent() {
+        let bytes = if bracketed && record.kind.traits().ctrl_j_newline && record.runs_agent() {
             typed_prompt_bytes(text)
         } else {
             paste_bytes(text, bracketed)
@@ -1565,7 +1503,7 @@ mod tests {
         std::fs::create_dir_all(&cwd).unwrap();
         let project = config
             .join("projects")
-            .join(crate::agent::claude_project_dir_name(&cwd));
+            .join(crate::agent::claude::project_dir_name(&cwd));
         std::fs::create_dir_all(&project).unwrap();
         let path = project.join(format!("{conversation}.jsonl"));
         let book = CommandBook::new(Some(config), None, None);
@@ -1817,7 +1755,7 @@ mod tests {
             &bare("assistant", "output_text", "```sh\nhostname\n```"),
         );
         assert_eq!(
-            codex_rollout(&home, thread).as_deref(),
+            agent::codex::rollout(&home, thread).as_deref(),
             Some(rollout.as_path())
         );
         book.entry("s1").log().missed = None;

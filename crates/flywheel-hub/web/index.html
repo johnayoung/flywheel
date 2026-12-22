@@ -490,19 +490,13 @@
         <span class="field-label">First prompt <span class="field-hint">optional &middot; sent as the first turn &middot; Ctrl Enter launches</span></span>
         <textarea id="agent-prompt" rows="4" spellcheck="true" placeholder="What should it do?"></textarea>
       </label>
-      <div class="ao-row">
+      <div class="ao-row" id="agent-options">
         <label class="ao-field"><span class="field-label">Model</span>
           <input id="agent-model" list="agent-models" maxlength="100" autocomplete="off" spellcheck="false"></label>
         <datalist id="agent-models"></datalist>
-        <label class="ao-field claude-only" id="ao-account" hidden><span class="field-label">Account <span class="field-hint">fw hub account</span></span>
+        <label class="ao-field" id="ao-account" hidden><span class="field-label">Account <span class="field-hint">fw hub account</span></span>
           <select id="agent-account"></select></label>
-        <p class="field-hint account-note claude-only" id="agent-account-note" hidden></p>
-        <label class="ao-field claude-only"><span class="field-label">Permissions</span>
-          <select id="agent-mode"></select></label>
-        <label class="ao-field codex-only"><span class="field-label">Approval</span>
-          <select id="agent-approval"></select></label>
-        <label class="ao-field codex-only"><span class="field-label">Sandbox</span>
-          <select id="agent-sandbox"></select></label>
+        <p class="field-hint account-note" id="agent-account-note" hidden></p>
       </div>
       <p class="agent-warn" id="agent-warn" role="alert" hidden></p>
     </fieldset>
@@ -709,7 +703,7 @@
       <h2 id="rla-title">Relaunch every agent session</h2>
     </header>
     <p class="sheet-body" id="rla-body"></p>
-    <label class="import-update"><input type="checkbox" id="rla-update"> update Claude Code first: runs claude update on this machine</label>
+    <label class="import-update"><input type="checkbox" id="rla-update"> <span id="rla-update-what"></span></label>
     <p class="cwt-state" id="rla-state" role="status"></p>
     <footer class="sheet-foot">
       <button type="submit" class="slab ghost" value="cancel">Cancel</button>
@@ -928,8 +922,6 @@
       <select id="search-kind" aria-label="Kind">
         <option value="">any kind</option>
         <option value="shell">shells</option>
-        <option value="claude">claude</option>
-        <option value="codex">codex</option>
       </select>
       <span class="search-sources" role="group" aria-label="Sources">
         <label class="cmd-check"><input type="checkbox" id="search-src-scrollback" checked> terminal</label>
@@ -959,6 +951,7 @@
 <script src="/assets/vendor/addon-web-links/addon-web-links.js"></script>
 <script src="/assets/vendor/addon-search/addon-search.js"></script>
 <script src="/assets/fmt.js"></script>
+<script src="/assets/agents.js"></script>
 <script src="/assets/commands.js"></script>
 <script src="/assets/replies.js"></script>
 <script src="/assets/reply-marks.js"></script>

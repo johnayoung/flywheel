@@ -97,6 +97,7 @@ async fn handshake_sends_policy_with_the_turn_so_codex_persists_no_trust() {
 #[tokio::test]
 async fn permission_policies_map_to_sandbox_and_approval() {
     for (policy, approval, sandbox) in [
+        (PermissionPolicy::Auto, "never", "dangerFullAccess"),
         (PermissionPolicy::Supervised, "on-request", "workspaceWrite"),
         (PermissionPolicy::ReadOnly, "never", "readOnly"),
         (PermissionPolicy::Plan, "never", "readOnly"),
@@ -104,13 +105,19 @@ async fn permission_policies_map_to_sandbox_and_approval() {
         let dir = tempfile::tempdir().unwrap();
         let builder = scenario(dir.path(), "happy")
             .policy(policy)
-            .option("add_dirs", json!(["/extra"]));
-        run(builder).await;
+            .option("add_dirs", json!(["/extra", "sibling"]));
+        let (_, sink) = run(builder).await;
         let turn = sent(dir.path(), "turn/start");
         assert_eq!(turn["approvalPolicy"], approval);
+        assert_eq!(turn["approvalsReviewer"], "user");
         assert_eq!(turn["sandboxPolicy"]["type"], sandbox);
+        let dropped = warnings(&sink).iter().any(|w| w.contains("add_dirs"));
+        assert_eq!(dropped, sandbox == "readOnly", "{policy}");
         if policy == PermissionPolicy::Supervised {
-            assert_eq!(turn["sandboxPolicy"]["writableRoots"], json!(["/extra"]));
+            assert_eq!(
+                turn["sandboxPolicy"]["writableRoots"],
+                json!(["/extra", dir.path().join("sibling")])
+            );
         }
         let mode = turn.pointer("/collaborationMode/mode");
         assert_eq!(mode.is_some(), policy == PermissionPolicy::Plan);
@@ -274,6 +281,53 @@ async fn a_handshake_refusal_is_a_startup_failure() {
         assert_eq!(failure.error_type, "agent_startup_failed");
         assert!(failure.message.contains(reason), "{}", failure.message);
     }
+}
+
+#[tokio::test]
+async fn an_unusable_frame_fails_the_run_instead_of_hanging_it() {
+    for (name, error_type, reason) in [
+        ("no_result", "agent_protocol_error", "without a result"),
+        ("truncated_end", "agent_protocol_error", "turn/completed"),
+        ("silent", "agent_startup_failed", "handshake"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let grace = if name == "silent" { 0.3 } else { 60.0 };
+        let builder = scenario(dir.path(), name).option("handshake_timeout_seconds", json!(grace));
+        let (done, sink) = run(builder).await;
+        let failure = done.failure.unwrap();
+        assert_eq!(failure.error_type, error_type, "{name}");
+        assert!(failure.message.contains(reason), "{}", failure.message);
+        assert!(warnings(&sink).is_empty(), "{:?}", warnings(&sink));
+        if name == "truncated_end" {
+            assert_eq!(done.final_text, "half an answer");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_handshake_deadline_does_not_bound_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let builder = scenario(dir.path(), "control").option("handshake_timeout_seconds", json!(2.0));
+    let mut active = working(builder).await;
+    let past = tokio::time::timeout(Duration::from_millis(2500), active.events.recv()).await;
+    assert!(past.is_err(), "{past:?}");
+    let control = active.control.clone().unwrap();
+    control.inject_message("on".into()).await.unwrap();
+    let done = active.finish().await;
+    assert!(done.failure.is_none(), "{:?}", done.failure);
+}
+
+#[tokio::test]
+async fn an_error_reported_only_by_the_turn_end_keeps_its_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (done, sink) = run(scenario(dir.path(), "late_failure")).await;
+    let fault = done.fault.unwrap();
+    assert_eq!(fault.kind, "infra");
+    assert_eq!(fault.message, "Codex: the model is overloaded");
+    assert_eq!(sink.events_of(EventType::Error).len(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let (_, sink) = run(scenario(dir.path(), "turn_failed")).await;
+    assert_eq!(sink.events_of(EventType::Error).len(), 1);
 }
 
 #[tokio::test]

@@ -71,7 +71,7 @@ window.FwHubReplies = function (ctx) {
   function copyLast(id = state.attached) {
     const agent = agentOf(sessionById(id));
     if (!agent) {
-      ctx.toast("No agent session here: copy last reply takes a Claude Code or Codex session's.", { timeout: 2500 });
+      ctx.toast(`No agent session here: copy last reply takes a ${window.FwHubAgents.either} session's.`, { timeout: 2500 });
       return false;
     }
     const newest = (list) => (list && list.length ? list[0] : null);
@@ -198,7 +198,7 @@ window.FwHubReplies = function (ctx) {
   function render(list, source) {
     let empty = null;
     const replies = source ? cache[source.id] : null;
-    if (!source) empty = "Replies appear here when a Claude Code or Codex session in this workspace answers.";
+    if (!source) empty = `Replies appear here when a ${window.FwHubAgents.either} session in this workspace answers.`;
     else if (!replies) empty = "Reading the transcript…";
     else if (!replies.length) empty = `${source.name} has not replied yet.`;
     if (source && !replies) ensure(source.id);

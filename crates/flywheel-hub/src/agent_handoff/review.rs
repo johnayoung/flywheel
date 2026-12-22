@@ -79,21 +79,6 @@ pub struct Findings {
     pub truncated: bool,
 }
 
-pub fn read_only_launch(kind: SessionKind) -> AgentLaunch {
-    match kind {
-        SessionKind::Claude => AgentLaunch {
-            permission_mode: Some("plan".into()),
-            ..AgentLaunch::default()
-        },
-        SessionKind::Codex => AgentLaunch {
-            approval: Some("never".into()),
-            sandbox: Some("read-only".into()),
-            ..AgentLaunch::default()
-        },
-        SessionKind::Shell => AgentLaunch::default(),
-    }
-}
-
 fn reviewer_model(
     request: &ReviewRequest,
     author: &SessionRecord,
@@ -126,8 +111,9 @@ fn pin_plan_model(
     launch: &mut AgentLaunch,
     models: &[crate::usage::ModelUsage],
 ) -> Option<String> {
-    if kind != SessionKind::Claude || launch.permission_mode.as_deref() != Some("plan") {
-        return None;
+    match kind {
+        SessionKind::Claude if launch.permission_mode.as_deref() == Some("plan") => {}
+        SessionKind::Claude | SessionKind::Codex | SessionKind::Shell => return None,
     }
     let alias = launch.model.clone()?;
     let family = claude_alias(&alias)?;
@@ -150,13 +136,6 @@ fn pin_plan_model(
          model (haiku ran as sonnet, ~13x the cost); name a full id (--model claude-{family}-...) \
          to keep it"
     ))
-}
-
-fn other(kind: SessionKind) -> SessionKind {
-    match kind {
-        SessionKind::Codex => SessionKind::Claude,
-        _ => SessionKind::Codex,
-    }
 }
 
 pub fn review_prompt(
@@ -280,7 +259,9 @@ impl Hub {
         if let Some(kind) = request.kind
             && !kind.is_agent()
         {
-            return Err(StateError::Invalid("a reviewer is claude or codex".into()).into());
+            return Err(
+                StateError::Invalid(format!("a reviewer is {}", agent::agents_or())).into(),
+            );
         }
         let review = crate::review::read(tools, &target).map_err(StateError::Conflict)?;
         let diff =
@@ -307,19 +288,22 @@ impl Hub {
                 let preferred = self.tunables().reviewer.preferred(author.record.kind);
                 if installed(preferred) {
                     (preferred, None)
-                } else if installed(other(preferred)) {
+                } else if let Some(other) =
+                    SessionKind::agents().find(|kind| *kind != preferred && installed(*kind))
+                {
                     (
-                        other(preferred),
+                        other,
                         Some(format!(
                             "{} is not installed here: the reviewer is {}",
                             preferred.as_str(),
-                            other(preferred).as_str()
+                            other.as_str()
                         )),
                     )
                 } else {
-                    return Err(StateError::Invalid(
-                        "neither claude nor codex is installed on this hub's PATH".into(),
-                    )
+                    return Err(StateError::Invalid(format!(
+                        "neither {} is installed on this hub's PATH",
+                        agent::agent_names().collect::<Vec<_>>().join(" nor ")
+                    ))
                     .into());
                 }
             }
@@ -334,7 +318,7 @@ impl Hub {
             REVIEW_DIFF_BYTES,
         );
         let tunables = self.tunables();
-        let mut read_only = read_only_launch(kind);
+        let mut read_only = AgentLaunch::read_only(kind);
         read_only.model = reviewer_model(request, &author.record, kind);
         let mut launch = tunables
             .agent_defaults
@@ -447,8 +431,7 @@ impl Hub {
             kind,
             cwd: author.cwd.clone(),
             command: vec![program.to_string_lossy().into_owned()],
-            agent_session_id: (kind == SessionKind::Claude)
-                .then(|| uuid::Uuid::new_v4().hyphenated().to_string()),
+            agent_session_id: kind.new_conversation(),
             created_at: Utc::now(),
             state: SessionState::Running,
             fallback_command: None,
@@ -461,7 +444,7 @@ impl Hub {
             account: author
                 .account
                 .clone()
-                .filter(|_| kind == SessionKind::Claude),
+                .filter(|_| kind.traits().takes_account),
             continues: None,
             opened_by: None,
             handoffs: Vec::new(),
@@ -658,8 +641,8 @@ mod tests {
         assert_eq!(ReviewerChoice::Other.preferred(Shell), Claude);
         assert_eq!(ReviewerChoice::Same.preferred(Codex), Codex);
         assert_eq!(ReviewerChoice::Same.preferred(Claude), Claude);
-        assert_eq!(ReviewerChoice::Codex.preferred(Codex), Codex);
-        assert_eq!(ReviewerChoice::Claude.preferred(Claude), Claude);
+        assert_eq!(ReviewerChoice::Agent(Codex).preferred(Codex), Codex);
+        assert_eq!(ReviewerChoice::Agent(Claude).preferred(Claude), Claude);
     }
 
     fn used(model: &str) -> crate::usage::ModelUsage {
@@ -675,7 +658,7 @@ mod tests {
     fn a_plan_mode_reviewer_s_model_alias_is_pinned_to_the_author_s_id() {
         let plan = |model: &str| AgentLaunch {
             model: Some(model.to_owned()),
-            ..read_only_launch(SessionKind::Claude)
+            ..AgentLaunch::read_only(SessionKind::Claude)
         };
         let mut launch = plan("haiku");
         let note = pin_plan_model(
@@ -701,7 +684,7 @@ mod tests {
 
         let mut launch = plan("claude-haiku-5-5");
         assert_eq!(pin_plan_model(SessionKind::Claude, &mut launch, &[]), None);
-        let mut launch = read_only_launch(SessionKind::Claude);
+        let mut launch = AgentLaunch::read_only(SessionKind::Claude);
         assert_eq!(pin_plan_model(SessionKind::Claude, &mut launch, &[]), None);
         let mut launch = AgentLaunch {
             model: Some("haiku".into()),
@@ -714,16 +697,16 @@ mod tests {
     #[test]
     fn reviewers_launch_read_only() {
         assert_eq!(
-            read_only_launch(SessionKind::Claude).args(SessionKind::Claude),
+            AgentLaunch::read_only(SessionKind::Claude).args(SessionKind::Claude),
             ["--permission-mode", "plan"]
         );
         assert_eq!(
-            read_only_launch(SessionKind::Codex).args(SessionKind::Codex),
+            AgentLaunch::read_only(SessionKind::Codex).args(SessionKind::Codex),
             ["-a", "never", "-s", "read-only"]
         );
         for kind in [SessionKind::Claude, SessionKind::Codex] {
-            assert!(!read_only_launch(kind).bypasses_permissions());
-            read_only_launch(kind).validated(kind).unwrap();
+            assert!(!AgentLaunch::read_only(kind).bypasses_permissions());
+            AgentLaunch::read_only(kind).validated(kind).unwrap();
         }
     }
 }

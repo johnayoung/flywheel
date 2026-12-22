@@ -202,9 +202,9 @@ Codex never drops an option silently (`codex/options.rs`):
 
 | Outcome | Options |
 | --- | --- |
-| Honoured | `transport`, `effort` (or `reasoning_id`), `append_system_prompt`, `system_prompt`\*, `resume`, `fork_session`, `mcp_servers`, `mcp_strict`\*, `add_dirs`, `include_partial_messages`\*, `skip_git_repo_check`, `extra_cli_args`, `max_turns`\*, `approval_timeout_seconds`\*, `exit_grace_seconds`\*, `control_timeout_seconds`\* |
+| Honoured | `transport`, `effort` (or `reasoning_id`), `append_system_prompt`, `system_prompt`\*, `resume`, `fork_session`, `mcp_servers`, `mcp_strict`\*, `add_dirs`, `include_partial_messages`\*, `skip_git_repo_check`, `extra_cli_args`, `max_turns`\*, `approval_timeout_seconds`\*, `exit_grace_seconds`\*, `control_timeout_seconds`\*, `handshake_timeout_seconds`\* |
 | Refused (`UnsupportedCapability`) | `agents`, `tools`, `disallowed_tools`, `sandbox_exec`, `hooks`, `settings`, `session_id`, `continue_conversation`, `max_budget_usd` |
-| `warning` event | `allowed_tools`, `setting_sources`, `skills` other than `all`, `fallback_model`, `max_thinking_tokens`, `suppress_coauthor`, any unknown key |
+| `warning` event | `add_dirs` under `ReadOnly` or `Plan`, `allowed_tools`, `setting_sources`, `skills` other than `all`, `fallback_model`, `max_thinking_tokens`, `suppress_coauthor`, any unknown key |
 
 \* App-server only. `exec` refuses `system_prompt`, `mcp_strict` and `Plan`, and warns that `max_turns` is not enforced.
 
@@ -212,11 +212,11 @@ Gemini follows the same rule (`gemini/options.rs`):
 
 | Outcome | Options |
 | --- | --- |
-| Honoured | `transport` (`acp` only), `effort` (or `reasoning_id`), `append_system_prompt`, `resume`, `fork_session`, `mcp_servers`, `add_dirs`, `include_partial_messages`, `extra_cli_args`, `max_turns`, `approval_timeout_seconds`, `exit_grace_seconds`, `control_timeout_seconds` |
+| Honoured | `transport` (`acp` only), `effort` (or `reasoning_id`), `append_system_prompt`, `resume`, `fork_session`, `mcp_servers`, `add_dirs`, `include_partial_messages`, `extra_cli_args`, `max_turns`, `approval_timeout_seconds`, `exit_grace_seconds`, `control_timeout_seconds`, `handshake_timeout_seconds` |
 | Refused (`UnsupportedCapability`) | codex's list, plus `system_prompt` (agy can only append) and `mcp_strict` (agy always loads its own MCP config) |
-| `warning` event | codex's list |
+| `warning` event | codex's list without `add_dirs`, plus `include_hook_events` and a configured `mode_id` |
 
-Gemini permission policies: `Auto` launches `agy acp --dangerously-skip-permissions`; `Supervised` runs agy's `default` mode and answers its permission requests from the resolver, but a command agy's own saved allow rules cover runs without asking. `Plan` and `ReadOnly` are refused: agy's plan mode is an instruction the model can ignore, not a restriction.
+Gemini permission policies: `Auto` launches `agy acp --dangerously-skip-permissions`; `Supervised` runs agy's `default` mode, answers its permission requests from the resolver, and passes `--cli_dir_name flywheel-supervised`: agy runs commands its saved allow rules cover without asking, so this launch reads settings from its own subdirectory of agy's data directory, not the user's `settings.json`. Login, conversations and MCP config are shared. Rules agy may read from elsewhere were not tested. `Plan` and `ReadOnly` are refused: agy's plan mode is an instruction the model can ignore, not a restriction.
 
 `max_turns` counts model responses. agy has no limit of its own, so the adapter cancels when a response past the limit begins; a response that is only a tool call shows itself late, so that call may start before the cancel lands.
 
@@ -229,9 +229,12 @@ pub trait AgentAdapter: Send + Sync {
     fn discover_options(&self, context: DiscoveryContext) -> BoxFuture<'_, AgentOptions>;
     fn start(&self, request: RunRequest, services: AdapterServices)
         -> BoxFuture<'_, Result<Box<dyn RunningAgent>, AgentError>>;
+    fn reports_every_turn_end(&self) -> bool { false }
     fn classify_fault(&self, _evidence: &FaultEvidence) -> Option<AgentFault> { None }
 }
 ```
+
+`reports_every_turn_end` makes a stream that ends before the turn does an `agent_process_exited` failure, even on exit 0 (codex, gemini).
 
 `classify_fault` lets adapters own recognition of vendor-specific fault strings (e.g. `"Claude AI usage limit reached|<epoch>"`) and map them to a normalized taxonomy (`session_limit` with `resets_at_epoch`, `auth`, `quota`, `infra`).
 
@@ -379,7 +382,7 @@ Transports solve protocol mechanics and contain no product behavior. They consum
 
 - **JSON lines (shipped)** — `src/jsonl.rs`: the shared `JsonLinesAgent` plus `ControlChannel` (request ids, responses, timeouts for the claude-code `control_request` protocol, inbound `can_use_tool` approval requests). Tolerates interleaved non-JSON lines and malformed JSON (preserved as `raw`, never dropped). claude-code and `codex exec` ride it with their own `LineNormalizer`.
 - **Transport option** — claude-code has only `cli`. codex takes `app-server` (default) or `exec` (alias `cli`); it never falls back on its own. Any other value fails the run with `UnsupportedCapability`. The claude-code CLI transport speaks the same stream-json control protocol the vendor SDKs wrap.
-- **JSON-RPC (shipped)** — `src/jsonrpc.rs`: request ids, responses, server requests, timeouts over newline-delimited stdio. `codex app-server` and `agy acp` use it. The codex turn carries the sandbox and approval policy, not the thread: setting them on `thread/start` makes codex persist a trust entry for the directory in `~/.codex/config.toml`.
+- **JSON-RPC (shipped)** — `src/jsonrpc.rs`: request ids, responses, server requests, timeouts, and a handshake deadline (`handshake_timeout_seconds`, default 60) over newline-delimited stdio. `codex app-server` and `agy acp` use it. The codex turn carries the sandbox and approval policy, not the thread: setting them on `thread/start` makes codex persist a trust entry for the directory in `~/.codex/config.toml`.
 - **ACP (shipped for agy)** — `gemini/acp.rs` over the JSON-RPC module: initialize, `session/new`|`resume`|`fork`, model/effort/mode, prompt, permission requests, cancel. It uses agy's `_meta.antigravity` extensions (appended instructions, per-turn usage), so another ACP agent needs its own normalizer. Every launch sets `AGY_CLI_DISABLE_AUTO_UPDATE=true`. MCP env and header values are masked in the raw record.
 
 ## 12. Approvals (narrowed)

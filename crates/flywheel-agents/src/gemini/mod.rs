@@ -103,6 +103,10 @@ impl AgentAdapter for GeminiAdapter {
         Box::pin(async move { start_acp_agent(&request, &services).await })
     }
 
+    fn reports_every_turn_end(&self) -> bool {
+        true
+    }
+
     fn classify_fault(&self, evidence: &FaultEvidence) -> Option<AgentFault> {
         classify_gemini_fault(evidence)
     }

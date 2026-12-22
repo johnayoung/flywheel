@@ -138,7 +138,7 @@ impl Hub {
         if !self.options.agent_resume {
             return Some("agent resume is off (sessions.agent_resume)".to_owned());
         }
-        if !matches!(record.kind, SessionKind::Claude | SessionKind::Codex)
+        if !record.kind.is_agent()
             || record.agent_session_id.is_none()
             || !self.conversation_exists(record)
         {
@@ -428,7 +428,7 @@ const UPDATE_TAIL: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AgentUpdate {
-    pub kind: String,
+    pub kind: SessionKind,
     pub program: String,
     pub before: Option<String>,
     pub after: Option<String>,
@@ -438,11 +438,7 @@ pub struct AgentUpdate {
 
 impl AgentUpdate {
     pub fn summary(&self) -> String {
-        let name = if self.kind == "claude" {
-            "Claude Code"
-        } else {
-            &self.kind
-        };
+        let name = self.kind.traits().label;
         let version = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".to_owned());
         if !self.ok {
             let why = self.output.lines().rev().find(|l| !l.trim().is_empty());
@@ -466,14 +462,11 @@ impl AgentUpdate {
 }
 
 impl Hub {
-    pub fn update_claude(&self) -> AgentUpdate {
-        let program = self
-            .options
-            .agents
-            .program(SessionKind::Claude)
-            .unwrap_or("claude");
+    fn update_agent(&self, kind: SessionKind) -> Option<AgentUpdate> {
+        let args = kind.traits().update_args?;
+        let program = self.options.agents.program(kind)?;
         let mut update = AgentUpdate {
-            kind: "claude".to_owned(),
+            kind,
             program: program.to_owned(),
             before: None,
             after: None,
@@ -482,12 +475,12 @@ impl Hub {
         };
         let Some(path) = crate::agent::which_agent(program) else {
             update.output = format!("{program} is not on this hub's PATH or in ~/.local/bin");
-            return update;
+            return Some(update);
         };
         update.program = path.display().to_string();
         let out = self.options.state_dir.join("agent-update.out");
         update.before = version_of(&path, &out);
-        match run_capped(&path, &["update"], &out, UPDATE_TIMEOUT) {
+        match run_capped(&path, args, &out, UPDATE_TIMEOUT) {
             Ok((ok, output)) => {
                 update.ok = ok;
                 update.output = output;
@@ -496,7 +489,7 @@ impl Hub {
         }
         update.after = version_of(&path, &out);
         let _ = std::fs::remove_file(&out);
-        update
+        Some(update)
     }
 }
 
@@ -540,7 +533,9 @@ impl Hub {
             .into());
         }
         let updates: Vec<AgentUpdate> = if update {
-            vec![self.update_claude()]
+            SessionKind::agents()
+                .filter_map(|kind| self.update_agent(kind))
+                .collect()
         } else {
             Vec::new()
         };
@@ -555,7 +550,8 @@ impl Hub {
         }
         let cause = match updates.iter().find(|u| u.before != u.after) {
             Some(u) => format!(
-                "after the Claude Code update to {}",
+                "after the {} update to {}",
+                u.kind.traits().label,
                 u.after.as_deref().unwrap_or("a new version")
             ),
             None if ids.is_empty() => "on the operator's relaunch of every session".to_owned(),
@@ -601,9 +597,7 @@ fn version_of(program: &std::path::Path, out: &std::path::Path) -> Option<String
     if !ok {
         return None;
     }
-    let (major, minor, patch) = output
-        .lines()
-        .find_map(crate::agent::parse_claude_version)?;
+    let (major, minor, patch) = output.lines().find_map(crate::agent::parse_version)?;
     Some(format!("{major}.{minor}.{patch}"))
 }
 
@@ -692,7 +686,7 @@ mod tests {
     #[test]
     fn an_update_says_what_changed() {
         let update = |before: &str, after: &str, ok: bool, output: &str| AgentUpdate {
-            kind: "claude".into(),
+            kind: SessionKind::Claude,
             program: "/bin/claude".into(),
             before: Some(before.into()),
             after: Some(after.into()),

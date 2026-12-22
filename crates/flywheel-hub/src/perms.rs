@@ -59,11 +59,11 @@ impl Env {
         }
     }
 
-    pub fn user_layer(&self, codex: bool) -> Result<(), String> {
-        let (missing, var) = if codex {
-            (self.no_codex_user, "CODEX_HOME")
-        } else {
-            (self.no_claude_user, "CLAUDE_CONFIG_DIR")
+    pub fn user_layer(&self, kind: SessionKind) -> Result<(), String> {
+        let (missing, var) = match kind {
+            SessionKind::Claude => (self.no_claude_user, "CLAUDE_CONFIG_DIR"),
+            SessionKind::Codex => (self.no_codex_user, "CODEX_HOME"),
+            SessionKind::Shell => return Ok(()),
         };
         if missing {
             return Err(format!(
@@ -236,7 +236,7 @@ impl Runtime {
             .iter()
             .map(|(session, r)| PendingRequestExport {
                 session: session.clone(),
-                agent: r.agent.to_owned(),
+                agent: r.agent.as_str().to_owned(),
                 tool: r.tool.clone(),
                 target: r.target.clone(),
                 source: r.source.to_owned(),
@@ -291,7 +291,7 @@ impl Runtime {
             journaled.insert(session.to_owned(), request.key.clone());
         }
         let rules: Vec<serde_json::Value> = match request.agent {
-            "codex" => synth::propose_codex(
+            SessionKind::Codex => synth::codex::propose(
                 request,
                 &folder.anchors(&self.env, claude::File::Local),
                 folder.repo(),
@@ -300,21 +300,22 @@ impl Runtime {
             .into_iter()
             .map(|c| serde_json::json!(c.pattern))
             .collect(),
-            _ => synth::propose_claude(
+            SessionKind::Claude => synth::claude::propose(
                 request,
                 &folder.anchors(&self.env, claude::File::Local),
                 folder.repo(),
-                synth::Anchor::Project,
+                synth::claude::Anchor::Project,
             )
             .rules
             .into_iter()
             .map(serde_json::Value::String)
             .collect(),
+            SessionKind::Shell => Vec::new(),
         };
         self.journal.append(&journal::Entry {
             at: chrono::Utc::now().timestamp(),
             folder: folder.key(),
-            agent: request.agent.to_owned(),
+            agent: request.agent.as_str().to_owned(),
             tool: request.tool.clone(),
             rules,
             session: session.to_owned(),
@@ -412,9 +413,9 @@ pub struct Pending {
     pub request: Request,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub claude: Option<synth::Proposal>,
+    pub claude: Option<synth::claude::Proposal>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub codex: Option<synth::CodexProposal>,
+    pub codex: Option<synth::codex::Proposal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<Decision>,
 }
@@ -449,16 +450,27 @@ pub fn pending_view(
     let anchors = folder.anchors(env, claude::File::Local);
     let summary = request.summary();
     match request.agent {
-        "codex" => Pending {
-            codex: Some(synth::propose_codex(&request, &anchors, folder.repo())),
+        SessionKind::Shell => Pending {
+            codex: None,
             claude: None,
             decision: None,
             summary,
             request,
         },
-        _ => {
-            let proposal =
-                synth::propose_claude(&request, &anchors, folder.repo(), synth::Anchor::Project);
+        SessionKind::Codex => Pending {
+            codex: Some(synth::codex::propose(&request, &anchors, folder.repo())),
+            claude: None,
+            decision: None,
+            summary,
+            request,
+        },
+        SessionKind::Claude => {
+            let proposal = synth::claude::propose(
+                &request,
+                &anchors,
+                folder.repo(),
+                synth::claude::Anchor::Project,
+            );
             let decision = decide(sources, &request.target, folder, env, managed_only);
             Pending {
                 claude: Some(proposal),
@@ -480,7 +492,7 @@ pub struct RuleView {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Preview {
-    pub agent: &'static str,
+    pub agent: SessionKind,
     pub file: String,
     pub path: PathBuf,
     pub exists: bool,

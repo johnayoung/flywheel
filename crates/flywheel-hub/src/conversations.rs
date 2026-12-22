@@ -1,3 +1,6 @@
+pub mod claude;
+pub mod codex;
+
 use crate::agent::{self, SessionKind};
 use crate::agentlog::{self, Event, Format, Role};
 use chrono::{DateTime, Utc};
@@ -9,7 +12,6 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_LIMIT: usize = 30;
 pub const MAX_LIMIT: usize = 200;
 const HEAD_BYTES: u64 = 1024 * 1024;
-const MAX_ROLLOUTS_SCANNED: usize = 4000;
 const MAX_TITLE_CHARS: usize = 160;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -22,116 +24,6 @@ pub struct Conversation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
     pub bytes: u64,
-}
-
-pub fn claude(config_dir: &Path, folder: &Path, limit: usize) -> Vec<Conversation> {
-    let dir = config_dir
-        .join("projects")
-        .join(agent::claude_project_dir_name(folder));
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<(DateTime<Utc>, u64, String, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let path = entry.path();
-            let id = path
-                .file_name()?
-                .to_str()?
-                .strip_suffix(".jsonl")?
-                .to_owned();
-            if !agent::is_conversation_id(&id) {
-                return None;
-            }
-            let meta = entry.metadata().ok().filter(std::fs::Metadata::is_file)?;
-            Some((meta.modified().ok()?.into(), meta.len(), id, path))
-        })
-        .collect();
-    files.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    files
-        .into_iter()
-        .filter_map(|(modified, bytes, id, path)| {
-            let (title, prompt) = claude_head(&path);
-            (title.is_some() || prompt.is_some()).then_some(Conversation {
-                id,
-                kind: SessionKind::Claude,
-                modified,
-                title,
-                prompt,
-                bytes,
-            })
-        })
-        .take(limit)
-        .collect()
-}
-
-pub fn codex(codex_home: &Path, folder: &Path, limit: usize) -> Vec<Conversation> {
-    let mut found = Vec::new();
-    let mut scanned = 0;
-    for day in newest_days(&codex_home.join("sessions")) {
-        let Ok(entries) = std::fs::read_dir(&day) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("rollout-") && n.ends_with(".jsonl"))
-            })
-            .collect();
-        files.sort_unstable_by(|a, b| b.cmp(a));
-        for path in files {
-            if found.len() >= limit || scanned >= MAX_ROLLOUTS_SCANNED {
-                break;
-            }
-            scanned += 1;
-            if let Some(conversation) = codex_conversation(&path, folder) {
-                found.push(conversation);
-            }
-        }
-        if found.len() >= limit || scanned >= MAX_ROLLOUTS_SCANNED {
-            break;
-        }
-    }
-    found.sort_by(|a, b| b.modified.cmp(&a.modified));
-    found
-}
-
-pub fn latest(
-    kind: SessionKind,
-    claude_config_dir: Option<&Path>,
-    codex_home: Option<&Path>,
-    folder: &Path,
-) -> Option<Conversation> {
-    match kind {
-        SessionKind::Claude => claude(claude_config_dir?, folder, 1).into_iter().next(),
-        SessionKind::Codex => codex(codex_home?, folder, 1).into_iter().next(),
-        SessionKind::Shell => None,
-    }
-}
-
-fn newest_days(sessions: &Path) -> Vec<PathBuf> {
-    let subdirs = |dir: &Path| -> Vec<PathBuf> {
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(dir)
-            .map(|entries| {
-                entries
-                    .filter_map(Result::ok)
-                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                    .map(|e| e.path())
-                    .collect()
-            })
-            .unwrap_or_default();
-        dirs.sort_unstable_by(|a, b| b.cmp(a));
-        dirs
-    };
-    subdirs(sessions)
-        .into_iter()
-        .flat_map(|year| subdirs(&year))
-        .flat_map(|month| subdirs(&month))
-        .take(agent::MAX_ROLLOUT_DAYS)
-        .collect()
 }
 
 fn head_lines(path: &Path) -> Vec<Value> {
@@ -196,49 +88,6 @@ fn first_prompt(format: Format, lines: &[Value]) -> Option<String> {
     })
 }
 
-fn claude_head(path: &Path) -> (Option<String>, Option<String>) {
-    let lines = head_lines(path);
-    let mut custom = None;
-    let mut summary = None;
-    for value in &lines {
-        let text = |key: &str| value.get(key).and_then(Value::as_str).and_then(one_line);
-        match value.get("type").and_then(Value::as_str) {
-            Some("custom-title") => custom = text("customTitle").or(custom),
-            Some("ai-title") => summary = text("aiTitle").or(summary),
-            Some("summary") => summary = text("summary").or(summary),
-            _ => {}
-        }
-    }
-    (custom.or(summary), first_prompt(Format::Claude, &lines))
-}
-
-fn codex_conversation(path: &Path, folder: &Path) -> Option<Conversation> {
-    let meta = std::fs::metadata(path).ok()?;
-    let lines = head_lines(path);
-    let session = lines
-        .first()
-        .filter(|v| v.get("type").and_then(Value::as_str) == Some("session_meta"))?
-        .get("payload")?;
-    let cwd = session.get("cwd").and_then(Value::as_str)?;
-    if Path::new(cwd) != folder {
-        return None;
-    }
-    let id = session.get("id").and_then(Value::as_str)?;
-    if !agent::is_conversation_id(id) {
-        return None;
-    }
-    let prompt = first_prompt(Format::Codex, &lines);
-    prompt.as_ref()?;
-    Some(Conversation {
-        id: id.to_owned(),
-        kind: SessionKind::Codex,
-        modified: meta.modified().ok()?.into(),
-        title: None,
-        prompt,
-        bytes: meta.len(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,7 +120,7 @@ mod tests {
         let dir = config
             .path()
             .join("projects")
-            .join(agent::claude_project_dir_name(folder));
+            .join(agent::claude::project_dir_name(folder));
         let a = "11111111-1111-4111-8111-111111111111";
         let b = "22222222-2222-4222-8222-222222222222";
         let empty = "33333333-3333-4333-8333-333333333333";
@@ -299,19 +148,15 @@ mod tests {
             &[serde_json::json!({"type": "file-history-snapshot"})],
             1,
         );
-        let list = claude(config.path(), folder, 10);
+        let list = claude::list(config.path(), folder, 10);
         let ids: Vec<&str> = list.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, [b, a]);
         assert_eq!(list[0].title.as_deref(), Some("my cli"));
         assert_eq!(list[0].prompt.as_deref(), Some("Add a CLI"));
         assert_eq!(list[1].title, None);
         assert_eq!(list[1].prompt.as_deref(), Some("Fix the flaky test"));
-        assert_eq!(claude(config.path(), folder, 1).len(), 1);
-        assert!(claude(config.path(), Path::new("/elsewhere"), 10).is_empty());
-        assert_eq!(
-            latest(SessionKind::Claude, Some(config.path()), None, folder).map(|c| c.id),
-            Some(b.to_owned())
-        );
+        assert_eq!(claude::list(config.path(), folder, 1).len(), 1);
+        assert!(claude::list(config.path(), Path::new("/elsewhere"), 10).is_empty());
     }
 
     #[test]
@@ -348,14 +193,10 @@ mod tests {
         rollout("2026/01/01", old, "/home/me/code/app", 500);
         rollout("2026/01/02", new, "/home/me/code/app", 5);
         rollout("2026/01/02", other, "/home/me/code/other", 1);
-        let list = codex(home.path(), folder, 10);
+        let list = codex::list(home.path(), folder, 10);
         let ids: Vec<&str> = list.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, [new, old]);
         assert_eq!(list[0].prompt.as_deref(), Some(&*format!("task {new}")));
-        assert_eq!(
-            latest(SessionKind::Codex, None, Some(home.path()), folder).map(|c| c.id),
-            Some(new.to_owned())
-        );
     }
 
     #[test]

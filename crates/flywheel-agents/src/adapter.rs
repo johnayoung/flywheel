@@ -149,6 +149,10 @@ pub trait AgentAdapter: Send + Sync {
         services: AdapterServices,
     ) -> BoxFuture<'_, Result<Box<dyn RunningAgent>, AgentError>>;
 
+    fn reports_every_turn_end(&self) -> bool {
+        false
+    }
+
     fn classify_fault(&self, _evidence: &FaultEvidence) -> Option<AgentFault> {
         None
     }

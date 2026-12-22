@@ -177,7 +177,7 @@ const inspector = (() => {
   const artifactLists = new Map();
   const ARTIFACTS_SHOWN = 8;
   function artifactsLine(session) {
-    if (session.kind !== "claude" && session.kind !== "codex") return null;
+    if (!isAgent(session)) return null;
     if (session.machine) return null;
     const key = session.id;
     const known = artifactLists.get(key);
@@ -284,7 +284,7 @@ const inspector = (() => {
       session.state === "running" && session.live
         ? act("stop", "Stop: hang up, keep the scrollback", () => stopSession(session.id))
         : act("relaunch", "Relaunch in place", () => relaunch(session.id)),
-      session.state === "running" && (session.kind === "claude" || session.kind === "codex") && !session.fallback_command
+      session.state === "running" && isAgent(session) && !session.fallback_command
         ? act("relaunch", "Relaunch at its next safe point, resuming its conversation", () => relaunchAllDialog([session.id]))
         : null,
       act("close", "Close session", () => closeSession(session.id), true));

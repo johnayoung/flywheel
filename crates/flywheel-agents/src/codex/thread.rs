@@ -29,6 +29,7 @@ pub struct ThreadNormalizer {
     over_limit: bool,
     partial_messages: bool,
     limit_reported: bool,
+    reported_error: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -305,6 +306,10 @@ impl ThreadNormalizer {
             }),
         )];
         if !retrying {
+            self.reported_error = error
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             events.extend(self.usage_rejection(method, &error));
         }
         Outcome::events(events)
@@ -363,6 +368,13 @@ impl ThreadNormalizer {
             payload["error_message"] = json!(message);
             if let Some(status) = error_status(&info, message) {
                 payload["api_error_status"] = json!(status);
+            }
+            if stop != StopReason::Completed && self.reported_error.as_deref() != Some(message) {
+                events.push(AgentEvent::with_native(
+                    EventType::Error,
+                    method,
+                    json!({"message": message, "error": info}),
+                ));
             }
             events.extend(self.usage_rejection(method, &error));
         }

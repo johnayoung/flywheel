@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn install_keeps_the_users_hooks_and_replaces_only_the_hubs() {
-        let ours = crate::agent::capture_settings("http://127.0.0.1:7420", "t");
+        let ours = crate::agent::claude::capture_settings("http://127.0.0.1:7420", "t");
         let mut settings = json!({
             "model": "opus",
             "hooks": {
@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn uninstall_drops_an_emptied_hooks_object() {
-        let ours = crate::agent::capture_settings("http://127.0.0.1:7420", "t");
+        let ours = crate::agent::claude::capture_settings("http://127.0.0.1:7420", "t");
         let mut settings = Map::new();
         merge(&mut settings, &ours).unwrap();
         strip(&mut settings);

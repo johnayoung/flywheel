@@ -1,7 +1,7 @@
 use super::approval::{REQUEST_PERMISSION, approval_request, enforceable, response};
 use super::faults::{NO_MODELS, USAGE_LIMIT, error_status, fault_kind};
 use super::options::{GeminiOptions, agy_plan, without_mcp_secrets};
-use super::quota::{NEARLY_EMPTY, exhausted_bucket, read_usage, rejected_event};
+use super::quota::{exhausted_bucket, read_usage, rejected_event};
 use super::session::{EMPTY_RESPONSE, Ending, Params, SessionNormalizer};
 use crate::BoxFuture;
 use crate::adapter::{
@@ -14,7 +14,10 @@ use crate::events::{AgentEvent, EventType};
 use crate::faults::{QUOTA, SESSION_LIMIT};
 use crate::hosts::{ExecutionHost, ProcessPlan, StdinPlan};
 use crate::jsonl::{parse_object_line, raw_line_event, raw_object_event};
-use crate::jsonrpc::{Incoming, RpcChannel, RpcError, RpcProcess, parse_incoming};
+use crate::jsonrpc::{
+    DEFAULT_HANDSHAKE_TIMEOUT, Incoming, RpcChannel, RpcError, RpcProcess, frame_id, no_result,
+    parse_incoming,
+};
 use crate::models::{AgentExit, RunRequest, StopReason};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -28,6 +31,7 @@ const AUTHENTICATION_REQUIRED: i64 = -32000;
 const PROMPT: &str = "session/prompt";
 const CANCEL: &str = "session/cancel";
 const DEFAULT_MODE: &str = "default";
+const SUPERVISED_SETTINGS_DIR: &str = "flywheel-supervised";
 const TURN_FAILED: &str = "turn_failed";
 
 pub fn build_acp_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
@@ -40,6 +44,8 @@ fn acp_plan(request: &RunRequest, options: &GeminiOptions) -> ProcessPlan {
     let mut args = vec!["acp"];
     if cfg.permission_policy == PermissionPolicy::Auto {
         args.push("--dangerously-skip-permissions");
+    } else {
+        args.extend(["--cli_dir_name", SUPERVISED_SETTINGS_DIR]);
     }
     args.extend(options.extra_cli_args.iter().map(String::as_str));
     let mut plan = agy_plan(cfg, request.working_directory.clone(), &args);
@@ -213,6 +219,17 @@ enum Phase {
     Running,
 }
 
+impl Phase {
+    fn awaited(self) -> Option<(&'static str, u64)> {
+        match self {
+            Phase::Initializing(id) => Some(("initialize", id)),
+            Phase::Opening(id) => Some(("the session request", id)),
+            Phase::Configuring(id) => Some(("the session settings", id)),
+            Phase::Running => None,
+        }
+    }
+}
+
 pub struct AcpAgent {
     wire: RpcProcess,
     rpc: Arc<RpcChannel>,
@@ -255,8 +272,11 @@ pub async fn start_acp_agent(
     )?;
     let live = Arc::new(Mutex::new(Live::default()));
     let exit_grace = cfg.option_duration("exit_grace_seconds", DEFAULT_EXIT_GRACE);
+    let handshake_timeout =
+        cfg.option_duration("handshake_timeout_seconds", DEFAULT_HANDSHAKE_TIMEOUT);
     Ok(Box::new(AcpAgent {
-        wire: RpcProcess::new(process, services.recorder.clone(), rpc.clone(), exit_grace),
+        wire: RpcProcess::new(process, services.recorder.clone(), rpc.clone(), exit_grace)
+            .with_handshake_timeout(super::AGENT_ID, handshake_timeout),
         control: Arc::new(GeminiControl {
             rpc: rpc.clone(),
             live: live.clone(),
@@ -287,6 +307,13 @@ fn startup_error(step: &str, error: &RpcError) -> AgentError {
     }
 }
 
+fn is_lost_answer(line: &str) -> bool {
+    let answer = line
+        .strip_prefix(r#"{"jsonrpc":"2.0","#)
+        .is_some_and(|rest| rest.starts_with(r#""result""#) || rest.starts_with(r#""error""#));
+    answer || line.contains(r#""stopReason":"#)
+}
+
 impl AcpAgent {
     async fn pull(&mut self) -> Result<Option<AgentEvent>, AgentError> {
         loop {
@@ -297,11 +324,25 @@ impl AcpAgent {
                 self.wire.fail();
                 return Err(failure);
             }
-            let Some(line) = self.wire.next_frame().await? else {
-                return Ok(None);
+            let awaited = self.phase.awaited().map(|(step, _)| step);
+            let line = match self.wire.next_frame(awaited).await {
+                Ok(Some(line)) => line,
+                Ok(None) => {
+                    self.queue.extend(self.normalizer.cut_off());
+                    if self.queue.is_empty() {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    self.queue.extend(self.normalizer.cut_off());
+                    self.failure = Some(err);
+                    continue;
+                }
             };
             if let Err(err) = self.feed_line(&line).await {
                 self.rpc.close("agent stream failed");
+                self.queue.extend(self.normalizer.cut_off());
                 self.failure = Some(err);
             }
         }
@@ -311,12 +352,22 @@ impl AcpAgent {
         let Ok(Some(obj)) = parse_object_line(line) else {
             self.wire.record(line, None);
             self.queue.push_back(raw_line_event(line));
+            if !self.wire.is_finished() && is_lost_answer(line) {
+                return Err(AgentError::AgentProtocol(
+                    "agy sent an answer that cannot be read".into(),
+                ));
+            }
             return Ok(());
         };
         let native_type = obj.get("method").and_then(Value::as_str);
         self.wire.record(line, native_type);
         match parse_incoming(&obj) {
-            None => self.queue.push_back(raw_object_event(&obj, native_type)),
+            None => {
+                self.queue.push_back(raw_object_event(&obj, native_type));
+                if let Some(step) = frame_id(&obj).and_then(|id| self.awaiting(id)) {
+                    return Err(no_result(super::AGENT_ID, step));
+                }
+            }
             Some(Incoming::Response { id, result }) => {
                 if !self.answered(id, result).await? {
                     self.queue.push_back(raw_object_event(&obj, None));
@@ -336,6 +387,13 @@ impl AcpAgent {
             }
         }
         Ok(())
+    }
+
+    fn awaiting(&self, id: u64) -> Option<&'static str> {
+        match self.phase.awaited() {
+            Some((step, expected)) => (expected == id).then_some(step),
+            None => locked(&self.live).prompts.contains(&id).then_some(PROMPT),
+        }
     }
 
     fn enforce_limit(&mut self) -> Result<(), AgentError> {
@@ -547,10 +605,9 @@ impl AcpAgent {
             }
         };
         let model = locked(&self.live).model.clone();
-        let at_most = if named { NEARLY_EMPTY } else { 0.0 };
         let bucket = usage
             .as_ref()
-            .and_then(|usage| exhausted_bucket(usage, model.as_deref(), at_most));
+            .and_then(|usage| exhausted_bucket(usage, model.as_deref()));
         if !named && bucket.is_none() {
             return false;
         }

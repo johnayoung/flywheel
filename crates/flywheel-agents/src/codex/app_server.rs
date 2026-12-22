@@ -12,7 +12,10 @@ use crate::errors::AgentError;
 use crate::events::{AgentEvent, EventType, NullSink, RunRecorder};
 use crate::hosts::{DEFAULT_KILL_GRACE, ExecutionHost, ProcessPlan, RunningProcess, StdinPlan};
 use crate::jsonl::{parse_object_line, raw_line_event, raw_object_event};
-use crate::jsonrpc::{Incoming, RpcChannel, RpcError, RpcProcess, parse_incoming};
+use crate::jsonrpc::{
+    DEFAULT_HANDSHAKE_TIMEOUT, Incoming, RpcChannel, RpcError, RpcProcess, frame_id, no_result,
+    parse_incoming,
+};
 use crate::models::{AgentExit, RunRequest};
 use serde_json::{Map, Value, json};
 use std::collections::{HashSet, VecDeque};
@@ -147,6 +150,7 @@ pub fn start_turn_params(
         "threadId": thread_id,
         "input": [{"type": "text", "text": request.prompt}],
         "approvalPolicy": approval,
+        "approvalsReviewer": "user",
         "sandboxPolicy": sandbox,
     });
     if let Some(effort) = &options.effort {
@@ -282,6 +286,18 @@ enum Phase {
     Running,
 }
 
+impl Phase {
+    fn awaited(self) -> Option<(&'static str, u64)> {
+        match self {
+            Phase::Initializing(id) => Some(("initialize", id)),
+            Phase::ReadingConfig(id) => Some(("config/read", id)),
+            Phase::OpeningThread(id) => Some(("thread", id)),
+            Phase::StartingTurn(id) => Some(("turn/start", id)),
+            Phase::Running => None,
+        }
+    }
+}
+
 pub struct AppServerAgent {
     wire: RpcProcess,
     rpc: Arc<RpcChannel>,
@@ -316,11 +332,14 @@ pub async fn start_app_server_agent(
         services.recorder.clone(),
         control_timeout,
     ));
+    let handshake_timeout =
+        cfg.option_duration("handshake_timeout_seconds", DEFAULT_HANDSHAKE_TIMEOUT);
     let initialize = rpc.send("initialize", initialize_params(options.partial_messages))?;
     let live = Arc::new(Mutex::new(LiveTurn::default()));
     let exit_grace = cfg.option_duration("exit_grace_seconds", DEFAULT_EXIT_GRACE);
     Ok(Box::new(AppServerAgent {
-        wire: RpcProcess::new(process, services.recorder.clone(), rpc.clone(), exit_grace),
+        wire: RpcProcess::new(process, services.recorder.clone(), rpc.clone(), exit_grace)
+            .with_handshake_timeout(super::AGENT_ID, handshake_timeout),
         control: Arc::new(CodexControl {
             rpc: rpc.clone(),
             live: live.clone(),
@@ -365,7 +384,8 @@ impl AppServerAgent {
                 self.wire.fail();
                 return Err(failure);
             }
-            let Some(line) = self.wire.next_frame().await? else {
+            let awaited = self.handshake_step().map(|(step, _)| step);
+            let Some(line) = self.wire.next_frame(awaited).await? else {
                 return Ok(None);
             };
             if let Err(err) = self.feed_line(&line).await {
@@ -375,17 +395,47 @@ impl AppServerAgent {
         }
     }
 
+    fn handshake_step(&self) -> Option<(&'static str, u64)> {
+        self.phase
+            .awaited()
+            .filter(|_| self.normalizer.turn_id().is_none())
+    }
+
+    fn lost_turn_end(&self, line: &str) -> bool {
+        let named = line
+            .split_once(r#""threadId":""#)
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(thread, _)| thread);
+        !self.wire.is_finished()
+            && line.contains(r#""method":"turn/completed""#)
+            && (named.is_none() || named == self.normalizer.thread_id())
+    }
+
     async fn feed_line(&mut self, line: &str) -> Result<(), AgentError> {
         let Ok(Some(obj)) = parse_object_line(line) else {
             self.wire.record(line, None);
             self.queue.push_back(raw_line_event(line));
+            if self.lost_turn_end(line) {
+                return Err(AgentError::AgentProtocol(
+                    "codex sent a turn/completed that cannot be read".into(),
+                ));
+            }
             return Ok(());
         };
         let incoming = parse_incoming(&obj);
         let native_type = obj.get("method").and_then(Value::as_str);
         self.wire.record(line, native_type);
         match incoming {
-            None => self.queue.push_back(raw_object_event(&obj, native_type)),
+            None => {
+                self.queue.push_back(raw_object_event(&obj, native_type));
+                if let Some((step, _)) = self
+                    .phase
+                    .awaited()
+                    .filter(|(_, want)| frame_id(&obj) == Some(*want))
+                {
+                    return Err(no_result(super::AGENT_ID, step));
+                }
+            }
             Some(Incoming::Response { id, result }) => {
                 if !self.response(id, result)? {
                     self.queue.push_back(raw_object_event(&obj, None));

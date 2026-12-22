@@ -1,5 +1,6 @@
 use super::ask::{self, Ask};
 use super::event::{AskKind, Event, ItemStatus, Outcome, PlanStep, SessionLinks, WaitReason, What};
+use crate::agent::SessionKind;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_WORK: usize = 240;
@@ -524,7 +525,11 @@ impl SessionState {
                 if dir.is_some() {
                     self.dir.clone_from(dir);
                 }
-                let status_line = harness == "claude" && source.is_none();
+                let status_line = source.is_none()
+                    && match SessionKind::parse(harness) {
+                        Some(SessionKind::Claude) => true,
+                        Some(SessionKind::Codex | SessionKind::Shell) | None => false,
+                    };
                 if conversation.is_some() && (!status_line || self.conversation.is_none()) {
                     if *conversation != self.conversation {
                         self.ask = None;

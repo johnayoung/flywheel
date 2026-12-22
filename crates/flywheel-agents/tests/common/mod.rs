@@ -298,6 +298,10 @@ crash)
   echo "fake-codex: fatal explosion" >&2
   exit 3
   ;;
+quiet_exit)
+  thread
+  msg msg-1 "half an answer"
+  ;;
 grandchild)
   thread
   (trap '' TERM; exec sleep 300) &
@@ -372,6 +376,8 @@ while :; do
   case "$METHOD" in
   initialize)
     [ "$SCENARIO" = bad_start ] && { refuse "no such client"; exit 0; }
+    [ "$SCENARIO" = no_result ] && { emit '{"id":'"$ID"'}'; continue; }
+    [ "$SCENARIO" = silent ] && continue
     ok '{}'
     ;;
   initialized) ;;
@@ -448,6 +454,16 @@ malformed)
 crash)
   echo "fake-codex: fatal explosion" >&2
   exit 3
+  ;;
+quiet_exit) msg msg-1 "half an answer"; exit 0 ;;
+truncated_end)
+  emit '{"method":"turn/completed","params":{"threadId":"child-1","turn":{"id":"child-turn","sta'
+  msg msg-1 "half an answer"
+  emit '{"method":"turn/completed","params":{"threadId":"codex-1","turn":{"id":"turn-1","sta'
+  ;;
+late_failure)
+  note error '"willRetry":true,"error":{"message":"reconnecting 1/5","codexErrorInfo":null}'
+  ended failed '{"message":"the model is overloaded","codexErrorInfo":"serverOverloaded"}'
   ;;
 grandchild)
   (trap '' TERM; exec sleep 300) &
@@ -591,7 +607,10 @@ CAPS='"_meta":{"antigravity":{"systemPrompt":{"append":true},"turnUsage":true}},
 while :; do
   next
   case "$METHOD" in
-  initialize) ok '{"protocolVersion":1,"agentCapabilities":{'"$CAPS"'}}' ;;
+  initialize)
+    [ "$SCENARIO" = no_result ] && { emit '{"jsonrpc":"2.0","id":'"$ID"'}'; continue; }
+    [ "$SCENARIO" = silent ] && continue
+    ok '{"protocolVersion":1,"agentCapabilities":{'"$CAPS"'}}' ;;
   session/new | session/resume | session/fork)
     [ "$SCENARIO" = signed_out ] && { refuse -32000 "Authentication required"; continue; }
     [ "$SCENARIO" = unknown_session ] && { refuse -32603 "Failed to read session gone; retry, or load it with session/load"; continue; }
@@ -657,6 +676,13 @@ grandchild)
   (trap '' TERM; exec sleep 300) &
   echo $! > grandchild.pid
   sleep 300
+  ;;
+quiet_exit) say 1 "half an answer"; exit 0 ;;
+prompt_no_result) say 1 "half an answer"; emit '{"jsonrpc":"2.0","id":'"$PROMPT_ID"'}' ;;
+truncated_end)
+  emit '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-1","upd'
+  say 1 "half an answer"
+  emit '{"jsonrpc":"2.0","result":{"stopReason":"end_tu'
   ;;
 network) notice "There was a network issue connecting to the server, please try again."; ended end_turn ;;
 retried) notice "Retrying."; done_with "recovered" ;;

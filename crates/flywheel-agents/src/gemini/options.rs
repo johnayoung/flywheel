@@ -9,7 +9,7 @@ use crate::models::RunRequest;
 use crate::options::{is_unset, non_empty};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{PathBuf, absolute};
 use std::time::Duration;
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -59,18 +59,19 @@ fn option_warning(key: &str, value: &Value) -> Option<String> {
         | "mcp_servers"
         | "add_dirs"
         | "include_partial_messages"
-        | "include_hook_events"
         | "skip_git_repo_check"
         | "extra_cli_args"
         | "approval_timeout_seconds"
         | "exit_grace_seconds"
-        | "control_timeout_seconds" => return None,
+        | "control_timeout_seconds"
+        | "handshake_timeout_seconds" => return None,
         "skills" if value.as_str() == Some("all") => return None,
         "skills" => "agy loads every skill it finds; the selection is not applied",
         _ if is_unset(value) => return None,
         "allowed_tools" => "agy acp takes no pre-approvals; the permission policy decides",
         "setting_sources" => "agy always loads its own user and project settings",
         "suppress_coauthor" => "agy has no commit attribution setting",
+        "include_hook_events" => "agy acp reports no hook events",
         "fallback_model" => "agy has no fallback model",
         "max_thinking_tokens" => "agy selects reasoning by effort, not tokens",
         _ => "the gemini adapter does not recognise it",
@@ -101,7 +102,7 @@ impl GeminiOptions {
             PermissionPolicy::ReadOnly => {
                 return Err(refuse(
                     "the read-only permission policy",
-                    "agy has no read-only mode, and its saved allow rules run without asking",
+                    "agy has no read-only mode",
                 ));
             }
         }
@@ -132,6 +133,16 @@ impl GeminiOptions {
             return Err(refuse(
                 "fork_session",
                 "it needs resume to name the conversation",
+            ));
+        }
+        for dir in &mut options.add_dirs {
+            let resolved = absolute(request.working_directory.join(dir.as_str()))
+                .map_err(|err| refuse("add_dirs", &format!("{dir:?} has no path: {err}")))?;
+            *dir = resolved.to_string_lossy().into_owned();
+        }
+        if let Some(mode) = &cfg.mode_id {
+            options.warnings.push(format!(
+                "mode {mode:?} ignored: the permission policy selects agy's mode"
             ));
         }
         if let Some(value) = cfg.option("mcp_servers") {

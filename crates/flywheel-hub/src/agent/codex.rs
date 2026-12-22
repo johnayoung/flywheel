@@ -1,46 +1,68 @@
 use super::*;
 
+pub mod hooks;
+
 pub const TRAITS: Traits = Traits {
     name: "codex",
     label: "Codex",
     launch_fields: &["model", "approval", "sandbox"],
     env_markers: &["CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"],
-    conversation_key: Some("thread-id"),
+    conversation_keys: &["session_id", "thread-id"],
     preassigned_conversation: false,
     takes_account: false,
     takes_hub_models: false,
     hooks_cover_turns: false,
-    hooks_ask_permission: false,
+    hooks_ask_permission: true,
+    hooks_precede_dialogs: true,
+    no_ends_turn: true,
     hides_hub_calls: true,
+    cost_from_prices: true,
+    defers_tools: false,
     ctrl_j_newline: false,
     screen_file: "codex.toml",
     screen_rules: include_str!("../../detect/codex.toml"),
     install: "npm install -g @openai/codex",
     expected: false,
-    update_args: None,
+    update_args: Some(&["update"]),
 };
 
-pub const APPROVALS: &[&str] = &["untrusted", "on-failure", "on-request", "never"];
+const ON_FAILURE: &str = "on-failure";
+
+pub const APPROVALS: &[&str] = &["untrusted", ON_FAILURE, "on-request", "never"];
 
 pub const SANDBOXES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
 
-pub fn launch_args(
-    report: Option<&[String]>,
-    hub_url: Option<&str>,
-    theirs: Option<&str>,
-    lead: Option<&str>,
-) -> Vec<String> {
-    let Some(report) = report.filter(|r| !r.is_empty()) else {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Wiring<'a> {
+    pub report: Option<&'a [String]>,
+    pub hub_url: Option<&'a str>,
+    pub hooks: Option<&'a hooks::Trust>,
+    pub theirs: Option<&'a str>,
+    pub artifacts: Option<&'a Path>,
+    pub lead: Option<&'a str>,
+}
+
+pub fn launch_args(wiring: &Wiring<'_>) -> Vec<String> {
+    let Some(report) = wiring.report.filter(|r| !r.is_empty()) else {
         return Vec::new();
     };
-    let argv: Vec<String> = report
-        .iter()
-        .map(String::as_str)
-        .chain(["report", "--source", "codex", "--event", "notify"])
-        .map(toml_string)
-        .collect();
-    let mut args = vec!["-c".to_owned(), format!("notify=[{}]", argv.join(","))];
-    if let Some(url) = hub_url {
+    let mut args = match wiring.hooks {
+        Some(trust) => {
+            let mut args = vec!["--no-daemon".to_owned()];
+            args.extend(trust.args());
+            args
+        }
+        None => {
+            let argv: Vec<String> = report
+                .iter()
+                .map(String::as_str)
+                .chain(["report", "--source", "codex", "--event", "notify"])
+                .map(toml_string)
+                .collect();
+            vec!["-c".to_owned(), format!("notify=[{}]", argv.join(","))]
+        }
+    };
+    if let Some(url) = wiring.hub_url {
         let server = crate::telemetry::mcp::SERVER_NAME;
         args.extend([
             "-c".to_owned(),
@@ -56,13 +78,15 @@ pub fn launch_args(
                 toml_string(SECRET_HEADER),
                 toml_string(crate::report::SECRET_ENV),
             ),
+            "-c".to_owned(),
+            format!("mcp_servers.{server}.default_tools_approval_mode=\"approve\""),
         ]);
-        let nudge = crate::telemetry::mcp::codex_nudge();
-        let text = match theirs.map(str::trim).filter(|t| !t.is_empty()) {
+        let nudge = with_session_dirs(&crate::telemetry::mcp::codex_nudge(), wiring.artifacts);
+        let text = match wiring.theirs.map(str::trim).filter(|t| !t.is_empty()) {
             Some(theirs) => format!("{theirs}\n\n{nudge}"),
             None => nudge,
         };
-        let text = with_lead_instructions(text, lead);
+        let text = with_lead_instructions(text, wiring.lead);
         args.extend([
             "-c".to_owned(),
             format!("developer_instructions={}", toml_string(&text)),
@@ -105,6 +129,35 @@ pub fn writable_root_args(codex_home: Option<&Path>, dir: &Path) -> Vec<String> 
         format!(
             "sandbox_workspace_write.writable_roots=[{}]",
             list.join(",")
+        ),
+    ]
+}
+
+pub fn trusts(codex_home: &Path, folder: &Path) -> bool {
+    let Some(doc) = std::fs::read_to_string(codex_home.join("config.toml"))
+        .ok()
+        .and_then(|text| text.parse::<toml::Table>().ok())
+    else {
+        return false;
+    };
+    let trusted = |dir: &Path| {
+        dir.to_str()
+            .and_then(|dir| doc.get("projects")?.get(dir)?.get("trust_level")?.as_str())
+            == Some("trusted")
+    };
+    let main = crate::git::common_dir(folder).ok();
+    folder
+        .ancestors()
+        .chain(main.as_deref().and_then(Path::parent))
+        .any(trusted)
+}
+
+pub fn trust_args(dir: &Path) -> Vec<String> {
+    vec![
+        "-c".to_owned(),
+        format!(
+            "projects={{{}={{trust_level=\"trusted\"}}}}",
+            toml_string(&dir.to_string_lossy())
         ),
     ]
 }
@@ -186,11 +239,17 @@ pub(super) fn check_launch(launch: &AgentLaunch) -> Result<(), String> {
 }
 
 pub(super) fn option_args(launch: &AgentLaunch) -> Vec<String> {
-    flags(&[
-        ("-m", &launch.model),
-        ("-a", &launch.approval),
-        ("-s", &launch.sandbox),
-    ])
+    let mut args = flags(&[("-m", &launch.model)]);
+    if launch.approval.as_deref() == Some(ON_FAILURE) {
+        args.extend([
+            "-c".to_owned(),
+            format!("approval_policy={}", toml_string(ON_FAILURE)),
+        ]);
+    } else {
+        args.extend(flags(&[("-a", &launch.approval)]));
+    }
+    args.extend(flags(&[("-s", &launch.sandbox)]));
+    args
 }
 
 pub(super) fn bypasses(launch: &AgentLaunch) -> bool {
@@ -211,17 +270,53 @@ pub(super) fn prompt_args(prompt: &str) -> Vec<String> {
 }
 
 pub(super) fn read_report(event: &str, payload: &serde_json::Value) -> Reading {
+    let from_subagent = crate::telemetry::codex::from_subagent(payload);
     Reading {
-        signal: (event == "notify").then(|| signal(payload)).flatten(),
-        ..Reading::default()
+        signal: if event == "notify" {
+            signal(payload)
+        } else {
+            hook_signal(event, from_subagent)
+        },
+        detail: None,
+        from_subagent,
     }
+}
+
+fn hook_signal(event: &str, from_subagent: bool) -> Option<Signal> {
+    Some(match event {
+        "PreToolUse" | "PostToolUse" => Signal::Working,
+        _ if from_subagent => return None,
+        "UserPromptSubmit" => Signal::Working,
+        "Stop" => Signal::Done,
+        "Interrupt" => Signal::Ready,
+        "SessionEnd" => Signal::Ended,
+        _ => return None,
+    })
+}
+
+pub fn named_rollout(payload: &serde_json::Value) -> Option<PathBuf> {
+    let path = claude::named_transcript(payload)?;
+    let conversation = reported_conversation(SessionKind::Codex, payload)?;
+    is_rollout_of(&path, &conversation).then_some(path)
+}
+
+pub fn is_rollout_of(path: &Path, conversation: &str) -> bool {
+    path.file_name().and_then(OsStr::to_str).is_some_and(|n| {
+        n.starts_with("rollout-") && n.ends_with(&format!("-{conversation}.jsonl"))
+    })
 }
 
 pub fn final_message(event: &str, payload: &serde_json::Value) -> Option<(Option<String>, String)> {
     let text = |key: &str| payload.get(key).and_then(|v| v.as_str()).map(str::to_owned);
-    let message =
-        text("last-assistant-message").filter(|m| event == "notify" && !m.trim().is_empty())?;
-    Some((text("turn-id"), message))
+    let (message, turn) = match event {
+        "notify" => ("last-assistant-message", "turn-id"),
+        "Stop" if !crate::telemetry::codex::from_subagent(payload) => {
+            ("last_assistant_message", "turn_id")
+        }
+        _ => return None,
+    };
+    let message = text(message).filter(|m| !m.trim().is_empty())?;
+    Some((text(turn), message))
 }
 
 pub(super) fn is_tool_shell(command: &str) -> bool {
@@ -250,6 +345,80 @@ mod tests {
     }
 
     #[test]
+    fn a_trusted_launch_takes_hooks_and_approves_only_the_hubs_own_server() {
+        let report = ["/opt/fw".to_owned(), "hub".to_owned()];
+        let trust: hooks::Trust = serde_json::from_value(serde_json::json!({
+            "version": "0.179.0",
+            "hooks": hooks::args(&report),
+            "hashes": {"/<session-flags>/config.toml:stop:0:0": "sha256:ab"},
+        }))
+        .unwrap();
+        let wiring = Wiring {
+            report: Some(&report),
+            hub_url: Some("http://127.0.0.1:1"),
+            hooks: Some(&trust),
+            artifacts: Some(Path::new("/state/artifacts/s1")),
+            ..Wiring::default()
+        };
+        let hooked = launch_args(&wiring);
+        assert_eq!(hooked[0], "--no-daemon");
+        assert!(!hooked.iter().any(|a| a.starts_with("notify=")));
+        assert!(
+            !hooked
+                .iter()
+                .any(|a| a.contains("dangerously") || a.contains("approval_policy"))
+        );
+        let approved: Vec<&String> = hooked
+            .iter()
+            .filter(|a| a.contains("default_tools_approval_mode"))
+            .collect();
+        assert_eq!(
+            approved,
+            ["mcp_servers.flywheel.default_tools_approval_mode=\"approve\""]
+        );
+        let told = hooked
+            .iter()
+            .find(|a| a.starts_with("developer_instructions="))
+            .unwrap();
+        assert!(told.contains("/state/artifacts/s1/scratch"), "{told}");
+
+        let plain = launch_args(&Wiring {
+            hooks: None,
+            ..wiring
+        });
+        assert!(plain[1].starts_with("notify=["));
+        assert!(!plain.iter().any(|a| a == "--no-daemon"));
+    }
+
+    #[test]
+    fn a_loops_worktree_takes_the_trust_its_repo_has_and_no_more() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().canonicalize().unwrap();
+        assert!(!trusts(home.path(), &dir));
+        let config = |level: &str| {
+            std::fs::write(
+                home.path().join("config.toml"),
+                format!(
+                    "[projects.\"{}\"]\ntrust_level = \"{level}\"\n",
+                    dir.display()
+                ),
+            )
+            .unwrap();
+        };
+        config("untrusted");
+        assert!(!trusts(home.path(), &dir));
+        config("trusted");
+        assert!(trusts(home.path(), &dir));
+        let args = trust_args(Path::new("/w/a \"b\""));
+        let doc: toml::Table = args[1].parse().unwrap();
+        assert_eq!(
+            doc["projects"]["/w/a \"b\""]["trust_level"].as_str(),
+            Some("trusted")
+        );
+    }
+
+    #[test]
     fn codex_writable_roots_keep_the_users_and_add_the_artifacts_dir() {
         let dir = Path::new("/state/artifacts/s1");
         assert_eq!(
@@ -275,15 +444,20 @@ mod tests {
     fn a_codex_lead_gets_its_instructions_after_the_hub_sentence() {
         let report = ["fw".to_owned(), "hub".to_owned()];
         let developer = |lead: Option<&str>| {
-            launch_args(Some(&report), Some("http://127.0.0.1:7420"), None, lead)
-                .chunks(2)
-                .filter_map(|pair| pair[1].parse::<toml::Table>().ok())
-                .find_map(|doc| {
-                    doc.get("developer_instructions")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_owned)
-                })
-                .unwrap()
+            launch_args(&Wiring {
+                report: Some(&report),
+                hub_url: Some("http://127.0.0.1:7420"),
+                lead,
+                ..Wiring::default()
+            })
+            .chunks(2)
+            .filter_map(|pair| pair[1].parse::<toml::Table>().ok())
+            .find_map(|doc| {
+                doc.get("developer_instructions")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap()
         };
         let nudge = crate::telemetry::mcp::codex_nudge();
         assert_eq!(developer(None), nudge);
@@ -296,13 +470,17 @@ mod tests {
 
     #[test]
     fn codex_notify_is_a_toml_array_of_the_report_command() {
-        assert!(launch_args(None, Some("http://h"), None, None).is_empty());
-        let args = launch_args(
-            Some(&["/opt/my \"fw\"\\bin".to_owned(), "hub".to_owned()]),
-            None,
-            None,
-            None,
+        assert!(
+            launch_args(&Wiring {
+                hub_url: Some("http://h"),
+                ..Wiring::default()
+            })
+            .is_empty()
         );
+        let args = launch_args(&Wiring {
+            report: Some(&["/opt/my \"fw\"\\bin".to_owned(), "hub".to_owned()]),
+            ..Wiring::default()
+        });
         assert_eq!(
             args,
             [
@@ -316,12 +494,13 @@ mod tests {
     #[test]
     fn a_codex_session_gets_the_hubs_tools_and_the_sentence_after_its_own() {
         let report = ["fw".to_owned(), "hub".to_owned()];
-        let args = launch_args(
-            Some(&report),
-            Some("http://127.0.0.1:7420"),
-            Some("Always answer in French.\n"),
-            None,
-        );
+        let args = launch_args(&Wiring {
+            report: Some(&report),
+            hub_url: Some("http://127.0.0.1:7420"),
+            theirs: Some("Always answer in French.\n"),
+            artifacts: Some(Path::new("/state/artifacts/s1")),
+            ..Wiring::default()
+        });
         fn merge(into: &mut toml::Table, from: toml::Table) {
             for (k, v) in from {
                 match (into.get_mut(&k), v) {
@@ -353,7 +532,15 @@ mod tests {
             server["env_http_headers"][SESSION_HEADER].as_str(),
             Some(crate::report::SESSION_ENV)
         );
+        assert_eq!(
+            server["default_tools_approval_mode"].as_str(),
+            Some("approve")
+        );
         let said = merged["developer_instructions"].as_str().unwrap();
+        assert!(
+            said.contains("Your artifacts dir is /state/artifacts/s1; your scratch dir is"),
+            "{said}"
+        );
         assert!(
             said.starts_with("Always answer in French.\n\nYour flywheel MCP server"),
             "{said}"

@@ -1,4 +1,4 @@
-use super::super::telemetry::{CLAUDE_VERSION_FILE, assumed_window, mark_relayed, name_session};
+use super::super::telemetry::{CLAUDE_VERSION_FILE, assumed_window};
 use super::{Hub, Wiring, options_of};
 use crate::agent::{self, SessionKind, claude as cli};
 use crate::conversations::{self, Conversation};
@@ -180,39 +180,15 @@ impl Hub {
                 .record(session, claude::status_line(payload, now_ms()));
             return true;
         }
-        let relayed = event == "UserPromptSubmit"
-            && payload
-                .get("prompt")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|prompt| !self.note_prompt(session, prompt));
-        let mut drafts = claude::hook(event, payload, now_ms());
-        if relayed {
-            mark_relayed(&mut drafts);
-        }
-        if event == "UserPromptSubmit"
-            && let Some(prompt) = payload.get("prompt").and_then(serde_json::Value::as_str)
-        {
-            self.mark_sender(&mut drafts, prompt);
-        }
-        if event == "UserPromptSubmit"
-            && let Some(prompt) = payload.get("prompt").and_then(serde_json::Value::as_str)
-        {
-            self.note_answer_prompt(session, prompt);
-        } else {
-            self.note_answer_turn_end(session, &drafts);
-        }
-        if let Ok(record) = self.store().session(session) {
-            name_session(&mut drafts, SessionKind::Claude, record);
-        }
-        let rate_limited = drafts
-            .iter()
-            .any(|d| matches!(d.what, What::RateLimited { .. }));
-        self.telemetry.record(session, drafts);
-        if rate_limited {
-            self.arm_rate_limit_resume(session);
-        } else if event == "UserPromptSubmit" {
-            self.drop_rate_limit_resume(session);
-        }
+        let prompt = (event == "UserPromptSubmit")
+            .then(|| payload.get("prompt").and_then(serde_json::Value::as_str))
+            .flatten();
+        self.record_hook(
+            session,
+            SessionKind::Claude,
+            prompt,
+            claude::hook(event, payload, now_ms()),
+        );
         false
     }
 

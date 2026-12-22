@@ -45,7 +45,8 @@ pub(crate) struct LaunchFlags {
     /// dontAsk, bypassPermissions -- the last skips every check).
     #[arg(long, value_name = "MODE")]
     pub permission_mode: Option<String>,
-    /// Codex: --ask-for-approval (untrusted, on-failure, on-request, never).
+    /// Codex: --ask-for-approval (on-request, never; older versions
+    /// also untrusted, on-failure).
     #[arg(long, value_name = "POLICY")]
     pub approval: Option<String>,
     /// Codex: --sandbox (read-only, workspace-write, danger-full-access).

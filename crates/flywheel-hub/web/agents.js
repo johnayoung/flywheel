@@ -71,9 +71,11 @@ window.FwHubAgents = (() => {
     label: "Codex",
     product: "Codex",
     icon: "codex",
-    models: ["gpt-5-codex", "gpt-5", "gpt-5.1-codex", "gpt-5.1"],
+    models: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
     accounts: false,
-    update: null,
+    update: "codex update",
+    estimatesCost: true,
+    noEndsTurn: true,
     options: [
       {
         key: "approval",
@@ -81,9 +83,7 @@ window.FwHubAgents = (() => {
         label: "Approval",
         choices: [
           ["", "CLI default"],
-          ["untrusted", "untrusted: ask for anything not known safe"],
           ["on-request", "on-request: the model decides when to ask"],
-          ["on-failure", "on-failure: ask when a sandboxed run fails"],
           ["never", "never: never ask"],
         ],
       },
@@ -108,13 +108,13 @@ window.FwHubAgents = (() => {
         : "No sandbox: Codex commands can touch anything your user can.";
     },
     fanout: {
-      models: ["gpt-5-codex", "gpt-5", "gpt-5.1-codex", "gpt-5.1"],
+      models: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
       candidates: [""],
       options: [
         {
           key: "approval",
           label: "Codex approval",
-          choices: [["", "CLI default"], ["on-request", "on-request"], ["on-failure", "on-failure"], ["never", "never"]],
+          choices: [["", "CLI default"], ["on-request", "on-request"], ["never", "never"]],
         },
         {
           key: "sandbox",
@@ -155,6 +155,8 @@ window.FwHubAgents = (() => {
     of,
     is: (kind) => byKind.has(kind),
     fallback: claude,
+    estimatesCost: (kind) => !!(of(kind) && of(kind).estimatesCost),
+    noEndsTurn: (kind) => !!(of(kind) && of(kind).noEndsTurn),
     glyph: (kind) => (of(kind) ? of(kind).icon : "shell"),
     label: (kind) => (of(kind) ? of(kind).label : "Shell"),
     names: (key, word) => joined(list.map((agent) => agent[key]), word),

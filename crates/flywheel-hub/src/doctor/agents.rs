@@ -150,6 +150,87 @@ pub(crate) fn hooks_check(claude: Option<&Path>, exe: Option<&Path>) -> Check {
     }
 }
 
+pub(crate) fn codex_checks(program: &Path, exe: Option<&Path>) -> Vec<Check> {
+    let home = agent::codex::home_dir(
+        std::env::var_os("CODEX_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+    .filter(|h| h.is_dir());
+    vec![
+        codex_login_check(bounded(program, &["login", "status"]).as_ref()),
+        codex_hooks_check(program, home.as_deref(), exe),
+    ]
+}
+
+pub(crate) fn codex_login_check(out: Option<&runner::Output>) -> Check {
+    let id = "codex login";
+    match out {
+        Some(out) if out.success() => {
+            let said = [out.stdout_text(), out.error_text()]
+                .iter()
+                .map(|t| first_line(t))
+                .find(|l| !l.is_empty())
+                .unwrap_or_else(|| "logged in".to_owned());
+            Check::new(id, Level::Ok, said)
+        }
+        Some(_) => Check::new(
+            id,
+            Level::Warn,
+            "Codex is not logged in: its sessions stop at a login screen",
+        )
+        .fix("run `codex login`"),
+        None => Check::new(
+            id,
+            Level::Warn,
+            "`codex login status` did not answer in time",
+        )
+        .fix("run it by hand: a first run may wait on a prompt"),
+    }
+}
+
+fn codex_hooks_check(program: &Path, home: Option<&Path>, exe: Option<&Path>) -> Check {
+    use agent::codex::hooks;
+    let id = "codex hooks";
+    let Some(exe) = exe else {
+        return Check::new(id, Level::Warn, "cannot locate this program for the hooks");
+    };
+    let Some(version) = hooks::installed_version(program) else {
+        return Check::new(
+            id,
+            Level::Warn,
+            format!(
+                "cannot tell the version of {}: Codex sessions are read from the screen only",
+                program.display()
+            ),
+        )
+        .fix("install Codex from npm (`npm install -g @openai/codex`)");
+    };
+    if let Some(old) = hooks::too_old(version) {
+        return Check::new(id, Level::Warn, old).fix("run `codex update`");
+    }
+    let report = vec![exe.to_string_lossy().into_owned(), "hub".to_owned()];
+    match hooks::look_up(program, home.map(Path::as_os_str), version, &report) {
+        Ok(trust) => Check::new(
+            id,
+            Level::Ok,
+            format!(
+                "Codex {} accepts the hub's {} hooks",
+                hooks::version_text(version),
+                trust.len()
+            ),
+        ),
+        Err(e) => Check::new(
+            id,
+            Level::Warn,
+            format!("{e}: Codex sessions are read from the screen only"),
+        )
+        .fix(
+            "check that `codex features list` shows hooks on and that no managed config turns them \
+             off, then start a new session",
+        ),
+    }
+}
+
 pub fn hooks_shape(settings: &serde_json::Value) -> Result<(), String> {
     let hooks = settings["hooks"]
         .as_object()
@@ -195,4 +276,31 @@ pub fn hooks_shape(settings: &serde_json::Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn said(code: i32, stdout: &str, stderr: &str) -> runner::Output {
+        runner::Output {
+            code: Some(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.to_owned(),
+            truncated: false,
+            timed_out: false,
+        }
+    }
+
+    #[test]
+    fn a_codex_login_is_read_from_its_exit_code_and_a_failure_says_what_to_run() {
+        let ok = codex_login_check(Some(&said(0, "", "Logged in using ChatGPT\n")));
+        assert_eq!(ok.level, Level::Ok);
+        assert!(ok.summary.contains("Logged in using ChatGPT"));
+        for out in [Some(said(1, "", "Not logged in\n")), None] {
+            let failed = codex_login_check(out.as_ref());
+            assert_eq!(failed.level, Level::Warn);
+            assert!(failed.fix.is_some());
+        }
+    }
 }

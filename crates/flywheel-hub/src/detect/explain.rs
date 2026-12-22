@@ -43,6 +43,8 @@ pub struct Explanation {
     pub status: Option<StatusView>,
     pub source: Option<StatusSource>,
     pub source_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<String>,
     pub screen: Option<ScreenRead>,
     pub manifest: ManifestInfo,
     pub problems: Vec<Problem>,
@@ -78,6 +80,7 @@ pub fn explain_screen(
         status: None,
         source: None,
         source_label: None,
+        limits: None,
         screen,
         manifest: ManifestInfo {
             kind,
@@ -213,6 +216,10 @@ pub fn render(value: &Value, out: &mut dyn Write) {
             _ => label.to_owned(),
         };
         let _ = writeln!(out, "source   {why}");
+        let limits = text(value, "/limits");
+        if !limits.is_empty() {
+            let _ = writeln!(out, "limited  {limits}");
+        }
     } else if value.get("session").is_some_and(Value::is_object) {
         let _ = writeln!(out, "status   none (shell sessions have no agent status)");
     }

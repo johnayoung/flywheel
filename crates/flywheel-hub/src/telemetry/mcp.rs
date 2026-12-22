@@ -742,7 +742,7 @@ fn ruling_tool() -> Value {
         "description": "Keep a ruling the operator gave you (how the work goes, what not to do, \
                         a decision): the hub says your rulings again after each compaction and \
                         hands them to your successor, so they hold when your context is \
-                        summarized. text: the operator's words, quoted, not your summary. topic: \
+                        summarized (one linked to a check only if your state cites it). text: the operator's words, quoted, not your summary. topic: \
                         a short key; a later ruling on it replaces this one. scope once: it \
                         holds for this session only (a one-off call, this task's go-ahead) and \
                         is not handed on. retire: an id or topic that no longer holds. No arguments: list them. A ruling that can be \

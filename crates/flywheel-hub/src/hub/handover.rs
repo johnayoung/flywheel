@@ -129,13 +129,13 @@ impl Hub {
             .filter(|w| w.filter.children.is_none() && (filters_move || w.time.is_some()))
             .collect();
         let plan = self.open_steps(from).join("; ");
-        let passed: Vec<_> = self
-            .rulings(from)
-            .into_iter()
-            .filter(|r| !r.once && !r.mechanical())
-            .collect();
-        let goal = first_prompt
-            .filter(|_| with_goal && plan.is_empty() && passed.is_empty() && state.is_none());
+        let passed: Vec<_> = self.rulings(from).into_iter().filter(|r| !r.once).collect();
+        let goal = first_prompt.filter(|_| {
+            with_goal
+                && plan.is_empty()
+                && state.is_none()
+                && passed.iter().all(crate::rulings::Ruling::mechanical)
+        });
         let mut lines = vec![format!("--- Handed over by the hub from {name} ---")];
         if let Some(ask) = ask {
             lines.push(format!(

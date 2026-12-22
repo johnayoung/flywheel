@@ -1227,7 +1227,8 @@ fn started_prompt(caller: &SessionRecord, prompt: &str, top_level: bool) -> Stri
     } else {
         "You have one job: do it, report, take on no further work. Your closing message is the \
          report (at most ~1500 characters): outcome first, branch and commit, what your lead must \
-         do. The hub delivers it: send no message_session copy. Use ask_operator only for what \
+         do. The hub delivers it: send no message_session copy. Blocked on your lead: end your \
+         turn with the question. Use ask_operator only for what \
          your lead cannot answer; never name them or who asked."
     };
     format!("{from}\n\n{role}\n\n{prompt}")
@@ -1409,7 +1410,7 @@ mod tests {
                 "{prompt}"
             );
             assert_eq!(preamble.matches("s-lead1").count(), 1, "{prompt}");
-            assert!(preamble.chars().count() <= 420, "{prompt}");
+            assert!(preamble.chars().count() <= 480, "{prompt}");
             assert!(preamble.contains("closing message"), "{prompt}");
             assert!(preamble.contains("never name"), "{prompt}");
             assert_eq!(
@@ -1424,6 +1425,7 @@ mod tests {
             "~1500 characters",
             "outcome first",
             "no message_session copy",
+            "Blocked on your lead: end your turn",
             "ask_operator only",
         ] {
             assert!(worker.contains(fact), "{fact}: {worker}");

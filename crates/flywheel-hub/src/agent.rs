@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod codex;
+pub mod crossing;
 pub mod gemini;
 
 use crate::status::Signal;
@@ -41,6 +42,7 @@ pub struct Traits {
     pub screen_file: &'static str,
     pub screen_rules: &'static str,
     pub install: &'static str,
+    pub models: &'static str,
     pub expected: bool,
     pub update_args: Option<&'static [&'static str]>,
 }
@@ -65,6 +67,7 @@ const SHELL: Traits = Traits {
     screen_file: "shell.toml",
     screen_rules: include_str!("../detect/shell.toml"),
     install: "",
+    models: "",
     expected: false,
     update_args: None,
 };

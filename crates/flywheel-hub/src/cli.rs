@@ -399,6 +399,10 @@ struct ReportArgs {
     /// run with the same input for the line that is shown.
     #[arg(long, value_name = "COMMAND")]
     chain: Option<String>,
+    /// With agy's `PreToolUse`: answer the call as a read-only session
+    /// working in this folder would (reads pass, writes are refused).
+    #[arg(long, value_name = "DIR")]
+    read_only: Option<std::path::PathBuf>,
     /// The event's JSON payload (Codex passes it as the last argument).
     payload: Option<String>,
 }
@@ -1037,10 +1041,25 @@ fn report_main(
     let chain = cli.args.chain.clone();
     let event = cli.args.event.clone();
     let source = cli.args.source.clone();
+    let read_only = cli.args.read_only.clone();
     let mut input = None;
     let sent = send_report(cli.args, stdin, env, &mut input);
     if status_line {
         let _ = out.write_all(&status_line_text(chain.as_deref(), input.as_deref()));
+        return 0;
+    }
+    if let Some(cwd) = read_only {
+        if let Err(message) = sent {
+            let _ = writeln!(err, "fw hub report: {message}");
+        }
+        let artifacts = env
+            .var(crate::reports::ARTIFACTS_ENV)
+            .map(std::path::PathBuf::from);
+        if let Some(answer) =
+            crate::perms::read_only::answer(input.as_deref(), &cwd, artifacts.as_deref())
+        {
+            let _ = writeln!(out, "{answer}");
+        }
         return 0;
     }
     match sent {

@@ -2,11 +2,12 @@ use super::super::telemetry::name_session;
 use super::{Hub, Wiring, options_of};
 use crate::agent::{self, SessionKind, gemini as cli};
 use crate::conversations::{self, Conversation};
+use crate::hub::HubError;
 use crate::hub::loops::UNTRUSTED;
 use crate::pty::PtySession;
 use crate::queue::input_line::unsent_on_screen;
 use crate::report::Report;
-use crate::state::SessionRecord;
+use crate::state::{SessionRecord, StateError};
 use crate::telemetry::gemini::{self, Step, Track};
 use crate::telemetry::{Draft, What, claude, now_ms};
 use crate::vt::TextSource;
@@ -39,7 +40,7 @@ impl Hub {
         wiring: &Wiring<'_>,
         argv: &mut Vec<String>,
         env: &mut Vec<(String, String)>,
-    ) -> bool {
+    ) -> Result<bool, HubError> {
         env.push((cli::NO_AUTO_UPDATE_ENV.to_owned(), "true".to_owned()));
         self.with_track(&record.id, |track| *track = Track::default());
         let options = options_of(record);
@@ -54,9 +55,25 @@ impl Hub {
             secret: wiring.secret,
             lead: wiring.lead,
             mode: options.permission_mode.as_deref(),
+            cwd: Some(&record.cwd),
             trust: trusted.then_some(&*cwd),
             theirs: theirs.as_ref(),
         });
+        let unheld = match &written {
+            Err(e) => Some(format!("the hub could not write its hooks: {e}")),
+            Ok(()) if wiring.report.is_none_or(<[String]>::is_empty) => {
+                Some("this hub runs no hooks".to_owned())
+            }
+            Ok(()) => None,
+        };
+        if options.permission_mode.as_deref() == Some(cli::READ_ONLY_MODE)
+            && let Some(why) = unheld
+        {
+            return Err(StateError::Invalid(format!(
+                "Gemini cannot be held read-only here ({why}), so it was not started"
+            ))
+            .into());
+        }
         let resume = record.agent_session_id.as_deref().filter(|_| wiring.resume);
         self.note_limits(
             &record.id,
@@ -81,7 +98,7 @@ impl Hub {
             }
         }
         argv.extend(options.args(record.kind));
-        wiring.resume
+        Ok(wiring.resume)
     }
 
     pub(super) fn gemini_transcript_exists(&self, conversation: &str) -> bool {

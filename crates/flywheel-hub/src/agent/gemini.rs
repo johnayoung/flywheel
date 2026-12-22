@@ -21,6 +21,7 @@ pub const TRAITS: Traits = Traits {
     screen_file: "gemini.toml",
     screen_rules: include_str!("../../detect/gemini.toml"),
     install: "install Google's Antigravity CLI (https://antigravity.google)",
+    models: "one `agy models` lists (gemini-4-hydrogen-low, gemini-4-carbon-high, gemini-4-neon-high, ...)",
     expected: false,
     update_args: Some(&["update"]),
 };
@@ -31,7 +32,16 @@ pub const ASK_MODE: &str = "default";
 
 pub const BYPASS_MODE: &str = "dangerously-skip-permissions";
 
-pub const PERMISSION_MODES: &[&str] = &[ASK_MODE, "accept-edits", "auto", "plan", BYPASS_MODE];
+pub const READ_ONLY_MODE: &str = "read-only";
+
+pub const PERMISSION_MODES: &[&str] = &[
+    ASK_MODE,
+    "accept-edits",
+    "auto",
+    "plan",
+    READ_ONLY_MODE,
+    BYPASS_MODE,
+];
 
 pub const NO_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
@@ -55,8 +65,15 @@ pub struct Wiring<'a> {
     pub secret: &'a str,
     pub lead: Option<&'a str>,
     pub mode: Option<&'a str>,
+    pub cwd: Option<&'a Path>,
     pub trust: Option<&'a str>,
     pub theirs: Option<&'a Value>,
+}
+
+impl<'a> Wiring<'a> {
+    fn read_only(&self) -> Option<&'a Path> {
+        self.cwd.filter(|_| self.mode == Some(READ_ONLY_MODE))
+    }
 }
 
 pub fn home_dir(home: Option<&OsStr>) -> Option<PathBuf> {
@@ -105,11 +122,15 @@ fn command_line(report: &[String], event: &str) -> String {
         .join(" ")
 }
 
-pub fn hooks(report: &[String]) -> Value {
+pub fn hooks(report: &[String], read_only: Option<&Path>) -> Value {
     let handler = |event: &str| {
+        let mut command = command_line(report, event);
+        if let Some(cwd) = read_only.filter(|_| event == "PreToolUse") {
+            command = format!("{command} --read-only {}", sh_quote(&cwd.to_string_lossy()));
+        }
         json!({
             "type": "command",
-            "command": command_line(report, event),
+            "command": command,
             "timeout": HOOK_TIMEOUT_SECS,
         })
     };
@@ -146,7 +167,7 @@ pub fn settings(wiring: &Wiring<'_>) -> Value {
     let mut out = serde_json::Map::new();
     out.insert("showFeedbackSurvey".into(), json!(false));
     out.insert("queuedMessages".into(), json!("send-immediately"));
-    if wiring.mode == Some(ASK_MODE) {
+    if matches!(wiring.mode, Some(ASK_MODE | READ_ONLY_MODE)) {
         out.insert("agentMode".into(), json!(""));
     }
     let null = Value::Null;
@@ -166,6 +187,7 @@ pub fn settings(wiring: &Wiring<'_>) -> Value {
             .unwrap_or_default();
         let mut allow = permissions
             .get("allow")
+            .filter(|_| wiring.mode != Some(READ_ONLY_MODE))
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
@@ -262,7 +284,7 @@ impl RuntimeDir {
         let report = wiring.report.filter(|r| !r.is_empty());
         put(
             agents.join("hooks.json"),
-            report.map(|r| hooks(r).to_string()),
+            report.map(|r| hooks(r, wiring.read_only()).to_string()),
         )?;
         put(
             agents.join("mcp_config.json"),
@@ -345,7 +367,7 @@ pub(super) fn check_launch(launch: &AgentLaunch) -> Result<(), String> {
 pub(super) fn option_args(launch: &AgentLaunch) -> Vec<String> {
     let mut args = flags(&[("--model", &launch.model)]);
     match launch.permission_mode.as_deref() {
-        None | Some(ASK_MODE) => {}
+        None | Some(ASK_MODE | READ_ONLY_MODE) => {}
         Some(BYPASS_MODE) => args.push(format!("--{BYPASS_MODE}")),
         Some(mode) => args.extend(["--mode".to_owned(), mode.to_owned()]),
     }
@@ -358,9 +380,21 @@ pub(super) fn bypasses(launch: &AgentLaunch) -> bool {
 
 pub(super) fn read_only_launch() -> AgentLaunch {
     AgentLaunch {
-        permission_mode: Some("plan".into()),
+        permission_mode: Some(READ_ONLY_MODE.into()),
         ..AgentLaunch::default()
     }
+}
+
+pub(super) fn takes_model(model: &str) -> bool {
+    model.starts_with("gemini-")
+        || model.starts_with("gpt-oss")
+        || (model.starts_with("claude-") && has_effort(model))
+}
+
+pub(super) fn has_effort(model: &str) -> bool {
+    ["-low", "-medium", "-high", "-xhigh"]
+        .iter()
+        .any(|effort| model.ends_with(effort))
 }
 
 pub(super) fn read_report(event: &str, payload: &Value) -> Reading {
@@ -401,7 +435,7 @@ mod tests {
 
     #[test]
     fn hooks_run_the_report_command_in_agys_shape() {
-        let hooks = hooks(&report());
+        let hooks = hooks(&report(), None);
         let flywheel = &hooks["flywheel"];
         assert_eq!(
             flywheel["Stop"][0]["command"],
@@ -412,6 +446,33 @@ mod tests {
             flywheel["PostToolUse"][0]["hooks"][0]["command"],
             "'/opt/my fw' 'hub' report --source gemini --event PostToolUse --stdin"
         );
+    }
+
+    #[test]
+    fn a_read_only_session_judges_each_call_and_drops_the_operators_grants() {
+        let report = report();
+        let made = hooks(&report, Some(Path::new("/my repo")));
+        let command = |event: &str| {
+            made["flywheel"][event][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(command("PreToolUse").ends_with("--stdin --read-only '/my repo'"));
+        assert!(!command("PostToolUse").contains("--read-only"));
+        let theirs = json!({ "permissions": { "allow": ["command(*)"], "deny": ["command(rm)"] } });
+        let made = settings(&Wiring {
+            hub_url: Some("http://127.0.0.1:7420"),
+            mode: Some(READ_ONLY_MODE),
+            theirs: Some(&theirs),
+            ..Wiring::default()
+        });
+        assert_eq!(
+            made["permissions"],
+            json!({ "allow": ["mcp(flywheel/*)"], "deny": ["command(rm)"] })
+        );
+        assert_eq!(made["agentMode"], "");
+        assert!(option_args(&read_only_launch()).is_empty());
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub const TRAITS: Traits = Traits {
     screen_file: "codex.toml",
     screen_rules: include_str!("../../detect/codex.toml"),
     install: "npm install -g @openai/codex",
+    models: "one Codex lists (gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol, gpt-6.3-astra, ...)",
     expected: false,
     update_args: Some(&["update"]),
 };
@@ -31,6 +32,19 @@ const ON_FAILURE: &str = "on-failure";
 pub const APPROVALS: &[&str] = &["untrusted", ON_FAILURE, "on-request", "never"];
 
 pub const SANDBOXES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
+
+const CLAUDE_ALIASES: &[&str] = &["haiku", "sonnet", "opus", "fable", "opusplan", "best"];
+
+pub(super) fn is_o_series(model: &str) -> bool {
+    model
+        .strip_prefix('o')
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+pub(super) fn takes_model(model: &str) -> bool {
+    let bare = model.split('[').next().unwrap_or(model);
+    !(CLAUDE_ALIASES.contains(&bare) || bare.starts_with("claude-") || bare.starts_with("gemini-"))
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Wiring<'a> {

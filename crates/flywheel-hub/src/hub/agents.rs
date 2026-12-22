@@ -2,8 +2,8 @@ mod claude;
 pub(super) mod codex;
 mod gemini;
 
-use super::Hub;
 use super::telemetry::{mark_relayed, name_session};
+use super::{Hub, HubError};
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::conversations::Conversation;
 use crate::pty::PtySession;
@@ -36,12 +36,12 @@ impl Hub {
         wiring: &Wiring<'_>,
         argv: &mut Vec<String>,
         env: &mut Vec<(String, String)>,
-    ) -> bool {
+    ) -> Result<bool, HubError> {
         match record.kind {
-            SessionKind::Claude => self.wire_claude(record, wiring, argv, env),
-            SessionKind::Codex => self.wire_codex(record, wiring, argv),
+            SessionKind::Claude => Ok(self.wire_claude(record, wiring, argv, env)),
+            SessionKind::Codex => Ok(self.wire_codex(record, wiring, argv)),
             SessionKind::Gemini => self.wire_gemini(record, wiring, argv, env),
-            SessionKind::Shell => wiring.resume,
+            SessionKind::Shell => Ok(wiring.resume),
         }
     }
 

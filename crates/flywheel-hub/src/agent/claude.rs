@@ -32,6 +32,7 @@ pub const TRAITS: Traits = Traits {
     screen_file: "claude.toml",
     screen_rules: include_str!("../../detect/claude.toml"),
     install: "install Claude Code (https://docs.claude.com/en/docs/claude-code)",
+    models: "an alias (haiku, sonnet, opus, fable) or a full claude-* id",
     expected: true,
     update_args: Some(&["update"]),
 };
@@ -78,6 +79,15 @@ pub struct Wiring<'a> {
     pub autocompact: Option<&'a str>,
     pub artifacts: Option<&'a Path>,
     pub lead_instructions: Option<&'a str>,
+}
+
+pub(super) fn takes_model(model: &str) -> bool {
+    let bare = model.split('[').next().unwrap_or(model);
+    let theirs = ["gpt", "gemini", "codex"]
+        .iter()
+        .any(|family| bare.starts_with(family))
+        || codex::is_o_series(bare);
+    !theirs && !gemini::has_effort(bare)
 }
 
 fn hook(wiring: &Wiring<'_>, event: &str, detail: Option<&str>) -> Option<serde_json::Value> {

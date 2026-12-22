@@ -198,7 +198,9 @@ window.FwHubPerms = function (ctx) {
       pending.decision ? el("p", { className: "pm-note", textContent: pending.decision.text }) : null,
       offered.length ? el("p", { className: "pm-offer" }, "Narrowest rule: ", offered.map((r) => el("code", { textContent: r }))) : null,
       (proposal.notes || []).map((n) => el("p", { className: "pm-note", textContent: n })),
-      el("div", { className: "pm-actions" }, el("button", { type: "button", className: "slab", textContent: "Always allow…", onclick: () => openAllow(where, pending) })),
+      Agents.rules(pending.request.agent)
+        ? el("div", { className: "pm-actions" }, el("button", { type: "button", className: "slab", textContent: "Always allow…", onclick: () => openAllow(where, pending) }))
+        : null,
     );
   }
 
@@ -219,12 +221,14 @@ window.FwHubPerms = function (ctx) {
                   el("span", { className: "pm-count", textContent: `${s.count}×` }),
                   el("span", { className: "pm-scope", textContent: s.agent }),
                   el("span", { className: "pm-sugg-rules" }, s.rules.map((r) => el("code", { textContent: r.rule, title: `lets the agent ${r.sentence} without asking` }))),
-                  el("button", {
-                    type: "button",
-                    className: "slab ghost",
-                    textContent: "Allow…",
-                    onclick: () => openAllow(where, null, s),
-                  }),
+                  Agents.rules(s.agent)
+                    ? el("button", {
+                        type: "button",
+                        className: "slab ghost",
+                        textContent: "Allow…",
+                        onclick: () => openAllow(where, null, s),
+                      })
+                    : null,
                 ),
               ),
             )
@@ -240,6 +244,8 @@ window.FwHubPerms = function (ctx) {
     const view = await load(where);
     if (!view) return;
     const title = view.session ? view.session.name : basename(view.folder);
+    const agent = Agents.of(view.session && view.session.kind);
+    const ruled = !agent || !!agent.rules;
     const suggest = el("section", { className: "pm-sec" }, el("p", { className: "pm-note", textContent: "Reading the request journal…" }));
     sheet(
       "permissions",
@@ -248,14 +254,15 @@ window.FwHubPerms = function (ctx) {
       el(
         "div",
         { className: "pm-body" },
+        ruled ? null : el("p", { className: "pm-note", textContent: agent.noRules }),
         view.pending ? pendingCard(view.pending, where) : null,
         Agents.list.map(({ kind }) => (SECTIONS[kind] && view[kind] ? SECTIONS[kind](view[kind], where) : null)),
         suggest,
       ),
       [
-        el("button", { type: "button", className: "slab ghost", textContent: "Add a rule…", onclick: () => openAllow(where, null, null) }),
+        ruled ? el("button", { type: "button", className: "slab ghost", textContent: "Add a rule…", onclick: () => openAllow(where, null, null) }) : null,
         closeButton(),
-      ],
+      ].filter(Boolean),
     );
     suggestions(where, suggest);
   }
@@ -518,7 +525,7 @@ window.FwHubPerms = function (ctx) {
     const where = { session: session.id };
     const view = await load(where);
     if (!view) return;
-    if (view.pending) openAllow(where, view.pending, null);
+    if (view.pending && Agents.rules(view.pending.request.agent)) openAllow(where, view.pending, null);
     else open(where);
   }
 
@@ -536,7 +543,7 @@ window.FwHubPerms = function (ctx) {
     if (local(attached)) {
       cmd(`Permissions: ${attached.name}`, `${window.FwHubAgents.every} rules in force, and where each comes from`, () => openSession(attached.id), "chev");
       const status = attached.agent && attached.agent.status;
-      if (status === "blocked" && attached.kind !== "shell") {
+      if (status === "blocked" && Agents.rules(attached.kind)) {
         cmd(`Always allow what ${attached.name} asks`, "the narrowest rule, previewed", () => allowFor(attached.id), "chev");
       }
     }

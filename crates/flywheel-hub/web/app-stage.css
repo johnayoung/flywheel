@@ -166,6 +166,7 @@
 
 .kind-tag.claude { color: var(--signal); }
 .kind-tag.codex { color: var(--brass); }
+.kind-tag.gemini { color: var(--ink); }
 
 .agent-pill {
   align-self: center;

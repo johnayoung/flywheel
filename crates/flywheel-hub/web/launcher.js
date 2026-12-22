@@ -56,7 +56,7 @@ window.FwHubLauncher = function (ctx) {
   function usageTitle(usage) {
     if (!usage) return "";
     const lines = [costTitle(`${usage.turns} API call${usage.turns === 1 ? "" : "s"}`, usage)];
-    lines.push("  at API list prices (a subscription plan bills differently)");
+    lines.push("  estimated at API list prices (a subscription plan bills differently)");
     if (usage.today && usage.today.total_tokens !== usage.total_tokens) lines.push(costTitle("today", usage.today));
     for (const m of usage.models || []) {
       lines.push(`${m.label}: ${tokens(totalOf(m.tokens))} tok${m.cost_usd == null ? " (no price)" : `, ${dollars(m.cost_usd)}`}`);

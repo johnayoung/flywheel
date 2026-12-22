@@ -10,6 +10,7 @@ window.FwHubExplain = function (ctx) {
 
   const view = {
     session: null,
+    kind: "",
     stamp: "",
     seq: 0,
     timer: 0,
@@ -71,7 +72,7 @@ window.FwHubExplain = function (ctx) {
       legend && data.status
         ? el("div", { className: "why-legend" }, el("span", { className: "why-key", textContent: "states, most urgent first" }), legend.table(here))
         : null,
-      status === "blocked" && allowAlways && view.session &&
+      status === "blocked" && allowAlways && view.session && window.FwHubAgents.rules(view.kind) &&
         window.FwHubPrompt.asksPermission(data.status && data.status.detail, ((screen && screen.evidence) || []).map((e) => e.text))
         ? el("button", {
             type: "button",
@@ -154,6 +155,7 @@ window.FwHubExplain = function (ctx) {
     button.hidden = !id;
     if (id !== view.session) {
       view.session = id;
+      view.kind = id ? session.kind : "";
       close();
     }
     if (!agent) return;

@@ -292,6 +292,7 @@
 .kind-card svg { width: 1.3rem; height: 1.3rem; --glyph-core: var(--bg); }
 .kind-card.claude svg { color: var(--signal); }
 .kind-card.codex svg { color: var(--brass); }
+.kind-card.gemini svg { color: var(--ink); }
 
 .kind-card .kind-name {
   font: 800 1.35rem/1 var(--display);

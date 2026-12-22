@@ -71,7 +71,8 @@ fn report(name: &str, run: &CompletedRun, sink: &MemorySink) {
         .map(|event| event.native_type.clone())
         .collect();
     eprintln!(
-        "{name}: stop={:?} native={:?} subtype={:?} turns={:?} exit={:?} usage={:?} text={:?} failure={:?} fault={:?} warnings={warnings:?} raw={raw:?}",
+        "{name}: session={:?} stop={:?} native={:?} subtype={:?} turns={:?} exit={:?} usage={:?} text={:?} failure={:?} fault={:?} warnings={warnings:?} raw={raw:?}",
+        run.native_session_id,
         run.stop.reason,
         run.stop.native,
         run.stop.native_subtype,
@@ -153,16 +154,12 @@ async fn approvals_reach_the_resolver() {
 
 #[tokio::test]
 #[ignore = "spends real Gemini quota"]
-async fn steer_and_model_change_reach_a_running_turn() {
+async fn a_steer_reaches_a_running_turn() {
     let repo = throwaway_repo();
     let prompt = "Run `sleep 8` in the shell, then reply with only the word alpha.";
     let (mut active, sink) = start(request(repo.path(), prompt, &[]), RunOptions::default()).await;
     until_tool_starts(&mut active).await;
     let control = active.control.clone().unwrap();
-    control
-        .set_model(Some("gemini-4-carbon-low".into()))
-        .await
-        .unwrap();
     control
         .inject_message("Change: reply with only the word bravo instead.".into())
         .await

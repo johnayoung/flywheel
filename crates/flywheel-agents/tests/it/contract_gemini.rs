@@ -147,6 +147,14 @@ async fn a_failing_command_is_a_tool_error() {
 }
 
 #[tokio::test]
+async fn the_answer_is_what_follows_a_command_agy_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (run, _) = run(scenario(dir.path(), "backgrounded")).await;
+    assert_eq!(run.final_text, "Waiting for it.All done.");
+    assert_eq!(run.last_segment_text, "All done.");
+}
+
+#[tokio::test]
 async fn malformed_lines_become_raw_and_run_completes() {
     let dir = tempfile::tempdir().unwrap();
     let (run, sink) = run(scenario(dir.path(), "malformed")).await;
@@ -447,7 +455,6 @@ async fn interrupt_ends_the_turn_as_cancelled() {
     for refused in [
         control.interrupt().await,
         control.inject_message("late".into()).await,
-        control.set_model(None).await,
     ] {
         assert_eq!(refused.unwrap_err().code(), "control_request_failed");
     }
@@ -477,27 +484,13 @@ async fn an_injected_message_joins_the_run_and_its_usage() {
 }
 
 #[tokio::test]
-async fn model_change_applies_to_the_running_conversation() {
-    for (asked, applied) in [
-        (Some(LOW), format!("session/set_model:{LOW}")),
-        (None, "session/set_model:gemini-4-hydrogen-high".into()),
-        (
-            Some(FAMILY),
-            format!("session/set_config_option:{FAMILY} thought_level=low"),
-        ),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let active = working(scenario(dir.path(), "model").option("effort", json!("low"))).await;
-        let control = active.control.clone().unwrap();
-        control.set_model(asked.map(String::from)).await.unwrap();
-        let done = active.finish().await;
-        assert_eq!(done.final_text, format!("working {applied}"));
-    }
+async fn a_model_change_agy_would_not_apply_is_refused() {
     let dir = tempfile::tempdir().unwrap();
-    let active = working(scenario(dir.path(), "model_refused")).await;
+    let active = working(scenario(dir.path(), "steer")).await;
     let control = active.control.clone().unwrap();
-    let err = control.set_model(Some("nope".into())).await.unwrap_err();
-    assert!(err.to_string().contains("Unknown model ID"), "{err}");
+    let err = control.set_model(Some(LOW.into())).await.unwrap_err();
+    assert_eq!(err.code(), "unsupported_capability");
+    control.inject_message("go on".into()).await.unwrap();
     assert_eq!(active.finish().await.stop.reason, StopReason::Completed);
 }
 

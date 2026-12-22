@@ -33,7 +33,7 @@ fn capabilities() -> AgentCapabilities {
         continues_conversations: true,
         cancellation: true,
         mid_turn_interrupt: true,
-        mid_turn_model_change: true,
+        mid_turn_model_change: false,
         mid_turn_prompt_injection: true,
         approvals: true,
         model_selection: true,

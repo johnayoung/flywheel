@@ -63,11 +63,11 @@ Replaces the hub process **ending no session**: same pids, screens, scrollback, 
 - Rollup: a workspace's most urgent shown session, blocked > working > done > idle. Fan-out candidates roll up `idle` until a pick; an unseen grading is one `done`.
 - Claude: `--session-id <uuid>` (`agent_session_id`), hooks via `--settings` (merged with yours) POST to the hub or run `<this binary> hub report`.
 - Codex 0.156+: 12 hooks by `-c hooks.*`, trusted by the hashes `codex app-server` lists for exactly those commands (cached per login and version in `codex-hooks.json`; never "trust all"), in one `hooks.state` with the trust a login carries over, `--no-daemon`. Older, or no hashes: `notify` and the screen only (`fw hub explain`, doctor say so). The rollout adds tokens, quota, failed turns.
-- A lost Codex or Gemini stop report: 10 s after the rollout's `task_complete` / `turn_aborted`, or agy's idle status line, the hub ends the turn itself.
+- A lost Codex or Gemini stop report: 10 s after the rollout's `task_complete` / `turn_aborted`, or agy's idle status line (or at Codex's next prompt), the hub ends the turn itself, once.
 
-**Gemini** (`agy`, 1.6.2+): hooks, MCP and rules live in `<state-dir>/gemini/<session>/` (0700, reused by every resume of its conversation), passed by `--add-dir` / `--settings`; nothing goes to the repo or `~/.gemini`.
+**Gemini** (`agy`, 1.6.2+): hooks, MCP and rules live in `<state-dir>/gemini/<session>/` (0700, reused by every resume of its conversation, removed with its last session), passed by `--add-dir` / `--settings`; nothing goes to the repo or `~/.gemini`.
 
-- Hooks and status line are translated to Claude's events. A turn is `done` once the root and every subagent stopped; Esc and approvals show only in the status line, whose account email is dropped unread. A command still running at the stop is `background`.
+- Hooks and status line are translated to Claude's events. A turn is `done` once the root and every subagent stopped; Esc and approvals show only in the status line and on the screen (Esc: `idle`, not `done`); its account email is dropped unread. A command still running at the stop is `background`.
 - agy connects MCP after its first prompt, so the hub opens and closes `/mcp` first; the first prompt waits in the queue.
 - Compaction has no hook: a `CHECKPOINT` transcript row counts, and the next hook reply restates saved state and rulings.
 - Not there: accounts, hub-written permission rules (agy keeps them in your `settings.json`; the hub never sends that option).

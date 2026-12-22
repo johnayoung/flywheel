@@ -1017,7 +1017,8 @@ options:
   -h, --help       show this help message and exit
   --json           Emit every pause as a JSON array, newest first.
   --account NAME   Clear the active pauses recorded under account NAME.
-  --default        Clear the active pauses of the default (cli login) account.
+  --default        Clear the active pauses of Claude's cli login (another agent's:
+                   --account codex: or gemini:).
   --all            Clear every active pause, pre-account pauses included.
   --reason REASON  Why the pauses are cleared. Recorded verbatim.
   --db DB          SQLite database path (default: the project's flywheel.sqlite

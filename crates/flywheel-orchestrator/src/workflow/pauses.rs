@@ -18,7 +18,10 @@ pub fn pause_label(account: Option<&str>) -> String {
     match account {
         None => ALL_ACCOUNTS_LABEL.to_owned(),
         Some(DEFAULT_PAUSE_ACCOUNT) => DEFAULT_ACCOUNT_LABEL.to_owned(),
-        Some(name) => format!("@{name}"),
+        Some(key) => match key.strip_suffix(':') {
+            Some(agent) => format!("{agent} {DEFAULT_ACCOUNT_LABEL}"),
+            None => format!("@{key}"),
+        },
     }
 }
 
@@ -290,7 +293,9 @@ mod tests {
     #[test]
     fn pauses_verb_label_rule() {
         assert_eq!(pause_label(Some("work")), "@work");
+        assert_eq!(pause_label(Some("codex:work")), "@codex:work");
         assert_eq!(pause_label(Some("")), "cli login");
+        assert_eq!(pause_label(Some("codex:")), "codex cli login");
         assert_eq!(pause_label(None), "all accounts");
     }
 

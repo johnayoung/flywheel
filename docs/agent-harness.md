@@ -15,7 +15,7 @@ flywheel loop (InvokeFn seam)
 flywheel-agents runtime  ── normalized events + CompletedRun fold
     │
     ├── claude-code adapter ── CLI stream-json, bidirectional control protocol (any host)
-    ├── codex adapter ──────── headless exec JSONL (app-server JSON-RPC later)
+    ├── codex adapter ──────── app-server JSON-RPC (exec JSONL fallback)
     ├── gemini adapter ─────── ACP (backlog)
     ├── qwen adapter ────────── ACP (backlog)
     └── other adapters ─────── best available structured interface
@@ -92,13 +92,19 @@ crates/flywheel-agents/
 │   │   ├── probe.rs
 │   │   └── faults.rs          # session-limit fault classification
 │   └── codex/
-│       ├── mod.rs             # cli transport only (JSON-RPC later)
+│       ├── mod.rs             # adapter + transport routing
+│       ├── app_server.rs      # app-server handshake, control, model discovery
+│       ├── thread.rs          # app-server notification normalizer
+│       ├── approval.rs        # approval request/answer mapping
 │       ├── cli.rs             # codex exec --json plan + normalizer
+│       ├── items.rs           # item and usage normalization both transports share
+│       ├── options.rs         # adapter_options: honoured, reported, refused
+│       ├── faults.rs          # usage-limit, quota, auth, infra classification
 │       └── probe.rs
 └── tests/                     # contract suites, normalizer/plan/host/probe tests, scripted fake agents (tests/common)
 ```
 
-ACP / JSON-RPC transport modules, the auth-policy subsystem, and the MCP canonical schema arrive with their backlog items (§ 16), as do additional adapters (`gemini/`, `qwen/`, ...).
+The ACP transport module, the auth-policy subsystem, and the MCP canonical schema arrive with their backlog items (§ 16), as do additional adapters (`gemini/`, `qwen/`, ...).
 
 ## 5. Domain model
 
@@ -157,7 +163,7 @@ pub struct AgentCapabilities {
 }
 ```
 
-Capabilities describe the **adapter implementation**, not theoretical vendor functionality. Shipped declarations: claude-code sets everything except `model_discovery`, `mode_selection`, `hook_events` (hook frames are forwarded RAW), and `slash_commands`; codex sets `cancellation`, `model_selection`, `structured_tool_calls`, `tool_result_errors`, `thought_events`, and both auth-detection flags.
+Capabilities describe the **adapter implementation**, not theoretical vendor functionality. Shipped declarations: claude-code sets everything except `model_discovery`, `mode_selection`, `hook_events` (hook frames are forwarded RAW), and `slash_commands`; codex sets everything except `subagents` (the CLI takes no inline definitions), `mode_selection`, `hook_events`, and `slash_commands`. The codex flags describe the default app-server transport; `exec` has no control, approvals, context usage, or live rate limits.
 
 ### 5.3 Configuration
 
@@ -182,6 +188,16 @@ pub struct AgentConfiguration {
 ```
 
 `adapter_options` carries what the generic fields cannot honestly represent. For claude-code this is where the sandbox capabilities vocabulary lands — `skills`, `allowed_tools`, `disallowed_tools`, `setting_sources`, `mcp_servers`, `mcp_strict`, `sandbox_exec` — plus `transport`, `input_mode`, `agents`, `settings`, `hooks`, session options, and the co-author suppression toggle (full list in the `claude_code/cli.rs` module docs). Adapters reject a permission policy they cannot honor (claude-code has no `ReadOnly`) rather than approximating.
+
+Codex never drops an option silently (`codex/options.rs`):
+
+| Outcome | Options |
+| --- | --- |
+| Honoured | `transport`, `effort` (or `reasoning_id`), `append_system_prompt`, `system_prompt`\*, `resume`, `fork_session`, `mcp_servers`, `mcp_strict`\*, `add_dirs`, `include_partial_messages`\*, `skip_git_repo_check`, `extra_cli_args`, `max_turns`\*, `approval_timeout_seconds`\*, `exit_grace_seconds`\*, `control_timeout_seconds`\* |
+| Refused (`UnsupportedCapability`) | `agents`, `tools`, `disallowed_tools`, `sandbox_exec`, `hooks`, `settings`, `session_id`, `continue_conversation`, `max_budget_usd` |
+| `warning` event | `allowed_tools`, `setting_sources`, `skills` other than `all`, `fallback_model`, `max_thinking_tokens`, `suppress_coauthor`, any unknown key |
+
+\* App-server only. `exec` refuses `system_prompt`, `mcp_strict` and `Plan`, and warns that `max_turns` is not enforced.
 
 ## 6. Adapter contract
 
@@ -218,7 +234,9 @@ pub trait AgentControl: Send + Sync {
 }
 ```
 
-Mid-turn control is capability-gated: a transport that cannot steer returns `None` from `control()`. **Status: shipped for claude-code** — the default `input_mode = "stream-json"` keeps stdin open and drives the CLI's `control_request` protocol (`interrupt`, `set_model`, `set_permission_mode`, `get_context_usage`, user-message injection; `claude_code/control.rs`). `input_mode = "text"` (prompt piped as plain text, stdin closed) and codex (one-way headless exec) expose no control.
+Mid-turn control is capability-gated: a transport that cannot steer returns `None` from `control()`. **Status: shipped for claude-code** — the default `input_mode = "stream-json"` keeps stdin open and drives the CLI's `control_request` protocol (`interrupt`, `set_model`, `set_permission_mode`, `get_context_usage`, user-message injection; `claude_code/control.rs`). `input_mode = "text"` (prompt piped as plain text, stdin closed) exposes no control.
+
+**codex** controls a turn over the app server: `turn/interrupt`, `turn/steer`, `turn/settings/update` (model; needs codex's under-development `step_model_switching` feature, enabled per thread), and context usage from the latest token report. It cannot change permission policy mid-turn (`UnsupportedCapability`). `transport = "exec"` exposes no control.
 
 ### 6.2 The fold: `CompletedRun`
 
@@ -299,7 +317,7 @@ warning  error  raw
 ```rust
 pub struct RawAgentEvent {
     pub adapter_id: String,
-    pub protocol: String,          // "jsonl" for every shipped transport
+    pub protocol: String,          // "jsonl" | "jsonrpc" (codex app server)
     pub stream: String,            // "stdout" | "stderr" | "stdin" | "adapter"
     pub data: Value,
     pub native_type: Option<String>,
@@ -325,9 +343,9 @@ Raw events are delivered to the sink before normalization; raw and normalized ev
 
 Transports solve protocol mechanics and contain no product behavior. They consume `RunningProcess` streams from a host rather than owning spawns.
 
-- **JSON lines (shipped)** — `src/jsonl.rs`: the shared `JsonLinesAgent` plus `ControlChannel` (request ids, responses, timeouts for the claude-code `control_request` protocol, inbound `can_use_tool` approval requests). Tolerates interleaved non-JSON lines and malformed JSON (preserved as `raw`, never dropped). Both shipped adapters ride it with their own `LineNormalizer`.
-- **Transport** — `cli` is the only transport for both adapters (no setting); any other value fails the run with `UnsupportedCapability`. The CLI transport speaks the same stream-json control protocol the vendor SDKs wrap.
-- **JSON-RPC (backlog, not built)** — request ids, notifications, dispatch, timeouts, cancellation. The codex app server (the shipped codex adapter uses headless exec JSONL instead).
+- **JSON lines (shipped)** — `src/jsonl.rs`: the shared `JsonLinesAgent` plus `ControlChannel` (request ids, responses, timeouts for the claude-code `control_request` protocol, inbound `can_use_tool` approval requests). Tolerates interleaved non-JSON lines and malformed JSON (preserved as `raw`, never dropped). claude-code and `codex exec` ride it with their own `LineNormalizer`.
+- **Transport option** — claude-code has only `cli`. codex takes `app-server` (default) or `exec` (alias `cli`); it never falls back on its own. Any other value fails the run with `UnsupportedCapability`. The claude-code CLI transport speaks the same stream-json control protocol the vendor SDKs wrap.
+- **JSON-RPC (shipped)** — `src/jsonrpc.rs`: request ids, responses, server requests, timeouts over newline-delimited stdio. `codex app-server` is its one user. The turn carries the sandbox and approval policy, not the thread: setting them on `thread/start` makes codex persist a trust entry for the directory in `~/.codex/config.toml`.
 - **ACP (backlog, not built)** — Agent Client Protocol client: initialization, session creation, prompts, mode/model selection, permission requests, cancellation, plan and tool events. Gemini CLI, Qwen Code, and future ACP agents share it.
 
 ## 12. Approvals (narrowed)
@@ -342,7 +360,7 @@ pub type ApprovalResolver =
 
 The default (`deny_all_resolver`) denies every request; an approval the resolver does not answer within `approval_timeout_seconds` (default 60 s) resolves to deny. Under `Auto`, adapters launch in the agent's native bypass mode, so approval traffic is not expected. No approval queue, UI, or persistence.
 
-**Status:** shipped for claude-code's stream-json input mode (inbound `can_use_tool` requests are routed to the resolver and answered on stdin). Every flywheel call site uses the default deny resolver.
+**Status:** shipped for claude-code's stream-json input mode (inbound `can_use_tool` requests are routed to the resolver and answered on stdin) and the codex app server (command, file change, permission, and MCP elicitation requests). Codex cannot run a changed input, so an allow with a different `updated_input` becomes a deny. Every flywheel call site uses the default deny resolver.
 
 ## 13. Authentication, environment, and MCP
 
@@ -376,7 +394,7 @@ Never claim subscription billing is guaranteed when it cannot be verified. Shipp
 
 Adapters declare their env-var names and config dirs; the guard against a subscription mode being silently shadowed by a present API key (`ClaudeAuth::resolve`) becomes generic.
 
-**Status:** `AccountOnly` strips the vendor API key through `denied_environment` (`ANTHROPIC_API_KEY` for claude-code, `OPENAI_API_KEY` for codex); the claude probe reports the mixed-credentials warning. The *generalized* per-adapter declaration and the `ClaudeAuth` replacement in flywheel-container are future work (§ 16 Later).
+**Status:** `AccountOnly` strips the vendor API key through `denied_environment` (`ANTHROPIC_API_KEY` for claude-code, `OPENAI_API_KEY` and `CODEX_API_KEY` for codex); the claude probe reports the mixed-credentials warning. The *generalized* per-adapter declaration and the `ClaudeAuth` replacement in flywheel-container are future work (§ 16 Later).
 
 ### 13.3 Environment policy
 
@@ -388,7 +406,7 @@ Target: child environments constructed, not inherited — base safe set (`HOME`,
 
 One canonical `McpServerConfig` (name, command, args, environment, url, transport) that adapters translate into their native launch configuration (`mcpServers`, `mcp_servers`, ...). Config-**file** writing is out of scope for v1; flywheel's committed repo `.mcp.json` remains the operative mechanism.
 
-**Status: not built** (backlog — codex MCP config stays in `~/.codex/config.toml`, untouched by the adapter). Today the claude-code adapter resolves `mcp_servers` (a list of names looked up in the sandbox's `.mcp.json`, or an object / config path string) into `--mcp-config` and passes `mcp_strict` as `--strict-mcp-config`.
+**Status: canonical type not built.** The claude-code adapter resolves `mcp_servers` (a list of names looked up in the sandbox's `.mcp.json`, or an object / config path string) into `--mcp-config` and passes `mcp_strict` as `--strict-mcp-config`. The codex adapter takes the same forms and translates each entry to a per-thread `mcp_servers` override; `mcp_strict` also disables the servers in codex's own config, apps, and plugins. SSE servers and `${VAR}` expansion are refused, except `"X": "${X}"` in `env`, which becomes codex's `env_vars`.
 
 ## 14. Errors, registry, versioning
 
@@ -420,7 +438,7 @@ The seam is the harness `InvokeFn` (one `InvocationRequest` in, one `IterationRe
 | `context_observer` | `AgentControl::context_usage`, polled by the in-run control watcher |
 | operator `interrupt` / `say` / `set_model`, recovery request, checkpoint nudge | `AgentControl`, driven by the in-run control watcher |
 
-The bridge also enforces transcript-grader hard limits mid-run (`enforce_transcript_limits`, cancelling the run on the first breach) and salvages a lost closing envelope on a cleanly finished iteration by resuming the same native session with `ENVELOPE_SALVAGE_PROMPT`; only a valid re-emitted envelope is adopted. `hook_events` is always empty (no CLI equivalent of SDK hook callbacks).
+The bridge also enforces transcript-grader hard limits mid-run (`enforce_transcript_limits`, cancelling the run on the first breach) and salvages a lost closing envelope on a cleanly finished iteration (native stop `end_turn` or codex `turn.completed`) by resuming the same native session with `ENVELOPE_SALVAGE_PROMPT`; only a valid re-emitted envelope is adopted. `hook_events` is always empty (no CLI equivalent of SDK hook callbacks).
 
 ### 15.2 Invocation sites routed through the runtime
 
@@ -428,7 +446,7 @@ Every agent invocation goes through the runtime: the worker invoker (`AgentsInvo
 
 ### 15.3 Config surface
 
-- `--agent ID` (worker, autopilot) selects the adapter (default `claude-code`); the `model` config key stays an opaque per-agent string. The transport is always `cli` (§ 11).
+- `--agent ID` (worker, autopilot) selects the adapter (default `claude-code`); the `model` config key stays an opaque per-agent string. Transports: § 11.
 - `permission_mode` maps to `PermissionPolicy` at the workflow boundary (`permission_policy_for`, `crates/flywheel-core/src/workflow.rs`: `bypassPermissions` -> `Auto`, `plan` -> `Plan`, anything else -> `Supervised`); the built-in default is `bypassPermissions`.
 - The sandbox capabilities (built-in defaults) ride claude-code `adapter_options` on the worktree backend (`build_agent_configuration`); the container backend builds its configuration from model and permission policy only — see `docs/sandbox.md`.
 - Container auth modes generalizing to the per-agent auth modes of § 13.2: future (`ClaudeAuth` unchanged today).
@@ -451,14 +469,14 @@ The in-loop verification gate (`docs/loop.md`) applies to every phase that touch
 2. **claude-code adapter — SHIPPED.** CLI stream-json transport with the bidirectional control protocol (mid-turn control, context usage, approvals).
 3. **Core bridge — SHIPPED.** Every invocation site routes through the runtime (§ 15.2); there is no legacy path.
 4. **Container rebase — SHIPPED.** `DockerExecHost` + the claude-code CLI transport; the hang watchdog and per-event telemetry are live in containers; exec timeout and nonzero exits fold to structured failures (`error_type = "timeout"` / `"agent_exit"`).
-5. **Second agent — SHIPPED (codex, headless JSONL).** The codex adapter drives `codex exec --json` under any execution host: thread/turn/item normalization (agent messages, reasoning, command executions with exit codes, file changes, MCP calls, web search, todo plans), sandbox-mode permission mapping (including a real `read-only`), `OPENAI_API_KEY` account-only stripping, and probe. The § 18 agent-swap acceptance test passes. Validated against a live binary (codex-cli 0.144.1, 2026-07-10): a full worker-stack dogfood run landed a codex-authored task through envelope verify, graders, and FF-merge. Remaining: the JSON-RPC app-server transport (approvals, mid-turn control); `classify_fault` deliberately recognizes nothing yet.
+5. **Second agent — SHIPPED (codex).** App-server JSON-RPC by default, `codex exec --json` as the fallback, under any execution host: resume, fork, steer, interrupt, model change, approvals, plan mode, MCP, model discovery, rate limits, and fault classification. The § 18 agent-swap acceptance test passes. Checked live with codex-cli 0.179.0 on `LocalHost` (2026-12-22, `tests/it/live_codex.rs`); the app server has not been run live under `DockerExecHost`.
 
-Later (consolidated backlog): the codex JSON-RPC app-server transport (§ 16 phase 5); the `loop.md` detection-table rewrite and session-limit regex consolidation (§ 15.5); persisting `native_session_id` onto `lifecycles.session_id` (§ 15.5); generalized auth propagation replacing `ClaudeAuth` and auth-policy wiring into `init` (§ 13.1, § 13.2); constructed-environment hardening (§ 13.3); the canonical MCP schema (§ 13.4); ACP transport (§ 11); managed-executable (`npx`) fallback and compatibility-range warnings (§ 10, § 14); option discovery surfaces; additional agents (Gemini/Qwen via ACP); a service layer via the interactivity program.
+Later (consolidated backlog): the `loop.md` detection-table rewrite and session-limit regex consolidation (§ 15.5); persisting `native_session_id` onto `lifecycles.session_id` (§ 15.5); generalized auth propagation replacing `ClaudeAuth` and auth-policy wiring into `init` (§ 13.1, § 13.2); constructed-environment hardening (§ 13.3); the canonical MCP schema (§ 13.4); ACP transport (§ 11); managed-executable (`npx`) fallback and compatibility-range warnings (§ 10, § 14); option discovery surfaces; additional agents (Gemini/Qwen via ACP); a service layer via the interactivity program.
 
 ## 17. Testing strategy
 
-- **Contract tests** every adapter must pass (`tests/it/contract_claude.rs`, `tests/it/contract_codex.rs`): start emits `session.started`; a prompt produces events; completion emits `session.finished`; cancel kills the tree; unknown native events surface as `raw`; stderr is captured; cwd and environment policy are respected; unsupported capabilities and transports fail explicitly.
-- **Fake agents** — scripted test executables (`tests/common/mod.rs`: `fake_claude`, `fake_codex`) emulating JSONL output, delays, malformed JSON, native session ids, crashes, hangs, and control traffic. CI never depends on real vendor CLIs.
+- **Contract tests** every adapter must pass (`tests/it/contract_claude.rs`, `tests/it/contract_codex.rs`, which runs both codex transports): start emits `session.started`; a prompt produces events; completion emits `session.finished`; cancel kills the tree; unknown native events surface as `raw`; stderr is captured; cwd and environment policy are respected; unsupported capabilities and transports fail explicitly.
+- **Fake agents** — scripted test executables (`tests/common/mod.rs`: `fake_claude`, `fake_codex`) emulating JSONL output, delays, malformed JSON, native session ids, crashes, hangs, and control traffic. CI never depends on real vendor CLIs; `tests/it/live_codex.rs` does, and is `#[ignore]`d because it spends quota.
 - **Fixtures** — normalizers, plan builders, and the fold are tested offline (`tests/it/claude_normalizer.rs`, `tests/it/codex_normalizer.rs`, `tests/it/claude_plan.rs`). Recording sanitized transcripts from real runs is the stronger future form.
 - **Real integration tests** — conditional on installed infrastructure; never mandatory in CI. Docker-backed tests skip without a daemon; a conditional real-`claude` run is future work.
 

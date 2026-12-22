@@ -49,6 +49,7 @@ pub struct EventFolder {
     finished_turns: Option<i64>,
     finished_usage: Usage,
     segment_starts: Vec<usize>,
+    last_error: Option<String>,
     event_count: u64,
 }
 
@@ -129,6 +130,11 @@ impl EventFolder {
                     detail: payload.clone(),
                 });
             }
+            EventType::Error => {
+                if let Some(message) = payload.get("message").and_then(Value::as_str) {
+                    self.last_error = Some(message.to_string());
+                }
+            }
             EventType::SessionFinished => {
                 if let Some(sid) = payload.get("session_id").and_then(Value::as_str) {
                     self.session_id = Some(sid.to_string());
@@ -148,6 +154,26 @@ impl EventFolder {
 
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn api_error_status(&self) -> Option<u16> {
+        self.finished
+            .as_ref()?
+            .get("api_error_status")?
+            .as_u64()
+            .and_then(|status| u16::try_from(status).ok())
+    }
+
+    pub fn rejected_resets_at_epoch(&self) -> Option<f64> {
+        self.rate_limits
+            .iter()
+            .rev()
+            .filter(|info| info.status.as_deref() == Some("rejected"))
+            .find_map(|info| info.resets_at_epoch)
     }
 
     pub fn event_count(&self) -> u64 {

@@ -1,13 +1,23 @@
+pub mod app_server;
+pub mod approval;
 pub mod cli;
+pub mod faults;
+pub mod items;
+pub mod options;
 pub mod probe;
+pub mod thread;
 
+pub use app_server::{CodexControl, build_app_server_plan, start_app_server_agent};
 pub use cli::{CodexStreamNormalizer, build_cli_plan, start_cli_agent};
+pub use faults::classify_codex_fault;
+pub use options::{CodexOptions, Transport};
 pub use probe::{probe_codex, probe_codex_in};
 
 use crate::BoxFuture;
 use crate::adapter::{AdapterServices, AgentAdapter, AgentOptions, DiscoveryContext, RunningAgent};
 use crate::capabilities::AgentCapabilities;
 use crate::errors::AgentError;
+use crate::hosts::LocalHost;
 use crate::models::{
     AdapterCompatibility, AgentDescriptor, AgentFault, AgentProbeResult, FaultEvidence, RunRequest,
 };
@@ -16,11 +26,22 @@ pub const AGENT_ID: &str = "codex";
 
 fn capabilities() -> AgentCapabilities {
     AgentCapabilities {
+        native_resume: true,
+        native_fork: true,
         cancellation: true,
+        mid_turn_interrupt: true,
+        mid_turn_model_change: true,
+        mid_turn_prompt_injection: true,
+        approvals: true,
         model_selection: true,
+        model_discovery: true,
+        reasoning_selection: true,
         structured_tool_calls: true,
         tool_result_errors: true,
         thought_events: true,
+        context_usage: true,
+        rate_limit_events: true,
+        mcp_configuration: true,
         account_login_detection: true,
         api_key_detection: true,
         ..AgentCapabilities::default()
@@ -30,6 +51,7 @@ fn capabilities() -> AgentCapabilities {
 #[derive(Debug, Clone)]
 pub struct CodexAdapter {
     descriptor: AgentDescriptor,
+    command: Vec<String>,
 }
 
 impl Default for CodexAdapter {
@@ -44,13 +66,19 @@ impl CodexAdapter {
             descriptor: AgentDescriptor {
                 id: AGENT_ID.into(),
                 display_name: "Codex".into(),
-                adapter_version: "0.1.0".into(),
+                adapter_version: "0.2.0".into(),
                 vendor: Some("OpenAI".into()),
                 executable_names: vec![probe::EXECUTABLE.into()],
                 capabilities: capabilities(),
                 compatibility: AdapterCompatibility::default(),
             },
+            command: vec![probe::EXECUTABLE.into()],
         }
+    }
+
+    pub fn with_command(mut self, command: Vec<String>) -> Self {
+        self.command = command;
+        self
     }
 }
 
@@ -63,14 +91,10 @@ impl AgentAdapter for CodexAdapter {
         Box::pin(probe_codex())
     }
 
-    fn discover_options(&self, _context: DiscoveryContext) -> BoxFuture<'_, AgentOptions> {
-        Box::pin(async {
-            AgentOptions {
-                warnings: vec![
-                    "model discovery not implemented; model_id passes through to the codex CLI unvalidated".into(),
-                ],
-                ..AgentOptions::default()
-            }
+    fn discover_options(&self, context: DiscoveryContext) -> BoxFuture<'_, AgentOptions> {
+        Box::pin(async move {
+            app_server::discover_models(&LocalHost, self.command.clone(), context.working_directory)
+                .await
         })
     }
 
@@ -80,19 +104,14 @@ impl AgentAdapter for CodexAdapter {
         services: AdapterServices,
     ) -> BoxFuture<'_, Result<Box<dyn RunningAgent>, AgentError>> {
         Box::pin(async move {
-            match request.configuration.option("transport") {
-                None | Some(serde_json::Value::Null) => start_cli_agent(&request, &services).await,
-                Some(serde_json::Value::String(t)) if t == "cli" => {
-                    start_cli_agent(&request, &services).await
-                }
-                Some(other) => Err(AgentError::UnsupportedCapability(format!(
-                    "unknown codex transport {other} (codex supports only cli)"
-                ))),
+            match Transport::from_configuration(&request.configuration)? {
+                Transport::AppServer => start_app_server_agent(&request, &services).await,
+                Transport::Exec => start_cli_agent(&request, &services).await,
             }
         })
     }
 
-    fn classify_fault(&self, _evidence: &FaultEvidence) -> Option<AgentFault> {
-        None
+    fn classify_fault(&self, evidence: &FaultEvidence) -> Option<AgentFault> {
+        classify_codex_fault(evidence)
     }
 }

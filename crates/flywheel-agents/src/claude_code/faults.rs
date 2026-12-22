@@ -1,15 +1,16 @@
 use crate::models::{AgentFault, FaultEvidence};
+use crate::patterns::static_regex;
 use regex::Regex;
 use std::sync::OnceLock;
 
 fn pipe_epoch_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)usage limit reached\s*\|\s*(\d+)").expect("static regex"))
+    static_regex(&RE, r"(?i)usage limit reached\s*\|\s*(\d+)")
 }
 
 fn limit_marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)usage limit reached").expect("static regex"))
+    static_regex(&RE, r"(?i)usage limit reached")
 }
 
 pub fn classify_claude_fault(evidence: &FaultEvidence) -> Option<AgentFault> {

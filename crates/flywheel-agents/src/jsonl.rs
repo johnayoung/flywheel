@@ -2,6 +2,7 @@ use crate::BoxFuture;
 use crate::adapter::{
     AgentControl, ApprovalDecision, ApprovalRequest, ApprovalResolver, RunningAgent,
 };
+use crate::approvals::{requested_event, resolve_approval, resolved_event};
 use crate::errors::AgentError;
 use crate::events::{AgentEvent, EventType, RunRecorder};
 use crate::hosts::{DEFAULT_KILL_GRACE, RunningProcess, StdinWriter};
@@ -278,6 +279,11 @@ impl<N: LineNormalizer> JsonLinesAgent<N> {
         self
     }
 
+    pub fn with_initial_events(mut self, events: Vec<AgentEvent>) -> Self {
+        self.queue.extend(events);
+        self
+    }
+
     pub fn process_stdin(&self) -> Option<StdinWriter> {
         self.process.stdin()
     }
@@ -380,60 +386,35 @@ impl<N: LineNormalizer> JsonLinesAgent<N> {
             request_id: request_id.clone(),
             tool_name: tool_name.clone(),
             tool_input: tool_input.clone(),
-            tool_use_id: tool_use_id.clone(),
+            tool_use_id,
             detail: Value::Object(request),
         };
-        self.queue.push_back(AgentEvent::with_native(
-            EventType::ApprovalRequested,
+        self.queue
+            .push_back(requested_event("control_request", &approval));
+        let resolved = resolve_approval(
+            &self.approval_resolver,
+            self.settings.approval_timeout,
+            approval,
+        )
+        .await;
+        self.queue.push_back(resolved_event(
             "control_request",
-            json!({
-                "request_id": request_id,
-                "tool_name": tool_name,
-                "tool_input": tool_input,
-                "tool_use_id": tool_use_id,
-                "detail": approval.detail,
-            }),
+            &request_id,
+            &tool_name,
+            &resolved,
         ));
-        let resolver = self.approval_resolver.clone();
-        let (decision, resolution) =
-            match tokio::time::timeout(self.settings.approval_timeout, resolver(approval)).await {
-                Ok(decision) => (decision, "resolver"),
-                Err(_) => (
-                    ApprovalDecision::Deny {
-                        message: format!(
-                            "approval resolver timed out after {}s; denied",
-                            self.settings.approval_timeout.as_secs_f64()
-                        ),
-                        interrupt: false,
-                    },
-                    "timeout",
-                ),
-            };
-        let (behavior, message, response) = match &decision {
-            ApprovalDecision::Allow { updated_input } => (
-                "allow",
-                Value::Null,
-                json!({"behavior": "allow", "updatedInput": updated_input.clone().unwrap_or(tool_input)}),
-            ),
+        let response = match resolved.decision {
+            ApprovalDecision::Allow { updated_input } => {
+                json!({"behavior": "allow", "updatedInput": updated_input.unwrap_or(tool_input)})
+            }
             ApprovalDecision::Deny { message, interrupt } => {
                 let mut response = json!({"behavior": "deny", "message": message});
-                if *interrupt {
+                if interrupt {
                     response["interrupt"] = Value::Bool(true);
                 }
-                ("deny", Value::String(message.clone()), response)
+                response
             }
         };
-        self.queue.push_back(AgentEvent::with_native(
-            EventType::ApprovalResolved,
-            "control_request",
-            json!({
-                "request_id": request_id,
-                "tool_name": tool_name,
-                "behavior": behavior,
-                "message": message,
-                "resolution": resolution,
-            }),
-        ));
         let delivered = match &self.control {
             Some(channel) => channel.respond(&request_id, Ok(response)),
             None => Err(AgentError::ControlRequest(

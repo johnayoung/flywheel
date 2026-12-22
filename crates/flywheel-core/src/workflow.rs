@@ -776,7 +776,7 @@ pub async fn build_agent_context(
             .agent
             .model
             .clone()
-            .unwrap_or_else(|| "claude-code-default".to_owned()),
+            .unwrap_or_else(|| format!("{}-default", effective_agent_id(options))),
     );
     context.insert("agent_sdk".to_owned(), "flywheel_agents".to_owned());
     context.insert(
@@ -2861,6 +2861,8 @@ mod tests {
         );
 
         let mut options = RunTaskOptions::default().with_agent_id("codex");
+        let unpinned = build_agent_context(&options, dir.path()).await;
+        assert_eq!(unpinned["model_id"], "codex-default");
         options.agent.model = Some("claude-opus-4-8".into());
         let repo = git_repo_with_commit();
         let pinned = build_agent_context(&options, repo.path()).await;

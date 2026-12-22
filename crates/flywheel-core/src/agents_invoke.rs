@@ -1483,6 +1483,45 @@ mod tests {
         );
     }
 
+    const FORGETFUL_CODEX: &str = r#"#!/bin/sh
+emit() { printf '%s\n' "$1"; }
+SAY='did the work, forgot the envelope'
+while IFS= read -r LINE; do
+  ID=$(printf '%s' "$LINE" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
+  case "$LINE" in
+  *'"method":"initialize"'*) emit '{"id":'"$ID"',"result":{}}' ;;
+  *'"method":"account/rateLimits/read"'*) emit '{"id":'"$ID"',"error":{"code":-32600,"message":"no login"}}' ;;
+  *'"method":"thread/start"'*) emit '{"id":'"$ID"',"result":{"thread":{"id":"th-1"},"model":"gpt-fake"}}' ;;
+  *'"method":"thread/resume"'*'"threadId":"th-1"'*)
+    SAY='<!-- LOOP_STATUS -->\n{\"intent\": \"verify\", \"reason\": \"salvaged\"}\n<!-- /LOOP_STATUS -->'
+    emit '{"id":'"$ID"',"result":{"thread":{"id":"th-1"},"model":"gpt-fake"}}'
+    ;;
+  *'"method":"turn/start"'*)
+    emit '{"id":'"$ID"',"result":{"turn":{"id":"tu-1"}}}'
+    emit '{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"agentMessage","id":"m-1","text":"'"$SAY"'"}}}'
+    emit '{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed","error":null}}}'
+    ;;
+  esac
+done
+"#;
+
+    #[tokio::test]
+    async fn a_codex_turn_that_lost_its_envelope_is_salvaged_on_its_own_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake_codex.sh");
+        std::fs::write(&script, FORGETFUL_CODEX).unwrap();
+        let mut configuration = fake_configuration(&script, "unused");
+        configuration.agent_id = "codex".into();
+        let result = AgentsInvoker::new(configuration, dir.path())
+            .with_timeout_seconds(Some(30.0))
+            .invoke(InvocationRequest::new("go"))
+            .await;
+        assert!(result.failure.is_none(), "{:?}", result.failure);
+        let envelope = result.envelope.as_valid().expect("salvaged envelope");
+        assert_eq!(envelope.reason.as_deref(), Some("salvaged"));
+        assert_eq!(result.signals.session_id.as_deref(), Some("th-1"));
+    }
+
     #[tokio::test]
     async fn salvage_can_be_disabled() {
         let fx = fixture();

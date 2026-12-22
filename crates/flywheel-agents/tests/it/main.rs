@@ -11,9 +11,14 @@ mod codex_normalizer;
 mod contract_claude;
 mod contract_claude_control;
 #[cfg(unix)]
+#[cfg(test)]
 mod contract_codex;
+#[cfg(test)]
+mod contract_codex_app_server;
 #[cfg(unix)]
 mod hosts;
+#[cfg(test)]
+mod live_codex;
 #[cfg(unix)]
 mod probes;
 mod process_groups;

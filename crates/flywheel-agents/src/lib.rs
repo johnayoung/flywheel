@@ -4,6 +4,7 @@ use std::pin::Pin;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub mod adapter;
+pub mod approvals;
 pub mod capabilities;
 pub mod claude_code;
 pub mod codex;
@@ -13,7 +14,10 @@ pub mod events;
 pub mod fold;
 pub mod hosts;
 pub mod jsonl;
+pub mod jsonrpc;
+pub mod mcp;
 pub mod models;
+mod patterns;
 pub mod probe;
 pub mod process_groups;
 pub mod registry;

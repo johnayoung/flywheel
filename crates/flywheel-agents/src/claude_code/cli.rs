@@ -10,6 +10,7 @@ use crate::jsonl::{
     ControlChannel, ControlFrame, JsonLinesAgent, JsonLinesSettings, LineNormalizer, LineOutcome,
     parse_object_line, raw_object_event,
 };
+use crate::mcp::select_project_mcp_servers;
 use crate::models::RunRequest;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -34,65 +35,6 @@ impl InputMode {
             ))),
         }
     }
-}
-
-fn option_duration(cfg: &AgentConfiguration, key: &str, default: Duration) -> Duration {
-    cfg.option(key)
-        .and_then(number_as_f64)
-        .filter(|s| s.is_finite() && *s >= 0.0)
-        .map(Duration::from_secs_f64)
-        .unwrap_or(default)
-}
-
-pub const PROJECT_MCP_CONFIG: &str = ".mcp.json";
-
-pub fn select_project_mcp_servers(
-    working_directory: &std::path::Path,
-    names: &[Value],
-) -> Result<Map<String, Value>, AgentError> {
-    let path = working_directory.join(PROJECT_MCP_CONFIG);
-    let unusable = |detail: String| {
-        AgentError::UnsupportedCapability(format!(
-            "mcp_servers names MCP servers to load from {}, but {detail}",
-            path.display()
-        ))
-    };
-    let text = std::fs::read_to_string(&path)
-        .map_err(|err| unusable(format!("it cannot be read: {err}")))?;
-    let parsed: Value = serde_json::from_str(&text)
-        .map_err(|err| unusable(format!("it is not valid JSON: {err}")))?;
-    let Some(Value::Object(declared)) = parsed.get("mcpServers") else {
-        return Err(unusable("it has no \"mcpServers\" object".to_string()));
-    };
-    let mut selected = Map::new();
-    let mut missing = Vec::new();
-    for name in names {
-        let Some(name) = name.as_str().filter(|n| !n.is_empty()) else {
-            return Err(unusable(format!(
-                "the entry {name} is not a server name string"
-            )));
-        };
-        match declared.get(name) {
-            Some(server) => {
-                selected.insert(name.to_string(), server.clone());
-            }
-            None => missing.push(name.to_string()),
-        }
-    }
-    if !missing.is_empty() {
-        let mut available: Vec<&str> = declared.keys().map(String::as_str).collect();
-        available.sort_unstable();
-        return Err(unusable(format!(
-            "it does not declare {} (declared: {})",
-            missing.join(", "),
-            if available.is_empty() {
-                "none".to_string()
-            } else {
-                available.join(", ")
-            }
-        )));
-    }
-    Ok(selected)
 }
 
 pub const PERMISSION_PROMPT_TOOL_STDIO: &str = "stdio";
@@ -738,18 +680,16 @@ pub async fn start_cli_agent(
     let plan = build_cli_plan(request)?;
     let cfg = &request.configuration;
     let settings = JsonLinesSettings {
-        approval_timeout: option_duration(
-            cfg,
+        approval_timeout: cfg.option_duration(
             "approval_timeout_seconds",
             JsonLinesSettings::default().approval_timeout,
         ),
-        exit_grace: option_duration(
-            cfg,
+        exit_grace: cfg.option_duration(
             "exit_grace_seconds",
             JsonLinesSettings::default().exit_grace,
         ),
     };
-    let control_timeout = option_duration(cfg, "control_timeout_seconds", DEFAULT_CONTROL_TIMEOUT);
+    let control_timeout = cfg.option_duration("control_timeout_seconds", DEFAULT_CONTROL_TIMEOUT);
     let interactive = plan.stdin == StdinPlan::Open;
     let process = services.host.spawn(plan).await?;
     let mut agent = JsonLinesAgent::new(

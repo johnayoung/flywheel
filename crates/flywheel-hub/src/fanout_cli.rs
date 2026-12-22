@@ -1,3 +1,4 @@
+use crate::agent::{self, AgentLaunch, SessionKind};
 use crate::endpoint::{Endpoint, EndpointArgs, client_id};
 use crate::review_cli::render_plan;
 use crate::script::{pick_folder, resolve, tokens_label};
@@ -332,11 +333,25 @@ fn agent_spec(raw: &str, args: &NewArgs) -> Result<Value, String> {
         Some((kind, model)) => (kind.trim(), Some(model.trim()).filter(|m| !m.is_empty())),
         None => (raw.trim(), None),
     };
-    let mut spec = match kind {
-        "claude" => json!({ "kind": "claude", "permission_mode": args.permission_mode }),
-        "codex" => json!({ "kind": "codex", "approval": args.approval, "sandbox": args.sandbox }),
-        other => return Err(format!("--agent {other:?}: claude or codex (KIND[:MODEL])")),
+    let Some(agent) = SessionKind::parse(kind).filter(|k| k.is_agent()) else {
+        return Err(format!(
+            "--agent {kind:?}: {} (KIND[:MODEL])",
+            agent::agents_or()
+        ));
     };
+    let options = AgentLaunch {
+        model: None,
+        permission_mode: args.permission_mode.clone(),
+        approval: args.approval.clone(),
+        sandbox: args.sandbox.clone(),
+    };
+    let options = serde_json::to_value(options).map_err(|e| e.to_string())?;
+    let mut spec = json!({ "kind": agent });
+    for field in agent.traits().launch_fields {
+        if let Some(value) = options.get(field) {
+            spec[*field] = value.clone();
+        }
+    }
     if let Some(model) = model {
         spec["model"] = json!(model);
     }

@@ -1,3 +1,4 @@
+use crate::agent::is_agent_name;
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::resolve;
 use std::io::{IsTerminal, Write};
@@ -60,16 +61,13 @@ pub fn resolve_agent(
             .to_owned()
     };
     let (id, name) = (field(session, "id"), field(session, "name"));
-    if matches!(field(session, "kind").as_str(), "claude" | "codex") {
+    if is_agent_name(&field(session, "kind")) {
         return Ok((id, name, None));
     }
     let workspace = field(session, "workspace_id");
     let agents: Vec<_> = sessions
         .iter()
-        .filter(|s| {
-            field(s, "workspace_id") == workspace
-                && matches!(field(s, "kind").as_str(), "claude" | "codex")
-        })
+        .filter(|s| field(s, "workspace_id") == workspace && is_agent_name(&field(s, "kind")))
         .collect();
     match agents.as_slice() {
         [] => Err(format!(

@@ -1,3 +1,4 @@
+use crate::agent::SessionKind;
 use crate::endpoint::{Endpoint, EndpointArgs};
 use crate::script::{query_escape, resolve};
 use crate::search::{DEFAULT_LIMIT, DEFAULT_PER_SESSION, MAX_LIMIT, MAX_OFFSET, MAX_PER_SESSION};
@@ -10,13 +11,6 @@ enum SourceArg {
     Scrollback,
     Transcript,
     Commands,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum KindArg {
-    Shell,
-    Claude,
-    Codex,
 }
 
 #[derive(Debug, clap::Args)]
@@ -39,7 +33,7 @@ pub struct SearchArgs {
     workspace: Option<String>,
     /// Only sessions of this kind (repeatable).
     #[arg(long, value_enum)]
-    kind: Vec<KindArg>,
+    kind: Vec<SessionKind>,
     /// Only this source (repeatable; default all).
     #[arg(long, value_enum)]
     source: Vec<SourceArg>,
@@ -65,12 +59,6 @@ const SOURCES: [(SourceArg, &str); 3] = [
     (SourceArg::Transcript, "transcript"),
     (SourceArg::Commands, "commands"),
 ];
-const KINDS: [(KindArg, &str); 3] = [
-    (KindArg::Shell, "shell"),
-    (KindArg::Claude, "claude"),
-    (KindArg::Codex, "codex"),
-];
-
 fn names<T: PartialEq>(picked: &[T], table: &[(T, &'static str)]) -> String {
     table
         .iter()
@@ -103,7 +91,12 @@ fn path_of(args: &SearchArgs, session: Option<&str>, workspace: Option<&str>) ->
         path.push_str(&format!("&ws={}", query_escape(id)));
     }
     if !args.kind.is_empty() {
-        path.push_str(&format!("&kind={}", names(&args.kind, &KINDS)));
+        let kinds: Vec<&str> = SessionKind::all()
+            .iter()
+            .filter(|kind| args.kind.contains(kind))
+            .map(|kind| kind.as_str())
+            .collect();
+        path.push_str(&format!("&kind={}", kinds.join(",")));
     }
     if !args.source.is_empty() {
         path.push_str(&format!("&source={}", names(&args.source, &SOURCES)));

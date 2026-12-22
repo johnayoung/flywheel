@@ -384,7 +384,7 @@ struct TokenArgs {
 #[derive(Debug, clap::Args)]
 struct ReportArgs {
     /// The agent sending it.
-    #[arg(long, value_parser = ["claude", "codex"])]
+    #[arg(long, value_parser = crate::agent::agent_parser())]
     source: String,
     /// The agent's event (a Claude Code hook event, or `notify`).
     #[arg(long)]

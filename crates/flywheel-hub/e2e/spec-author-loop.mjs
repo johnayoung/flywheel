@@ -31,6 +31,7 @@ fs.mkdirSync(claudeConfig);
 fs.writeFileSync(
   path.join(bin, "claude"),
   `#!/bin/sh
+[ "$1" = --version ] && { echo '2.1.0 (Claude Code)'; exit 0; }
 d="$LAUNCHES/$(date +%s%N)-$$"
 for a in "$@"; do printf '%s\\n' "$a"; done > "$d.args.tmp"
 env > "$d.env.tmp"

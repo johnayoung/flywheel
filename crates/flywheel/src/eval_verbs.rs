@@ -648,6 +648,13 @@ fn set_from_session(ctx: &Ctx, a: &FromSessionArgs, out: &mut dyn Write) -> Resu
     let endpoint = flywheel_hub::endpoint::Endpoint::running(&a.hub_state_dir)?
         .ok_or_else(|| format!("no hub runs for {}", a.hub_state_dir.display()))?;
     let view = endpoint.blocking_call("GET", &format!("/api/sessions/{}", a.session), None)?;
+    if let Some(kind) = view["kind"].as_str().filter(|kind| *kind != "claude") {
+        return Err(format!(
+            "session {} ran {kind}: from-session reads what the agent read before editing out of \
+             a Claude Code transcript, and only Claude Code sessions have one",
+            a.session
+        ));
+    }
     let worktree = &view["worktree"];
     let branch = worktree["branch"]
         .as_str()
@@ -786,6 +793,10 @@ fn describe_variant(v: &variant::ResolvedVariant) -> Vec<(String, String)> {
             v.model.clone().unwrap_or_else(|| "(agent default)".into()),
         ),
         (
+            "effort".to_owned(),
+            v.effort.clone().unwrap_or_else(|| "(agent default)".into()),
+        ),
+        (
             "fw".to_owned(),
             format!(
                 "{} {} sha256 {}",
@@ -798,7 +809,7 @@ fn describe_variant(v: &variant::ResolvedVariant) -> Vec<(String, String)> {
         (
             "setting_sources".to_owned(),
             if v.setting_sources.is_empty() {
-                "(n/a: codex)".into()
+                format!("(n/a: {})", v.agent)
             } else {
                 v.setting_sources.join(",")
             },
@@ -965,6 +976,11 @@ pub(crate) fn claude_dir() -> PathBuf {
 
 pub(crate) fn run_canary(ctx: &Ctx, v: &variant::ResolvedVariant) -> Result<(), String> {
     if !v.is_claude() {
+        eprintln!(
+            "{}: no canary: {} cannot leave out user-level layers; their hashes are part of the \
+             variant (fw eval variant show {})",
+            v.name, v.agent, v.name
+        );
         return Ok(());
     }
     let env: Vec<(String, String)> = v

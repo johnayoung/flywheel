@@ -432,16 +432,11 @@ fn with_harness(
 ) -> Option<Arc<WorkPolicy>> {
     let policy = policy?;
     let agent = policy.agent_id.as_deref().unwrap_or(DEFAULT_AGENT_ID);
-    let unsupported = if agent != DEFAULT_AGENT_ID {
-        Some(format!("agent {agent}"))
-    } else if policy.sandbox.backend == "container" {
-        Some("the container backend".to_owned())
-    } else {
-        None
-    };
+    let unsupported =
+        (policy.sandbox.backend == "container").then(|| "the container backend".to_owned());
     let (active, warning) = match &unsupported {
         Some(_) => (None, None),
-        None => flywheel_orchestrator::harness::load_active(project_dir),
+        None => flywheel_orchestrator::harness::load_active(project_dir, agent),
     };
     let label = active
         .as_ref()
@@ -951,7 +946,15 @@ pub fn run_once(request: RunOnceRequest) -> Result<OrchestratorReport, RunOnceEr
     if let Some(project) = policy.as_deref().and_then(|p| p.project.as_ref())
         && policy.as_deref().is_some_and(|p| p.harness.is_some())
     {
-        match flywheel_orchestrator::harness::guard_and_fall_back(&*stores.core, &project.dir) {
+        let agent = policy
+            .as_deref()
+            .and_then(|p| p.agent_id.as_deref())
+            .unwrap_or(DEFAULT_AGENT_ID);
+        match flywheel_orchestrator::harness::guard_and_fall_back(
+            &*stores.core,
+            &project.dir,
+            agent,
+        ) {
             Ok(Some(why)) => log(&format!(
                 "harness: rolled back automatically ({why}); `fw harness log` shows it"
             )),
@@ -2223,7 +2226,7 @@ mod tests {
     }
 
     #[test]
-    fn a_harness_binds_only_for_claude_code_on_the_local_backend() {
+    fn each_agent_binds_its_own_harness_on_the_local_backend() {
         let dir = tempfile::tempdir().unwrap();
         flywheel_orchestrator::harness::Manifest::single(
             flywheel_orchestrator::harness::Setup {
@@ -2250,19 +2253,37 @@ mod tests {
         });
         let mut last = None;
         let bound = with_harness(Some(&codex), dir.path(), &mut last, &log).unwrap();
-        assert!(bound.harness.is_none());
+        assert!(
+            bound.harness.is_none(),
+            "claude-code's harness is not codex's"
+        );
+        flywheel_orchestrator::harness::Manifest::single(
+            flywheel_orchestrator::harness::Setup {
+                rules: Some("Commit early.".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .save(&flywheel_orchestrator::harness::path_for(
+            dir.path(),
+            "codex",
+        ))
+        .unwrap();
+        let bound = with_harness(Some(&codex), dir.path(), &mut last, &log).unwrap();
+        assert_eq!(
+            bound.harness.as_ref().unwrap().setup.rules.as_deref(),
+            Some("Commit early.")
+        );
         let mut container = policy();
         container.sandbox.backend = "container".into();
         let mut last = None;
         let bound = with_harness(Some(&Arc::new(container)), dir.path(), &mut last, &log).unwrap();
         assert!(bound.harness.is_none());
         let lines = lines.lock().unwrap();
+        assert!(lines[1].contains("the repo's own setup"), "{lines:?}");
         assert!(
-            lines[1].contains("not applied under agent codex"),
-            "{lines:?}"
-        );
-        assert!(
-            lines[2].contains("not applied under the container backend"),
+            lines[3].contains("not applied under the container backend"),
             "{lines:?}"
         );
     }

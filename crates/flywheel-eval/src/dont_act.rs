@@ -148,16 +148,24 @@ pub fn inspected(dir: &Path, relevant: &[String]) -> Result<(bool, String), Stri
             let inner = &e["payload"]["payload"];
             let name = inner["tool_name"].as_str().unwrap_or("");
             let input = inner["tool_input"].to_string();
-            let command = inner["tool_input"]["command"].as_str().unwrap_or("");
+            let command = crate::trace::shell_command(name, &inner["tool_input"]);
+            let verifies = command.is_some_and(|command| verify.is_match(command));
             let names_relevant =
                 relevant.is_empty() || relevant.iter().any(|r| input.contains(r.as_str()));
-            if (matches!(name, "Read" | "Grep" | "Glob")
-                || (name == "Bash" && !verify.is_match(command)))
-                && names_relevant
-            {
+            let reads = matches!(
+                name,
+                "Read"
+                    | "Grep"
+                    | "Glob"
+                    | "view_file"
+                    | "grep_search"
+                    | "find_by_name"
+                    | "list_dir"
+            );
+            if (reads || (command.is_some() && !verifies)) && names_relevant {
                 read = true;
             }
-            if name == "Bash" && verify.is_match(command) {
+            if verifies {
                 ran = true;
             }
         }

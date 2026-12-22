@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use flywheel_core::harness::DEFAULT_AGENT_ID;
 use flywheel_core::lifecycle::Outcome;
 use flywheel_core::store::{AttemptStore, LifecycleFilter, LifecycleStore};
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,14 @@ impl Default for Manifest {
 
 pub fn path_in(project_dir: &Path) -> PathBuf {
     project_dir.join(FILE)
+}
+
+pub fn path_for(project_dir: &Path, agent_id: &str) -> PathBuf {
+    if agent_id == DEFAULT_AGENT_ID {
+        path_in(project_dir)
+    } else {
+        project_dir.join(format!("harness-{agent_id}.json"))
+    }
 }
 
 fn prev_path(path: &Path) -> PathBuf {
@@ -320,8 +329,8 @@ impl Manifest {
     }
 }
 
-pub fn load_active(project_dir: &Path) -> (Option<Version>, Option<String>) {
-    match Manifest::load_or_last_good(&path_in(project_dir)) {
+pub fn load_active(project_dir: &Path, agent_id: &str) -> (Option<Version>, Option<String>) {
+    match Manifest::load_or_last_good(&path_for(project_dir, agent_id)) {
         Ok((manifest, why)) => (manifest.and_then(|m| m.active().cloned()), why),
         Err(e) => (None, Some(format!("{e}: running no harness"))),
     }
@@ -331,6 +340,7 @@ const GUARD_RUNS: usize = 300;
 
 fn first_attempts<S: LifecycleStore + AttemptStore + ?Sized>(
     store: &S,
+    agent_id: &str,
 ) -> Result<BTreeMap<String, Vec<bool>>, String> {
     let mut by: BTreeMap<String, Vec<(DateTime<Utc>, bool)>> = BTreeMap::new();
     let filter = LifecycleFilter {
@@ -349,6 +359,10 @@ fn first_attempts<S: LifecycleStore + AttemptStore + ?Sized>(
             continue;
         };
         if matches!(outcome, Outcome::Cancelled | Outcome::InternalError) {
+            continue;
+        }
+        let ran = first.agent_context.get("agent_id").map(String::as_str);
+        if ran.unwrap_or(DEFAULT_AGENT_ID) != agent_id {
             continue;
         }
         let label = first
@@ -376,6 +390,7 @@ fn rate(rows: &[bool]) -> f64 {
 pub fn guard<S: LifecycleStore + AttemptStore + ?Sized>(
     store: &S,
     manifest: &Manifest,
+    agent_id: &str,
 ) -> Result<Option<String>, String> {
     let Some(active) = manifest.active() else {
         return Ok(None);
@@ -384,7 +399,7 @@ pub fn guard<S: LifecycleStore + AttemptStore + ?Sized>(
         Some(v) => v.label(),
         None => String::new(),
     };
-    let rows = first_attempts(store)?;
+    let rows = first_attempts(store, agent_id)?;
     let now: &[bool] = rows.get(&active.label()).map_or(&[], Vec::as_slice);
     let was: &[bool] = rows.get(&before).map_or(&[], Vec::as_slice);
     let was = &was[..was.len().min(GUARD_WINDOW)];
@@ -415,8 +430,9 @@ pub fn guard<S: LifecycleStore + AttemptStore + ?Sized>(
 pub fn guard_and_fall_back<S: LifecycleStore + AttemptStore + ?Sized>(
     store: &S,
     project_dir: &Path,
+    agent_id: &str,
 ) -> Result<Option<String>, String> {
-    let path = path_in(project_dir);
+    let path = path_for(project_dir, agent_id);
     if !path.exists() {
         return Ok(None);
     }
@@ -424,7 +440,7 @@ pub fn guard_and_fall_back<S: LifecycleStore + AttemptStore + ?Sized>(
         let Some(manifest) = manifest else {
             return Ok((None, false));
         };
-        let Some(why) = guard(store, manifest)? else {
+        let Some(why) = guard(store, manifest, agent_id)? else {
             return Ok((None, false));
         };
         manifest.roll_back(EventKind::FellBack, &why)?;
@@ -484,7 +500,7 @@ mod tests {
         m.save(&path_in(dir.path())).unwrap();
         m.promote(setup("b"), None, None, None, "second").unwrap();
         m.save(&path_in(dir.path())).unwrap();
-        assert_eq!(load_active(dir.path()).0.unwrap().n, 2);
+        assert_eq!(load_active(dir.path(), DEFAULT_AGENT_ID).0.unwrap().n, 2);
         let to = Manifest::update(&path_in(dir.path()), |m| {
             let m = m.as_mut().unwrap();
             Ok((m.roll_back(EventKind::FellBack, "worse")?, true))
@@ -492,7 +508,7 @@ mod tests {
         .unwrap();
         assert_eq!(to, Some(1));
         std::fs::write(path_in(dir.path()), "{not json").unwrap();
-        let (active, why) = load_active(dir.path());
+        let (active, why) = load_active(dir.path(), DEFAULT_AGENT_ID);
         assert_eq!(
             active.unwrap().n,
             1,
@@ -507,9 +523,12 @@ mod tests {
                 .contains("hash")
         );
         std::fs::remove_file(prev_path(&path_in(dir.path()))).unwrap();
-        let (active, why) = load_active(dir.path());
+        let (active, why) = load_active(dir.path(), DEFAULT_AGENT_ID);
         assert!(active.is_none() && why.unwrap().contains("no harness"));
-        assert_eq!(load_active(&dir.path().join("none")), (None, None));
+        assert_eq!(
+            load_active(&dir.path().join("none"), DEFAULT_AGENT_ID),
+            (None, None)
+        );
     }
 
     fn run(store: &InMemoryStore, i: usize, label: &str, ok: bool) {
@@ -548,12 +567,14 @@ mod tests {
             run(&store, 100 + i, &label, false);
         }
         assert_eq!(
-            guard_and_fall_back(&store, dir.path()).unwrap(),
+            guard_and_fall_back(&store, dir.path(), DEFAULT_AGENT_ID).unwrap(),
             None,
             "too few yet"
         );
         run(&store, 200, &label, true);
-        let why = guard_and_fall_back(&store, dir.path()).unwrap().unwrap();
+        let why = guard_and_fall_back(&store, dir.path(), DEFAULT_AGENT_ID)
+            .unwrap()
+            .unwrap();
         assert!(
             why.contains("17% (1 of 6)") && why.contains("repo's own setup"),
             "{why}"
@@ -561,6 +582,9 @@ mod tests {
         let after = Manifest::load(&path_in(dir.path())).unwrap().unwrap();
         assert_eq!(after.current, None);
         assert_eq!(after.events.last().unwrap().kind, EventKind::FellBack);
-        assert_eq!(guard_and_fall_back(&store, dir.path()).unwrap(), None);
+        assert_eq!(
+            guard_and_fall_back(&store, dir.path(), DEFAULT_AGENT_ID).unwrap(),
+            None
+        );
     }
 }

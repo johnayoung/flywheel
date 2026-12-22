@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
+use flywheel_core::harness::DEFAULT_AGENT_ID;
 use flywheel_eval::promote::{self, Evidence, Scope};
 use flywheel_eval::report::{EvalReport, Filter};
 use flywheel_eval::set::{SetDir, SetManifest, Split};
@@ -10,7 +11,7 @@ use flywheel_eval::store::{EvalStore, TrialRow};
 use flywheel_eval::variant::ResolvedVariant;
 use flywheel_orchestrator::harness::{self, EventKind, Manifest};
 
-use crate::eval_verbs::{Ctx, JsonArg};
+use crate::eval_verbs::Ctx;
 
 pub const HARNESS_VERB: &str = "harness";
 
@@ -28,10 +29,10 @@ struct HarnessCli {
 #[derive(Debug, Subcommand)]
 enum HarnessCommand {
     /// The version workers run now, and every version.
-    Show(JsonArg),
+    Show(ViewArgs),
     /// Every decision, oldest first: promoted, rejected, rolled back, fell
     /// back.
-    Log(JsonArg),
+    Log(ViewArgs),
     /// Propose a candidate variant from RUN's dev-split results: a reader
     /// agent that sees only those, writes nothing, and answers with new
     /// rules (or a model); flywheel writes evals/variants/NAME.toml.
@@ -44,6 +45,31 @@ enum HarnessCommand {
     Reject(DecideArgs),
     /// Return to the version the current one replaced.
     Rollback(RollbackArgs),
+}
+
+#[derive(Debug, Args)]
+struct AgentArg {
+    /// Whose harness: each agent has its own (claude-code, codex, or gemini).
+    #[arg(long, default_value = DEFAULT_AGENT_ID)]
+    agent: String,
+}
+
+impl AgentArg {
+    fn manifest(&self, ctx: &Ctx) -> Result<PathBuf, String> {
+        flywheel_agents::default_registry()
+            .get(&self.agent)
+            .map_err(|e| e.to_string())?;
+        Ok(harness::path_for(ctx.project.paths.root(), &self.agent))
+    }
+}
+
+#[derive(Debug, Args)]
+struct ViewArgs {
+    #[command(flatten)]
+    whose: AgentArg,
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -85,6 +111,8 @@ struct DecideArgs {
 
 #[derive(Debug, Args)]
 struct RollbackArgs {
+    #[command(flatten)]
+    whose: AgentArg,
     #[arg(long, default_value = "rolled back by the operator")]
     why: String,
 }
@@ -111,14 +139,22 @@ pub fn run_harness(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
             return 2;
         }
     };
-    let manifest_path = harness::path_in(ctx.project.paths.root());
     let result = match &cli.command {
-        HarnessCommand::Show(a) => show(&manifest_path, a.json, out),
-        HarnessCommand::Log(a) => log(&manifest_path, a.json, out),
+        HarnessCommand::Show(a) => a
+            .whose
+            .manifest(&ctx)
+            .and_then(|path| show(&path, a.json, out)),
+        HarnessCommand::Log(a) => a
+            .whose
+            .manifest(&ctx)
+            .and_then(|path| log(&path, a.json, out)),
         HarnessCommand::Propose(a) => propose(&ctx, a, out),
-        HarnessCommand::Promote(a) => decide(&ctx, &manifest_path, a, true, out),
-        HarnessCommand::Reject(a) => decide(&ctx, &manifest_path, a, false, out),
-        HarnessCommand::Rollback(a) => rollback(&manifest_path, &a.why, out),
+        HarnessCommand::Promote(a) => decide(&ctx, a, true, out),
+        HarnessCommand::Reject(a) => decide(&ctx, a, false, out),
+        HarnessCommand::Rollback(a) => a
+            .whose
+            .manifest(&ctx)
+            .and_then(|path| rollback(&path, &a.why, out)),
     };
     match result {
         Ok(code) => code,
@@ -322,13 +358,7 @@ fn render_evidence(e: &Evidence, out: &mut dyn Write) {
     }
 }
 
-fn decide(
-    ctx: &Ctx,
-    path: &Path,
-    a: &DecideArgs,
-    promote_it: bool,
-    out: &mut dyn Write,
-) -> Result<i32, String> {
+fn decide(ctx: &Ctx, a: &DecideArgs, promote_it: bool, out: &mut dyn Write) -> Result<i32, String> {
     let store = ctx.store()?;
     let m = material(&store, &ctx.evals, &a.run, a.baseline.as_deref())?;
     if a.variant == m.baseline {
@@ -336,6 +366,11 @@ fn decide(
     }
     let evidence = promote::evidence(&m.report, &m.baseline, &a.variant, &m.trials, &m.variants)?;
     let evidence_json = serde_json::to_value(&evidence).map_err(|e| e.to_string())?;
+    let candidate = m
+        .variants
+        .get(&a.variant)
+        .ok_or_else(|| format!("run {} has no variant {}", a.run, a.variant))?;
+    let path = &harness::path_for(ctx.project.paths.root(), &candidate.agent);
     if !promote_it {
         let why = a
             .why
@@ -361,10 +396,6 @@ fn decide(
     let set = &m.set;
     let config_model = ctx.policy.as_ref().and_then(|p| p.model.as_deref());
     let baseline = &m.variants[&m.baseline];
-    let candidate = m
-        .variants
-        .get(&a.variant)
-        .ok_or_else(|| format!("run {} has no variant {}", a.run, a.variant))?;
     let why = a.why.clone().unwrap_or_else(|| {
         evidence
             .findings
@@ -542,6 +573,14 @@ fn propose(ctx: &Ctx, a: &ProposeArgs, out: &mut dyn Write) -> Result<i32, Strin
     }
     let store = ctx.store()?;
     let m = material(&store, &ctx.evals, &a.run, a.baseline.as_deref())?;
+    let base = &m.variants[&m.baseline];
+    if scope == Scope::Model && !base.is_claude() {
+        return Err(format!(
+            "--scope model picks between Claude models, and {} runs {}: write a variant with the \
+             model you want to try",
+            m.baseline, base.agent
+        ));
+    }
     let base_file = variants_dir.join(format!("{}.toml", m.baseline));
     let base_text = std::fs::read_to_string(&base_file).map_err(|e| {
         format!(

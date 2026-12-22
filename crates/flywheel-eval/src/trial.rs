@@ -289,7 +289,10 @@ fn execute(
             Some(plan.variant.name.clone()),
             Some(plan.variant.hash.clone()),
         )
-        .save(&flywheel_orchestrator::harness::path_in(&project_dir))?;
+        .save(&flywheel_orchestrator::harness::path_for(
+            &project_dir,
+            &plan.variant.agent,
+        ))?;
     }
 
     let mut argv = vec![
@@ -305,6 +308,9 @@ fn execute(
     if let Some(model) = &plan.variant.model {
         argv.extend(["--model".into(), model.clone()]);
     }
+    if let Some(effort) = &plan.variant.effort {
+        argv.extend(["--effort".into(), effort.clone()]);
+    }
     if plan.variant.is_claude() {
         argv.extend([
             "--setting-sources".into(),
@@ -313,7 +319,7 @@ fn execute(
             plan.variant.permission_mode.clone(),
         ]);
     } else {
-        argv.extend(["--agent".into(), "codex".into()]);
+        argv.extend(["--agent".into(), plan.variant.agent.clone()]);
     }
     let mut env = vec![
         ("FLYWHEEL_HOME".to_owned(), home.display().to_string()),

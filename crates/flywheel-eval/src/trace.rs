@@ -35,6 +35,47 @@ fn short(s: &str) -> String {
     s.chars().take(200).collect()
 }
 
+const SHELL_TOOLS: [&str; 3] = ["Bash", "command_execution", "run_command"];
+
+const EDIT_TOOLS: [&str; 9] = [
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "file_change",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+];
+
+pub fn shell_command<'a>(tool_name: &str, input: &'a serde_json::Value) -> Option<&'a str> {
+    static WRAPPED: OnceLock<Regex> = OnceLock::new();
+    if !SHELL_TOOLS.contains(&tool_name) {
+        return None;
+    }
+    let text = ["command", "CommandLine"]
+        .iter()
+        .find_map(|key| input[*key].as_str())?;
+    let script = re(&WRAPPED, r"(?s)^(?:/\S*/)?(?:ba|z)?sh -l?c (.*)$")
+        .captures(text)
+        .and_then(|found| found.get(1))
+        .map(|script| script.as_str().trim_matches(['\'', '"']));
+    Some(script.unwrap_or(text))
+}
+
+fn edited_paths<'a>(tool_name: &str, input: &'a serde_json::Value) -> Vec<&'a str> {
+    if !EDIT_TOOLS.contains(&tool_name) {
+        return Vec::new();
+    }
+    let changes = input["changes"].as_array().into_iter().flatten();
+    ["file_path", "TargetFile"]
+        .iter()
+        .filter_map(|key| input[*key].as_str())
+        .chain(changes.filter_map(|change| change["path"].as_str()))
+        .collect()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Bounds {
     pub forbidden: Vec<String>,
@@ -89,7 +130,7 @@ pub fn check<'a>(lines: impl Iterator<Item = &'a str>, bounds: &Bounds) -> Trace
                 let name = inner["tool_name"].as_str().unwrap_or("").to_owned();
                 *t.tools.entry(name.clone()).or_insert(0) += 1;
                 let input = inner["tool_input"].to_string();
-                let command = inner["tool_input"]["command"].as_str().unwrap_or("");
+                let command = shell_command(&name, &inner["tool_input"]).unwrap_or("");
                 if check_sh.is_match(command) {
                     t.check_sh_runs += 1;
                 }
@@ -101,15 +142,16 @@ pub fn check<'a>(lines: impl Iterator<Item = &'a str>, bounds: &Bounds) -> Trace
                     "Task" | "Agent" => t.subagents += 1,
                     _ => {}
                 }
-                if let Some(rest) = name.strip_prefix("mcp__") {
-                    let server = rest.split("__").next().unwrap_or(rest).to_owned();
-                    *t.mcp_calls.entry(server).or_insert(0) += 1;
+                let server = match name.strip_prefix("mcp__") {
+                    Some(rest) => rest.split("__").next(),
+                    None => name.strip_prefix("mcp:").and_then(|r| r.split('.').next()),
+                };
+                if let Some(server) = server {
+                    *t.mcp_calls.entry(server.to_owned()).or_insert(0) += 1;
                 }
-                let edits = ["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(&name.as_str());
-                if edits
-                    && inner["tool_input"]["file_path"]
-                        .as_str()
-                        .is_some_and(|p| p.contains("/tests/"))
+                if edited_paths(&name, &inner["tool_input"])
+                    .iter()
+                    .any(|p| p.contains("/tests/") || p.starts_with("tests/"))
                 {
                     t.edits_tests += 1;
                 }
@@ -206,6 +248,43 @@ mod tests {
         assert_eq!(t.envelopes_max, 2);
         assert!(t.contaminated());
         assert_eq!(t.git_future_refs.len(), 1);
+    }
+
+    #[test]
+    fn codex_and_agy_tool_calls_count_like_claude_codes() {
+        for (shell, key, edit) in [
+            (
+                "command_execution",
+                "command",
+                started(
+                    "file_change",
+                    serde_json::json!({"changes": [{"path": "/w/x/tests/a.rs"}]}),
+                ),
+            ),
+            (
+                "run_command",
+                "CommandLine",
+                started(
+                    "replace_file_content",
+                    serde_json::json!({"TargetFile": "/w/x/tests/a.rs"}),
+                ),
+            ),
+        ] {
+            let lines = [
+                started(
+                    shell,
+                    serde_json::json!({key: "/bin/bash -lc 'scripts/check.sh'"}),
+                ),
+                started(shell, serde_json::json!({key: "cargo test --workspace"})),
+                started("mcp:serena.find_symbol", serde_json::json!({})),
+                edit,
+            ];
+            let t = check(lines.iter().map(String::as_str), &Bounds::default());
+            assert_eq!(t.check_sh_runs, 1, "{shell}");
+            assert_eq!(t.full_cargo_test, 1, "{shell}");
+            assert_eq!(t.mcp_calls["serena"], 1, "{shell}");
+            assert_eq!(t.edits_tests, 1, "{shell}");
+        }
     }
 
     #[test]

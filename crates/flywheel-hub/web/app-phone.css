@@ -31,7 +31,7 @@
   .tabs { margin: .3rem .4rem 0; border-bottom: none; }
   .pane-head { display: none; }
   .pane-banner { margin: .45rem 0 0; }
-  .kinds { grid-template-columns: 1fr; }
+  .kinds { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .keys { grid-template-columns: 1fr; }
 }
 

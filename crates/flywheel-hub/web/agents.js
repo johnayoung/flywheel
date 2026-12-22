@@ -183,6 +183,9 @@ window.FwHubAgents = (() => {
     },
     replies: { bullet: /^ {2}(?=\S)/, tool: null, matchedOnly: true },
     rules: null,
+    sessionName: "gemini",
+    blankRedraw: true,
+    estimatedCost: true,
     noRules: "The hub writes no permission rules for Gemini: agy keeps them in your own settings.json. Allow once, or pick an always option in agy's own dialog.",
   };
 

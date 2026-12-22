@@ -78,12 +78,13 @@ window.FwHubLauncher = function (ctx) {
     meter.hidden = !usage;
     if (!usagePop.hidden) drawUsagePop(session);
     if (!usage) return;
+    const agent = Agents.of(session.kind);
     const models = [...new Set((usage.models || []).map((m) => m.model).filter(Boolean))];
     const primary = (usage.last_turn && usage.last_turn.model) || models[0];
     const model = primary ? `${shortModel(primary)}${models.length > 1 ? ` +${models.length - 1}` : ""}` : "";
     meter.replaceChildren(
       el("span", { className: "usage-tok", textContent: `${tokens(usage.total_tokens)} tok · ` }),
-      el("span", { textContent: costText(usage) }),
+      el("span", { textContent: `${agent && agent.estimatedCost && usage.cost_usd ? "~" : ""}${costText(usage)}` }),
       model ? el("span", { className: "usage-model", textContent: ` · ${model}` }) : "",
     );
     meter.title = usageTitle(usage);

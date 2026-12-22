@@ -501,6 +501,7 @@ window.FwHubMobile = function (ctx) {
   }
 
   let quickKey = "";
+  let quickFor = null;
   let answeredKey = "";
   function renderQuick() {
     const bar = $("#quick");
@@ -515,7 +516,16 @@ window.FwHubMobile = function (ctx) {
       }
       return;
     }
-    const prompt = window.FwHubPrompt.parse(screenLines(true), agent.questions);
+    const lines = screenLines(true);
+    if (window.FwHubAgents.of(session.kind)?.blankRedraw && lines.filter((line) => line.trim()).length < 2) {
+      if (!bar.hidden && quickFor !== state.attached) {
+        bar.hidden = true;
+        quickKey = "";
+        updateBar();
+      }
+      return;
+    }
+    const prompt = window.FwHubPrompt.parse(lines, agent.questions);
     const options = prompt ? prompt.options : [];
     const subject = agent.detail === "permission to use Bash" ? dialogSubject(screenLines(true)) : "";
     const question = (agent.detail && subject ? `${agent.detail}: ${subject}` : agent.detail) || (prompt && prompt.question) || "waiting on you";
@@ -529,6 +539,7 @@ window.FwHubMobile = function (ctx) {
     }
     if (key === quickKey && !bar.hidden) return;
     quickKey = key;
+    quickFor = state.attached;
     const answer = (seq) => () => {
       if (answeredKey === key) return;
       answeredKey = key;

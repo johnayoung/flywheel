@@ -290,6 +290,7 @@ pub(super) struct WorkerRequest {
     with_prereqs: bool,
     agent: Option<SessionKind>,
     model: Option<String>,
+    effort: Option<String>,
     account: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
@@ -323,6 +324,7 @@ pub(super) async fn chosen_scope(
     mut scope: WorkerScope,
     agent: Option<SessionKind>,
     model: Option<&str>,
+    effort: Option<&str>,
     account: Option<&str>,
 ) -> Result<WorkerScope, String> {
     if let Some(kind) = agent {
@@ -336,6 +338,9 @@ pub(super) async fn chosen_scope(
     }
     if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
         scope = scope.with_model(agent, model)?;
+    }
+    if let Some(effort) = effort.map(str::trim).filter(|e| !e.is_empty()) {
+        scope = scope.with_effort(effort)?;
     }
     if let Some(account) = account.map(str::trim).filter(|a| !a.is_empty()) {
         let hub = Arc::clone(&app.hub);
@@ -374,6 +379,7 @@ pub(super) async fn start_worker(
         scope,
         request.agent,
         request.model.as_deref(),
+        request.effort.as_deref(),
         request.account.as_deref(),
     )
     .await

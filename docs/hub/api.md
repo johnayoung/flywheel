@@ -132,7 +132,7 @@ A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_sessio
 | POST | `/api/flywheel/steer/interrupt` | `{"folder","run"}`: as `say`, for `fw interrupt` |
 | POST | `/api/flywheel/pauses/clear` | `{"folder","ids"?\|"account"?\|"all"?,"reason"}` -> `{"cleared":[id]}`; 409 no match |
 | POST | `/api/flywheel/reland` | `{"folder","task","workspace_id"?,"cols"?,"rows"?}` -> 201 its session; 409 nothing to re-land or running |
-| POST | `/api/flywheel/worker` | `{"folder","workspace_id"?,"another"?,"tasks"?,"with_prereqs"?,"agent"?,"model"?,"account"?,"cols"?,"rows"?}` -> 201 its session; 409 running, unless `another` |
+| POST | `/api/flywheel/worker` | `{"folder","workspace_id"?,"another"?,"tasks"?,"with_prereqs"?,"agent"?,"model"?,"effort"?,"account"?,"cols"?,"rows"?}` -> 201 its session; 409 running, unless `another` |
 
 Fan-outs off: 503.
 

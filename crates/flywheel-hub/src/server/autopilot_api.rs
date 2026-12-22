@@ -109,6 +109,7 @@ pub(super) struct StartRequest {
     confirm: bool,
     agent: Option<crate::agent::SessionKind>,
     model: Option<String>,
+    effort: Option<String>,
     account: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
@@ -136,6 +137,7 @@ pub(super) async fn start(
         WorkerScope::default(),
         request.agent,
         request.model.as_deref(),
+        request.effort.as_deref(),
         request.account.as_deref(),
     )
     .await

@@ -1042,6 +1042,7 @@ pub struct WorkerScope {
     pub with_prereqs: bool,
     pub agent: Option<SessionKind>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub account: Option<String>,
 }
 
@@ -1097,6 +1098,21 @@ impl WorkerScope {
         Ok(self)
     }
 
+    pub fn with_effort(mut self, effort: &str) -> Result<Self, String> {
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if effort.is_empty()
+            || effort.starts_with('-')
+            || effort.len() > Self::MAX_ID
+            || !effort.chars().all(word)
+        {
+            return Err(format!(
+                "{effort:?} is not an effort: name a level the agent offers, such as low, medium or high"
+            ));
+        }
+        self.effort = Some(effort.to_owned());
+        Ok(self)
+    }
+
     pub fn with_account(mut self, account: &str) -> Result<Self, String> {
         crate::accounts::validate_name(account).map_err(|e| e.to_string())?;
         self.account = Some(account.to_owned());
@@ -1113,6 +1129,9 @@ impl WorkerScope {
         }
         if let Some(model) = &self.model {
             flags.extend(["--model".to_owned(), model.clone()]);
+        }
+        if let Some(effort) = &self.effort {
+            flags.extend(["--effort".to_owned(), effort.clone()]);
         }
         if let Some(account) = &self.account {
             flags.extend(["--account".to_owned(), account.clone()]);
@@ -1143,6 +1162,8 @@ impl WorkerScope {
                     .and_then(|id| SessionKind::agents().find(|k| adapter_of(*k) == id));
             } else if arg == "--model" {
                 scope.model = args.next().cloned();
+            } else if arg == "--effort" {
+                scope.effort = args.next().cloned();
             } else if arg == "--account" {
                 scope.account = args.next().cloned();
             }
@@ -1585,6 +1606,8 @@ mod tests {
             .with_agent(SessionKind::Codex)
             .with_model(Some(SessionKind::Codex), "gpt-6-luna")
             .unwrap()
+            .with_effort("low")
+            .unwrap()
             .with_account("work")
             .unwrap();
         assert_eq!(
@@ -1595,6 +1618,8 @@ mod tests {
                 "codex",
                 "--model",
                 "gpt-6-luna",
+                "--effort",
+                "low",
                 "--account",
                 "work"
             ]
@@ -1619,6 +1644,9 @@ mod tests {
         assert_eq!(gemini.flags(), ["--agent", "gemini"]);
         let all = WorkerScope::default().with_account("me_2").unwrap();
         assert_eq!(all.flags(), ["--account", "me_2"]);
+        for bad in ["", "-x", "a b", "--once"] {
+            assert!(WorkerScope::default().with_effort(bad).is_err(), "{bad:?}");
+        }
         for bad in ["", "-x", "Work", "a b", "--once"] {
             assert!(WorkerScope::default().with_account(bad).is_err(), "{bad:?}");
         }

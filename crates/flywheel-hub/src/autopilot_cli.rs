@@ -53,6 +53,10 @@ pub(crate) struct RunsOn {
     /// The agent's model. Default: the project's.
     #[arg(long)]
     model: Option<String>,
+    /// The reasoning effort, at a level the agent offers (such as low,
+    /// medium or high). Default: the project's.
+    #[arg(long, value_name = "LEVEL")]
+    effort: Option<String>,
     /// The agent's account (`fw hub account ls`). Default: the CLI's own
     /// login.
     #[arg(long, value_name = "NAME")]
@@ -64,6 +68,7 @@ impl RunsOn {
         for (key, value) in [
             ("agent", &self.agent),
             ("model", &self.model),
+            ("effort", &self.effort),
             ("account", &self.account),
         ] {
             if let Some(value) = value {

@@ -952,8 +952,8 @@ window.FwHubFlywheel = function (ctx) {
     const agents = (await shared.agents(api, via(key))).filter((a) => a.supported);
     if (ui.folder !== key) return;
     const remembered = workspaceId ? shared.read(workerAccountKey(workspaceId)) ?? `claude/${shared.remembered(workspaceId)}` : "";
-    const worker = { run: "", model: "" };
-    ui.runs = { folder: key, workspaceId, agents, worker, autopilot: { run: "", model: "" } };
+    const worker = { run: "", model: "", effort: "" };
+    ui.runs = { folder: key, workspaceId, agents, worker, autopilot: { run: "", model: "", effort: "" } };
     const picked = runOf(remembered);
     if (picked && (!picked.account || shared.ready(picked.account))) worker.run = remembered;
     renderDrawer();
@@ -971,8 +971,10 @@ window.FwHubFlywheel = function (ctx) {
   function chosenRun(key, daemon) {
     const pick = ui.runs && ui.runs.folder === key ? ui.runs[daemon] : null;
     const run = pick && runOf(pick.run);
-    if (!run) return {};
+    const effort = pick && pick.effort ? { effort: pick.effort } : {};
+    if (!run) return effort;
     return {
+      ...effort,
       agent: run.kind,
       ...(run.account ? { account: run.account.name } : {}),
       ...(pick.model ? { model: pick.model } : {}),
@@ -982,7 +984,7 @@ window.FwHubFlywheel = function (ctx) {
   function runPickers(key, daemon, disabled) {
     const shared = window.FwHubAccounts;
     const runs = ui.runs && ui.runs.folder === key ? ui.runs : null;
-    const pick = runs ? runs[daemon] : { run: "", model: "" };
+    const pick = runs ? runs[daemon] : { run: "", model: "", effort: "" };
     const accounts = (kind) => (runs && runs.agents.find((a) => a.kind === kind) || { accounts: [] }).accounts;
     const base = `The agent and login the ${daemon} runs its tasks on (fw ${daemon} --agent, --account)`;
     const run = el(
@@ -1025,8 +1027,19 @@ window.FwHubFlywheel = function (ctx) {
     model.addEventListener("change", () => {
       pick.model = model.value;
     });
+    const effort = el(
+      "select",
+      { className: "fw-account", disabled, "aria-label": `${daemon} effort`, title: `How hard the agent thinks (fw ${daemon} --effort)` },
+      el("option", { value: "", textContent: "default effort" }),
+      ...["low", "medium", "high"].map((level) => el("option", { value: level, textContent: `${level} effort` })),
+    );
+    effort.setAttribute(`data-fw-${daemon}-effort`, "");
+    effort.value = pick.effort;
+    effort.addEventListener("change", () => {
+      pick.effort = effort.value;
+    });
     sync();
-    return [run, model];
+    return [run, model, effort];
   }
 
   function pausesSection(folder, pauses) {

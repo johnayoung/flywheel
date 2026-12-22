@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 const RUNTIME_CANCELLED: &str = "cancelled";
+const AGENT_TURN_FAILED: &str = "agent_turn_failed";
 
 pub type MessageObserver = Arc<dyn Fn(&Value) + Send + Sync>;
 
@@ -816,6 +817,20 @@ impl ColdSession {
                 stderr: failure.stderr.clone(),
             });
         }
+        if completed.stop.is_error || !completed.stop.finished {
+            return Err(ColdSessionError::Run {
+                error_type: AGENT_TURN_FAILED.to_owned(),
+                message: match &completed.fault {
+                    Some(fault) => fault.message.clone(),
+                    None if !completed.stop.finished => {
+                        "the agent exited before its turn finished".to_owned()
+                    }
+                    None => format!("the turn ended as {}", completed.stop.reason.as_str()),
+                },
+                exit_code: completed.exit.returncode,
+                stderr: completed.exit.stderr_tail,
+            });
+        }
         let model = capture.model.lock().ok().and_then(|m| m.clone());
         Ok(ColdSessionOutput {
             text: completed.final_text,
@@ -923,6 +938,15 @@ crash)
   text "about to crash"
   echo "fake-agent: fatal explosion" >&2
   exit 3
+  ;;
+unfinished)
+  init
+  text "half an answer"
+  ;;
+failed_turn)
+  init
+  text "half an answer"
+  emit '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":1}'
   ;;
 tree)
   init
@@ -1604,6 +1628,18 @@ done
                 assert_eq!(exit_code, Some(3));
             }
             other => panic!("{other:?}"),
+        }
+        for scenario in ["unfinished", "failed_turn"] {
+            let err = ColdSession::with_configuration(fake_configuration(&fx.script, scenario))
+                .run("x", &fx.working_directory, None)
+                .await
+                .unwrap_err();
+            match err {
+                ColdSessionError::Run { error_type, .. } => {
+                    assert_eq!(error_type, "agent_turn_failed")
+                }
+                other => panic!("{other:?}"),
+            }
         }
         let mut configuration = fake_configuration(&fx.script, "verdict");
         configuration.agent_id = "nope".into();

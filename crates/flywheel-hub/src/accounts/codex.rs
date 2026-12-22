@@ -1,6 +1,7 @@
 use super::{Account, AccountError, Launch, validate_name};
 use crate::agent::codex::hooks::TrustedHooks;
 use crate::daemon::wait_until;
+use crate::review::runner;
 use crate::util::{FileMode, shell_path, write_atomic};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -19,6 +20,7 @@ pub const NOTE: &str = "A Codex login has its own sign-in, plugins, memories and
 
 pub const PROGRAM: &str = "codex";
 const AUTH_FILE: &str = "auth.json";
+const SIGNED_OUT: &str = "Not logged in";
 const CONVERSATIONS: &str = "conversations.json";
 const CLI_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -264,11 +266,40 @@ pub fn remove(state_dir: &Path, name: &str, program: &str) -> Result<(), Account
     std::fs::remove_dir_all(&home).map_err(|e| io(&home, &e))
 }
 
+fn says_signed_out(program: &Path, home: &Path) -> bool {
+    let mut args: Vec<String> = Vec::new();
+    for name in OUTRANKING_ENV {
+        args.extend(["-u".to_owned(), (*name).to_owned()]);
+    }
+    args.push(format!("{HOME_ENV}={}", home.display()));
+    args.push(program.to_string_lossy().into_owned());
+    args.extend(["login".to_owned(), "status".to_owned()]);
+    let answer = runner::run(&runner::Spec {
+        program: "env",
+        dir: home,
+        args,
+        stdin: None,
+        timeout: CLI_TIMEOUT,
+        limit: 64 * 1024,
+    });
+    answer.is_ok_and(|answer| {
+        answer.code == Some(1)
+            && answer
+                .stdout_text()
+                .lines()
+                .chain(answer.stderr.lines())
+                .any(|line| line.trim().eq_ignore_ascii_case(SIGNED_OUT))
+    })
+}
+
 fn sign_out(home: &Path, name: &str, program: &str) -> Result<(), AccountError> {
     let Some(program) = crate::agent::which_agent(program) else {
-        return Ok(());
+        return Err(AccountError::Io(format!(
+            "cannot tell whether Codex login {name:?} is signed in, so nothing was removed: \
+             `{program}` is not on the hub's PATH"
+        )));
     };
-    if run(&program, home, &["login", "status"]) == Some(1) {
+    if says_signed_out(&program, home) {
         return Ok(());
     }
     match run(&program, home, &["logout"]) {
@@ -452,6 +483,53 @@ mod tests {
         assert!(elsewhere.exists());
     }
 
+    fn scripted(r: &Rig, status: &str, logout: &str) -> std::io::Result<String> {
+        let program = r.state.join("codex");
+        let written = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(&program)
+            .arg(format!(
+                "#!/bin/sh\ncase \"$1\" in\nlogin) {status} ;;\nlogout) {logout} ;;\nesac\n"
+            ))
+            .status()?;
+        assert!(written.success());
+        Ok(program.display().to_string())
+    }
+
+    #[test]
+    fn only_a_clear_answer_counts_as_signed_out() {
+        let r = rig().unwrap();
+        add(&r.state, "work", Some(&r.shared)).unwrap();
+        let home = home(&r.state, "work");
+        std::fs::write(home.join(AUTH_FILE), "{}").unwrap();
+        for unclear in [
+            "echo 'Error loading configuration: unclosed array' >&2; exit 1",
+            "exit 1",
+            "echo 'Not logged in' >&2; exit 2",
+        ] {
+            let program = scripted(&r, unclear, "exit 1").unwrap();
+            let refused = remove(&r.state, "work", &program).unwrap_err();
+            assert!(
+                refused.to_string().contains("nothing was removed"),
+                "{refused}"
+            );
+            assert!(home.join(AUTH_FILE).exists(), "{unclear}");
+        }
+        let absent = r.state.join("no-codex").display().to_string();
+        let refused = remove(&r.state, "work", &absent).unwrap_err();
+        assert!(
+            refused.to_string().contains("nothing was removed"),
+            "{refused}"
+        );
+        let program = scripted(&r, "echo 'Not logged in' >&2; exit 1", "exit 1").unwrap();
+        remove(&r.state, "work", &program).unwrap();
+        assert!(!home.exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_login_in_use_is_not_removed() {
@@ -516,7 +594,8 @@ mod tests {
         assert_eq!(login_of_conversation(&r.state, "t-1"), None);
         note_conversation(&r.state, "t-1", "work").unwrap();
         note_conversation(&r.state, "t-2", "home").unwrap();
-        remove(&r.state, "work", PROGRAM).unwrap();
+        let program = scripted(&r, "exit 0", "exit 0").unwrap();
+        remove(&r.state, "work", &program).unwrap();
         assert_eq!(
             login_of_conversation(&r.state, "t-1").as_deref(),
             Some("work")

@@ -1,5 +1,5 @@
 use crate::store::{StoreConflictError, StoreError, StoreSchemaError};
-use chrono::{DateTime, Days, FixedOffset, Timelike, Utc};
+use chrono::{DateTime, Days, FixedOffset, TimeDelta, Timelike, Utc};
 use flywheel_agents::RateLimitInfo;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -237,6 +237,7 @@ pub enum ResetSource {
     RateLimitEvent,
     RefusalPipeEpoch,
     RefusalClockTime,
+    AssumedWait,
 }
 
 impl ResetSource {
@@ -245,6 +246,7 @@ impl ResetSource {
             ResetSource::RateLimitEvent => "rate_limit_event",
             ResetSource::RefusalPipeEpoch => "refusal_pipe_epoch",
             ResetSource::RefusalClockTime => "refusal_clock_time",
+            ResetSource::AssumedWait => "assumed_wait",
         }
     }
 }
@@ -259,6 +261,17 @@ impl fmt::Display for ResetSource {
 pub struct SessionLimitReset {
     pub reset_at: DateTime<Utc>,
     pub source: ResetSource,
+}
+
+pub const ASSUMED_LIMIT_WAIT_SECONDS: i64 = 1800;
+
+impl SessionLimitReset {
+    pub fn assumed(now: DateTime<Utc>) -> Self {
+        Self {
+            reset_at: now + TimeDelta::seconds(ASSUMED_LIMIT_WAIT_SECONDS),
+            source: ResetSource::AssumedWait,
+        }
+    }
 }
 
 fn pipe_epoch_re() -> &'static Regex {

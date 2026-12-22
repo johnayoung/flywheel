@@ -7,7 +7,8 @@ use crate::deadline_config::DeadlineClass;
 use crate::envelope::{EnvelopeResult, Intent};
 use crate::event_serde::format_timestamp;
 use crate::faults::{
-    FaultClass, classify_status, derive_session_limit_reset_utc, rejected_rate_limit,
+    FaultClass, SessionLimitReset, classify_status, derive_session_limit_reset_utc,
+    rejected_rate_limit,
 };
 use crate::grader_transcript::{
     MessageKind, TranscriptCounter, TranscriptObservation, USAGE_TOKEN_KEYS, message_kind,
@@ -17,10 +18,10 @@ use crate::invoker::{InvocationSignals, IterationResult, Usage};
 use crate::invoker_client::{FAILURE_HARNESS_RECOVERY, FAILURE_OPERATOR_INTERRUPT, RecoverySignal};
 use crate::lifecycle::Attempt;
 use crate::loop_guard::{LoopGuard, LoopGuardVerdict};
-use crate::prompt::{IterationInputs, build_iteration_prompt};
+use crate::prompt::{CONTINUE_CONVERSATION_PREAMBLE, IterationInputs, build_iteration_prompt};
 use crate::store::{AttemptStore, JsonObject};
 use crate::task::{Grader, Task, TranscriptGrader};
-use chrono::{DateTime, Utc};
+use flywheel_agents::EventType;
 use flywheel_agents::hosts::DEFAULT_KILL_GRACE;
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering;
@@ -58,7 +59,7 @@ pub(super) struct Driven {
     pub loop_guard_verdict: Option<LoopGuardVerdict>,
     pub recovery_trigger: Option<RecoveryTrigger>,
     pub transient_exhausted: bool,
-    pub session_limit_reset: Option<DateTime<Utc>>,
+    pub session_limit: Option<SessionLimitReset>,
 }
 
 fn usage_field(usage: &Value, key: &str) -> Option<i64> {
@@ -536,7 +537,7 @@ pub(super) async fn drive_iterations(
         loop_guard_verdict: None,
         recovery_trigger: None,
         transient_exhausted: false,
-        session_limit_reset: None,
+        session_limit: None,
     };
     let started_monotonic = run.monotonic();
 
@@ -555,6 +556,7 @@ pub(super) async fn drive_iterations(
             })
             .collect();
     let pending_handoff = recovery_state.pending_handoff.take();
+    let mut resume_session = recovery_state.resume_session.take();
 
     let steering_run = Arc::new(SteeringRun {
         store: run.store.clone(),
@@ -568,7 +570,7 @@ pub(super) async fn drive_iterations(
         iteration_number += 1;
         driven.iterations_run = iteration_number;
 
-        let prompt = build_iteration_prompt(
+        let fresh_prompt = build_iteration_prompt(
             task,
             &run.snapshot(),
             &IterationInputs {
@@ -597,7 +599,17 @@ pub(super) async fn drive_iterations(
         });
         let on_message = {
             let checker = checker.clone();
-            Arc::new(move |msg: &Value| checker.on_message(msg))
+            let sessions = config.continue_conversation.then(|| steering_run.clone());
+            Arc::new(move |msg: &Value| {
+                checker.on_message(msg);
+                if let Some(run) = &sessions
+                    && msg.get("type").and_then(Value::as_str)
+                        == Some(EventType::SessionStarted.as_str())
+                    && let Some(id) = msg.pointer("/payload/session_id").and_then(Value::as_str)
+                {
+                    run.record_session(id, attempt_number);
+                }
+            })
         };
         let context_observer = {
             let checker = checker.clone();
@@ -617,14 +629,18 @@ pub(super) async fn drive_iterations(
             task.budgets.agent_iteration_seconds.map(|s| s.as_f64()),
             config.deadlines.for_class(DeadlineClass::AgentIteration),
         );
-        let request = InvocationRequest {
-            prompt,
+        let resumed = resume_session.take();
+        let mut request = InvocationRequest {
+            prompt: match resumed {
+                Some(_) => format!("{CONTINUE_CONVERSATION_PREAMBLE}\n\n{fresh_prompt}"),
+                None => fresh_prompt.clone(),
+            },
             transcript_graders: transcript_graders.to_vec(),
             attempt_number,
             iteration_number,
             checkpoint_nudge_seconds: Some(config.checkpoint_nudge_seconds),
             agent_iteration_ceiling_seconds: agent_ceiling,
-            resume_session_id: None,
+            resume_session_id: resumed,
             abort: None,
             observers: InvocationObservers {
                 on_message: Some(on_message),
@@ -665,6 +681,26 @@ pub(super) async fn drive_iterations(
                 }
             }
 
+            if request.resume_session_id.is_some()
+                && let Some(failure) = &result.failure
+                && result.signals.session_id.is_none()
+            {
+                run.telemetry.emit(
+                    "harness.conversation_lost",
+                    object(json!({
+                        "iteration": iteration_number,
+                        "session_id": request.resume_session_id,
+                        "error_type": failure.error_type,
+                        "message": failure.message,
+                    })),
+                    Some(attempt_number),
+                    Some(iteration_number),
+                );
+                request.resume_session_id = None;
+                request.prompt.clone_from(&fresh_prompt);
+                continue;
+            }
+
             let transient_reason = iteration_is_transient_rate_limit(&result);
             let session_now = run.now();
             let derived = if result.envelope.as_valid().is_some() {
@@ -675,11 +711,15 @@ pub(super) async fn drive_iterations(
                     &result.transcript,
                     session_now,
                 )
+                .or_else(|| {
+                    (config.continue_conversation && result.signals.usage_limited)
+                        .then(|| SessionLimitReset::assumed(session_now))
+                })
             };
             if let Some(derived) = derived
                 && derived.reset_at > session_now
             {
-                driven.session_limit_reset = Some(derived.reset_at);
+                driven.session_limit = Some(derived);
                 driven.transient_exhausted = true;
                 run.telemetry.emit(
                     "harness.session_limit",
@@ -847,6 +887,37 @@ pub(super) struct SteeringRun {
 }
 
 impl SteeringRun {
+    fn record_session(&self, session_id: &str, attempt_number: u32) {
+        use crate::events::{DomainEvent, DomainEventPayload, SessionRecorded};
+        use crate::store::DomainEventStore;
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if lifecycle.session_id == session_id {
+            return;
+        }
+        let mut event = DomainEvent::new(
+            self.run_id.clone(),
+            (self.clock)(),
+            DomainEventPayload::SessionRecorded(SessionRecorded {
+                session_id: session_id.to_owned(),
+            }),
+        );
+        event.attempt_number = Some(attempt_number);
+        match self.store.append_domain_event(&event, lifecycle.version) {
+            Ok(folded) => {
+                lifecycle.replace_from(&folded);
+                lifecycle.attempts = folded.attempts;
+            }
+            Err(err) => eprintln!(
+                "flywheel: conversation id of run {} not recorded: {}: {err}",
+                self.run_id,
+                super::store_error_type(&err)
+            ),
+        }
+    }
+
     pub fn ledger(
         &self,
         command: &crate::store::ControlCommandRecord,

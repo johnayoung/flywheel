@@ -43,6 +43,7 @@ mod self_update_stores;
 mod spec_approve_real_provider;
 mod stop_reason_in_loop;
 mod store_partition;
+mod unattended_agents;
 mod worker_account;
 mod worker_scope;
 mod worker_shutdown;

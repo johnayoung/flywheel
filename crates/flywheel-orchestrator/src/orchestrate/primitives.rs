@@ -43,6 +43,7 @@ pub fn sandbox_agent_primitives(
         grader_env: resolve_grader_env(&sandbox.env, Some(environ)),
         credential: policy.and_then(|p| p.agent_credential.clone()),
         append_system_prompt: harness.and_then(|h| h.setup.rules.clone()),
+        effort: policy.and_then(|p| p.effort.clone()),
         harness: harness.map(crate::harness::Version::label),
     }
 }

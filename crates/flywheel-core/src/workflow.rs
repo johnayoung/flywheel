@@ -479,6 +479,7 @@ pub struct AgentOptions {
     pub command_override: Option<Vec<String>>,
     pub credential: Option<AgentCredential>,
     pub append_system_prompt: Option<String>,
+    pub effort: Option<String>,
     pub harness: Option<String>,
 }
 
@@ -501,6 +502,7 @@ impl Default for AgentOptions {
             command_override: None,
             credential: None,
             append_system_prompt: None,
+            effort: None,
             harness: None,
         }
     }
@@ -509,6 +511,7 @@ impl Default for AgentOptions {
 pub fn build_agent_configuration(agent_id: &str, options: &AgentOptions) -> AgentConfiguration {
     let mut configuration = AgentConfiguration::new(agent_id);
     configuration.model_id = options.model.clone();
+    configuration.reasoning_id = options.effort.clone();
     configuration.max_turns = Some(options.max_turns);
     configuration.permission_policy = permission_policy_for(&options.permission_mode);
     configuration.command_override = options.command_override.clone();
@@ -669,6 +672,7 @@ pub struct RunTaskOptions {
     pub landability_gate: Option<LandabilityGate>,
     pub checkpoint_nudge_seconds: Option<f64>,
     pub checkpoint_progress_probe: Option<ProgressProbe>,
+    pub park_on_limit: bool,
     pub shutdown: Option<ShutdownSignal>,
 }
 
@@ -761,6 +765,12 @@ impl RunTaskOptions {
     }
 }
 
+pub fn continues_conversations(agent_id: &str) -> bool {
+    flywheel_agents::default_registry()
+        .get(agent_id)
+        .is_ok_and(|adapter| adapter.descriptor().capabilities.continues_conversations)
+}
+
 fn effective_agent_id(options: &RunTaskOptions) -> &str {
     options.agent_id.as_deref().unwrap_or(DEFAULT_AGENT_ID)
 }
@@ -822,6 +832,8 @@ pub fn harness_config_for(
             .unwrap_or(defaults.checkpoint_nudge_seconds),
         checkpoint_progress_probe: options.checkpoint_progress_probe.clone(),
         agent_id: effective_agent_id(options).to_owned(),
+        continue_conversation: continues_conversations(effective_agent_id(options)),
+        park_on_limit: options.park_on_limit,
         ..defaults
     }
 }
@@ -2523,6 +2535,7 @@ mod tests {
     #[test]
     fn changed_primitives_change_the_configuration() {
         let options = AgentOptions {
+            effort: None,
             model: Some("claude-sonnet-4-5".into()),
             max_turns: 7,
             permission_mode: "default".into(),

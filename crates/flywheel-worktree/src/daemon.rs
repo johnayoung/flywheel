@@ -584,6 +584,7 @@ pub fn run_task_options_for(
             command_override: None,
             credential: agent.credential.clone(),
             append_system_prompt: agent.append_system_prompt.clone(),
+            effort: agent.effort.clone(),
             harness: agent.harness.clone(),
         },
         max_retries: Some(config.max_retries),
@@ -606,6 +607,7 @@ pub fn run_task_options_for(
         landability_gate: config.landability_gate.clone(),
         checkpoint_nudge_seconds: Some(config.checkpoint_nudge_seconds),
         checkpoint_progress_probe: config.checkpoint_progress_probe.clone(),
+        park_on_limit: config.park_on_limit,
         shutdown: request.shutdown.clone(),
     }
 }
@@ -1375,9 +1377,9 @@ pub const USAGE: &str = "usage: flywheel worker [-h] [--tasks-dir TASKS_DIR] [--
                        [--task TASK] [--with-prereqs] [--source SOURCE]
                        [--repo OWNER/NAME] [--label LABEL]
                        [--require-triage-receipt] [--sandbox SANDBOX]
-                       [--image IMAGE] [--agent AGENT] [--account ACCOUNT]
-                       [--base BASE] [--setting-sources LIST]
-                       [--permission-mode MODE]
+                       [--image IMAGE] [--agent AGENT] [--effort EFFORT]
+                       [--account ACCOUNT] [--base BASE]
+                       [--setting-sources LIST] [--permission-mode MODE]
 ";
 
 pub const HELP: &str = "usage: flywheel worker [-h] [--tasks-dir TASKS_DIR] [--db DB]
@@ -1392,9 +1394,9 @@ pub const HELP: &str = "usage: flywheel worker [-h] [--tasks-dir TASKS_DIR] [--d
                        [--task TASK] [--with-prereqs] [--source SOURCE]
                        [--repo OWNER/NAME] [--label LABEL]
                        [--require-triage-receipt] [--sandbox SANDBOX]
-                       [--image IMAGE] [--agent AGENT] [--account ACCOUNT]
-                       [--base BASE] [--setting-sources LIST]
-                       [--permission-mode MODE]
+                       [--image IMAGE] [--agent AGENT] [--effort EFFORT]
+                       [--account ACCOUNT] [--base BASE]
+                       [--setting-sources LIST] [--permission-mode MODE]
 
 Git-worktree worker: drive the project's tasks (under $FLYWHEEL_HOME/projects/
 <id>/tasks/active/), each in its own worktree, landing on done and parking on
@@ -1458,6 +1460,9 @@ options:
                         --sandbox container).
   --agent AGENT         The agent adapter: claude-code (default), codex
                         or gemini.
+  --effort EFFORT       The task agent's reasoning effort, as the agent names it
+                        (default: the agent's own; low, medium and high work
+                        for every adapter).
   --account ACCOUNT     Run every Claude agent under this Claude account (its
                         token file under $FLYWHEEL_HOME/hub/claude-accounts/,
                         read at each agent spawn). Not with --sandbox
@@ -1485,7 +1490,7 @@ enum Arity {
     One,
 }
 
-const OPTIONS: [(&str, Arity); 32] = [
+const OPTIONS: [(&str, Arity); 33] = [
     ("-h", Arity::Flag),
     ("--help", Arity::Flag),
     ("--tasks-dir", Arity::One),
@@ -1512,6 +1517,7 @@ const OPTIONS: [(&str, Arity); 32] = [
     ("--sandbox", Arity::One),
     ("--image", Arity::One),
     ("--agent", Arity::One),
+    ("--effort", Arity::One),
     ("--account", Arity::One),
     ("--base", Arity::One),
     ("--setting-sources", Arity::One),
@@ -1651,6 +1657,7 @@ pub fn parse_args(argv: &[String]) -> Result<Parsed, ArgError> {
             "--sandbox" => args.run.sandbox = Some(v),
             "--image" => args.run.image = Some(v),
             "--agent" => args.run.agent = Some(v),
+            "--effort" => args.run.effort = Some(v),
             "--account" => args.run.account = Some(v),
             "--base" => args.run.base = Some(v),
             "--setting-sources" => {
@@ -2629,6 +2636,7 @@ mod tests {
             sandbox: PathBuf::from("/sb"),
             agent: AgentPrimitives {
                 agent_id: Some("codex".into()),
+                effort: Some("low".into()),
                 agent_transport: Some("cli".into()),
                 permission_mode: "default".into(),
                 skills: PolicySkills::List(vec!["fw-spec".into()]),
@@ -3772,6 +3780,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
             "--image=img".to_owned(),
             "--agent".to_owned(),
             "codex".to_owned(),
+            "--effort=low".to_owned(),
         ])
         .unwrap() else {
             panic!("help");
@@ -3786,6 +3795,7 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"c
                 sandbox: Some("container".into()),
                 image: Some("img".into()),
                 agent: Some("codex".into()),
+                effort: Some("low".into()),
                 account: None,
                 base: None,
                 setting_sources: None,

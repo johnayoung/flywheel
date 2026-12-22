@@ -9,6 +9,7 @@ use flywheel_agents::{
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 async fn drive(builder: ScenarioBuilder) -> (CompletedRun, MemorySink) {
     let sink = MemorySink::new();
@@ -22,15 +23,37 @@ async fn drive(builder: ScenarioBuilder) -> (CompletedRun, MemorySink) {
     (run, sink)
 }
 
-#[tokio::test]
-async fn happy_path_fold() {
+fn on(transport: &str, scenario: &str, dir: &Path) -> ScenarioBuilder {
+    ScenarioBuilder::codex(fake_codex(dir), scenario, dir.to_path_buf())
+        .option("transport", json!(transport))
+}
+
+macro_rules! both_transports {
+    ($($name:ident),+ $(,)?) => {
+        mod app_server {
+            $(#[tokio::test] async fn $name() { super::$name("app-server").await; })+
+        }
+        mod exec {
+            $(#[tokio::test] async fn $name() { super::$name("exec").await; })+
+        }
+    };
+}
+
+both_transports!(
+    happy_path_fold,
+    happy_path_sequences_and_sources,
+    tool_error_reported_on_interaction,
+    turn_failed_is_error_stop_without_failure,
+    malformed_lines_become_raw_and_run_completes,
+    crash_without_turn_completed_is_agent_exit,
+    working_directory_and_environment_respected,
+    cancel_kills_the_process_tree,
+    usage_limit_is_a_fault_with_a_reset_time,
+);
+
+async fn happy_path_fold(transport: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let (run, sink) = drive(ScenarioBuilder::codex(
-        fake_codex(dir.path()),
-        "happy",
-        dir.path().to_path_buf(),
-    ))
-    .await;
+    let (run, sink) = drive(on(transport, "happy", dir.path())).await;
     let started = sink.events_of(EventType::SessionStarted);
     assert_eq!(started.len(), 1);
     assert_eq!(started[0].str_field("session_id"), Some("codex-1"));
@@ -70,15 +93,9 @@ async fn happy_path_fold() {
     assert_eq!(sink.events_of(EventType::PlanUpdated).len(), 1);
 }
 
-#[tokio::test]
-async fn happy_path_sequences_and_sources() {
+async fn happy_path_sequences_and_sources(transport: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let (run, sink) = drive(ScenarioBuilder::codex(
-        fake_codex(dir.path()),
-        "happy",
-        dir.path().to_path_buf(),
-    ))
-    .await;
+    let (run, sink) = drive(on(transport, "happy", dir.path())).await;
     assert!(run.failure.is_none());
     let raw = sink.raw();
     let events = sink.events();
@@ -92,19 +109,13 @@ async fn happy_path_sequences_and_sources() {
     assert!(events.iter().all(|e| e.source == "codex"));
     assert!(
         raw.iter()
-            .all(|e| e.adapter_id == "codex" && e.stream == "stdout")
+            .all(|e| e.adapter_id == "codex" && matches!(e.stream.as_str(), "stdout" | "stdin"))
     );
 }
 
-#[tokio::test]
-async fn tool_error_reported_on_interaction() {
+async fn tool_error_reported_on_interaction(transport: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let (run, _) = drive(ScenarioBuilder::codex(
-        fake_codex(dir.path()),
-        "tool_error",
-        dir.path().to_path_buf(),
-    ))
-    .await;
+    let (run, _) = drive(on(transport, "tool_error", dir.path())).await;
     assert!(run.failure.is_none());
     assert_eq!(run.tool_interactions.len(), 1);
     assert_eq!(run.tool_interactions[0].tool_use_id, "cmd-err");
@@ -114,15 +125,9 @@ async fn tool_error_reported_on_interaction() {
     );
 }
 
-#[tokio::test]
-async fn turn_failed_is_error_stop_without_failure() {
+async fn turn_failed_is_error_stop_without_failure(transport: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let (run, sink) = drive(ScenarioBuilder::codex(
-        fake_codex(dir.path()),
-        "turn_failed",
-        dir.path().to_path_buf(),
-    ))
-    .await;
+    let (run, sink) = drive(on(transport, "turn_failed", dir.path())).await;
     assert_eq!(run.stop.reason, StopReason::Error);
     assert!(run.stop.is_error);
     assert_eq!(run.stop.native.as_deref(), Some("turn.failed"));
@@ -135,15 +140,9 @@ async fn turn_failed_is_error_stop_without_failure() {
     );
 }
 
-#[tokio::test]
-async fn malformed_lines_become_raw_and_run_completes() {
+async fn malformed_lines_become_raw_and_run_completes(transport: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let (run, sink) = drive(ScenarioBuilder::codex(
-        fake_codex(dir.path()),
-        "malformed",
-        dir.path().to_path_buf(),
-    ))
-    .await;
+    let (run, sink) = drive(on(transport, "malformed", dir.path())).await;
     assert!(run.failure.is_none());
     assert_eq!(run.stop.reason, StopReason::Completed);
     assert_eq!(run.final_text, "before garbage after garbage");
@@ -153,21 +152,15 @@ async fn malformed_lines_become_raw_and_run_completes() {
         raw.iter()
             .any(|e| e.native_type.as_deref() == Some("mystery"))
     );
-    assert!(
-        raw.iter()
-            .any(|e| e.native_type.as_deref() == Some("item.completed"))
-    );
+    assert!(raw.iter().any(|e| matches!(
+        e.native_type.as_deref(),
+        Some("item.completed" | "item/completed")
+    )));
 }
 
-#[tokio::test]
-async fn crash_without_turn_completed_is_agent_exit() {
+async fn crash_without_turn_completed_is_agent_exit(transport: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let (run, _) = drive(ScenarioBuilder::codex(
-        fake_codex(dir.path()),
-        "crash",
-        dir.path().to_path_buf(),
-    ))
-    .await;
+    let (run, _) = drive(on(transport, "crash", dir.path())).await;
     let failure = run.failure.as_ref().unwrap();
     assert_eq!(failure.error_type, "agent_exit");
     assert_eq!(failure.exit_code, Some(3));
@@ -181,34 +174,63 @@ async fn crash_without_turn_completed_is_agent_exit() {
     assert_eq!(run.stop.reason, StopReason::Unknown);
 }
 
-#[tokio::test]
-async fn working_directory_and_environment_respected() {
+async fn working_directory_and_environment_respected(transport: &str) {
     let dir = tempfile::tempdir().unwrap();
-    let (run, _) = drive(ScenarioBuilder::codex(
-        fake_codex(dir.path()),
-        "cwd",
-        dir.path().to_path_buf(),
-    ))
-    .await;
+    let (run, _) = drive(on(transport, "cwd", dir.path())).await;
     assert_eq!(
         std::fs::canonicalize(&run.final_text).unwrap(),
         std::fs::canonicalize(dir.path()).unwrap()
     );
     let (run, _) = drive(
-        ScenarioBuilder::codex(fake_codex(dir.path()), "env", dir.path().to_path_buf())
+        on(transport, "env", dir.path())
             .env("TEST_MARKER", "marker-123")
             .env("OPENAI_API_KEY", "sk-test"),
     )
     .await;
     assert_eq!(run.final_text, "marker=marker-123; api_key=sk-test");
     let (run, _) = drive(
-        ScenarioBuilder::codex(fake_codex(dir.path()), "env", dir.path().to_path_buf())
+        on(transport, "env", dir.path())
             .env("TEST_MARKER", "marker-123")
             .env("OPENAI_API_KEY", "sk-test")
             .auth(AuthenticationPolicy::AccountOnly),
     )
     .await;
     assert_eq!(run.final_text, "marker=marker-123; api_key=unset");
+}
+
+async fn cancel_kills_the_process_tree(transport: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut active = AgentRuntime::new()
+        .start(
+            on(transport, "grandchild", dir.path()).request(),
+            RunOptions::default(),
+        )
+        .await
+        .unwrap();
+    let cancel = active.cancel.clone();
+    let pid_file = dir.path().join("grandchild.pid");
+    let watcher = tokio::spawn(async move {
+        let pid = common::read_pid_file(&pid_file, Duration::from_secs(20)).await;
+        cancel.cancel();
+        pid
+    });
+    while active.events.recv().await.is_some() {}
+    let run = active.finish().await;
+    assert_eq!(run.failure.unwrap().error_type, "cancelled");
+    let pid = watcher.await.unwrap();
+    assert!(common::wait_dead(pid, Duration::from_secs(10)).await);
+}
+
+async fn usage_limit_is_a_fault_with_a_reset_time(transport: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let before = chrono::Utc::now().timestamp() as f64;
+    let (run, _) = drive(on(transport, "usage_limit", dir.path())).await;
+    assert!(run.stop.is_error);
+    let fault = run.fault.unwrap();
+    assert_eq!(fault.kind, "session_limit");
+    let wait = fault.resets_at_epoch.unwrap() - before;
+    assert!((7400.0..7600.0).contains(&wait), "{wait}");
+    assert_eq!(run.rate_limit_events.len(), 1);
 }
 
 #[tokio::test]
@@ -226,21 +248,6 @@ async fn unknown_transport_rejected_and_registry_lists_both() {
     assert_eq!(
         runtime.registry().ids(),
         vec!["claude-code".to_string(), "codex".to_string()]
-    );
-    let options = runtime.discover_options("codex", None).await.unwrap();
-    assert!(!options.warnings.is_empty());
-    assert!(options.models.is_empty());
-    assert!(
-        runtime
-            .start(
-                ScenarioBuilder::codex(fake_codex(dir.path()), "happy", dir.path().to_path_buf())
-                    .request(),
-                RunOptions::default()
-            )
-            .await
-            .unwrap()
-            .control
-            .is_none()
     );
 }
 
@@ -326,7 +333,10 @@ fn plan_account_only_and_command_override() {
         c.authentication_policy = AuthenticationPolicy::AccountOnly
     }))
     .unwrap();
-    assert_eq!(plan.denied_environment, vec!["OPENAI_API_KEY".to_string()]);
+    assert_eq!(
+        plan.denied_environment,
+        ["OPENAI_API_KEY", "CODEX_API_KEY"].map(String::from)
+    );
     let plan = build_cli_plan(&request(|c| {
         c.command_override = Some(vec!["/usr/bin/env".into(), "fake".into()])
     }))

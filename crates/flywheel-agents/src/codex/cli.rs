@@ -1,8 +1,10 @@
 use crate::adapter::{AdapterServices, RunningAgent};
-use crate::config::{AuthenticationPolicy, PermissionPolicy};
+use crate::codex::faults::{status_in_message, text_only_rejection};
+use crate::codex::items::{ItemNormalizer, ItemPhase, TokenCounts};
+use crate::codex::options::{CodexOptions, Transport, command, denied_environment, toml_inline};
+use crate::config::PermissionPolicy;
 use crate::errors::AgentError;
 use crate::events::{AgentEvent, EventType};
-use crate::fold::number_as_i64;
 use crate::hosts::{ProcessPlan, StdinPlan};
 use crate::jsonl::{
     JsonLinesAgent, JsonLinesSettings, LineNormalizer, LineOutcome, parse_object_line,
@@ -10,18 +12,17 @@ use crate::jsonl::{
 };
 use crate::models::{RunRequest, StopReason, Usage};
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
-
-pub const OPENAI_API_KEY: &str = "OPENAI_API_KEY";
-
-const ITEM_ENVELOPES: [&str; 3] = ["item.started", "item.updated", "item.completed"];
 
 pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
+    build_exec_plan(request, &CodexOptions::parse(request, Transport::Exec)?)
+}
+
+fn build_exec_plan(
+    request: &RunRequest,
+    options: &CodexOptions,
+) -> Result<ProcessPlan, AgentError> {
     let cfg = &request.configuration;
-    let mut argv: Vec<String> = cfg
-        .command_override
-        .clone()
-        .unwrap_or_else(|| vec!["codex".to_string()]);
+    let mut argv = command(cfg);
     argv.extend(["exec", "--json"].map(String::from));
     if let Some(model) = cfg.model_id.as_deref().filter(|m| !m.is_empty()) {
         argv.extend(["--model".to_string(), model.to_string()]);
@@ -36,60 +37,71 @@ pub fn build_cli_plan(request: &RunRequest) -> Result<ProcessPlan, AgentError> {
         PermissionPolicy::ReadOnly => argv.extend(["--sandbox", "read-only"].map(String::from)),
         PermissionPolicy::Plan => {
             return Err(AgentError::UnsupportedCapability(
-                "codex has no plan mode; use read-only".into(),
+                "codex exec has no plan mode; use the app-server transport or read-only".into(),
             ));
         }
     }
-    argv.extend(cfg.option_string_list("extra_cli_args").unwrap_or_default());
-    if cfg.option_bool("skip_git_repo_check", false) {
+    let mut overrides = Vec::new();
+    if let Some(effort) = &options.effort {
+        overrides.push(("model_reasoning_effort", json!(effort)));
+    }
+    if let Some(instructions) = &options.developer_instructions {
+        overrides.push(("developer_instructions", json!(instructions)));
+    }
+    if !options.mcp_servers.is_empty() {
+        overrides.push(("mcp_servers", json!(options.mcp_servers)));
+    }
+    for (key, value) in overrides {
+        argv.extend(["-c".to_string(), format!("{key}={}", toml_inline(&value))]);
+    }
+    for dir in &options.add_dirs {
+        argv.extend(["--add-dir".to_string(), dir.clone()]);
+    }
+    argv.extend(options.extra_cli_args.iter().cloned());
+    if options.skip_git_repo_check {
         argv.push("--skip-git-repo-check".to_string());
     }
-    argv.push("-".to_string());
-    let mut denied_environment = if cfg.authentication_policy == AuthenticationPolicy::AccountOnly {
-        vec![OPENAI_API_KEY.to_string()]
-    } else {
-        Vec::new()
-    };
-    for name in &cfg.denied_environment {
-        if !denied_environment.contains(name) {
-            denied_environment.push(name.clone());
-        }
+    if let Some(thread) = &options.resume {
+        let verb = if options.fork { "fork" } else { "resume" };
+        argv.extend([verb.to_string(), thread.clone()]);
     }
+    argv.push("-".to_string());
     Ok(ProcessPlan {
         argv,
         cwd: Some(request.working_directory.clone()),
         environment: cfg.environment.clone(),
         stdin: StdinPlan::Payload(request.prompt.clone()),
-        denied_environment,
+        denied_environment: denied_environment(cfg),
     })
 }
 
 fn coerce_usage(raw: Option<&Value>) -> Option<Usage> {
-    let Some(Value::Object(map)) = raw else {
-        return None;
-    };
-    let int = |key: &str| map.get(key).and_then(number_as_i64).unwrap_or(0);
-    let cached = int("cached_input_tokens");
-    let uncached = int("input_tokens").saturating_sub(cached).max(0);
-    let mut usage = Usage::new();
-    usage.insert("input_tokens".into(), uncached);
-    usage.insert("output_tokens".into(), int("output_tokens"));
-    usage.insert("cache_read_input_tokens".into(), cached);
-    usage.insert("cache_creation_input_tokens".into(), 0);
-    Some(usage)
+    let raw = raw.filter(|raw| raw.is_object())?;
+    let keys = [
+        "input_tokens",
+        "cached_input_tokens",
+        "cache_write_input_tokens",
+        "output_tokens",
+    ];
+    Some(TokenCounts::read(raw, keys).usage())
 }
 
 #[derive(Debug, Default)]
 pub struct CodexStreamNormalizer {
     session_id: Option<String>,
     turns: i64,
-    emitted_messages: HashSet<String>,
-    started_tools: HashSet<String>,
+    items: ItemNormalizer,
+    omit_usage: bool,
 }
 
 impl CodexStreamNormalizer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn omitting_usage(mut self, omit: bool) -> Self {
+        self.omit_usage = omit;
+        self
     }
 
     pub fn session_id(&self) -> Option<&str> {
@@ -128,10 +140,9 @@ impl CodexStreamNormalizer {
                     json!({"message": obj.get("message").cloned().unwrap_or(Value::Null)}),
                 )],
             ),
-            Some(kind) if ITEM_ENVELOPES.contains(&kind) => {
-                let events = self.item(&obj, kind);
-                LineOutcome::events(native_type, events)
-            }
+            Some("item.started") => self.item(&obj, ItemPhase::Started, "item.started"),
+            Some("item.updated") => self.item(&obj, ItemPhase::Updated, "item.updated"),
+            Some("item.completed") => self.item(&obj, ItemPhase::Completed, "item.completed"),
             _ => LineOutcome::events(
                 native_type.clone(),
                 vec![raw_object_event(&obj, native_type.as_deref())],
@@ -139,166 +150,18 @@ impl CodexStreamNormalizer {
         }
     }
 
-    fn item(&mut self, obj: &Map<String, Value>, native_type: &str) -> Vec<AgentEvent> {
-        let raw = || vec![raw_object_event(obj, Some(native_type))];
-        let Some(Value::Object(item)) = obj.get("item") else {
-            return raw();
-        };
-        let item_type = item
-            .get("type")
-            .and_then(Value::as_str)
-            .or_else(|| item.get("item_type").and_then(Value::as_str));
-        let Some(item_type) = item_type else {
-            return raw();
-        };
-        let item_id = item.get("id").and_then(Value::as_str).map(str::to_string);
-        let completed = native_type == "item.completed";
-        let status_failed = item.get("status").and_then(Value::as_str) == Some("failed");
-        let started = |id: &str, name: &str, input: Value| {
-            AgentEvent::with_native(
-                EventType::ToolCallStarted,
-                native_type,
-                json!({"tool_use_id": id, "tool_name": name, "tool_input": input}),
-            )
-        };
-        let finished = |id: &str, is_error: bool, content: Value| {
-            AgentEvent::with_native(
-                EventType::ToolCallFinished,
-                native_type,
-                json!({"tool_use_id": id, "is_error": is_error, "content": content}),
-            )
-        };
-        match item_type {
-            "agent_message" => {
-                if !completed {
-                    return Vec::new();
-                }
-                if let Some(id) = &item_id
-                    && !self.emitted_messages.insert(id.clone())
-                {
-                    return Vec::new();
-                }
-                match item.get("text").and_then(Value::as_str) {
-                    Some(text) => vec![AgentEvent::with_native(
-                        EventType::AssistantMessage,
-                        native_type,
-                        json!({"text": text}),
-                    )],
-                    None => raw(),
-                }
-            }
-            "reasoning" => {
-                if !completed {
-                    return Vec::new();
-                }
-                vec![AgentEvent::with_native(
-                    EventType::Thought,
-                    native_type,
-                    json!({"thinking": item.get("text").cloned().unwrap_or(Value::Null)}),
-                )]
-            }
-            "command_execution" => {
-                let Some(id) = item_id else {
-                    return raw();
-                };
-                let mut events = Vec::new();
-                if self.started_tools.insert(id.clone()) {
-                    events.push(started(
-                        &id,
-                        "command_execution",
-                        json!({"command": item.get("command").cloned().unwrap_or(Value::Null)}),
-                    ));
-                }
-                if completed {
-                    let exit_code = item.get("exit_code").and_then(Value::as_i64);
-                    let is_error = status_failed || !matches!(exit_code, Some(0) | None);
-                    events.push(finished(
-                        &id,
-                        is_error,
-                        item.get("aggregated_output")
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                    ));
-                }
-                events
-            }
-            "file_change" => {
-                if !completed {
-                    return Vec::new();
-                }
-                let Some(id) = item_id else {
-                    return raw();
-                };
-                let changes = match item.get("changes") {
-                    Some(Value::Array(list)) => list.clone(),
-                    _ => Vec::new(),
-                };
-                let mut events = vec![
-                    started(&id, "file_change", json!({"changes": changes})),
-                    finished(&id, status_failed, Value::Null),
-                ];
-                for change in changes.iter().filter_map(Value::as_object) {
-                    events.push(AgentEvent::with_native(
-                        EventType::FileChanged,
-                        native_type,
-                        json!({
-                            "path": change.get("path").cloned().unwrap_or(Value::Null),
-                            "kind": change.get("kind").cloned().unwrap_or(Value::Null),
-                        }),
-                    ));
-                }
-                events
-            }
-            "mcp_tool_call" => {
-                if !completed {
-                    return Vec::new();
-                }
-                let Some(id) = item_id else {
-                    return raw();
-                };
-                let name = format!(
-                    "mcp:{}.{}",
-                    value_text(item.get("server")),
-                    value_text(item.get("tool"))
-                );
-                vec![
-                    started(&id, &name, json!({})),
-                    finished(&id, status_failed, Value::Null),
-                ]
-            }
-            "web_search" => {
-                if !completed {
-                    return Vec::new();
-                }
-                let Some(id) = item_id else {
-                    return raw();
-                };
-                vec![
-                    started(
-                        &id,
-                        "web_search",
-                        json!({"query": item.get("query").cloned().unwrap_or(Value::Null)}),
-                    ),
-                    finished(&id, status_failed, Value::Null),
-                ]
-            }
-            "todo_list" => {
-                if native_type == "item.updated" || native_type == "item.completed" {
-                    return vec![AgentEvent::with_native(
-                        EventType::PlanUpdated,
-                        native_type,
-                        json!({"items": item.get("items").cloned().unwrap_or(Value::Null)}),
-                    )];
-                }
-                Vec::new()
-            }
-            "error" => vec![AgentEvent::with_native(
-                EventType::Error,
-                native_type,
-                json!({"message": item.get("message").cloned().unwrap_or(Value::Null)}),
-            )],
-            _ => raw(),
-        }
+    fn item(
+        &mut self,
+        obj: &Map<String, Value>,
+        phase: ItemPhase,
+        native_type: &str,
+    ) -> LineOutcome {
+        let events = obj
+            .get("item")
+            .and_then(Value::as_object)
+            .and_then(|item| self.items.item(item, phase, native_type))
+            .unwrap_or_else(|| vec![raw_object_event(obj, Some(native_type))]);
+        LineOutcome::events(Some(native_type.to_string()), events)
     }
 
     fn finished_payload(
@@ -318,7 +181,7 @@ impl CodexStreamNormalizer {
             "result_text": Value::Null,
             "session_id": self.session_id,
         });
-        if let Some(usage) = usage {
+        if let Some(usage) = usage.filter(|_| !self.omit_usage) {
             payload["usage"] = json!(usage);
         }
         payload
@@ -351,33 +214,33 @@ impl CodexStreamNormalizer {
             .and_then(|e| e.get("message"))
             .cloned()
             .unwrap_or(Value::Null);
-        let payload = self.finished_payload(
+        let mut payload = self.finished_payload(
             StopReason::Error,
             "turn.failed",
             true,
             coerce_usage(obj.get("usage")),
         );
+        let text = message.as_str().unwrap_or_default();
+        if let Some(status) = status_in_message(text) {
+            payload["api_error_status"] = json!(status);
+        }
+        let mut events = vec![AgentEvent::with_native(
+            EventType::Error,
+            "turn.failed",
+            json!({"message": message}),
+        )];
+        events.extend(text_only_rejection("turn.failed", text));
+        events.push(AgentEvent::with_native(
+            EventType::SessionFinished,
+            "turn.failed",
+            payload,
+        ));
         LineOutcome {
             native_type: Some("turn.failed".into()),
-            events: vec![
-                AgentEvent::with_native(
-                    EventType::Error,
-                    "turn.failed",
-                    json!({"message": message}),
-                ),
-                AgentEvent::with_native(EventType::SessionFinished, "turn.failed", payload),
-            ],
+            events,
             control: None,
             finished: true,
         }
-    }
-}
-
-fn value_text(value: Option<&Value>) -> String {
-    match value {
-        None | Some(Value::Null) => "None".to_string(),
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
     }
 }
 
@@ -395,13 +258,17 @@ pub async fn start_cli_agent(
     request: &RunRequest,
     services: &AdapterServices,
 ) -> Result<Box<dyn RunningAgent>, AgentError> {
-    let plan = build_cli_plan(request)?;
+    let options = CodexOptions::parse(request, Transport::Exec)?;
+    let plan = build_exec_plan(request, &options)?;
     let process = services.host.spawn(plan).await?;
-    Ok(Box::new(JsonLinesAgent::new(
+    let agent = JsonLinesAgent::new(
         process,
         services.recorder.clone(),
-        CodexStreamNormalizer::new(),
+        CodexStreamNormalizer::new().omitting_usage(options.resume.is_some()),
         services.approval_resolver.clone(),
         JsonLinesSettings::default(),
-    )))
+    );
+    Ok(Box::new(
+        agent.with_initial_events(options.warning_events()),
+    ))
 }

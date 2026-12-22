@@ -249,6 +249,9 @@ esac
 "#;
 
 pub const FAKE_CODEX: &str = r#"#!/bin/sh
+case " $* " in
+*" app-server "*) . "$(dirname "$0")/fake_codex_app_server.sh"; exit ;;
+esac
 cat >/dev/null
 emit() { printf '%s\n' "$1"; }
 thread() { emit '{"type":"thread.started","thread_id":"codex-1"}'; }
@@ -295,6 +298,22 @@ crash)
   echo "fake-codex: fatal explosion" >&2
   exit 3
   ;;
+grandchild)
+  thread
+  (trap '' TERM; exec sleep 300) &
+  echo $! > grandchild.pid
+  sleep 300
+  ;;
+usage_limit)
+  thread
+  emit '{"type":"turn.failed","error":{"message":"You'"'"'ve hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes."}}'
+  ;;
+argv)
+  thread
+  printf '%s\n' "$@" > argv.txt
+  msg msg-1 "ran"
+  emit '{"type":"turn.completed",'"$USAGE"'}'
+  ;;
 envelope)
   thread
   emit '{"type":"item.completed","item":{"type":"agent_message","id":"msg-1","text":"Work is committed and ready for grading.\n<!-- LOOP_STATUS -->\n{\"intent\": \"verify\", \"reason\": \"implementation complete\"}\n<!-- /LOOP_STATUS -->"}}'
@@ -317,11 +336,214 @@ env)
 esac
 "#;
 
+pub const FAKE_CODEX_APP_SERVER: &str = r#"
+SCENARIO="${FAKE_CODEX_SCENARIO:-happy}"
+THREAD=codex-1
+TURN=turn-1
+emit() { printf '%s\n' "$1"; }
+next() {
+  IFS= read -r LINE || exit 0
+  printf '%s\n' "$LINE" >> received.jsonl
+  ID=$(printf '%s' "$LINE" | sed -n 's/^{"id":\([^,]*\),.*/\1/p')
+  METHOD=$(printf '%s' "$LINE" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+}
+field() { printf '%s' "$LINE" | sed -n 's/.*"'"$1"'":"\([^"]*\)".*/\1/p'; }
+ok() { emit '{"id":'"$ID"',"result":'"$1"'}'; }
+refuse() { emit '{"id":'"$ID"',"error":{"code":-32600,"message":"'"$1"'"}}'; }
+note() { emit '{"method":"'"$1"'","params":{"threadId":"'"$THREAD"'","turnId":"'"$TURN"'",'"$2"'}}'; }
+item() { note "item/$1" '"item":'"$2"; }
+msg() { item completed '{"type":"agentMessage","id":"'"$1"'","text":"'"$2"'"}'; }
+counts() { echo '{"totalTokens":'"$(($1 + $3))"',"inputTokens":'"$1"',"cachedInputTokens":'"$2"',"outputTokens":'"$3"',"reasoningOutputTokens":0}'; }
+usage() { note thread/tokenUsage/updated '"tokenUsage":{"total":'"$1"',"last":'"$2"',"modelContextWindow":1000}'; }
+one_response() { usage "$(counts 11 4 3)" "$(counts 11 4 3)"; }
+ended() { note turn/completed '"turn":{"id":"'"$TURN"'","status":"'"$1"'","error":'"${2:-null}"'}'; }
+limits() { echo '{"rateLimits":{"limitId":"codex","primary":{"usedPercent":'"$1"',"windowDurationMins":300,"resetsAt":1751990400},"secondary":{"usedPercent":10,"windowDurationMins":10080,"resetsAt":1752990400},"rateLimitReachedType":null}}'; }
+
+if [ "$SCENARIO" = models ]; then
+  next; ok '{}'
+  next
+  next; ok '{"data":[{"id":"m-a","model":"m-a","displayName":"Model A","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low","description":""},{"reasoningEffort":"high","description":""}]},{"id":"m-h","model":"m-h","displayName":"Hidden","hidden":true,"supportedReasoningEfforts":[]}],"nextCursor":"p2"}'
+  next; ok '{"data":[{"id":"m-b","model":"m-b","displayName":"Model B","hidden":false,"supportedReasoningEfforts":[]}],"nextCursor":null}'
+  next
+fi
+
+while :; do
+  next
+  case "$METHOD" in
+  initialize)
+    [ "$SCENARIO" = bad_start ] && { refuse "no such client"; exit 0; }
+    ok '{}'
+    ;;
+  initialized) ;;
+  account/rateLimits/read)
+    if [ "$SCENARIO" = rate_limits ]; then ok "$(limits 34)"; else refuse "no login"; fi
+    ;;
+  config/read) ok '{"config":{"mcp_servers":{"stray":{"command":"x"},"wanted":{"command":"y"}}}}' ;;
+  thread/start | thread/resume | thread/fork)
+    [ "$SCENARIO" = unknown_thread ] && { refuse "no rollout found for thread id gone"; continue; }
+    [ "$METHOD" = thread/fork ] && THREAD=codex-fork
+    ok '{"thread":{"id":"'"$THREAD"'"},"model":"gpt-fake"}'
+    if [ "$METHOD" != thread/start ]; then
+      TURN=turn-0
+      usage "$(counts 500 100 50)" "$(counts 50 10 5)"
+      TURN=turn-1
+    fi
+    ;;
+  turn/start) ok '{"turn":{"id":"'"$TURN"'"}}'; break ;;
+  *) refuse "unexpected $METHOD" ;;
+  esac
+done
+note turn/started '"turn":{"id":"'"$TURN"'","status":"inProgress"}'
+
+case "$SCENARIO" in
+happy)
+  item completed '{"type":"userMessage","id":"u-1","content":[{"type":"text","text":"go"}]}'
+  msg msg-1 "Hello from codex. "
+  item started '{"type":"commandExecution","id":"cmd-1","command":"echo hi","status":"inProgress"}'
+  item completed '{"type":"commandExecution","id":"cmd-1","command":"echo hi","aggregatedOutput":"hi\n","exitCode":0,"status":"completed"}'
+  item completed '{"type":"fileChange","id":"fc-1","status":"completed","changes":[{"path":"src/app.py","kind":{"type":"update","move_path":null},"diff":""}]}'
+  note turn/plan/updated '"plan":[{"step":"ship it","status":"completed"}]'
+  msg msg-2 "All done."
+  one_response
+  ended completed
+  ;;
+resumed)
+  msg msg-1 "resumed"
+  usage "$(counts 511 104 53)" "$(counts 11 4 3)"
+  ended completed
+  ;;
+rate_limits | argv)
+  emit '{"method":"account/rateLimits/updated","params":'"$(limits 35)"'}'
+  msg msg-1 "ran"
+  ended completed
+  ;;
+tool_error)
+  item started '{"type":"commandExecution","id":"cmd-err","command":"false","status":"inProgress"}'
+  item completed '{"type":"commandExecution","id":"cmd-err","command":"false","aggregatedOutput":"boom","exitCode":2,"status":"failed"}'
+  ended completed
+  ;;
+turn_failed)
+  msg msg-1 "partial answer"
+  note error '"willRetry":true,"error":{"message":"reconnecting 1/5","codexErrorInfo":null}'
+  note error '"willRetry":false,"error":{"message":"model stream disconnected","codexErrorInfo":"other"}'
+  ended failed '{"message":"model stream disconnected","codexErrorInfo":"other"}'
+  ;;
+usage_limit)
+  ended failed '{"message":"You'"'"'ve hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes.","codexErrorInfo":"usageLimitExceeded"}'
+  ;;
+unauthorized)
+  ended failed '{"message":"unexpected status 401 Unauthorized","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}}}'
+  ;;
+malformed)
+  msg msg-1 "before garbage "
+  emit 'this line is not json'
+  emit '{not json'
+  emit '[1,2,3]'
+  emit '{"id":99,"result":{}}'
+  emit '{"method":"mystery","params":{"x":1}}'
+  item completed '{"type":"quantumFlux","id":"q-1"}'
+  msg msg-2 "after garbage"
+  ended completed
+  ;;
+crash)
+  echo "fake-codex: fatal explosion" >&2
+  exit 3
+  ;;
+grandchild)
+  (trap '' TERM; exec sleep 300) &
+  echo $! > grandchild.pid
+  sleep 300
+  ;;
+envelope)
+  msg msg-1 'Work is committed and ready for grading.\n<!-- LOOP_STATUS -->\n{\"intent\": \"verify\", \"reason\": \"implementation complete\"}\n<!-- /LOOP_STATUS -->'
+  one_response
+  ended completed
+  ;;
+cwd) msg msg-1 "$(pwd)"; ended completed ;;
+env) msg msg-1 "marker=${TEST_MARKER:-}; api_key=${OPENAI_API_KEY-unset}"; ended completed ;;
+interrupt)
+  one_response
+  msg msg-1 "working"
+  next; ok '{}'
+  ended interrupted
+  ;;
+control)
+  one_response
+  msg msg-1 "working"
+  next
+  case "$METHOD" in
+  turn/steer) SAID="$(field text)"; ok '{"turnId":"'"$TURN"'"}' ;;
+  turn/settings/update) SAID="$(field model)"; ok '{"status":"applied"}' ;;
+  esac
+  msg msg-2 " $METHOD:$SAID"
+  ended completed
+  ;;
+steer_refused)
+  msg msg-1 "working"
+  next; refuse "no active turn to steer"
+  ended completed
+  ;;
+approval)
+  emit '{"id":0,"method":"item/commandExecution/requestApproval","params":{"threadId":"codex-1","turnId":"turn-1","itemId":"cmd-1","command":"git push","cwd":"/x","reason":"network"}}'
+  next
+  msg msg-1 "approval:$(field decision)"
+  ended completed
+  ;;
+unsupported)
+  emit '{"id":7,"method":"item/tool/call","params":{"threadId":"codex-1","turnId":"turn-1"}}'
+  next
+  case "$LINE" in *'"code":-32601'*) msg msg-1 "refused" ;; esac
+  ended completed
+  ;;
+subagent)
+  one_response
+  THREAD=child-1; TURN=child-turn
+  msg child-msg "child text"
+  usage "$(counts 107 0 5)" "$(counts 7 0 5)"
+  ended completed
+  THREAD=codex-1; TURN=turn-1
+  msg msg-1 "parent text"
+  ended completed
+  ;;
+max_turns)
+  N=0
+  while [ $N -lt 2 ]; do
+    N=$((N + 1))
+    item started '{"type":"agentMessage","id":"m-'"$N"'","text":""}'
+    msg "m-$N" "r$N "
+    usage "$(counts $((N * 10)) 0 $N)" "$(counts 10 0 1)"
+  done
+  item started '{"type":"agentMessage","id":"m-3","text":""}'
+  next
+  [ "$METHOD" = turn/interrupt ] || exit 9
+  ok '{}'
+  ended interrupted
+  ;;
+plan)
+  item started '{"type":"plan","id":"p-1","text":""}'
+  item completed '{"type":"plan","id":"p-1","text":"1. do it"}'
+  ended completed
+  ;;
+deltas)
+  note item/agentMessage/delta '"itemId":"msg-1","delta":"par"'
+  msg msg-1 "partial"
+  ended completed
+  ;;
+linger) msg msg-1 "done"; ended completed; exec sleep 300 ;;
+*)
+  echo "fake_codex: unknown scenario $SCENARIO" >&2
+  exit 64
+  ;;
+esac
+while :; do next; done
+"#;
+
 pub fn fake_claude(dir: &Path) -> PathBuf {
     write_script(dir, "fake_claude.sh", FAKE_CLAUDE)
 }
 
 pub fn fake_codex(dir: &Path) -> PathBuf {
+    write_script(dir, "fake_codex_app_server.sh", FAKE_CODEX_APP_SERVER);
     write_script(dir, "fake_codex.sh", FAKE_CODEX)
 }
 
@@ -336,6 +558,7 @@ pub struct ScenarioBuilder {
     pub authentication_policy: AuthenticationPolicy,
     pub permission_policy: PermissionPolicy,
     pub adapter_options: BTreeMap<String, Value>,
+    pub max_turns: Option<u32>,
 }
 
 impl ScenarioBuilder {
@@ -377,11 +600,17 @@ impl ScenarioBuilder {
             authentication_policy: AuthenticationPolicy::AccountPreferred,
             permission_policy: PermissionPolicy::Auto,
             adapter_options: BTreeMap::new(),
+            max_turns: None,
         }
     }
 
     pub fn env(mut self, key: &str, value: &str) -> Self {
         self.environment.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn max_turns(mut self, turns: u32) -> Self {
+        self.max_turns = Some(turns);
         self
     }
 
@@ -392,6 +621,11 @@ impl ScenarioBuilder {
 
     pub fn auth(mut self, policy: AuthenticationPolicy) -> Self {
         self.authentication_policy = policy;
+        self
+    }
+
+    pub fn policy(mut self, policy: PermissionPolicy) -> Self {
+        self.permission_policy = policy;
         self
     }
 
@@ -413,6 +647,7 @@ impl ScenarioBuilder {
             .environment
             .insert(self.scenario_var, self.scenario);
         configuration.adapter_options = self.adapter_options;
+        configuration.max_turns = self.max_turns;
         RunRequest {
             prompt: "exercise the fake agent".into(),
             working_directory: self.working_directory,

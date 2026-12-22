@@ -7,10 +7,10 @@ flywheel clippy::unwrap_used 831
 flywheel clippy::wildcard_enum_match_arm 33
 flywheel-agents clippy::allow_attributes_without_reason 2
 flywheel-agents clippy::disallowed_methods 9
-flywheel-agents clippy::expect_used 8
+flywheel-agents clippy::expect_used 7
 flywheel-agents clippy::let_underscore_must_use 16
 flywheel-agents clippy::print_stdout 0
-flywheel-agents clippy::unwrap_used 10
+flywheel-agents clippy::unwrap_used 8
 flywheel-agents clippy::wildcard_enum_match_arm 6
 flywheel-container clippy::allow_attributes_without_reason 1
 flywheel-container clippy::disallowed_methods 9

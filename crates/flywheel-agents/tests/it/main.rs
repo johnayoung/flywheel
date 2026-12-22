@@ -16,6 +16,7 @@ mod contract_codex;
 #[cfg(test)]
 mod contract_codex_app_server;
 #[cfg(unix)]
+#[cfg(test)]
 mod contract_gemini;
 #[cfg(unix)]
 mod hosts;

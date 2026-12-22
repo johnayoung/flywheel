@@ -83,9 +83,14 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 
 pub fn default_registry() -> AdapterRegistry {
     let mut registry = AdapterRegistry::new();
-    let _ = registry.register(Arc::new(crate::claude_code::ClaudeCodeAdapter::new()));
-    let _ = registry.register(Arc::new(crate::codex::CodexAdapter::new()));
-    let _ = registry.register(Arc::new(crate::gemini::GeminiAdapter::new()));
+    let first_party: [Arc<dyn AgentAdapter>; 3] = [
+        Arc::new(crate::claude_code::ClaudeCodeAdapter::new()),
+        Arc::new(crate::codex::CodexAdapter::new()),
+        Arc::new(crate::gemini::GeminiAdapter::new()),
+    ];
+    for adapter in first_party {
+        let _ = registry.register(adapter);
+    }
     registry
 }
 

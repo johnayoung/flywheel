@@ -376,7 +376,7 @@ impl AcpAgent {
                 result.map_err(|e| startup_error("session settings", &e))?;
                 self.configure()?;
             }
-            _ => {
+            Phase::Initializing(_) | Phase::Opening(_) | Phase::Configuring(_) | Phase::Running => {
                 let (ours, last) = {
                     let mut live = locked(&self.live);
                     (live.prompts.remove(&id), live.prompts.is_empty())

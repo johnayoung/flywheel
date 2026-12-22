@@ -35,7 +35,7 @@ window.FwHubBroadcast = function (ctx) {
   function toggle(session) {
     if (!session) return false;
     if (!isAgent(session)) {
-      toast(`${session.name} is a shell: broadcasts go to Claude Code and Codex sessions.`);
+      toast(`${session.name} is a shell: broadcasts go to ${window.FwHubAgents.every} sessions.`);
       return true;
     }
     if (ui.picked.has(session.id)) ui.picked.delete(session.id);
@@ -141,7 +141,7 @@ window.FwHubBroadcast = function (ctx) {
         );
       }),
     );
-    if (!pool.length) list.append(el("p", { className: "bc-empty", textContent: "No Claude Code or Codex session to send to." }));
+    if (!pool.length) list.append(el("p", { className: "bc-empty", textContent: `No ${window.FwHubAgents.either} session to send to.` }));
     renderCount();
   }
 

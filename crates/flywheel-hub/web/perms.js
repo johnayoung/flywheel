@@ -1,6 +1,7 @@
 "use strict";
 
 window.FwHubPerms = function (ctx) {
+  const Agents = window.FwHubAgents;
   const { el, rawApi, state, sessionById, workspaceById, toast } = ctx;
 
   const dialog = el("dialog", { className: "sheet pm-sheet", id: "dlg-perms", "aria-labelledby": "pm-title" });
@@ -173,8 +174,22 @@ window.FwHubPerms = function (ctx) {
     );
   }
 
+  function claudeSection(claude) {
+    return el(
+      "section",
+      { className: "pm-sec" },
+      el("h3", { className: "field-label", textContent: "Claude Code · highest precedence first · deny > ask > allow" }),
+      el("ol", { className: "pm-sources" }, claude.sources.map(sourceRow)),
+      claude.targets
+        .filter((t) => t.file === "local" && t.warning)
+        .map((t) => el("p", { className: "pm-warn", textContent: t.warning })),
+    );
+  }
+
+  const SECTIONS = { claude: claudeSection, codex: codexSection };
+
   function pendingCard(pending, where) {
-    const proposal = pending.claude || pending.codex || {};
+    const proposal = pending[pending.request.agent] || {};
     const offered = (proposal.rules || []).map((r) => (typeof r === "string" ? r : r.text));
     return el(
       "section",
@@ -234,16 +249,7 @@ window.FwHubPerms = function (ctx) {
         "div",
         { className: "pm-body" },
         view.pending ? pendingCard(view.pending, where) : null,
-        el(
-          "section",
-          { className: "pm-sec" },
-          el("h3", { className: "field-label", textContent: "Claude Code · highest precedence first · deny > ask > allow" }),
-          el("ol", { className: "pm-sources" }, view.claude.sources.map(sourceRow)),
-          view.claude.targets
-            .filter((t) => t.file === "local" && t.warning)
-            .map((t) => el("p", { className: "pm-warn", textContent: t.warning })),
-        ),
-        codexSection(view.codex, where),
+        Agents.list.map(({ kind }) => (SECTIONS[kind] && view[kind] ? SECTIONS[kind](view[kind], where) : null)),
         suggest,
       ),
       [
@@ -267,13 +273,13 @@ window.FwHubPerms = function (ctx) {
   function openAllow(where, pending, suggestion) {
     const view = ui.view || {};
     const sessionId = where.session || null;
-    const agent = (pending && pending.request.agent) || (suggestion && suggestion.agent) || (view.session && view.session.kind === "codex" ? "codex" : "claude");
-    const proposal = pending ? pending.claude || pending.codex || {} : {};
-    const codex = agent === "codex";
-    const textOf = (c) => (codex ? c.pattern.join(" ") : c.rule);
+    const agent = Agents.of((pending && pending.request.agent) || (suggestion && suggestion.agent) || (view.session && view.session.kind)) || Agents.fallback;
+    const proposal = (pending && pending[agent.kind]) || {};
+    const rules = agent.rules;
+    const textOf = rules.text;
     let candidates = (proposal.candidates || []).map((c) => ({ text: textOf(c), kind: c.kind, risk: c.risk, sentence: c.sentence }));
     const defaults = (proposal.rules || []).map((r) => (typeof r === "string" ? r : r.pattern.join(" ")));
-    if (suggestion) candidates = suggestion.rules.map((r) => ({ text: codex ? r.pattern.join(" ") : r.rule, kind: "suggested", risk: r.risk, sentence: r.sentence }));
+    if (suggestion) candidates = suggestion.rules.map((r) => ({ text: textOf(r), kind: "suggested", risk: r.risk, sentence: r.sentence }));
     const multi = defaults.length > 1;
     const pick = { rules: multi ? defaults : defaults.slice(0, 1) };
     if (suggestion) pick.rules = candidates.map((c) => c.text);
@@ -285,7 +291,7 @@ window.FwHubPerms = function (ctx) {
       },
       spellcheck: false,
       autocomplete: "off",
-      placeholder: codex ? "cargo test -p app" : "Bash(cargo test -p app *)",
+      placeholder: rules.placeholder,
       "aria-label": "Rule",
       value: pick.rules.length === 1 ? pick.rules[0] : "",
       oninput: () => {
@@ -323,13 +329,7 @@ window.FwHubPerms = function (ctx) {
     const fileSelect = el(
       "select",
       { "aria-label": "Settings file", onchange: () => { userOk.closest("label").hidden = fileSelect.value !== "user"; schedule(); } },
-      codex
-        ? [el("option", { value: "project", textContent: "project .codex/rules/default.rules" }), el("option", { value: "user", textContent: "user ~/.codex/rules/default.rules" })]
-        : [
-            el("option", { value: "local", textContent: "local .claude/settings.local.json (yours)" }),
-            el("option", { value: "project", textContent: "project .claude/settings.json (shared)" }),
-            el("option", { value: "user", textContent: "user ~/.claude/settings.json (every project)" }),
-          ],
+      rules.files.map(([value, label]) => el("option", { value, textContent: label })),
     );
     const userOk = el("input", { type: "checkbox", onchange: () => schedule() });
     const userLabel = el("label", { className: "pm-optin", hidden: true }, userOk, " Yes, edit my user-level settings");
@@ -346,13 +346,7 @@ window.FwHubPerms = function (ctx) {
     let timer = 0;
 
     function body() {
-      const b = { ...where };
-      if (codex) {
-        b.agent = "codex";
-        b.patterns = pick.rules.map((r) => r.split(/\s+/).filter(Boolean));
-      } else {
-        b.rules = pick.rules;
-      }
+      const b = { ...where, ...rules.body(pick.rules) };
       b.file = fileSelect.value;
       return b;
     }
@@ -366,7 +360,7 @@ window.FwHubPerms = function (ctx) {
           ? "nothing new to write"
           : need && typed.value.trim() !== need
             ? "type the rule above to confirm"
-            : fileSelect.value === "user" && !userOk.checked && !codex
+            : fileSelect.value === "user" && !userOk.checked && rules.confirmUser
               ? "tick the user-settings box"
               : "";
       ok.disabled = !!why || !preview;
@@ -387,7 +381,7 @@ window.FwHubPerms = function (ctx) {
       gate();
       error.textContent = "";
       if (!pick.rules.length) {
-        fill(out, el("p", { className: "pm-note", textContent: codex ? "Write a command prefix." : "Write a rule: Tool or Tool(specifier)." }));
+        fill(out, el("p", { className: "pm-note", textContent: rules.empty }));
         return;
       }
       try {
@@ -444,13 +438,13 @@ window.FwHubPerms = function (ctx) {
     const target = view.session ? view.session.name : basename(view.folder || where.folder);
     sheet(
       "always allow",
-      codex ? "Allow for Codex" : "Allow for Claude Code",
+      `Allow for ${agent.product}`,
       pending ? `${target}: ${pending.summary}` : target,
       el(
         "div",
         { className: "pm-body pm-allow" },
         choices,
-        el("label", { className: "field pm-rule-field" }, el("span", { className: "field-label", textContent: multi ? "Rules (one per command)" : codex ? "Command prefix" : "Rule" }), multi ? el("code", { className: "pm-multi", textContent: pick.rules.join("   ") }) : custom),
+        el("label", { className: "field pm-rule-field" }, el("span", { className: "field-label", textContent: multi ? "Rules (one per command)" : rules.field }), multi ? el("code", { className: "pm-multi", textContent: pick.rules.join("   ") }) : custom),
         typedWrap,
         el("label", { className: "field" }, el("span", { className: "field-label", textContent: "Written to" }), fileSelect),
         userLabel,
@@ -540,7 +534,7 @@ window.FwHubPerms = function (ctx) {
   function paletteItems(cmd) {
     const attached = sessionById(state.attached);
     if (local(attached)) {
-      cmd(`Permissions: ${attached.name}`, "Claude Code and Codex rules in force, and where each comes from", () => openSession(attached.id), "chev");
+      cmd(`Permissions: ${attached.name}`, `${window.FwHubAgents.every} rules in force, and where each comes from`, () => openSession(attached.id), "chev");
       const status = attached.agent && attached.agent.status;
       if (status === "blocked" && attached.kind !== "shell") {
         cmd(`Always allow what ${attached.name} asks`, "the narrowest rule, previewed", () => allowFor(attached.id), "chev");

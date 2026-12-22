@@ -5,8 +5,6 @@ window.FwHubReplyMarks = function (ctx) {
   const LOOKBACK = 200;
   const RESCAN_MS = 250;
   const MAX_MARKS = 64;
-  const BULLETS = { claude: /^[●⏺] (?=\S)/, codex: /^• (?=\S)/ };
-  const CLAUDE_TOOL = /^[●⏺] [A-Za-z][\w:.-]*(?: - [^(]*)?\(/;
   const TOOL_OUTPUT = /^ {2}[⎿└]/;
   const NOT_TEXT = /\(ctrl\+o to expand\)$|^\s*(?:─{3,}|Worked for \d)/;
   const LIST_ITEM = /^\s*(?:[-*+•◦▪]|\d{1,9}[.)])\s/;
@@ -22,9 +20,9 @@ window.FwHubReplyMarks = function (ctx) {
     let frame = 0;
 
     const term = () => pane.term;
-    const kindOf = () => {
+    const agentOf = () => {
       const session = sessionById(pane.sessionId);
-      return session && (session.kind === "claude" || session.kind === "codex") ? session.kind : null;
+      return session ? window.FwHubAgents.of(session.kind) : null;
     };
 
     function clearShown() {
@@ -63,16 +61,16 @@ window.FwHubReplyMarks = function (ctx) {
 
     function scan() {
       const t = term();
-      const kind = kindOf();
+      const agent = agentOf();
       clearMarks();
       stale = false;
       scannedAt = performance.now();
-      if (!t || !kind || pane.disposed) return;
+      if (!t || !agent || pane.disposed) return;
       ctx.replies.ensure(pane.sessionId);
       const buffer = t.buffer.active;
       const top = buffer.viewportY;
       const rows = logicalRows(buffer, Math.max(0, top - LOOKBACK), Math.min(buffer.length, top + t.rows));
-      const bullet = BULLETS[kind];
+      const bullet = agent.replies.bullet;
       const cursor = buffer.baseY + buffer.cursorY;
       for (let i = 0; i < rows.length; i++) {
         if (!bullet.test(rows[i].text)) continue;
@@ -80,7 +78,7 @@ window.FwHubReplyMarks = function (ctx) {
         while (end < rows.length && (rows[end].text === "" || rows[end].text.startsWith("  ")) && !NOT_TEXT.test(rows[end].text)) end++;
         while (end > i + 1 && rows[end - 1].text === "") end--;
         const region = rows.slice(i, end);
-        const tool = (kind === "claude" && CLAUDE_TOOL.test(region[0].text)) ||
+        const tool = (agent.replies.tool && agent.replies.tool.test(region[0].text)) ||
           (region[1] && TOOL_OUTPUT.test(region[1].text));
         if (tool) continue;
         const marker = t.registerMarker(region[0].y - cursor);
@@ -133,7 +131,7 @@ window.FwHubReplyMarks = function (ctx) {
     function place() {
       frame = 0;
       const t = term();
-      if (!t || !pointer || !kindOf() || pane.disposed || (ctx.paneHidden && ctx.paneHidden(pane))) {
+      if (!t || !pointer || !agentOf() || pane.disposed || (ctx.paneHidden && ctx.paneHidden(pane))) {
         clearShown();
         return;
       }

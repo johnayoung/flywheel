@@ -2,33 +2,7 @@
 
 window.FwHubLauncher = function (ctx) {
   const { $, el, api, state, toast } = ctx;
-
-  const CLAUDE_MODES = [
-    ["", "CLI default"],
-    ["manual", "manual: ask before edits and commands"],
-    ["acceptEdits", "acceptEdits: edits without asking"],
-    ["plan", "plan: read and plan, change nothing"],
-    ["auto", "auto: a classifier approves safe actions"],
-    ["dontAsk", "dontAsk: deny whatever would ask"],
-    ["bypassPermissions", "bypassPermissions: no checks at all"],
-  ];
-  const CODEX_APPROVALS = [
-    ["", "CLI default"],
-    ["untrusted", "untrusted: ask for anything not known safe"],
-    ["on-request", "on-request: the model decides when to ask"],
-    ["on-failure", "on-failure: ask when a sandboxed run fails"],
-    ["never", "never: never ask"],
-  ];
-  const CODEX_SANDBOXES = [
-    ["", "CLI default"],
-    ["read-only", "read-only"],
-    ["workspace-write", "workspace-write"],
-    ["danger-full-access", "danger-full-access: no sandbox"],
-  ];
-  const MODELS = {
-    claude: ["opus", "sonnet", "haiku", "fable", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"],
-    codex: ["gpt-5-codex", "gpt-5", "gpt-5.1-codex", "gpt-5.1"],
-  };
+  const Agents = window.FwHubAgents;
 
   const box = $("#agent-opts");
   const resumeSelect = $("#agent-resume");
@@ -37,9 +11,6 @@ window.FwHubLauncher = function (ctx) {
   const promptInput = $("#agent-prompt");
   const modelInput = $("#agent-model");
   const models = $("#agent-models");
-  const modeSelect = $("#agent-mode");
-  const approvalSelect = $("#agent-approval");
-  const sandboxSelect = $("#agent-sandbox");
   const warn = $("#agent-warn");
   const tplPick = $("#tpl-pick");
   const tplSelect = $("#tpl-select");
@@ -50,11 +21,14 @@ window.FwHubLauncher = function (ctx) {
   const tplDelete = $("#tpl-delete");
   const tplSaveGo = $("#tpl-save-go");
 
-  const options = (select, list) =>
-    select.replaceChildren(...list.map(([value, label]) => el("option", { value, textContent: label })));
-  options(modeSelect, CLAUDE_MODES);
-  options(approvalSelect, CODEX_APPROVALS);
-  options(sandboxSelect, CODEX_SANDBOXES);
+  const optionFields = Agents.list.flatMap((agent) => agent.options.map((option) => {
+    const select = el("select", { id: option.id }, option.choices.map(([value, label]) => el("option", { value, textContent: label })));
+    const field = el("label", { className: "ao-field", hidden: true }, el("span", { className: "field-label", textContent: option.label }), select);
+    select.addEventListener("change", () => updateWarning());
+    return { kind: agent.kind, key: option.key, field, select };
+  }));
+  $("#agent-options").append(...optionFields.map((o) => o.field));
+  const chosen = () => Object.fromEntries(optionFields.filter((o) => o.kind === kind).map((o) => [o.key, o.select.value]));
 
   let kind = "shell";
   let workspaceId = null;
@@ -240,15 +214,15 @@ window.FwHubLauncher = function (ctx) {
 
   function setKind(next) {
     kind = next;
-    const agent = kind === "claude" || kind === "codex";
+    const agent = Agents.of(kind);
     box.hidden = !agent;
-    box.dataset.kind = kind;
+    for (const o of optionFields) o.field.hidden = o.kind !== kind;
     $("#tpl-save-toggle").hidden = !agent;
     if (!agent) {
       tplSave.hidden = true;
       $("#tpl-save-toggle").textContent = "save as template";
     }
-    models.replaceChildren(...(MODELS[kind] || []).map((m) => el("option", { value: m })));
+    models.replaceChildren(...(agent ? agent.models : []).map((m) => el("option", { value: m })));
     const fromHub = agent && ctx.hubDefault ? ctx.hubDefault(`agents.${kind}.model`) : null;
     modelInput.placeholder = fromHub !== null
       ? `hub default: ${fromHub}`
@@ -266,7 +240,8 @@ window.FwHubLauncher = function (ctx) {
     window.FwHubAccounts.fill(accountSelect, el, [], workspaceId);
     accountBox.hidden = true;
     syncAccountNote();
-    if (kind !== "claude" || !workspaceId) return;
+    const agent = Agents.of(kind);
+    if (!agent || !agent.accounts || !workspaceId) return;
     const list = await window.FwHubAccounts.list(api);
     if (seq !== accountsSeq || !list || !list.length) return;
     window.FwHubAccounts.fill(accountSelect, el, list, workspaceId);
@@ -278,7 +253,7 @@ window.FwHubLauncher = function (ctx) {
   let conversationsSeq = 0;
   async function loadConversations() {
     const seq = ++conversationsSeq;
-    const agent = kind === "claude" || kind === "codex";
+    const agent = Agents.of(kind);
     const fresh = el("option", { value: "", textContent: "New conversation" });
     resumeSelect.replaceChildren(fresh);
     resumeSelect.disabled = true;
@@ -327,56 +302,43 @@ window.FwHubLauncher = function (ctx) {
   let filled = null;
   const fields = () => ({
     model: modelInput.value,
-    permission_mode: modeSelect.value,
-    approval: approvalSelect.value,
-    sandbox: sandboxSelect.value,
+    options: optionFields.map((o) => o.select.value),
   });
   function prefill() {
-    if (!ctx.agentDefaults || (kind !== "claude" && kind !== "codex")) return;
+    if (!ctx.agentDefaults || !Agents.is(kind)) return;
     const now = fields();
-    const blank = { model: "", permission_mode: "", approval: "", sandbox: "" };
+    const blank = { model: "", options: optionFields.map(() => "") };
     const untouched = JSON.stringify(now) === JSON.stringify(filled || blank);
     if (!untouched) return;
     const d = ctx.agentDefaults(kind);
     modelInput.value = d.model;
-    if ([...modeSelect.options].some((o) => o.value === d.permission_mode)) modeSelect.value = d.permission_mode;
-    if ([...approvalSelect.options].some((o) => o.value === d.approval)) approvalSelect.value = d.approval;
-    if ([...sandboxSelect.options].some((o) => o.value === d.sandbox)) sandboxSelect.value = d.sandbox;
+    for (const o of optionFields) {
+      const want = (o.kind === kind && d[o.key]) || "";
+      if ([...o.select.options].some((x) => x.value === want)) o.select.value = want;
+    }
     filled = fields();
   }
 
   function updateWarning() {
-    let text = "";
-    if (kind === "claude" && modeSelect.value === "bypassPermissions") {
-      text = "Bypass permissions: the agent runs every tool -- shell commands, file edits, network -- without asking. Use it only where a mistake costs nothing (a throwaway worktree or container).";
-    } else if (kind === "codex" && sandboxSelect.value === "danger-full-access") {
-      text = approvalSelect.value === "never"
-        ? "No sandbox and no approvals: Codex runs anything, anywhere, without asking."
-        : "No sandbox: Codex commands can touch anything your user can.";
-    }
+    const agent = Agents.of(kind);
+    const text = agent ? agent.warning(chosen()) : "";
     const shown = !warn.hidden;
     warn.textContent = text;
     warn.hidden = !text;
     if (text && !shown) warn.scrollIntoView({ block: "nearest" });
   }
-  modeSelect.addEventListener("change", updateWarning);
-  approvalSelect.addEventListener("change", updateWarning);
-  sandboxSelect.addEventListener("change", updateWarning);
 
   function request() {
-    if (kind !== "claude" && kind !== "codex") return {};
+    const agent = Agents.of(kind);
+    if (!agent) return {};
     const body = {};
     const prompt = promptInput.value;
     if (resumeSelect.value) body.resume = resumeSelect.value;
     else if (prompt.trim()) body.prompt = prompt;
     const model = modelInput.value.trim();
     if (model) body.model = model;
-    if (kind === "claude" && modeSelect.value) body.permission_mode = modeSelect.value;
-    if (kind === "claude" && !accountBox.hidden && accountSelect.value) body.account = accountSelect.value;
-    if (kind === "codex") {
-      if (approvalSelect.value) body.approval = approvalSelect.value;
-      if (sandboxSelect.value) body.sandbox = sandboxSelect.value;
-    }
+    for (const [key, value] of Object.entries(chosen())) if (value) body[key] = value;
+    if (agent.accounts && !accountBox.hidden && accountSelect.value) body.account = accountSelect.value;
     return body;
   }
 
@@ -385,9 +347,7 @@ window.FwHubLauncher = function (ctx) {
     folder = null;
     promptInput.value = "";
     modelInput.value = "";
-    modeSelect.value = "";
-    approvalSelect.value = "";
-    sandboxSelect.value = "";
+    for (const o of optionFields) o.select.value = "";
     filled = null;
     prefill();
     tplSave.hidden = true;
@@ -482,8 +442,8 @@ window.FwHubLauncher = function (ctx) {
       return;
     }
     const kindNow = ctx.selectedKind();
-    if (kindNow !== "claude" && kindNow !== "codex") {
-      tplError.textContent = "A template starts an agent: pick Claude or Codex.";
+    if (!Agents.is(kindNow)) {
+      tplError.textContent = `A template starts an agent: pick ${Agents.names("label", "or")}.`;
       return;
     }
     const exists = templatesOf(workspaceId).some((t) => t.name === name);
@@ -543,17 +503,14 @@ window.FwHubLauncher = function (ctx) {
   });
   tplDelete.addEventListener("click", deleteTemplate);
 
-  const unchecked = (t) => t.unchecked === true || t.permission_mode === "bypassPermissions" ||
-    (t.approval === "never" && t.sandbox === "danger-full-access");
+  const unchecked = (t) => t.unchecked === true || Agents.list.some((agent) => agent.unchecked(t));
 
   async function quickLaunch(workspace, template) {
     if (unchecked(template)) {
       const ok = await ctx.confirmDialog({
         kicker: "no permission checks",
         title: `Launch ${template.name} unchecked?`,
-        body: template.kind === "codex"
-          ? "This template runs Codex with no sandbox and no approvals: it runs anything, anywhere, without asking."
-          : "This template runs Claude with bypassPermissions: every tool -- shell commands, file edits, network -- runs without asking.",
+        body: (Agents.of(template.kind) || Agents.fallback).uncheckedText,
         ok: "Launch unchecked",
       });
       if (!ok) return;
@@ -570,7 +527,7 @@ window.FwHubLauncher = function (ctx) {
       return;
     }
     const body = { workspace_id: workspace.id, kind: template.kind, repo: folder.path };
-    for (const key of ["prompt", "model", "permission_mode", "approval", "sandbox"]) {
+    for (const key of ["prompt", "model", ...Agents.list.flatMap((a) => a.options.map((o) => o.key))]) {
       if (template[key]) body[key] = template[key];
     }
     if (template.worktree) body.worktree = { task: taskFrom(template.name) };
@@ -587,7 +544,7 @@ window.FwHubLauncher = function (ctx) {
   function eachTemplate(each) {
     for (const workspace of state.workspaces) {
       for (const template of workspace.templates || []) {
-        if (template.kind !== "claude" && template.kind !== "codex") continue;
+        if (!Agents.is(template.kind)) continue;
         const opts = [template.kind, template.model, template.worktree ? "worktree" : null].filter(Boolean);
         const hint = `${unchecked(template) ? "NO CHECKS · " : ""}${workspace.name} · ${opts.join(" · ")}`;
         each(workspace, template, hint);

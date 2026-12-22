@@ -276,7 +276,7 @@ window.FwHubOnboarding = function (ctx) {
     {
       keys: ["session.new"],
       title: "New session",
-      body: "A shell, Claude Code, or Codex in one of a workspace's folders -- optionally in a fresh sibling git worktree.",
+      body: `A shell, ${window.FwHubAgents.orShell} in one of a workspace's folders -- optionally in a fresh sibling git worktree.`,
     },
     {
       keys: ["session.jump", "session.next"],

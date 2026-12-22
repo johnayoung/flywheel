@@ -92,7 +92,7 @@ function icon(id) {
   return svg;
 }
 
-const isAgent = (s) => !!s && (s.kind === "claude" || s.kind === "codex");
+const isAgent = (s) => !!s && window.FwHubAgents.is(s.kind);
 
 function span(seconds) {
   if (seconds < 60) return `${Math.floor(seconds)}s`;
@@ -134,8 +134,7 @@ const MOD = IS_MAC ? "Ctrl Opt" : "Alt";
 const basename = (path) => path.replace(/\/+$/, "").split("/").pop() || path;
 const folderLabel = (folder) => folder.name || basename(folder.path);
 const pad2 = (n) => String(n).padStart(2, "0");
-const KIND_GLYPH = { shell: "shell", claude: "claude", codex: "codex" };
-const glyphFor = (kind) => KIND_GLYPH[kind] || "shell";
+const glyphFor = window.FwHubAgents.glyph;
 
 const NARROW = "(max-width: 760px)";
 
@@ -580,9 +579,8 @@ const launcher = window.FwHubLauncher({
   defer: (key, fn) => net.defer(key, fn),
   agentDefaults: (kind) => ({
     model: settings.get(`agents.${kind}.model`, "") || "",
-    permission_mode: kind === "claude" ? settings.get("agents.claude.permission_mode", "") || "" : "",
-    approval: kind === "codex" ? settings.get("agents.codex.approval", "") || "" : "",
-    sandbox: kind === "codex" ? settings.get("agents.codex.sandbox", "") || "" : "",
+    ...Object.fromEntries(((window.FwHubAgents.of(kind) || {}).options || [])
+      .map((o) => [o.key, settings.get(`agents.${kind}.${o.key}`, "") || ""])),
   }),
   hubDefault: (id) => settings.hubDefault(id),
   remoteUsage: () => machines.usage(),

@@ -1,0 +1,463 @@
+import { execFileSync, spawn } from "node:child_process";
+import { createRequire } from "node:module";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { guardPages } from "./lib/guard.mjs";
+import { hubListening } from "./lib/hub.mjs";
+import { until } from "./lib/wait.mjs";
+
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.PLAYWRIGHT || "playwright");
+
+const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
+const fw = process.env.FW || path.join(root, "target/debug/fw");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fw-hub-launcher-e2e-"));
+const out = process.argv[2] || path.join(tmp, "shots");
+fs.mkdirSync(out, { recursive: true });
+
+const failures = [];
+function check(ok, what) {
+  console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
+  if (!ok) failures.push(what);
+}
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const sorted = (o) => (o && typeof o === "object" ? Object.fromEntries(Object.keys(o).sort().map((k) => [k, sorted(o[k])])) : o);
+const checkSame = (got, want, what) => check(same(sorted(got), sorted(want)), `${what} (${JSON.stringify(got)})`);
+
+const bin = path.join(tmp, "bin");
+const home = path.join(tmp, "home");
+fs.mkdirSync(bin);
+fs.mkdirSync(home);
+for (const agent of ["claude", "codex", "agy"]) {
+  fs.writeFileSync(path.join(bin, agent), "#!/bin/sh\necho \"fake $(basename \"$0\")\"\nexec cat\n", { mode: 0o755 });
+}
+const identity = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" };
+const dirs = {};
+for (const name of ["atlas", "beacon", "cinder", "delta", "ember", "fjord", "plain"]) {
+  dirs[name] = path.join(tmp, "code", name);
+  fs.mkdirSync(dirs[name], { recursive: true });
+  if (name === "plain") continue;
+  for (const args of [["init", "-q", "-b", "main"], ["commit", "-q", "--allow-empty", "-m", "init"]]) {
+    execFileSync("git", ["-C", dirs[name], ...args], { env: { ...process.env, ...identity } });
+  }
+}
+
+const state = path.join(tmp, "state");
+const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", process.env.PORT || "0", "--no-flywheel"], {
+  env: {
+    ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, SHELL: "/bin/sh",
+    CLAUDE_CONFIG_DIR: path.join(home, ".claude"), CODEX_HOME: path.join(home, ".codex"), FW_BIN: fw,
+  },
+  stdio: ["ignore", "ignore", "inherit"],
+});
+
+const AGENTS = {
+  claude: { options: { "agent-mode": ["permission_mode", ["manual", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]] }, risky: ["agent-mode", "bypassPermissions"] },
+  codex: {
+    options: {
+      "agent-approval": ["approval", ["on-request", "never"]],
+      "agent-sandbox": ["sandbox", ["read-only", "workspace-write", "danger-full-access"]],
+    },
+    risky: ["agent-sandbox", "danger-full-access"],
+  },
+  gemini: {
+    options: { "agent-gemini-mode": ["permission_mode", ["default", "accept-edits", "auto", "plan", "read-only", "dangerously-skip-permissions"]] },
+    risky: ["agent-gemini-mode", "dangerously-skip-permissions"],
+  },
+};
+const TEMPLATES = {
+  claude: { name: "planner", kind: "claude", prompt: "review it", model: "opus", permission_mode: "plan", worktree: true },
+  codex: { name: "runner", kind: "codex", prompt: "run it", model: "gpt-6-luna", approval: "never", sandbox: "workspace-write", worktree: true },
+  gemini: { name: "scanner", kind: "gemini", prompt: "scan it", model: "gemini-4-neon-low", permission_mode: "accept-edits", worktree: true },
+};
+
+let browser;
+try {
+  const { base } = await hubListening(state, hub);
+  const token = fs.readFileSync(path.join(state, "token"), "utf8").trim();
+  const api = async (method, url, body) => {
+    const response = await fetch(base + url, {
+      method,
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await response.text();
+    if (!response.ok) throw new Error(`${method} ${url}: ${response.status} ${text}`);
+    return text ? JSON.parse(text) : null;
+  };
+  const ws = await api("POST", "/api/workspaces", { name: "harbor", folders: Object.values(dirs) });
+  const solo = await api("POST", "/api/workspaces", { name: "solo", folders: [dirs.beacon, dirs.cinder] });
+  for (const template of Object.values(TEMPLATES)) await api("POST", `/api/workspaces/${ws.id}/templates`, template);
+
+  browser = await chromium.launch(process.env.CHROMIUM ? { executablePath: process.env.CHROMIUM } : {});
+  guardPages(browser, check);
+
+  const openHub = async (options) => {
+    const context = await browser.newContext(options);
+    const page = await context.newPage();
+    const net = { posted: null, refuse: true, slow: 0 };
+    const accounts = [{ name: "work", signed_in: true }, { name: "stale", signed_in: false }];
+    await context.route(/\/api\/claude-accounts$/, async (route) => {
+      await new Promise((r) => setTimeout(r, net.slow));
+      await route.fulfill({ json: { accounts } }).catch(() => {});
+    });
+    await context.route(/\/api\/accounts$/, async (route) => {
+      const listed = await (await route.fetch()).json();
+      for (const agent of listed.agents) if (agent.supported) agent.accounts = accounts;
+      await new Promise((r) => setTimeout(r, net.slow));
+      await route.fulfill({ json: listed }).catch(() => {});
+    });
+    await context.route(/\/conversations\?/, async (route) => {
+      const kind = new URL(route.request().url()).searchParams.get("kind");
+      const now = Date.now();
+      await new Promise((r) => setTimeout(r, net.slow));
+      await route.fulfill({
+        json: { conversations: [
+          { id: `${kind}-1`, title: `Fix the ${kind} importer`, modified: now - 36e5 },
+          { id: `${kind}-2`, prompt: "Second thing", modified: now - 72e5 },
+        ] },
+      }).catch(() => {});
+    });
+    await context.route(/\/api\/sessions$/, (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const { cols: _cols, rows: _rows, ...body } = route.request().postDataJSON();
+      net.posted = body;
+      return net.refuse ? route.fulfill({ status: 400, json: { error: "refused by the test" } }) : route.continue();
+    });
+    await page.goto(`${base}/login?token=${token}`);
+    await page.waitForURL(`${base}/`);
+    await page.waitForFunction(() => state.workspaces.length === 2 && state.workspaces.some((w) => (w.templates || []).length >= 2));
+    return { context, page, net };
+  };
+
+  const { page, net } = await openHub({ viewport: { width: 1440, height: 900 } });
+  const forget = (pg = page) => pg.evaluate(() => {
+    document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+    localStorage.clear();
+    state.repoChoice = {};
+  });
+  const listsIn = (pg, kind) => pg.waitForFunction((k) => k === "shell"
+    || (document.querySelectorAll("#agent-resume option").length > 2 && (k === "gemini" || !document.querySelector("#ao-account").hidden)), kind);
+  const pickKind = async (pg, kind) => {
+    await pg.locator(`.kind-card.${kind}`).click();
+    await listsIn(pg, kind);
+  };
+  const openForm = async (kind, pg = page) => {
+    await pg.evaluate((id) => openSessionDialog(id), ws.id);
+    await pg.waitForSelector("#dlg-session[open]");
+    if (kind) await pickKind(pg, kind);
+  };
+  const fresh = async (kind) => {
+    await forget();
+    await openForm(kind);
+  };
+  const launch = async () => {
+    net.posted = null;
+    await page.locator("#session-submit").click();
+    return until("the launch is posted", () => net.posted, 5000);
+  };
+  const plain = (kind, more = {}) => ({ workspace_id: ws.id, kind, repo: dirs.atlas, ...more });
+
+  await page.keyboard.press("Alt+n");
+  await page.waitForSelector("#dlg-session[open]");
+  check(await page.evaluate(() => selectedKind()) === "shell", "a first launch offers a shell");
+  await pickKind(page, "claude");
+  await page.locator("#agent-prompt").fill("say hi");
+  net.refuse = false;
+  checkSame(await launch(), plain("claude", { prompt: "say hi" }), "the first agent starts from an agent, a prompt and Launch");
+  await until("the session is listed", async () => (await api("GET", "/api/sessions")).sessions?.length === 1 || (await page.evaluate(() => state.sessions.length)) === 1);
+  net.refuse = true;
+  await page.waitForFunction(() => !document.querySelector("dialog[open]"));
+  net.posted = null;
+  await page.keyboard.press("Alt+n");
+  await page.waitForSelector("#dlg-session[open]");
+  check(await page.evaluate(() => document.activeElement.id === "agent-prompt" && selectedKind() === "claude"), "common path: the last agent is picked and the prompt has focus");
+  const room = await page.evaluate(() => {
+    const body = document.querySelector(".ns-body");
+    const dialog = document.querySelector("#dlg-session").getBoundingClientRect();
+    return { hidden: body.scrollHeight - body.clientHeight, top: dialog.top, bottom: window.innerHeight - dialog.bottom };
+  });
+  check(room.hidden <= 0 && room.top >= 0 && room.bottom >= 0, `common path: nothing is scrolled out of sight (${JSON.stringify(room)})`);
+  await page.keyboard.type("and again");
+  await page.keyboard.press("Control+Enter");
+  checkSame(await until("Ctrl Enter launches", () => net.posted, 5000), plain("claude", { prompt: "and again" }), "common path: type and Ctrl Enter");
+  await page.waitForSelector("#dlg-session[open]");
+  const refused = await page.evaluate(() => ({ error: document.querySelector("#session-error").textContent, prompt: document.querySelector("#agent-prompt").value, focus: document.activeElement.id }));
+  checkSame(refused, { error: "refused by the test", prompt: "and again", focus: "agent-prompt" }, "a refused launch comes back with its reason, the prompt and focus on it");
+  await page.mouse.click(5, 5);
+  check(await page.evaluate(() => document.querySelector("#dlg-session").open), "a click beside the dialog does not throw a typed prompt away");
+  await page.keyboard.press("Escape");
+  check(await page.waitForFunction(() => !document.querySelector("#dlg-session").open && !!document.activeElement.closest(".pane"), null, { timeout: 5000 }).then(() => true, () => false), "Escape closes it and the terminal has focus again");
+
+  await fresh("shell");
+  await page.locator("#session-name").fill("my shell");
+  checkSame(await launch(), plain("shell", { name: "my shell" }), "shell: name");
+  await page.waitForSelector("#dlg-session[open]");
+  check(await page.evaluate(() => {
+    const shown = (n) => n.checkVisibility({ visibilityProperty: true });
+    return ![...document.querySelectorAll("#agent-opts input, #agent-opts select, #tpl-save-toggle")].some(shown) && document.querySelector("#agent-prompt").disabled
+      && shown(document.querySelector("#ns-shell"));
+  }), "shell: no agent control is offered, a sentence says why");
+
+  for (const [kind, { options }] of Object.entries(AGENTS)) {
+    await fresh(kind);
+    checkSame(await launch(), plain(kind), `${kind}: untouched, only the kind and folder are sent`);
+    for (const [id, [key, values]] of Object.entries(options)) {
+      const offered = await page.evaluate((id) => [...document.querySelector(`#${id}`).options].map((o) => o.value), id);
+      checkSame(offered, ["", ...values], `${kind}: every ${key} is offered`);
+      for (const value of values) {
+        await page.locator(`#${id}`).selectOption(value);
+        checkSame(await launch(), plain(kind, { [key]: value }), `${kind}: ${key} ${value}`);
+      }
+      await page.locator(`#${id}`).selectOption("");
+    }
+    await page.locator("#agent-model").fill(" some-model ");
+    checkSame(await launch(), plain(kind, { model: "some-model" }), `${kind}: model`);
+    await page.locator("#agent-model").fill("");
+    await page.locator("#agent-prompt").fill("kept");
+    await page.locator("#agent-resume").selectOption(`${kind}-2`);
+    checkSame(await launch(), plain(kind, { resume: `${kind}-2` }), `${kind}: resume a conversation`);
+    await page.locator("#agent-resume").selectOption("latest");
+    checkSame(await launch(), plain(kind, { resume: "latest" }), `${kind}: continue the latest`);
+    await page.locator("#agent-resume").selectOption("");
+    check(await page.locator("#agent-prompt").inputValue() === "kept", `${kind}: the prompt typed before picking a conversation is back`);
+    if (kind === "gemini") {
+      check(await page.evaluate(() => document.querySelector("#ao-account").hidden && /only one/.test(document.querySelector("#ns-login").textContent)), "gemini: one login, said in words, no picker");
+    } else {
+      check(await page.locator('#agent-account option[value="stale"]').isDisabled(), `${kind}: a signed-out login cannot be picked`);
+      await page.locator("#agent-account").selectOption("work");
+      checkSame(await launch(), plain(kind, { prompt: "kept", account: "work" }), `${kind}: login`);
+    }
+    await fresh(kind);
+    await page.locator("#wt-on").check();
+    await page.locator("#session-submit").click();
+    check(/Name the worktree's task/.test(await page.locator("#session-error").textContent()) && await page.evaluate(() => document.activeElement.id === "wt-task"), `${kind}: a worktree without a task is asked for`);
+    await page.locator("#wt-task").fill("t-1");
+    await page.waitForSelector("#wt-note.ok");
+    await page.locator("#wt-base").fill("main");
+    checkSame(await launch(), plain(kind, { worktree: { task: "t-1", base: "main" } }), `${kind}: worktree and base`);
+  }
+
+  for (const [kind, template] of Object.entries(TEMPLATES)) {
+    const { name, worktree: _worktree, kind: _kind, ...sent } = template;
+    const named = (body) => {
+      const { worktree, ...rest } = body;
+      check(new RegExp(`^${name}-[0-9a-f]{4}$`).test(worktree?.task || ""), `${kind} template: a worktree named after it (${JSON.stringify(worktree)})`);
+      return rest;
+    };
+    await fresh("shell");
+    await page.locator("#tpl-select").selectOption(name);
+    await page.waitForSelector("#wt-note.ok");
+    checkSame(named(await launch()), plain(kind, sent), `${kind} template: the form sends all it holds`);
+    let saved = null;
+    await page.route(/\/templates$/, (route) => { saved = route.request().postDataJSON(); route.fulfill({ status: 400, json: { error: "not kept" } }); });
+    await page.locator("#tpl-save-toggle").click();
+    await page.locator("#tpl-name").fill("copy");
+    await page.keyboard.press("Enter");
+    checkSame(await until("the template is posted", () => saved, 5000), { ...template, name: "copy", replace: false }, `${kind} template: saved again, nothing is lost`);
+    await page.unroute(/\/templates$/);
+    await forget();
+    net.posted = null;
+    await page.evaluate((name) => launcher.templateItems().find((i) => i.label === name).run(), name);
+    checkSame(named(await until("the palette launches", () => net.posted, 5000)), plain(kind, sent), `${kind} template: launched from the palette`);
+  }
+
+  await fresh("shell");
+  await page.locator("#tpl-select").selectOption("runner");
+  await page.locator("#tpl-delete").click();
+  check((await api("GET", "/api/workspaces")).workspaces.find((w) => w.id === ws.id).templates.length === 3, "deleting a template asks once more");
+  await page.locator("#tpl-delete").click();
+  await until("the template is gone", async () => (await api("GET", "/api/workspaces")).workspaces.find((w) => w.id === ws.id).templates.length === 2);
+  await page.waitForFunction(() => /Deleted template runner/.test(document.querySelector("#tpl-note").textContent));
+
+  await forget();
+  await page.evaluate(({ harbor, solo, repo }) => {
+    localStorage.setItem("fw-hub.kind", '"codex"');
+    localStorage.setItem(`fw-hub.account.codex.${solo}`, "work");
+    localStorage.setItem(`fw-hub.claude-account.${harbor}`, "work");
+    state.repoChoice = { [solo]: repo };
+    openSessionDialog(solo);
+  }, { harbor: ws.id, solo: solo.id, repo: dirs.cinder });
+  await listsIn(page, "codex");
+  checkSame(await launch(), { workspace_id: solo.id, kind: "codex", repo: dirs.cinder, account: "work" }, "picks remembered before this form still apply: agent, folder, login");
+  await page.keyboard.press("Escape");
+  await openForm("claude");
+  check(await page.locator("#agent-account").inputValue() === "work", "claude's remembered login still applies");
+  await page.locator("#agent-model").fill("haiku");
+  await page.locator("#agent-mode").selectOption("acceptEdits");
+  await launch();
+  await page.keyboard.press("Escape");
+  await openForm();
+  const again = await page.evaluate(() => ({ kind: selectedKind(), model: document.querySelector("#agent-model").value, mode: document.querySelector("#agent-mode").value }));
+  checkSame(again, { kind: "claude", model: "haiku", mode: "acceptEdits" }, "the last model and permissions are in place");
+  await page.locator("#agent-mode").selectOption("bypassPermissions");
+  const warned = await page.evaluate(() => ({ text: document.querySelector("#agent-warn").checkVisibility(), row: document.querySelector("#ns-permissions").classList.contains("risk") }));
+  checkSame(warned, { text: true, row: true }, "widened permissions are marked on their row and spelled out");
+  await launch();
+  await page.keyboard.press("Escape");
+  await openForm();
+  check(await page.locator("#agent-mode").inputValue() === "" && await page.locator("#agent-model").inputValue() === "haiku", "a widened permission is never remembered; the model is");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => settings.set("agents.claude.permission_mode", "plan"));
+  await openForm();
+  check(await page.locator("#agent-mode").inputValue() === "plan", "a default changed in Settings since wins over the last pick");
+  await page.keyboard.press("Escape");
+  await page.evaluate(() => settings.set("agents.claude.permission_mode", ""));
+
+  await fresh("claude");
+  await page.locator("#agent-model").fill("opus");
+  await pickKind(page, "codex");
+  check(await page.locator("#agent-model").inputValue() === "", "a model typed for Claude is not sent to Codex");
+  await pickKind(page, "claude");
+  check(await page.locator("#agent-model").inputValue() === "opus", "it is back with Claude");
+
+  const spots = (pg) => pg.evaluate(() => Object.fromEntries(
+    ["#dlg-session", "#tpl-select", "#kind-picker", ...[...document.querySelectorAll(".ns-row")].map((n, i) => (n.dataset.spot = i, `.ns-row[data-spot="${i}"]`)), "#session-submit", ".ns-foot .ghost"]
+      .map((sel) => {
+        const r = document.querySelector(sel).getBoundingClientRect();
+        return [sel, [r.left, r.top, r.width, r.height].map(Math.round).join()];
+      }),
+  ));
+  const steadyChecks = async (pg, pgNet, label) => {
+    await forget(pg);
+    pgNet.slow = 250;
+    await openForm(null, pg);
+    await pg.waitForTimeout(400);
+    const at = await spots(pg);
+    const moved = [];
+    const look = async (when) => {
+      const now = await spots(pg);
+      for (const key of Object.keys(at)) if (now[key] !== at[key]) moved.push(`${when}: ${key} ${at[key]} -> ${now[key]}`);
+    };
+    for (const kind of ["claude", "codex", "gemini", "shell", "codex", "claude"]) {
+      await pg.locator(`.kind-card.${kind}`).click();
+      await look(`${kind} picked`);
+      await listsIn(pg, kind);
+      await look(`${kind} lists loaded`);
+      if (kind === "shell") continue;
+      const [id, value] = AGENTS[kind].risky;
+      await pg.locator(`#${id}`).selectOption(value);
+      await look(`${kind} ${value}`);
+    }
+    await pg.locator("#wt-on").check();
+    await pg.locator("#wt-task").fill("fix-login");
+    await pg.waitForSelector("#wt-note.ok");
+    await look("worktree plan under a warning");
+    check(await pg.evaluate(() => document.querySelector("#wt-note .path-tail").offsetWidth > 80), `${label}: the worktree's path shows`);
+    check(moved.length === 0, `${label}: no control moves while agents switch, lists load, warnings show (${moved.slice(0, 4).join("; ")})`);
+    pgNet.slow = 0;
+  };
+  await steadyChecks(page, net, "desktop");
+  await page.screenshot({ path: path.join(out, "desktop-launcher-warned.png") });
+
+  await forget();
+  await page.keyboard.press("Alt+n");
+  await page.waitForSelector("#dlg-session[open]");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await listsIn(page, "codex");
+  const order = [];
+  for (let i = 0; i < 12; i++) {
+    await page.keyboard.press("Tab");
+    order.push(await page.evaluate(() => document.activeElement.id || document.activeElement.textContent.trim()));
+    if (order.at(-1) === "session-submit") break;
+  }
+  checkSame(order, ["agent-prompt", "ns-folder", "wt-on", "agent-model", "agent-approval", "agent-sandbox", "agent-account", "agent-resume", "session-name", ...(await page.locator("#place-pick").isVisible() ? ["session-place"] : []), "tpl-save-toggle", "Cancel", "session-submit"].slice(0, order.length), "keyboard: focus walks the form top to bottom");
+  await page.locator("#ns-folder").focus();
+  await page.keyboard.press("Enter");
+  await page.waitForSelector("#ns-folder-pop:popover-open");
+  await page.waitForFunction(() => document.activeElement.classList.contains("repo-filter"));
+  await page.screenshot({ path: path.join(out, "desktop-launcher-folder.png") });
+  await page.keyboard.press("Escape");
+  check(await page.evaluate(() => document.querySelector("#dlg-session").open && !document.querySelector("#ns-folder-pop").matches(":popover-open") && document.activeElement.id === "ns-folder"), "keyboard: Escape closes the folder list only, back on its row");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.activeElement.classList.contains("repo-filter"));
+  await page.keyboard.type("emb");
+  await page.keyboard.press("Enter");
+  check(await page.evaluate(() => document.activeElement.id === "ns-folder" && /ember/.test(document.activeElement.textContent)), "keyboard: filter, Enter: the row shows the folder and has focus");
+  net.posted = null;
+  await page.keyboard.press("Control+Enter");
+  checkSame(await until("Ctrl Enter launches from a row", () => net.posted, 5000), { workspace_id: ws.id, kind: "codex", repo: dirs.ember }, "keyboard: agent, folder and launch without a pointer");
+
+  await fresh("claude");
+  await page.locator("#agent-prompt").fill("stays");
+  await page.locator("#ns-folder").click();
+  await page.locator(".repo-choice", { hasText: "plain" }).first().click();
+  await page.waitForFunction(() => !document.querySelector("#ns-folder-pop").matches(":popover-open"));
+  check(await page.locator("#wt-on").isDisabled() && /needs a git folder/.test(await page.locator("#wt-pick").textContent()), "a plain folder says why it has no worktree");
+  await page.locator("#ns-folder").click();
+  await page.locator("#session-workspace").selectOption({ label: "solo" });
+  check(await page.locator("#agent-prompt").inputValue() === "stays" && /solo/.test(await page.locator("#ns-folder").textContent()), "changing the workspace keeps the prompt");
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+
+  await fresh("claude");
+  const unnamed = await page.evaluate(() => [...document.querySelectorAll("#session-form input, #session-form select, #session-form textarea")]
+    .filter((n) => !n.getAttribute("aria-label") && ![...(n.labels || [])].some((l) => l.textContent.trim())).map((n) => n.id || n.name));
+  check(unnamed.length === 0, `every field has a name for a screen reader (${unnamed})`);
+  for (const theme of ["dark", "light"]) {
+    await page.evaluate((t) => document.documentElement.setAttribute("data-theme", t), theme);
+    await page.waitForTimeout(400);
+    await page.screenshot({ path: path.join(out, `desktop-launcher-${theme}.png`) });
+  }
+
+  const phone = await openHub({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const pp = phone.page;
+  await steadyChecks(pp, phone.net, "phone");
+  for (const kind of ["claude", "codex", "gemini"]) {
+    await forget(pp);
+    await openForm(kind, pp);
+    const fit = await pp.evaluate(() => {
+      const body = document.querySelector(".ns-body");
+      const small = [...document.querySelectorAll("#dlg-session button, #dlg-session input, #dlg-session select, .kind-card")]
+        .filter((n) => n.checkVisibility({ visibilityProperty: true }) && !["radio", "checkbox"].includes(n.type))
+        .filter((n) => n.offsetHeight < 44 || n.offsetWidth < 44).map((n) => `${n.id || n.className} ${n.offsetWidth}x${n.offsetHeight}`);
+      const past = [...document.querySelectorAll("#dlg-session *")].filter((n) => n.checkVisibility() && n.getBoundingClientRect().right > window.innerWidth + 1).map((n) => n.id || n.className);
+      return { hidden: body.scrollHeight - body.clientHeight, small, past };
+    });
+    check(fit.hidden <= 0 && !fit.small.length && !fit.past.length, `phone ${kind}: no scrolling, targets of 44px, nothing cut off (${JSON.stringify(fit)})`);
+    await pp.screenshot({ path: path.join(out, `phone-launcher-${kind}.png`) });
+  }
+  await pp.locator("#ns-folder").tap();
+  await pp.waitForSelector("#ns-folder-pop:popover-open");
+  await pp.locator(".repo-choice", { hasText: "fjord" }).first().scrollIntoViewIfNeeded();
+  const list = await pp.evaluate(() => {
+    const pop = document.querySelector("#ns-folder-pop");
+    const folders = pop.querySelector(".repo-list");
+    const r = pop.getBoundingClientRect();
+    return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth
+      && pop.scrollHeight <= pop.clientHeight && folders.scrollHeight > folders.clientHeight && getComputedStyle(folders).overflowY === "auto";
+  });
+  await pp.screenshot({ path: path.join(out, "phone-launcher-folder.png") });
+  await pp.locator(".repo-choice", { hasText: "fjord" }).first().tap();
+  await pp.waitForFunction(() => !document.querySelector("#ns-folder-pop").matches(":popover-open"));
+  check(list && /fjord/.test(await pp.locator("#ns-folder").textContent()), "phone: the folder list fits, scrolls, and a tap picks");
+  await pp.locator("#agent-prompt").tap();
+  await pp.setViewportSize({ width: 390, height: 480 });
+  await pp.waitForFunction(() => document.querySelector("#dlg-session").getBoundingClientRect().height <= 480);
+  const typing = await pp.evaluate(() => {
+    const at = (sel) => document.querySelector(sel).getBoundingClientRect();
+    const hit = (r) => document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    const go = at("#session-submit");
+    return { go: go.bottom <= innerHeight && document.querySelector("#session-submit").contains(hit(go)), prompt: at("#agent-prompt").top >= 0 && at("#agent-prompt").bottom <= go.top };
+  });
+  checkSame(typing, { go: true, prompt: true }, "phone: with the keyboard open the prompt and Launch are both in reach");
+  await pp.screenshot({ path: path.join(out, "phone-launcher-keyboard.png") });
+  await pp.locator("#agent-prompt").fill("from the phone");
+  await pp.locator("#session-submit").tap();
+  checkSame(await until("the phone launches", () => phone.net.posted, 5000), plain("gemini", { repo: dirs.fjord, prompt: "from the phone" }), "phone: agent, folder, prompt, Launch");
+} catch (error) {
+  check(false, `suite error: ${error.stack}`);
+} finally {
+  if (browser) await browser.close();
+  hub.kill("SIGTERM");
+  await new Promise((r) => hub.once("exit", r));
+}
+
+console.log(`screenshots: ${out}`);
+if (failures.length) {
+  console.log(`${failures.length} check(s) failed`);
+  process.exit(1);
+}
+fs.rmSync(state, { recursive: true, force: true });

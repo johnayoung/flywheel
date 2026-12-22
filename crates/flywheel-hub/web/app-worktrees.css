@@ -25,30 +25,11 @@
 .session-git .ahead { color: var(--signal); }
 .session-git .behind { color: var(--ink-2); }
 .session-git .dirty, .session-git .untracked { color: var(--brass); }
-.wt-pick { gap: .35rem; }
-.wt-toggle { display: flex; align-items: center; gap: .45rem; font-size: 11.5px; color: var(--ink); cursor: pointer; }
-.wt-pick .wt-toggle input { width: auto; flex: none; accent-color: var(--signal); margin: 0; }
-.wt-toggle .field-hint { font-size: 10px; }
-.wt-pick.unavailable .wt-toggle { cursor: not-allowed; color: var(--ink-3); }
-.wt-fields { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem .7rem; }
-.wt-fields[hidden] { display: none; }
-.wt-field { display: grid; gap: .3rem; }
-.wt-field input {
-  width: 100%;
-  padding: .45rem .55rem;
-  border: 1px solid var(--rule-2);
-  border-radius: 2px;
-  background: var(--bg);
-  color: var(--ink);
-  font: 12px var(--term);
-}
-.wt-field input:focus { outline: none; border-color: var(--signal); }
 .wt-note { margin: 0; font-size: 10.5px; color: var(--ink-3); overflow-wrap: anywhere; font-family: var(--term); }
 .wt-note:empty { display: none; }
 .wt-note .path-tail { color: inherit; font: inherit; }
 .wt-note.ok { color: var(--ink-2); }
 .wt-note.bad { color: var(--alert); }
-@media (max-width: 520px) { .wt-fields { grid-template-columns: 1fr; } }
 
 .cwt-state { margin: .2rem 0 .1rem; font-size: 11px; line-height: 1.55; color: var(--ink-2); }
 .cwt-state.ok { color: var(--ink-2); }

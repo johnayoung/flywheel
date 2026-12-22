@@ -70,7 +70,7 @@
 }
 
 .field-hint { letter-spacing: .04em; text-transform: none; color: var(--ink-3); opacity: .8; }
-.account-note { grid-column: 1 / -1; margin: 0; color: var(--brass); opacity: 1; font-size: 10.5px; }
+.account-note { margin: 0; color: var(--brass); opacity: 1; font-size: 10.5px; }
 .account-note[hidden] { display: none; }
 
 .field input, .field select, .repo-row input {
@@ -264,57 +264,6 @@
 
 .form-error { margin: 0; min-height: 1em; color: var(--alert); font-size: 11px; }
 .form-error:empty { display: none; }
-
-.kinds {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: .5rem;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-
-.kinds legend { margin-bottom: .4rem; }
-
-.kind-card {
-  position: relative;
-  display: grid;
-  gap: .35rem;
-  padding: .8rem .75rem .7rem;
-  border: 1px solid var(--rule-2);
-  border-radius: 2px;
-  background: var(--bg);
-  cursor: pointer;
-  transition: border-color .12s, background .12s;
-}
-
-.kind-card input { position: absolute; opacity: 0; pointer-events: none; }
-.kind-card svg { width: 1.3rem; height: 1.3rem; --glyph-core: var(--bg); }
-.kind-card.claude svg { color: var(--signal); }
-.kind-card.codex svg { color: var(--brass); }
-.kind-card.gemini svg { color: var(--ink); }
-
-.kind-card .kind-name {
-  font: 800 1.35rem/1 var(--display);
-  text-transform: uppercase;
-  letter-spacing: .03em;
-}
-
-.kind-card .kind-prog {
-  font-size: 9.5px;
-  color: var(--ink-3);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  direction: rtl;
-  text-align: left;
-}
-
-.kind-card:hover { border-color: var(--ink-3); }
-.kind-card:has(input:checked) { border-color: var(--signal); background: var(--signal-soft); box-shadow: inset 0 -3px var(--signal); }
-.kind-card:has(input:focus-visible) { outline: 2px solid var(--signal); outline-offset: 2px; }
-.kind-card:has(input:disabled) { cursor: not-allowed; opacity: .5; }
-.kind-card:has(input:disabled) .kind-prog { color: var(--alert); }
 
 .repos-pick { gap: .3rem; }
 

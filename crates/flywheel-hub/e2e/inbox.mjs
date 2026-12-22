@@ -286,8 +286,8 @@ try {
   const quick = await page.waitForSelector("#ao-account:not([hidden])", { timeout: 5000 }).then(() => true, () => false);
   check(quick, "desktop: Claude's accounts show while another agent's login check hangs");
   await page.locator('#kind-picker input[value="codex"]').check({ force: true });
-  const early = await page.evaluate(() => ({ picked: selectedKind(), ...launcher.request() }));
-  check(early.picked === "codex" && early.account === "night", `desktop: a Codex start before its accounts load keeps the remembered one (${JSON.stringify(early)})`);
+  const early = await page.evaluate(() => ({ picked: selectedKind(), login: document.querySelector("#ns-login").innerText, ...launcher.request() }));
+  check(early.picked === "codex" && early.account === "night" && /night, checking its sign-in/.test(early.login), `desktop: a Codex start before its accounts load keeps the remembered one (${JSON.stringify(early)})`);
   answerAccounts();
   await page.unroute("**/api/accounts");
   await page.evaluate((id) => localStorage.removeItem(FwHubAccounts.key(id, "codex")), ws.id);

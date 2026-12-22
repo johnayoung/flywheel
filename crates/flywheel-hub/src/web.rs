@@ -248,6 +248,11 @@ const ASSETS: &[(&str, &[u8], &str)] = &[
         "text/css; charset=utf-8",
     ),
     (
+        "app-launcher.css",
+        include_bytes!("../web/app-launcher.css"),
+        "text/css; charset=utf-8",
+    ),
+    (
         "app-search.css",
         include_bytes!("../web/app-search.css"),
         "text/css; charset=utf-8",

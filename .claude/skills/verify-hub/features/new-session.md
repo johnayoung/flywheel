@@ -1,0 +1,32 @@
+# New session
+
+The form every session starts from: agent, first prompt, and one row per setting that says what the session will get.
+
+## Sub-features
+
+- `ns-common`: agent, prompt, Launch, with nothing to scroll; the last agent, folder, model, permissions and login are in place.
+- `ns-rows`: Folder, Worktree, Model, Permissions, Login, Conversation, Name; a row that differs from the default is lit, widened permissions are red with a warning.
+- `ns-still`: switching agents, lists loading and warnings move no control; only the prompt box gives way.
+- `ns-template`: the header's picker fills the form; `save as template` in the footer; the palette launches one directly.
+- `ns-keyboard`: focus opens in the prompt, `Ctrl Enter` launches from anywhere, `Escape` closes the folder list before the form.
+
+## How to get to it (user POV)
+
+- `Alt N`, the sidebar's `+`, a workspace's `new session`, the palette, or the empty state.
+
+## Driving it with fw hub drive
+
+Desktop:
+
+- **Common path.** `press Alt+n`, `click --css ".kind-card.claude"`, `type "Reply with OK" --css "#agent-prompt"`, `press Control+Enter`; `fw hub ls --json` shows the session.
+- **Settings.** `select haiku`-like picks go through `type` for `#agent-model`; `select "plan: read and plan, change nothing" --css "#agent-mode"`; the row's name lights up.
+- **Folder.** `click --css "#ns-folder"`, `type NAME --css ".repo-filter"`, `press Enter`: the row names the folder.
+- **Worktree.** `click --css "#wt-on"`, `type fix-login --css "#wt-task"`, `wait --css "#wt-note.ok"`, launch: the session's directory is the sibling worktree.
+- **Template.** `select planner --css "#tpl-select"`; every row it sets changes; launch.
+
+Phone (`fw hub drive viewport phone`): the form fills the screen without scrolling; at `390x480` (keyboard open) the prompt and `Launch` stay in view.
+
+## Gotchas
+
+- A click beside the form closes it only while the prompt is empty.
+- The attached session's folder wins over the remembered one.

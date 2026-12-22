@@ -689,77 +689,8 @@
   .rva-row { flex-direction: column; align-items: stretch; }
 }
 
-.tpl-line { display: flex; align-items: center; gap: .6rem; }
-.tpl-line select { flex: 1; }
 .text-btn.danger { color: var(--alert); }
 .text-btn[hidden] { display: none; }
-
-.agent-opts {
-  gap: .55rem;
-  padding: .75rem .8rem .8rem;
-  border: 1px solid var(--rule-2);
-  border-left: 2px solid var(--signal);
-  border-radius: 2px;
-  background: var(--bg-2);
-}
-.agent-opts[hidden] { display: none; }
-.agent-opts legend { padding: 0 .3rem; margin-left: -.3rem; }
-.ao-prompt { display: grid; gap: .3rem; }
-.ao-prompt textarea {
-  width: 100%;
-  min-height: 5.2rem;
-  max-height: 40vh;
-  padding: .55rem .65rem;
-  resize: vertical;
-  border: 1px solid var(--rule-2);
-  border-radius: 2px;
-  background: var(--bg);
-  color: var(--ink);
-  font: 12px/1.5 var(--term);
-}
-.ao-prompt textarea:disabled { opacity: .55; resize: none; }
-.ao-prompt textarea:focus, .ao-field input:focus, .ao-field select:focus {
-  outline: none;
-  border-color: var(--signal);
-  box-shadow: 0 0 0 3px var(--signal-soft);
-}
-.ao-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr)); gap: .5rem .7rem; }
-.ao-field { display: grid; gap: .3rem; min-width: 0; }
-.ao-field[hidden] { display: none; }
-.ao-field input, .ao-field select {
-  width: 100%;
-  padding: .45rem .55rem;
-  border: 1px solid var(--rule-2);
-  border-radius: 2px;
-  background: var(--bg);
-  color: var(--ink);
-  font: 12px var(--term);
-}
-.agent-warn {
-  margin: 0;
-  padding: .5rem .6rem;
-  border-left: 3px solid var(--alert);
-  background: color-mix(in srgb, var(--alert) 12%, transparent);
-  color: var(--ink);
-  font-size: 11px;
-  line-height: 1.5;
-}
-.agent-warn[hidden] { display: none; }
-
-.tpl-save { display: flex; gap: .5rem; }
-.tpl-save[hidden] { display: none; }
-.tpl-save input {
-  flex: 1;
-  min-width: 0;
-  padding: .45rem .55rem;
-  border: 1px solid var(--rule-2);
-  border-radius: 2px;
-  background: var(--bg);
-  color: var(--ink);
-  font: 12px var(--term);
-}
-.tpl-save input:focus { outline: none; border-color: var(--signal); }
-.sheet-foot .tpl-save-toggle { margin-right: auto; }
 
 .meter.usage { color: var(--brass); cursor: help; }
 .session-cost {

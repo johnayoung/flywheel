@@ -28,6 +28,7 @@
 <link rel="stylesheet" href="/assets/app-phone.css">
 <link rel="stylesheet" href="/assets/app-worktrees.css">
 <link rel="stylesheet" href="/assets/app-drawers.css">
+<link rel="stylesheet" href="/assets/app-launcher.css">
 <link rel="stylesheet" href="/assets/app-search.css">
 <link rel="stylesheet" href="/assets/app-machines.css">
 <link rel="stylesheet" href="/assets/app-settings.css">
@@ -449,84 +450,89 @@
   </form>
 </dialog>
 
-<dialog id="dlg-session" class="sheet" aria-labelledby="dlg-session-title">
+<dialog id="dlg-session" class="sheet ns-dialog" aria-labelledby="dlg-session-title">
   <form method="dialog" id="session-form" novalidate>
-    <header class="sheet-head">
-      <span class="sheet-kicker">session</span>
-      <h2 id="dlg-session-title">New session</h2>
-    </header>
-    <fieldset class="kinds" id="kind-picker">
-      <legend class="field-label">Runs</legend>
-    </fieldset>
-    <label class="field">
-      <span class="field-label">Workspace</span>
-      <select name="workspace" id="session-workspace"></select>
-    </label>
-    <div class="field tpl-pick" id="tpl-pick" hidden>
-      <span class="field-label">Template <span class="field-hint">fills the form; edit before launching</span></span>
-      <span class="tpl-line">
-        <select id="tpl-select" aria-label="Template"></select>
+    <header class="sheet-head ns-head">
+      <div>
+        <span class="sheet-kicker">session</span>
+        <h2 id="dlg-session-title">New session</h2>
+      </div>
+      <div class="ns-template" id="tpl-pick" hidden>
         <button type="button" class="text-btn danger" id="tpl-delete" hidden>delete</button>
-      </span>
-    </div>
-    <fieldset class="field repos-pick" id="repo-picker">
-      <legend class="field-label">In folder</legend>
-    </fieldset>
-    <div class="field wt-pick unavailable" id="wt-pick">
-      <label class="wt-toggle"><input type="checkbox" id="wt-on" disabled> in a new sibling worktree <span class="field-hint">git folders only</span></label>
-      <div class="wt-fields" id="wt-fields" hidden>
-        <label class="wt-field"><span class="field-label">Task <span class="field-hint">directory + branch name</span></span>
-          <input id="wt-task" maxlength="64" autocomplete="off" spellcheck="false" placeholder="fix-login"></label>
-        <label class="wt-field"><span class="field-label">From <span class="field-hint">base branch or commit</span></span>
-          <input id="wt-base" list="wt-bases" autocomplete="off" spellcheck="false" placeholder="HEAD"></label>
-        <datalist id="wt-bases"></datalist>
+        <select id="tpl-select" aria-label="Template" title="Fills the form; edit before launching"></select>
       </div>
-      <p class="wt-note" id="wt-note" aria-live="polite"></p>
-    </div>
-    <fieldset class="field agent-opts" id="agent-opts" hidden>
-      <legend class="field-label">Agent</legend>
-      <label class="ao-field ao-resume">
-        <span class="field-label">Conversation <span class="field-hint">new, or resume one of this folder's</span></span>
-        <select id="agent-resume"></select>
-      </label>
-      <label class="ao-prompt">
-        <span class="field-label">First prompt <span class="field-hint">optional &middot; sent as the first turn &middot; Ctrl Enter launches</span></span>
-        <textarea id="agent-prompt" rows="4" spellcheck="true" placeholder="What should it do?"></textarea>
-      </label>
-      <div class="ao-row" id="agent-options">
-        <label class="ao-field"><span class="field-label">Model</span>
-          <input id="agent-model" list="agent-models" maxlength="100" autocomplete="off" spellcheck="false"></label>
-        <datalist id="agent-models"></datalist>
-        <label class="ao-field" id="ao-account" hidden><span class="field-label">Account <span class="field-hint">fw hub account</span></span>
-          <select id="agent-account"></select></label>
-        <p class="field-hint account-note" id="agent-account-note" hidden></p>
+    </header>
+    <div class="ns-body">
+      <fieldset class="kinds" id="kind-picker" aria-label="Runs"></fieldset>
+      <div class="ns-prompt">
+        <textarea id="agent-prompt" spellcheck="true" placeholder="What should it do?" aria-label="First prompt" aria-describedby="ns-notes"></textarea>
       </div>
-      <p class="agent-warn" id="agent-warn" role="alert" hidden></p>
-    </fieldset>
-    <label class="field">
-      <span class="field-label">Name <span class="field-hint">optional</span></span>
-      <input name="name" maxlength="100" autocomplete="off" spellcheck="false" id="session-name">
-    </label>
-    <label class="field place-pick" id="place-pick" hidden>
-      <span class="field-label">Show in</span>
-      <select id="session-place">
-        <option value="pane">the focused pane</option>
-        <option value="right">a new split, to the right</option>
-        <option value="down">a new split, below</option>
-        <option value="tab">a new tab</option>
-      </select>
-    </label>
-    <div class="tpl-save" id="tpl-save" hidden>
-      <input id="tpl-name" maxlength="100" autocomplete="off" spellcheck="false" placeholder="template name" aria-label="Template name">
-      <button type="button" class="slab ghost" id="tpl-save-go">Save template</button>
+      <div class="ns-notes" id="ns-notes">
+        <p class="form-error" id="session-error" role="alert"></p>
+        <p class="agent-warn" id="agent-warn" role="alert" hidden></p>
+        <p class="wt-note" id="wt-note" aria-live="polite"></p>
+        <p class="account-note" id="agent-account-note" hidden></p>
+        <div class="tpl-save" id="tpl-save" hidden>
+          <input id="tpl-name" maxlength="100" autocomplete="off" spellcheck="false" placeholder="template name" aria-label="Template name">
+          <button type="button" class="slab ghost" id="tpl-save-go">Save template</button>
+        </div>
+        <p class="form-error" id="tpl-error" role="alert"></p>
+        <p class="tpl-note" id="tpl-note" aria-live="polite"></p>
+      </div>
+      <div class="ns-rows">
+        <div class="ns-row">
+          <span class="ns-k" id="ns-folder-k">Folder</span>
+          <button type="button" class="ns-folder" id="ns-folder" popovertarget="ns-folder-pop" aria-haspopup="dialog" aria-describedby="ns-folder-k">
+            <b id="ns-folder-name"></b><small class="path-tail" id="ns-folder-path"></small><svg aria-hidden="true"><use href="#i-chev"/></svg>
+          </button>
+        </div>
+        <div class="ns-row unavailable" id="wt-pick">
+          <span class="ns-k">Worktree</span>
+          <label class="wt-toggle"><input type="checkbox" id="wt-on" disabled><span class="wt-what" id="wt-what"></span></label>
+          <span class="wt-fields" id="wt-fields" hidden>
+            <input id="wt-task" maxlength="64" autocomplete="off" spellcheck="false" placeholder="task" aria-label="Worktree task: names the directory and the branch">
+            <input id="wt-base" list="wt-bases" autocomplete="off" spellcheck="false" aria-label="Worktree base: a branch or commit">
+            <datalist id="wt-bases"></datalist>
+          </span>
+        </div>
+        <div class="ns-agent" id="ns-agent">
+          <div class="ns-agent-rows" id="agent-opts">
+            <label class="ns-row" id="ns-model"><span class="ns-k">Model</span>
+              <input id="agent-model" list="agent-models" maxlength="100" autocomplete="off" spellcheck="false"><svg aria-hidden="true"><use href="#i-chev"/></svg></label>
+            <datalist id="agent-models"></datalist>
+            <div class="ns-row" id="ns-permissions"><span class="ns-k">Permissions</span>
+              <span class="ns-options" id="agent-options"></span></div>
+            <div class="ns-row" id="ns-login"><span class="ns-k">Login</span>
+              <span class="ns-fixed" id="ns-login-fixed"></span>
+              <span class="ns-options" id="ao-account" hidden><select id="agent-account" aria-label="Login"></select></span></div>
+            <label class="ns-row" id="ns-resume"><span class="ns-k">Conversation</span>
+              <select id="agent-resume"></select></label>
+          </div>
+          <p class="ns-shell" id="ns-shell" hidden></p>
+        </div>
+        <div class="ns-row" id="ns-name"><label class="ns-k" for="session-name">Name</label>
+          <input name="name" maxlength="100" autocomplete="off" spellcheck="false" id="session-name">
+          <label class="ns-place" id="place-pick" hidden><span>in</span>
+            <select id="session-place" aria-label="Show in">
+              <option value="pane">the focused pane</option>
+              <option value="right">a new split, to the right</option>
+              <option value="down">a new split, below</option>
+              <option value="tab">a new tab</option>
+            </select></label>
+        </div>
+      </div>
+      <div class="ns-pop" id="ns-folder-pop" popover role="dialog" aria-label="Folder">
+        <label class="field" id="ns-workspace">
+          <span class="field-label">Workspace</span>
+          <select name="workspace" id="session-workspace"></select>
+        </label>
+        <div class="field repos-pick" id="repo-picker" role="radiogroup" aria-label="Folder"></div>
+      </div>
     </div>
-    <p class="form-error" id="tpl-error" role="alert"></p>
-    <p class="tpl-note" id="tpl-note" aria-live="polite"></p>
-    <p class="form-error" id="session-error" role="alert"></p>
-    <footer class="sheet-foot">
+    <footer class="sheet-foot ns-foot">
       <button type="button" class="text-btn tpl-save-toggle" id="tpl-save-toggle" title="Save these settings (kind, prompt, model, permissions, worktree) as a template of this workspace">save as template</button>
       <button type="button" class="slab ghost" data-close>Cancel</button>
-      <button type="submit" class="slab" id="session-submit">Launch <kbd>Enter</kbd></button>
+      <button type="submit" class="slab" id="session-submit">Launch <kbd>Ctrl Enter</kbd></button>
     </footer>
   </form>
 </dialog>

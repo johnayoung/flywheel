@@ -14,8 +14,9 @@ fw hub commands "$id" --last > next.sh  # its newest shell block
 
 ## Agent launcher
 
+- **New session** (`Alt N`): pick an agent, say what to do, `Ctrl Enter`. The rows under the prompt are what it will get; one that differs from your default is lit, wider permissions are red. The last agent, folder, model, permissions and login come back per workspace; permissions that warn never do, and a default changed in Settings since wins.
 - **Resume** (`--resume ID`, `--continue`, the dialog's **Conversation**): a new session resumes a folder's Claude Code, Codex or Gemini conversation (`fw hub conversations WS --kind K`) none has open; relaunch, restarts resume their own.
-- **Accounts**: Settings > Agents or `fw hub account add work`, then `--account work` or the dialog's **Account** (per workspace and agent; rows: `@work`). An account is one agent's only; agy cannot switch, so Gemini has none.
+- **Accounts**: Settings > Agents or `fw hub account add work`, then `--account work` or the dialog's **Login** (per workspace and agent; rows: `@work`). An account is one agent's only; agy cannot switch, so Gemini has none.
   - Claude: a token from `claude setup-token`, run as the other account; Claude's `env` setting outranks it.
   - Codex: `add work --agent codex` prints the `CODEX_HOME=... codex login` to run; `account check` says if it took. Settings, conversations, skills and rules stay the ones in `~/.codex`; plugins and MCP logins are the login's own.
   - A Codex conversation resumes only under its own login; for another, `continue SESSION --prompt TEXT --account NAME`.

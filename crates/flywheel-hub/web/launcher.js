@@ -4,7 +4,8 @@ window.FwHubLauncher = function (ctx) {
   const { $, el, api, state, toast } = ctx;
   const Agents = window.FwHubAgents;
 
-  const box = $("#agent-opts");
+  const agentRows = $("#ns-agent");
+  const permissionsRow = $("#ns-permissions");
   const resumeSelect = $("#agent-resume");
   const accountBox = $("#ao-account");
   const accountSelect = $("#agent-account");
@@ -23,7 +24,8 @@ window.FwHubLauncher = function (ctx) {
 
   const optionFields = Agents.list.flatMap((agent) => agent.options.map((option) => {
     const select = el("select", { id: option.id }, option.choices.map(([value, label]) => el("option", { value, textContent: label })));
-    const field = el("label", { className: "ao-field", hidden: true }, el("span", { className: "field-label", textContent: option.label }), select);
+    const named = agent.options.length > 1;
+    const field = el("label", { className: `ns-option${named ? " named" : ""}`, hidden: true }, el("span", { textContent: option.label }), select);
     select.addEventListener("change", () => updateWarning());
     return { kind: agent.kind, key: option.key, field, select };
   }));
@@ -213,28 +215,104 @@ window.FwHubLauncher = function (ctx) {
     });
   }
 
+  const optionsOf = (of) => optionFields.filter((o) => o.kind === of);
+  const typedModels = new Map();
+  const filled = new Map();
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+  const picksOf = (of) => ({
+    model: of === kind ? modelInput.value : typedModels.get(of) || "",
+    options: Object.fromEntries(optionsOf(of).map((o) => [o.key, o.select.value])),
+  });
+  function setPicks(of, { model, options }) {
+    if (of === kind) modelInput.value = model;
+    else typedModels.set(of, model);
+    for (const o of optionsOf(of)) {
+      const want = options[o.key] || "";
+      o.select.value = [...o.select.options].some((x) => x.value === want) ? want : "";
+    }
+  }
+
+  function defaultsOf(of) {
+    const { model, ...options } = ctx.agentDefaults(of);
+    return { model, options };
+  }
+  const lastKey = (of) => `launch.${of}.${workspaceId}`;
+  function lastPicks(of) {
+    const defaults = defaultsOf(of);
+    const last = ctx.store.get(lastKey(of), null);
+    return last && last.picks && same(last.defaults, defaults) ? last.picks : defaults;
+  }
+  function fill(of) {
+    setPicks(of, lastPicks(of));
+    filled.set(of, picksOf(of));
+  }
+
+  function remember() {
+    if (!Agents.is(kind) || tplSelect.value) return;
+    const defaults = defaultsOf(kind);
+    const picks = picksOf(kind);
+    picks.model = picks.model.trim();
+    if (Agents.of(kind).warning(picks.options)) picks.options = defaults.options;
+    ctx.store.set(lastKey(kind), { defaults, picks });
+  }
+
+  function mark() {
+    const agent = Agents.of(kind);
+    const now = agent ? picksOf(kind) : null;
+    const defaults = agent ? defaultsOf(kind) : null;
+    const set = (id, on) => $(id).classList.toggle("set", !!on);
+    set("#ns-model", agent && now.model.trim() !== defaults.model);
+    set("#ns-permissions", agent && !same(now.options, defaults.options));
+    set("#ns-login", agent && chosenAccount());
+    set("#ns-resume", agent && resumeSelect.value);
+    set("#ns-name", $("#session-name").value.trim() || (!$("#place-pick").hidden && $("#session-place").value !== "pane"));
+  }
+  $("#session-form").addEventListener("input", mark);
+  $("#session-form").addEventListener("change", mark);
+
+  const ASK = "What should it do?";
+  let heldPrompt = null;
+  const promptText = () => (heldPrompt === null ? promptInput.value : heldPrompt);
+  function setPrompt(text) {
+    if (heldPrompt === null) promptInput.value = text;
+    else heldPrompt = text;
+  }
+  function syncPrompt() {
+    const why = !Agents.is(kind) ? "A shell takes no prompt: type in it once it opens."
+      : resumeSelect.value ? "Resumed: it picks up where it left off; send a prompt once it is up"
+        : "";
+    const text = promptText();
+    heldPrompt = why ? text : null;
+    promptInput.value = why ? "" : text;
+    promptInput.disabled = !!why;
+    promptInput.placeholder = why || ASK;
+  }
+
   function setKind(next) {
+    if (Agents.is(kind)) typedModels.set(kind, modelInput.value);
     kind = next;
     const agent = Agents.of(kind);
-    box.hidden = !agent;
+    agentRows.classList.toggle("none", !agent);
+    const program = ctx.programOf(kind);
+    $("#ns-shell").hidden = !!agent;
+    $("#ns-shell").textContent = `A shell has no model, permissions, login or conversation to pick.${program ? ` It opens ${program}.` : ""}`;
     for (const o of optionFields) o.field.hidden = o.kind !== kind;
     $("#tpl-save-toggle").hidden = !agent;
-    if (!agent) {
-      tplSave.hidden = true;
-      $("#tpl-save-toggle").textContent = "save as template";
-    }
+    if (!agent) showTemplateSave(false);
     models.replaceChildren(...(agent ? agent.models : []).map((m) => el("option", { value: m })));
-    const fromHub = agent && ctx.hubDefault ? ctx.hubDefault(`agents.${kind}.model`) : null;
-    modelInput.placeholder = fromHub !== null
-      ? `hub default: ${fromHub}`
-      : "CLI default";
-    prefill();
+    const fromHub = agent ? ctx.hubDefault(`agents.${kind}.model`) : null;
+    modelInput.placeholder = fromHub !== null ? `hub default: ${fromHub}` : "CLI default";
+    modelInput.title = agent && program ? `Runs ${program}` : "";
+    if (agent && !filled.has(kind)) fill(kind);
+    else modelInput.value = typedModels.get(kind) || "";
     updateWarning();
     loadConversations();
     loadAccounts();
   }
 
   const accountNote = $("#agent-account-note");
+  const loginFixed = $("#ns-login-fixed");
   let accountsOf = null;
   let accountsLoading = false;
   let accountsSeq = 0;
@@ -243,9 +321,10 @@ window.FwHubLauncher = function (ctx) {
     accountsOf = null;
     window.FwHubAccounts.fill(accountSelect, el, [], "");
     accountBox.hidden = true;
-    accountChanged();
     accountsLoading = Agents.is(kind) && !!workspaceId;
-    if (!accountsLoading) return;
+    accountChanged();
+    await null;
+    if (seq !== accountsSeq || !accountsLoading) return;
     const agents = await window.FwHubAccounts.agents(api, "", kind);
     if (seq !== accountsSeq) return;
     accountsLoading = false;
@@ -256,11 +335,20 @@ window.FwHubLauncher = function (ctx) {
     }
     accountChanged();
   }
+  function chosenAccount() {
+    if (!accountBox.hidden) return accountSelect.value;
+    return accountsLoading && kind !== "claude" ? window.FwHubAccounts.remembered(workspaceId, kind) : "";
+  }
   function accountChanged() {
-    const unsupported = !!accountsOf && !accountsOf.supported;
-    accountNote.textContent = accountsOf ? accountsOf.note : "";
-    accountNote.hidden = !accountNote.textContent || !(unsupported || accountSelect.value);
+    const expected = chosenAccount();
+    const only = !!accountsOf && !accountsOf.supported;
+    loginFixed.hidden = !accountBox.hidden;
+    loginFixed.textContent = only ? "CLI login, the only one it can use" : expected && accountBox.hidden ? `${expected}, checking its sign-in` : "CLI login";
+    loginFixed.title = !accountsOf ? "" : only ? accountsOf.note : "Add another in Settings > Agents";
+    accountNote.textContent = accountsOf && accountSelect.value ? accountsOf.note : "";
+    accountNote.hidden = !accountNote.textContent;
     renderConversations();
+    mark();
   }
   accountSelect.addEventListener("change", () => {
     window.FwHubAccounts.remember(workspaceId, accountSelect.value, kind);
@@ -276,8 +364,10 @@ window.FwHubLauncher = function (ctx) {
     const fresh = el("option", { value: "", textContent: "New conversation" });
     resumeSelect.replaceChildren(fresh);
     resumeSelect.disabled = true;
-    resumeChanged();
-    if (!agent || !workspaceId) return;
+    syncPrompt();
+    mark();
+    await null;
+    if (seq !== conversationsSeq || !agent || !workspaceId) return;
     const query = new URLSearchParams({ kind, limit: "30" });
     if (folder) query.set("folder", folder);
     let list = [];
@@ -316,15 +406,9 @@ window.FwHubLauncher = function (ctx) {
     resumeSelect.replaceChildren(fresh, ...options);
     resumeSelect.disabled = !conversations.length;
     resumeSelect.value = options.some((o) => o.value === was && !o.disabled) ? was : "";
-    resumeChanged();
+    syncPrompt();
   }
-
-  function resumeChanged() {
-    const resuming = !!resumeSelect.value;
-    promptInput.disabled = resuming;
-    promptInput.placeholder = resuming ? "Resumed: it picks up where it left off; send a prompt once it is up" : "What should it do?";
-  }
-  resumeSelect.addEventListener("change", resumeChanged);
+  resumeSelect.addEventListener("change", syncPrompt);
 
   function setFolder(path) {
     if (path === folder) return;
@@ -332,47 +416,26 @@ window.FwHubLauncher = function (ctx) {
     loadConversations();
   }
 
-  let filled = null;
-  const fields = () => ({
-    model: modelInput.value,
-    options: optionFields.map((o) => o.select.value),
-  });
-  function prefill() {
-    if (!ctx.agentDefaults || !Agents.is(kind)) return;
-    const now = fields();
-    const blank = { model: "", options: optionFields.map(() => "") };
-    const untouched = JSON.stringify(now) === JSON.stringify(filled || blank);
-    if (!untouched) return;
-    const d = ctx.agentDefaults(kind);
-    modelInput.value = d.model;
-    for (const o of optionFields) {
-      const want = (o.kind === kind && d[o.key]) || "";
-      if ([...o.select.options].some((x) => x.value === want)) o.select.value = want;
-    }
-    filled = fields();
-  }
-
   function updateWarning() {
     const agent = Agents.of(kind);
     const text = agent ? agent.warning(chosen()) : "";
-    const shown = !warn.hidden;
-    warn.textContent = text;
+    if (warn.textContent !== text) warn.textContent = text;
     warn.hidden = !text;
-    if (text && !shown) warn.scrollIntoView({ block: "nearest" });
+    permissionsRow.classList.toggle("risk", !!text);
+    mark();
   }
 
   function request() {
     const agent = Agents.of(kind);
     if (!agent) return {};
     const body = {};
-    const prompt = promptInput.value;
+    const prompt = promptText();
     if (resumeSelect.value) body.resume = resumeSelect.value;
     else if (prompt.trim()) body.prompt = prompt;
     const model = modelInput.value.trim();
     if (model) body.model = model;
     for (const [key, value] of Object.entries(chosen())) if (value) body[key] = value;
-    const remembered = accountsLoading && kind !== "claude" ? window.FwHubAccounts.remembered(workspaceId, kind) : "";
-    const account = accountBox.hidden ? remembered : accountSelect.value;
+    const account = chosenAccount();
     if (account) body.account = account;
     return body;
   }
@@ -380,20 +443,40 @@ window.FwHubLauncher = function (ctx) {
   function reset(id) {
     workspaceId = id;
     folder = null;
-    promptInput.value = "";
+    appliedPrompt = "";
+    heldPrompt = null;
+    typedModels.clear();
+    filled.clear();
+    kind = "shell";
     modelInput.value = "";
     for (const o of optionFields) o.select.value = "";
-    filled = null;
-    prefill();
-    tplSave.hidden = true;
-    $("#tpl-save-toggle").textContent = "save as template";
+    promptInput.value = "";
+    clearTemplate();
+  }
+
+  function setWorkspace(id) {
+    const untouched = [...filled.keys()].filter((of) => same(picksOf(of), filled.get(of)));
+    workspaceId = id;
+    folder = null;
+    untouched.forEach(fill);
+    clearTemplate();
+    updateWarning();
+    loadConversations();
+    loadAccounts();
+  }
+
+  function clearTemplate() {
+    showTemplateSave(false);
     tplName.value = "";
     tplError.textContent = "";
     note("");
     renderTemplates();
-    updateWarning();
-    loadConversations();
-    loadAccounts();
+  }
+
+  function focus() {
+    const typing = !promptInput.disabled && !window.matchMedia("(pointer: coarse)").matches;
+    const target = typing ? promptInput : $('#kind-picker input:checked');
+    if (target) target.focus();
   }
 
   function note(text) {
@@ -428,7 +511,7 @@ window.FwHubLauncher = function (ctx) {
     const list = templatesOf(workspaceId);
     tplPick.hidden = !list.length;
     tplSelect.replaceChildren(
-      el("option", { value: "", textContent: list.length ? "none: fill in below" : "none saved" }),
+      el("option", { value: "", textContent: "no template" }),
       ...list.map((t) => el("option", {
         value: t.name,
         textContent: `${t.name} · ${t.kind}${t.model ? ` ${t.model}` : ""}${t.worktree ? " · worktree" : ""}`,
@@ -439,26 +522,31 @@ window.FwHubLauncher = function (ctx) {
     tplDelete.hidden = !tplSelect.value;
   }
 
+  let appliedPrompt = "";
   function apply(name) {
     const template = templatesOf(workspaceId).find((t) => t.name === name);
     disarm(tplDelete);
     tplDelete.hidden = !template;
     note("");
+    tplError.textContent = "";
     if (!template) return;
-    ctx.selectKind(template.kind);
+    if (!ctx.selectKind(template.kind)) {
+      tplError.textContent = `${template.name} runs ${Agents.label(template.kind)}, which is not installed here.`;
+      tplSelect.value = "";
+      tplDelete.hidden = true;
+      return;
+    }
     setKind(template.kind);
-    promptInput.value = template.prompt || "";
-    modelInput.value = template.model || "";
-    for (const o of optionFields) o.select.value = (o.kind === kind && template[o.key]) || "";
+    if (template.prompt || promptText() === appliedPrompt) setPrompt(template.prompt || "");
+    appliedPrompt = template.prompt || "";
+    setPicks(kind, { model: template.model || "", options: template });
     if (template.worktree && !ctx.worktrees.use(true, taskFrom(template.name))) {
       tplError.textContent = "This template runs in a worktree; pick a git folder.";
     } else {
-      tplError.textContent = "";
       if (!template.worktree) ctx.worktrees.use(false);
     }
     const gone = optionFields.filter((o) => o.kind === kind && template[o.key] && o.select.value !== template[o.key]);
     if (gone.length) {
-      for (const o of gone) o.select.value = "";
       note(`${gone.map((o) => `${o.key} ${template[o.key]}`).join(" and ")} is no longer offered for ${kind}: CLI default instead. Save the template again to keep that.`);
     }
     updateWarning();
@@ -494,8 +582,7 @@ window.FwHubLauncher = function (ctx) {
       await api("POST", `/api/workspaces/${workspaceId}/templates`, body);
       await ctx.refresh();
       renderTemplates(name);
-      tplSave.hidden = true;
-      $("#tpl-save-toggle").textContent = "save as template";
+      showTemplateSave(false);
       note(`${exists ? "Replaced" : "Saved"} template ${name}.`);
     } catch (error) {
       tplError.textContent = error.message;
@@ -505,7 +592,10 @@ window.FwHubLauncher = function (ctx) {
   async function deleteTemplate() {
     const name = tplSelect.value;
     if (!name) return;
-    if (!armed(tplDelete, `delete ${name}? click again`)) return;
+    if (!armed(tplDelete, "delete?")) {
+      note(`Click delete again to delete template ${name}.`);
+      return;
+    }
     try {
       await api("DELETE", `/api/workspaces/${workspaceId}/templates/${encodeURIComponent(name)}`);
       await ctx.refresh();
@@ -516,12 +606,12 @@ window.FwHubLauncher = function (ctx) {
     }
   }
 
-  const tplToggleLabel = () => {
-    $("#tpl-save-toggle").textContent = tplSave.hidden ? "save as template" : "cancel template";
-  };
+  function showTemplateSave(on) {
+    tplSave.hidden = !on;
+    $("#tpl-save-toggle").textContent = on ? "cancel template" : "save as template";
+  }
   $("#tpl-save-toggle").addEventListener("click", () => {
-    tplSave.hidden = !tplSave.hidden;
-    tplToggleLabel();
+    showTemplateSave(tplSave.hidden);
     tplError.textContent = "";
     note("");
     disarm(tplSaveGo);
@@ -622,7 +712,7 @@ window.FwHubLauncher = function (ctx) {
   }
 
   return {
-    setKind, setFolder, reset, request, renderHeader, rowChip, workspaceChip, paletteItems, templateItems, render, onUsage,
+    setKind, setFolder, setWorkspace, reset, request, remember, focus, kind: () => kind, hasPrompt: () => !!promptText().trim(), renderHeader, rowChip, workspaceChip, paletteItems, templateItems, render, onUsage,
     loadRollups, rollupsSoon, PALETTE_PREFIX, tokens, costText, taskFrom,
   };
 };

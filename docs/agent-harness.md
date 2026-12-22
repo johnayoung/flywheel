@@ -52,7 +52,7 @@ Named `flywheel-agents`, not `flywheel-harness`: "harness" is already the loop h
 - **Interactive approvals.** flywheel runs unattended. Normalized approval events plus an auto-resolving policy callback (§ 12); no approval UI or queue subsystem.
 - **Profiles.** flywheel's effective config ([configuration.md](configuration.md)) is the profile layer.
 - **MCP config-file writing.** Canonical read/translate only (§ 13).
-- **Session resume/fork/replay as a product feature.** Fresh-session-per-iteration is a deliberate flywheel design choice; `native_session_id` is captured and reported. The claude-code adapter accepts `resume`/`session_id`/`fork_session` adapter options, used only for envelope salvage (§ 15.1).
+- **Session resume/fork/replay as a product feature.** Fresh-session-per-iteration is a deliberate flywheel design choice; the one exception is a stopped run, § 15.6. The claude-code adapter accepts `resume`/`session_id`/`fork_session` adapter options, used only for envelope salvage (§ 15.1).
 
 ## 3. Design principles
 
@@ -144,6 +144,7 @@ pub struct AgentCapabilities {
     // session
     pub native_resume: bool,
     pub native_fork: bool,
+    pub continues_conversations: bool,      // a stopped run resumes its conversation (§ 15.6)
     // control
     pub cancellation: bool,                 // default true
     pub mid_turn_interrupt: bool,
@@ -483,17 +484,30 @@ Every agent invocation goes through the runtime: the worker invoker (`AgentsInvo
 
 - `--agent ID` (worker, autopilot) selects the adapter (default `claude-code`); the `model` config key stays an opaque per-agent string. Transports: § 11.
 - `permission_mode` maps to `PermissionPolicy` at the workflow boundary (`permission_policy_for`, `crates/flywheel-core/src/workflow.rs`: `bypassPermissions` -> `Auto`, `plan` -> `Plan`, anything else -> `Supervised`); the built-in default is `bypassPermissions`.
-- The sandbox capabilities (built-in defaults) ride claude-code `adapter_options` on the worktree backend (`build_agent_configuration`); the container backend builds its configuration from model and permission policy only — see `docs/sandbox.md`.
+- The sandbox capabilities (built-in defaults) ride claude-code `adapter_options` on the worktree backend (`build_agent_configuration`); the container backend builds its configuration from model, effort, permission policy and login only — see `docs/sandbox.md`.
 
 ### 15.4 Container backend
 
-`flywheel-container` keeps sandbox provisioning, teardown, networking, UID preflight, and auth mounts. Its invocation path is the claude-code adapter's CLI stream-json transport under `DockerExecHost`, built per run by the worker's `host_invoke_builder` (`crates/flywheel-worktree/src/daemon.rs`). The hang watchdog and per-message telemetry are live in containers because every parsed stream line becomes a normalized event.
+`flywheel-container` keeps sandbox provisioning, teardown, networking, UID preflight, and auth mounts. Its invocation path is the selected adapter's transport under `DockerExecHost`, built per run by the worker's `host_invoke_builder` (`crates/flywheel-worktree/src/daemon.rs`). The hang watchdog and per-message telemetry are live in containers because every parsed stream line becomes a normalized event.
 
 ### 15.5 Other retrofits
 
 - Session-limit regexes live in both the claude-code adapter's `classify_fault` (`claude_code/faults.rs`) and core (`derive_session_limit_reset`, `crates/flywheel-core/src/faults.rs`, which also owns the clock-time reset derivation). Consolidating them is backlog.
-- `CompletedRun.native_session_id` populating the `lifecycles.session_id` column: **not done** — the harness never persists it; needs a harness-side change (§ 16 Later).
 - Re-expressing `docs/loop.md`'s detection table in normalized events with per-capability degradation: **not done** (§ 16 Later).
+
+### 15.6 Unattended runs
+
+What each adapter declares, so shared code names no vendor (`crates/flywheel-agents/src/adapter.rs`, `capabilities.rs`):
+
+| | Claude Code | Codex | Gemini |
+| --- | --- | --- | --- |
+| `continues_conversations`: a run stopped by a limit or a dead worker resumes its conversation | no, starts fresh | yes | yes |
+| Limit reset asked of the vendor when the refusal has none (no model call) | - | `account/rateLimits/read` | `agy usage --json` |
+| `worker_instructions`: told to commit its work | no | yes | yes |
+
+- A limited run ends its attempt as `ProviderRateLimited`, parks as `interrupted`, and pauses the pool until the reset. With no reset known it waits 30 minutes and says that is a guess.
+- A conversation the agent no longer has is reported as `harness.conversation_lost` and the attempt starts fresh once.
+- `codex exec` (the fallback transport) cannot ask for the reset. Codex limits caused by spent credits have no reset.
 
 ## 16. Delivery phases
 
@@ -506,7 +520,7 @@ The in-loop verification gate (`docs/loop.md`) applies to every phase that touch
 5. **Second agent — SHIPPED (codex).** App-server JSON-RPC by default, `codex exec --json` as the fallback, under any execution host: resume, fork, steer, interrupt, model change, approvals, plan mode, MCP, model discovery, rate limits, and fault classification. The § 18 agent-swap acceptance test passes. Checked live with codex-cli 0.179.0 on `LocalHost` (2026-12-22, `tests/it/live_codex.rs`); the app server has not been run live under `DockerExecHost`.
 6. **Third agent — SHIPPED (gemini).** Google's unmodified `agy` over ACP: resume, fork, steer, interrupt, approvals, MCP, model discovery, turn limit, and fault classification. agy sends no rate-limit events, so when a turn fails on a quota error, or for no stated reason, the adapter runs `agy usage --json` (no model call) and takes the reset time from the empty bucket of the model's group; without one it reports the limit with no reset. Checked live with agy 1.6.2 on `LocalHost` (2026-12-22, `tests/it/live_gemini.rs`, and one `fw worker` task). **Never seen live:** a real quota error (its wording and status come from agy's documentation and changelog), `AGY_ERROR` lines, ACP `plan` updates, and a run under `DockerExecHost`.
 
-Later (consolidated backlog): the `loop.md` detection-table rewrite and session-limit regex consolidation (§ 15.5); persisting `native_session_id` onto `lifecycles.session_id` (§ 15.5); constructed-environment hardening (§ 13.3); the canonical MCP schema (§ 13.4); managed-executable (`npx`) fallback and compatibility-range warnings (§ 10, § 14); option discovery surfaces; additional agents (Qwen via ACP); a service layer via the interactivity program.
+Later (consolidated backlog): the `loop.md` detection-table rewrite and session-limit regex consolidation (§ 15.5); constructed-environment hardening (§ 13.3); the canonical MCP schema (§ 13.4); managed-executable (`npx`) fallback and compatibility-range warnings (§ 10, § 14); option discovery surfaces; additional agents (Qwen via ACP); a service layer via the interactivity program.
 
 ## 17. Testing strategy
 

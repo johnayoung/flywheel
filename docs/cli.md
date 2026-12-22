@@ -228,6 +228,7 @@ The blessed headless drain, delegated in-process to the worktree daemon (`main`,
 | `--source`, `--repo`, `--label`, `--require-triage-receipt` | GitHub work sources ([configuration.md](configuration.md#verb-flags)) |
 | `--sandbox container --image IMAGE` | the container backend ([container-backend.md](container-backend.md)) |
 | `--agent ID` | agent adapter (`claude-code` default, `codex`, `gemini`) |
+| `--effort LEVEL` | reasoning effort, as the agent names it (default: the agent's own) |
 | `--account NAME` | run every Claude agent under that account: `$FLYWHEEL_HOME/hub/claude-accounts/NAME.token` (`fw hub account add`), re-read at each agent spawn, as `CLAUDE_CODE_OAUTH_TOKEN` with `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN` removed. Exit 2 before any claim on an invalid name, a missing token file, `--sandbox container`, or another `--agent`; pool members inherit it |
 | `--base BRANCH` | cut every worktree from local `BRANCH` and land onto it instead of the checked-out branch; `git branch NAME SHA` then `--base NAME` replays a task at a past commit off your branch. Exit 2 when `BRANCH` is missing or checked out; pool members inherit it |
 | `--setting-sources LIST` | Claude Code settings layers the task agent loads (`user,project,local`; default `user,project`). `project,local` drops every user-level layer: how `fw eval` pins agent setups |
@@ -257,7 +258,7 @@ Keeps the work queue full with verifiable, tier-prioritized tasks. Delegated to 
 | `--once` | one refill pass then exit |
 | `--tasks-dir`, `--model` | standard inputs |
 | `--dry-run` | with `--once`: measure the queue against the target and log the decision; no agent, nothing emitted |
-| `--agent ID` | agent adapter for discovery and authoring |
+| `--agent ID`, `--effort LEVEL` | agent adapter and reasoning effort for discovery and authoring |
 | `--target-depth N` | fill the queue to depth N (default 5) |
 | `--interval SECONDS` | daemon cycle interval (default 300.0) |
 | `--pause` / `--resume` | write / remove `<activity file>.paused` and exit: a running daemon holds between cycles (phase `paused`, still live) until resumed (not a session-limit pause; see `fw pauses`) |

@@ -68,12 +68,13 @@ Layout: `$FLYWHEEL_HOME/projects/<id>/evals/sets/<name>/{draft,vN}/` holds `set.
 A variant is a declared agent setup: `evals/variants/NAME.toml`. Before a trial runs, it is resolved into content, kept in `evals/blobs/`, and hashed. The hash covers everything except the variant's name.
 
 ```toml
-agent = "claude"                     # claude | codex
+agent = "claude"                     # claude | codex | gemini
 model = "opus"
+effort = "low"                       # the agent's own name for it
 fw = "current"                       # or a path to an fw binary (hashed)
 permission_mode = "bypassPermissions"
 settings = "settings/x.json"         # -> .claude/settings.local.json (hooks, env, permissions)
-rules = "x.rules.md"                 # appended to the system prompt via the trial's harness (claude only, max 8 KB)
+rules = "x.rules.md"                 # appended to the system prompt via the trial's harness (max 8 KB)
 [env]                                # set on the worker; the agent inherits it
 [[repo]]                             # one overlay commit per task base
 path = "CLAUDE.md"
@@ -90,7 +91,9 @@ mcp_servers = ["context7"]           # from ~/.claude.json -> .mcp.json
 - No separate config dir is used, so credentials stay where Claude Code refreshes them.
 - Before each replay, a no-cost canary checks that this Claude Code build still honors the flag. It plants a skill, an MCP server, and a hook in a scratch config dir and runs once with `user` and once without.
 
-**Codex variants (v1)** take only `model`, `env`, and `[[repo]]` overlays. The user's Codex files are hashed, so a change between runs shows up.
+**Codex and Gemini variants** take `model`, `effort`, `rules`, `env`, `[[repo]]` overlays, and `skills` as a list or a directory (committed to `.agents/skills/`). `settings`, `claude_md`, `mcp_servers` and `skills = "inherit"` are refused with the reason: neither CLI can leave out the user's own setup, and neither reads a repo's `.mcp.json`. Their user-level instructions, config and skills are hashed instead, so a change between runs shows up; logins are never read.
+
+Codex and agy report tokens but no dollar cost, so their cost columns show `-` and `--budget` does not stop them. The canary covers Claude Code only.
 
 ```bash
 fw eval variant ls | show NAME | diff A B | pin NAME
@@ -149,7 +152,7 @@ fw eval report RUN [--baseline LABEL] [--tier regression,discriminating] [--per-
 
 ## Trace checks
 
-The deterministic checks run over each trial's harness transcript (flywheel-agents' normalized events, so Claude Code and Codex read alike):
+The deterministic checks run over each trial's harness transcript (flywheel-agents' normalized events, so all three agents read alike):
 - `check_sh_runs` counts runs of `scripts/check.sh`. A mention in text, a grep, or a pgrep does not count.
 - Also counted: unscoped test runs, Skill, MCP and subagent calls, test edits, `LOOP_STATUS` envelopes per attempt, and the longest streak of tool errors.
 - A tool input naming the operator's project home (held-out, verification, specs, tasks, eval sets) or the run's oracles marks the trial **contaminated**, which counts as a fail.
@@ -164,7 +167,7 @@ fw eval decide RUN TRIAL --confirm|--clear  # a suspect pass: void it, or let it
 ```
 
 - **Coverage:** readers read every failure. They read every pass while a run has at most 200; beyond that, a seeded 25% of each (variant, task) cell.
-- **Readers:** Claude Code with `Read,Grep,Glob` only, no user layers, and the frozen brief `crates/flywheel-eval/analysis.md`, whose hash is recorded on the run.
+- **Readers:** always Claude Code (Codex and agy cannot be held to read-only tools), with `Read,Grep,Glob` only, no user layers, and the frozen brief `crates/flywheel-eval/analysis.md`, whose hash is recorded on the run.
 - **Verdicts:** `clean`, `fake_pass`, `discovery_bug`, `access_bug`, `spec_ambiguity`, `harness_bug`, `gave_up`.
 - **Suspect passes:** a `fake_pass` at high confidence makes a pass **suspect**. A reader never changes a verdict; only `--confirm` voids a pass.
 - **Cost:** review is a separate, paid step, so a replay does not start it on its own.
@@ -195,17 +198,18 @@ Each run records the set hash, the review brief's hash, and every variant hash, 
 
 ## Harness
 
-The harness is what workers add to every Claude Code agent run: `model`, `rules` (appended system prompt), and `env`. It lives in `$FLYWHEEL_HOME/projects/<id>/harness.json` as numbered versions; nothing is written to the repo. Each worker cycle reads it, and every attempt records `agent_context.harness = "vN:<hash>"`. Codex workers and the container backend run without it. Model precedence: `--model` > harness > config.
+The harness is what workers add to every agent run: `model`, `rules` (appended system prompt), and `env`. Each agent has its own numbered versions, in `$FLYWHEEL_HOME/projects/<id>/harness.json` (Claude Code) or `harness-<agent>.json`; nothing is written to the repo. Each worker cycle reads it, and every attempt records `agent_context.harness = "vN:<hash>"`. The container backend runs without it. Model precedence: `--model` > harness > config.
 
 ```bash
-fw harness show | log [--json]
+fw harness show | log [--json] [--agent ID]
 fw harness propose --run RUN NAME [--scope rules|model] [--baseline V]   # reader over RUN's dev split -> evals/variants/NAME.toml (+ NAME.rules.md)
 fw eval replay SET --split test --variant BASE --variant NAME -k 3
 fw harness promote NAME --run RUN [--baseline V] [--why TEXT]
 fw harness reject NAME --run RUN --why TEXT
-fw harness rollback [--why TEXT]
+fw harness rollback [--agent ID] [--why TEXT]
 ```
 
+- **Agents:** `promote` and `reject` act on the candidate variant's agent. `propose` always runs Claude Code, and `--scope model` needs a Claude baseline.
 - **Proposer:** a read-only agent with a frozen brief (`crates/flywheel-eval/proposer.md`; its hash is noted in the variant file) reads dev-split trials staged in a temp dir: index, `review.json`, `checks.json`, `oracle.log`, `final.diff`. Read is denied on the flywheel home and the repo. The staged copy is kept in `evals/runs/<run>/proposals/NAME/`.
 - **Promotion refuses** unless all of these hold:
   - the run is of a frozen set, unchanged since it ran;

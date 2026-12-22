@@ -103,6 +103,30 @@ impl ThreadNormalizer {
             .collect()
     }
 
+    pub fn needs_limit_reset(&self, method: &str, params: &Params) -> bool {
+        let thread = params.get("threadId").and_then(Value::as_str);
+        if self.limit_reported || (thread.is_some() && thread != self.thread_id.as_deref()) {
+            return false;
+        }
+        let error = match method {
+            "error" if params.get("willRetry").and_then(Value::as_bool) != Some(true) => {
+                params.get("error")
+            }
+            "turn/completed" => params.get("turn").and_then(|turn| turn.get("error")),
+            _ => None,
+        };
+        let Some(error) = error else {
+            return false;
+        };
+        let info = error.get("codexErrorInfo").unwrap_or(&Value::Null);
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| {
+                is_usage_limit(info, message) && !self.limits.knows_reset(message)
+            })
+    }
+
     pub fn notification(&mut self, method: &str, params: &Params) -> Outcome {
         let thread = params.get("threadId").and_then(Value::as_str);
         if method == "thread/tokenUsage/updated" {

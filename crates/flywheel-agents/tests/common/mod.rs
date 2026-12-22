@@ -437,6 +437,13 @@ turn_failed)
 usage_limit)
   ended failed '{"message":"You'"'"'ve hit your usage limit. Upgrade to Pro or try again in 2 hours 5 minutes.","codexErrorInfo":"usageLimitExceeded"}'
   ;;
+limit_reread | limit_undated)
+  ended failed '{"message":"You have hit your usage limit.","codexErrorInfo":"usageLimitExceeded"}'
+  next
+  [ "$METHOD" = account/rateLimits/read ] || exit 9
+  note thread/name/updated '"name":"arrived first"'
+  if [ "$SCENARIO" = limit_reread ]; then ok "$(limits 100)"; else refuse "no login"; fi
+  ;;
 unauthorized)
   ended failed '{"message":"unexpected status 401 Unauthorized","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":401}}}'
   ;;

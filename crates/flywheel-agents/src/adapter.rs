@@ -11,6 +11,13 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub const COMMIT_INSTRUCTIONS: &str = "You are working unattended in your own git worktree. Only \
+committed work counts: uncommitted changes are never landed. When the work is done and before your \
+final reply, commit it on the current branch with `git add` for the files you meant to change and \
+`git commit`, following the repository's commit message rules, then check that `git status --short` \
+shows nothing of yours left over. Do not push, merge, or switch branches. If the task asks for no \
+file changes, do not commit.";
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiscoveryContext {
     pub working_directory: Option<PathBuf>,
@@ -153,6 +160,10 @@ pub trait AgentAdapter: Send + Sync {
         false
     }
 
+    fn worker_instructions(&self) -> Option<&'static str> {
+        None
+    }
+
     fn classify_fault(&self, _evidence: &FaultEvidence) -> Option<AgentFault> {
         None
     }
@@ -206,5 +217,16 @@ mod tests {
             serde_json::to_value(&deny).unwrap(),
             json!({"behavior": "deny", "message": "no", "interrupt": true})
         );
+    }
+
+    #[test]
+    fn only_agents_that_need_telling_are_told_to_commit() {
+        let registry = crate::default_registry();
+        for (agent_id, told) in [("claude-code", false), ("codex", true), ("gemini", true)] {
+            let adapter = registry.get(agent_id).unwrap();
+            assert_eq!(adapter.worker_instructions().is_some(), told, "{agent_id}");
+            let capabilities = adapter.descriptor().capabilities;
+            assert_eq!(capabilities.continues_conversations, told, "{agent_id}");
+        }
     }
 }

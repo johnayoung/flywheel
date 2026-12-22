@@ -29,8 +29,8 @@ pub mod usage;
 
 pub use adapter::{
     AdapterServices, AgentAdapter, AgentControl, AgentModeOption, AgentOptions, ApprovalDecision,
-    ApprovalRequest, ApprovalResolver, DiscoveryContext, ModelOption, PluginLoadFailure,
-    ReasoningOption, RunningAgent, deny_all_resolver,
+    ApprovalRequest, ApprovalResolver, COMMIT_INSTRUCTIONS, DiscoveryContext, ModelOption,
+    PluginLoadFailure, ReasoningOption, RunningAgent, deny_all_resolver,
 };
 pub use capabilities::AgentCapabilities;
 pub use config::{AdapterOptions, AgentConfiguration, AuthenticationPolicy, PermissionPolicy};

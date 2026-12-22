@@ -221,6 +221,10 @@ fn reached(snapshot: &Value) -> bool {
         .is_some_and(|kind| !kind.is_null())
 }
 
+fn window_reached(snapshot: &Value) -> bool {
+    snapshot.get("rateLimitReachedType").and_then(Value::as_str) == Some("rate_limit_reached")
+}
+
 fn exhausted(window: &Value) -> bool {
     used_percent(window) >= EXHAUSTED_PERCENT
 }
@@ -273,6 +277,13 @@ impl RateLimits {
         Some(rate_event(native_type, status, snapshot, window, None))
     }
 
+    pub fn knows_reset(&self, message: &str) -> bool {
+        self.rejected("", message)
+            .payload
+            .get("resets_at_epoch")
+            .is_some_and(|reset| !reset.is_null())
+    }
+
     pub fn rejected(&self, native_type: &str, message: &str) -> AgentEvent {
         let mut recent = self.snapshots.iter().rev().map(|(_, s)| s);
         let snapshot = recent
@@ -283,7 +294,7 @@ impl RateLimits {
             native_type,
             "rejected",
             snapshot,
-            binding_window(snapshot).filter(|w| exhausted(w)),
+            binding_window(snapshot).filter(|w| exhausted(w) || window_reached(snapshot)),
             from_text,
         )
     }
@@ -301,7 +312,7 @@ fn rate_event(
         native_type,
         json!({
             "resets_at_epoch": window
-                .filter(|w| exhausted(w))
+                .filter(|w| exhausted(w) || status == "rejected")
                 .and_then(|w| w.get("resetsAt"))
                 .and_then(Value::as_f64)
                 .or(fallback_reset),

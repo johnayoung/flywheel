@@ -12,7 +12,10 @@ pub use options::GeminiOptions;
 pub use probe::{probe_gemini, probe_gemini_in};
 
 use crate::BoxFuture;
-use crate::adapter::{AdapterServices, AgentAdapter, AgentOptions, DiscoveryContext, RunningAgent};
+use crate::adapter::{
+    AdapterServices, AgentAdapter, AgentOptions, COMMIT_INSTRUCTIONS, DiscoveryContext,
+    RunningAgent,
+};
 use crate::capabilities::AgentCapabilities;
 use crate::errors::AgentError;
 use crate::hosts::LocalHost;
@@ -26,6 +29,7 @@ fn capabilities() -> AgentCapabilities {
     AgentCapabilities {
         native_resume: true,
         native_fork: true,
+        continues_conversations: true,
         cancellation: true,
         mid_turn_interrupt: true,
         mid_turn_model_change: true,
@@ -105,6 +109,10 @@ impl AgentAdapter for GeminiAdapter {
 
     fn reports_every_turn_end(&self) -> bool {
         true
+    }
+
+    fn worker_instructions(&self) -> Option<&'static str> {
+        Some(COMMIT_INSTRUCTIONS)
     }
 
     fn classify_fault(&self, evidence: &FaultEvidence) -> Option<AgentFault> {

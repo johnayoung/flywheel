@@ -22,10 +22,13 @@ use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::time::Instant;
 
 const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_EXIT_GRACE: Duration = Duration::from_secs(30);
+const RATE_LIMITS_READ: &str = "account/rateLimits/read";
+const LIMIT_RESET_TIMEOUT: Duration = Duration::from_secs(20);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 
 const DELTA_NOTIFICATIONS: [&str; 6] = [
@@ -310,6 +313,7 @@ pub struct AppServerAgent {
     unanswered: HashSet<u64>,
     normalizer: ThreadNormalizer,
     queue: VecDeque<AgentEvent>,
+    held_lines: VecDeque<String>,
     failure: Option<AgentError>,
     approval_resolver: ApprovalResolver,
     approval_timeout: Duration,
@@ -351,6 +355,7 @@ pub async fn start_app_server_agent(
         unanswered: HashSet::new(),
         normalizer: ThreadNormalizer::new(cfg.max_turns, options.partial_messages),
         queue: options.warning_events().into(),
+        held_lines: VecDeque::new(),
         failure: None,
         approval_resolver: services.approval_resolver.clone(),
         approval_timeout: cfg.option_duration("approval_timeout_seconds", DEFAULT_APPROVAL_TIMEOUT),
@@ -385,8 +390,12 @@ impl AppServerAgent {
                 return Err(failure);
             }
             let awaited = self.handshake_step().map(|(step, _)| step);
-            let Some(line) = self.wire.next_frame(awaited).await? else {
-                return Ok(None);
+            let line = match self.held_lines.pop_front() {
+                Some(line) => line,
+                None => match self.wire.next_frame(awaited).await? {
+                    Some(line) => line,
+                    None => return Ok(None),
+                },
             };
             if let Err(err) = self.feed_line(&line).await {
                 self.rpc.close("agent stream failed");
@@ -445,8 +454,37 @@ impl AppServerAgent {
                 self.server_request(&id, &method, &params).await?;
             }
             Some(Incoming::Notification { method, params }) => {
+                if self.normalizer.needs_limit_reset(&method, &params) {
+                    self.ask_for_limit_reset().await?;
+                }
                 let outcome = self.normalizer.notification(&method, &params);
                 self.settle(outcome)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn ask_for_limit_reset(&mut self) -> Result<(), AgentError> {
+        let asked = self.rpc.send(RATE_LIMITS_READ, Value::Null)?;
+        self.rate_limits_id = Some(asked);
+        let deadline = Instant::now() + LIMIT_RESET_TIMEOUT;
+        while self.rate_limits_id == Some(asked) {
+            let Ok(read) = tokio::time::timeout_at(deadline, self.wire.next_frame(None)).await
+            else {
+                self.rate_limits_id = None;
+                self.unanswered.insert(asked);
+                break;
+            };
+            let Some(line) = read? else {
+                break;
+            };
+            let answer = parse_object_line(&line).ok().flatten();
+            match answer.as_ref().and_then(parse_incoming) {
+                Some(Incoming::Response { id, result }) if id == asked => {
+                    self.wire.record(&line, None);
+                    self.response(id, result)?;
+                }
+                _ => self.held_lines.push_back(line),
             }
         }
         Ok(())
@@ -480,10 +518,15 @@ impl AppServerAgent {
             self.rate_limits_id = None;
             if let Ok(answer) = result {
                 let snapshot = answer.get("rateLimits").unwrap_or(&Value::Null);
-                let events = self
-                    .normalizer
-                    .rate_limits(snapshot, "account/rateLimits/read");
+                let events = self.normalizer.rate_limits(snapshot, RATE_LIMITS_READ);
                 self.queue.extend(events);
+                if self.phase == Phase::Running {
+                    let others = answer.get("rateLimitsByLimitId").and_then(Value::as_object);
+                    for snapshot in others.into_iter().flat_map(|map| map.values()) {
+                        let events = self.normalizer.rate_limits(snapshot, RATE_LIMITS_READ);
+                        self.queue.extend(events);
+                    }
+                }
             }
             return Ok(true);
         }
@@ -494,7 +537,7 @@ impl AppServerAgent {
             Phase::Initializing(expected) if expected == id => {
                 result.map_err(|e| startup_error("initialize", &e))?;
                 self.rpc.notify("initialized", None)?;
-                self.rate_limits_id = Some(self.rpc.send("account/rateLimits/read", Value::Null)?);
+                self.rate_limits_id = Some(self.rpc.send(RATE_LIMITS_READ, Value::Null)?);
                 if self.options.mcp_strict {
                     let params =
                         json!({"includeLayers": false, "cwd": self.request.working_directory});

@@ -23,6 +23,7 @@ fn capabilities() -> AgentCapabilities {
     AgentCapabilities {
         native_resume: true,
         native_fork: true,
+        continues_conversations: false,
         cancellation: true,
         mid_turn_interrupt: true,
         mid_turn_model_change: true,

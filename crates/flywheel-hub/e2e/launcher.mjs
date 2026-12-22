@@ -395,6 +395,7 @@ try {
   check(unnamed.length === 0, `every field has a name for a screen reader (${unnamed})`);
   for (const theme of ["dark", "light"]) {
     await page.evaluate((t) => document.documentElement.setAttribute("data-theme", t), theme);
+    await page.waitForTimeout(400);
     await page.screenshot({ path: path.join(out, `desktop-launcher-${theme}.png`) });
   }
 
@@ -419,8 +420,11 @@ try {
   await pp.waitForSelector("#ns-folder-pop:popover-open");
   await pp.locator(".repo-choice", { hasText: "fjord" }).first().scrollIntoViewIfNeeded();
   const list = await pp.evaluate(() => {
-    const r = document.querySelector("#ns-folder-pop").getBoundingClientRect();
-    return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth;
+    const pop = document.querySelector("#ns-folder-pop");
+    const folders = pop.querySelector(".repo-list");
+    const r = pop.getBoundingClientRect();
+    return r.top >= 0 && r.bottom <= innerHeight && r.left >= 0 && r.right <= innerWidth
+      && pop.scrollHeight <= pop.clientHeight && folders.scrollHeight > folders.clientHeight && getComputedStyle(folders).overflowY === "auto";
   });
   await pp.screenshot({ path: path.join(out, "phone-launcher-folder.png") });
   await pp.locator(".repo-choice", { hasText: "fjord" }).first().tap();

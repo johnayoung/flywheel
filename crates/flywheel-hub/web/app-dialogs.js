@@ -417,13 +417,18 @@ function selectedKind() {
   return checked ? checked.value : "shell";
 }
 
+const kindsHere = () => {
+  const workspace = workspaceById($("#session-workspace").value);
+  return (state.kindsBy && state.kindsBy[(workspace && workspace.machine) || ""]) || state.kinds || [{ kind: "shell", available: true, program: null }];
+};
+
 function renderKinds(kinds, preferred) {
   const usable = kinds.filter((k) => k.available).map((k) => k.kind);
   const pick = usable.includes(preferred) ? preferred : usable[0] || "shell";
   const cards = kinds.map((k) =>
     el(
       "label",
-      { className: `kind-card ${k.kind}` },
+      { className: `kind-card ${k.kind}`, title: k.available ? (k.program || "") : `${k.kind} is not on the hub's PATH` },
       el("input", {
         type: "radio",
         name: "kind",
@@ -434,23 +439,64 @@ function renderKinds(kinds, preferred) {
       }),
       icon(glyphFor(k.kind)),
       el("span", { className: "kind-name", textContent: window.FwHubAgents.label(k.kind) }),
-      el("span", {
-        className: "kind-prog",
-        textContent: k.available ? k.program || k.kind : "not installed",
-        title: k.available ? (k.program || "") : `${k.kind} is not on the hub's PATH`,
-      }),
+      k.available ? null : el("span", { className: "kind-missing", textContent: "not installed" }),
     ));
-  $("#kind-picker").replaceChildren(el("legend", { className: "field-label", textContent: "Runs" }), ...cards);
-  launcher.setKind(selectedKind());
+  $("#kind-picker").replaceChildren(...cards);
+  if (launcher.kind() !== selectedKind()) launcher.setKind(selectedKind());
 }
 $("#kind-picker").addEventListener("change", () => launcher.setKind(selectedKind()));
+
+const folderPop = $("#ns-folder-pop");
+const folderButton = $("#ns-folder");
+
+function placeFolderPop() {
+  const rect = folderButton.closest(".ns-row").getBoundingClientRect();
+  const view = window.visualViewport;
+  const height = view ? view.height + view.offsetTop : window.innerHeight;
+  const below = height - rect.bottom - 8;
+  const above = rect.top - 8;
+  const up = above > below && below < 320;
+  folderPop.style.left = `${rect.left}px`;
+  folderPop.style.width = `${rect.width}px`;
+  folderPop.style.top = up ? "auto" : `${rect.bottom + 2}px`;
+  folderPop.style.bottom = up ? `${window.innerHeight - rect.top + 2}px` : "auto";
+  folderPop.style.maxHeight = `${Math.max(160, Math.min(420, up ? above : below))}px`;
+}
+folderPop.addEventListener("beforetoggle", (event) => {
+  if (event.newState === "open") placeFolderPop();
+});
+folderPop.addEventListener("toggle", (event) => {
+  if (event.newState !== "open") return;
+  const checked = folderPop.querySelector('input[name="repo"]:checked');
+  const filter = window.matchMedia("(pointer: coarse)").matches ? null : folderPop.querySelector(".repo-filter");
+  if (checked) checked.scrollIntoView({ block: "nearest" });
+  const target = filter || checked || $("#session-workspace");
+  target.focus({ preventScroll: true });
+});
+window.addEventListener("resize", () => {
+  if (folderPop.matches(":popover-open")) placeFolderPop();
+});
+if (window.visualViewport) window.visualViewport.addEventListener("resize", () => {
+  if (folderPop.matches(":popover-open")) placeFolderPop();
+});
+folderPop.addEventListener("click", (event) => {
+  if (!event.pointerType || !event.target.closest(".repo-choice:not(.missing)")) return;
+  setTimeout(() => folderPop.hidePopover(), 0);
+});
+
+function showFolder(workspace, folder) {
+  const label = folder ? folderLabel(folder) : "";
+  const name = !workspace ? "" : !folder ? `${workspace.name}: no folder here` : label === workspace.name ? label : `${workspace.name} / ${label}`;
+  $("#ns-folder-name").textContent = name;
+  $("#ns-folder-path").textContent = folder ? window.FwHubFmt.pathTail(folder.path) : "";
+  folderButton.title = folder ? folder.path : "";
+}
 
 function renderRepoPicker() {
   const workspace = workspaceById($("#session-workspace").value);
   const picker = $("#repo-picker");
-  const legend = el("legend", { className: "field-label", textContent: "In folder" });
   if (!workspace) {
-    picker.replaceChildren(legend);
+    picker.replaceChildren();
     return;
   }
   const attached = sessionById(state.attached);
@@ -511,7 +557,7 @@ function renderRepoPicker() {
     })
     : null;
   list.classList.toggle("long", !!filter);
-  picker.replaceChildren(legend, ...(filter ? [filter] : []), list);
+  picker.replaceChildren(...(filter ? [filter] : []), list);
   pickedFolderChanged();
 }
 
@@ -519,6 +565,7 @@ function pickedFolderChanged() {
   const workspace = workspaceById($("#session-workspace").value);
   const checked = sessionForm.querySelector('input[name="repo"]:checked');
   const folder = workspace && checked ? workspace.folders.find((f) => f.path === checked.value) : null;
+  showFolder(workspace, folder);
   worktrees.setFolder(folder || null);
   launcher.setFolder(folder ? folder.path : null);
   updateSessionPlaceholder();
@@ -526,8 +573,7 @@ function pickedFolderChanged() {
 
 function defaultSessionName(workspaceId, kind) {
   const workspace = workspaceById(workspaceId);
-  const kinds = (state.kindsBy && state.kindsBy[(workspace && workspace.machine) || ""]) || state.kinds || [];
-  const found = kinds.find((k) => k.kind === kind);
+  const found = kindsHere().find((k) => k.kind === kind);
   const shown = (window.FwHubAgents.of(kind) || {}).sessionName;
   const program = shown || (found && found.program ? basename(found.program) : kind);
   const machine = (workspace && workspace.machine) || "";
@@ -563,24 +609,24 @@ async function openSessionDialog(workspaceId, place) {
     })),
   );
   launcher.reset(target.id);
-  renderKinds(
-    (state.kindsBy && state.kindsBy[target.machine || ""]) || state.kinds || [{ kind: "shell", available: true, program: null }],
-    store.get("kind", "shell"),
-  );
+  renderKinds(kindsHere(), store.get("kind", "shell"));
+  launcher.setKind(selectedKind());
   renderRepoPicker();
   $("#session-place").value = place || "pane";
   placePickChanged();
   $("#dlg-session").showModal();
-  const first = sessionForm.querySelector('input[name="kind"]:checked');
-  if (first) first.focus();
+  launcher.focus();
+  await reloadKinds(state.kinds ? null : store.get("kind", "shell"));
+}
+
+async function reloadKinds(preferred) {
+  const before = JSON.stringify(kindsHere());
   const kinds = await loadKinds();
-  if ($("#dlg-session").open) {
-    const keep = selectedKind();
-    renderKinds(kinds, keep);
-    updateSessionPlaceholder();
-    const checked = sessionForm.querySelector('input[name="kind"]:checked');
-    if (checked && sessionForm.contains(document.activeElement) === false) checked.focus();
-  }
+  if (!$("#dlg-session").open || (JSON.stringify(kinds) === before && $("#kind-picker input"))) return;
+  const focused = $("#kind-picker").contains(document.activeElement);
+  renderKinds(kinds, preferred || selectedKind());
+  updateSessionPlaceholder();
+  if (focused || !sessionForm.contains(document.activeElement)) launcher.focus();
 }
 
 function placePickChanged() {
@@ -589,23 +635,32 @@ function placePickChanged() {
   $("#place-pick").hidden = !usable;
 }
 $("#session-workspace").addEventListener("change", () => {
-  launcher.reset($("#session-workspace").value);
+  const keep = selectedKind();
+  launcher.setWorkspace($("#session-workspace").value);
   renderRepoPicker();
   placePickChanged();
-  const keep = selectedKind();
-  loadKinds().then((kinds) => {
-    if ($("#dlg-session").open) renderKinds(kinds, keep);
-  });
+  renderKinds(kindsHere(), keep);
+  reloadKinds(keep);
 });
+$("#dlg-session").addEventListener("click", (event) => {
+  if (event.target === event.currentTarget && launcher.hasPrompt()) event.stopImmediatePropagation();
+}, true);
+$("#session-submit kbd").textContent = IS_MAC ? "\u2318 Enter" : "Ctrl Enter";
 $("#repo-picker").addEventListener("change", pickedFolderChanged);
 $("#repo-picker").addEventListener("input", (event) => {
   if (event.target.matches(".repo-filter")) pickedFolderChanged();
 });
 $("#wt-pick").addEventListener("input", updateSessionPlaceholder);
 sessionForm.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" || event.isComposing || event.target.matches("button, select")) return;
-  if (event.target.matches("textarea") && !(event.ctrlKey || event.metaKey)) return;
-  if (event.target.closest("#tpl-save")) return;
+  if (event.key !== "Enter" || event.isComposing || event.target.closest("#tpl-save")) return;
+  if (!(event.ctrlKey || event.metaKey)) {
+    if (event.target.matches("button, select, textarea")) return;
+    if (folderPop.contains(event.target)) {
+      event.preventDefault();
+      folderPop.hidePopover();
+      return;
+    }
+  }
   event.preventDefault();
   sessionForm.requestSubmit();
 });
@@ -631,12 +686,16 @@ sessionForm.addEventListener("submit", async (event) => {
       store.set("repo-choice", state.repoChoice);
     }
     store.set("kind", kind);
+    launcher.remember();
     const pick = $("#place-pick").hidden ? "pane" : $("#session-place").value;
     const place = pick === "tab" ? { newTab: true } : pick === "right" || pick === "down" ? { split: pick } : {};
     $("#dlg-session").close("ok");
     await createSession(body, place);
   } catch (error) {
-    if (!$("#dlg-session").open) $("#dlg-session").showModal();
+    if (!$("#dlg-session").open) {
+      $("#dlg-session").showModal();
+      launcher.focus();
+    }
     $("#session-error").textContent = error.message;
   } finally {
     submit.disabled = worktrees.blocked();

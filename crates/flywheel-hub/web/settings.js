@@ -412,7 +412,7 @@ window.FwHubSettings = function (ctx) {
       () => rawApi("POST", accountPath(kind), kind === "claude" ? { name, token, replace } : { name }),
       kind !== "claude"
         ? `Added ${name}: run its sign-in command on the hub's machine, then check it.`
-        : replace ? `Replaced ${name}'s token.` : `Added ${name}: pick it in the new-session form's Account.`,
+        : replace ? `Replaced ${name}'s token.` : `Added ${name}: pick it in the new-session form's Login.`,
     );
 
   const removeAccount = (kind, name) =>
@@ -546,7 +546,7 @@ window.FwHubSettings = function (ctx) {
       about: () => [
         "Run another Claude subscription beside your login: sign in as it, run ",
         el("code", { textContent: "claude setup-token" }),
-        ", paste the token here. A Claude session launched with it (the new-session form's Account) bills that account; settings, MCP, and transcripts stay shared. Tokens are stored on the hub (0600) and never shown again.",
+        ", paste the token here. A Claude session launched with it (the new-session form's Login) bills that account; settings, MCP, and transcripts stay shared. Tokens are stored on the hub (0600) and never shown again.",
       ],
       none: "No accounts: sessions use the CLI's own login.",
       add: "Add account",

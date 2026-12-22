@@ -10,9 +10,12 @@ window.FwHubWorktree = function (ctx) {
   const baseInput = $("#wt-base");
   const bases = $("#wt-bases");
   const note = $("#wt-note");
+  const what = $("#wt-what");
   const launch = $("#session-submit");
   const launchError = $("#session-error");
 
+  const OFF = "in a new folder and branch";
+  toggle.setAttribute("aria-label", "In a new sibling worktree");
   const form = {
     folder: null,
     seq: 0,
@@ -28,6 +31,11 @@ window.FwHubWorktree = function (ctx) {
     note.className = `wt-note${tone ? ` ${tone}` : ""}`;
   }
 
+  function setWhat(text, title) {
+    what.textContent = toggle.checked ? "" : text;
+    toggle.parentElement.title = title || "";
+  }
+
   const pathLine = (path) => el("code", { className: "path-tail", textContent: pathTail(path), title: path });
 
   function setBlocked(blocked) {
@@ -41,7 +49,8 @@ window.FwHubWorktree = function (ctx) {
 
   function showFields() {
     fields.hidden = !toggle.checked;
-    box.classList.toggle("on", toggle.checked);
+    box.classList.toggle("set", toggle.checked);
+    if (!toggle.disabled) setWhat(OFF);
   }
 
   function setFolder(folder) {
@@ -53,10 +62,14 @@ window.FwHubWorktree = function (ctx) {
     if (!git) toggle.checked = false;
     showFields();
     if (!git) {
+      clearTimeout(form.timer);
+      form.seq++;
       setBlocked(false);
-      setNote(folder ? "Worktrees need a git folder; this one is a plain directory." : "", "");
+      setNote("", "");
+      setWhat(folder ? "needs a git folder; this one is not" : "");
       return;
     }
+    setWhat(OFF);
     if (changed) {
       bases.replaceChildren();
       form.defaultBase = "";
@@ -101,12 +114,13 @@ window.FwHubWorktree = function (ctx) {
     if (seq !== form.seq) return;
     setBlocked(toggle.checked && !!view.error);
     form.defaultBase = view.default_base || "";
-    baseInput.placeholder = form.defaultBase ? `${form.defaultBase} (current branch)` : "HEAD";
+    baseInput.placeholder = `from ${form.defaultBase || "HEAD"}`;
     bases.replaceChildren(...(view.branches || []).map((b) => el("option", { value: b })));
     if (!toggle.checked) {
-      setNote(view.dir ? ["Sibling worktrees go in", pathLine(`${view.dir}/`)] : view.error || "", view.dir ? "" : "bad");
+      setNote(view.dir ? "" : view.error || "", view.dir ? "" : "bad");
+      setWhat(OFF, view.dir ? `Sibling worktrees go in ${view.dir}/` : "");
     } else if (view.plan) {
-      setNote([pathLine(view.plan.path), `on new branch ${view.plan.branch}, from ${view.plan.base}`], "ok");
+      setNote([el("span", { textContent: `new branch ${view.plan.branch} from ${view.plan.base}, in` }), pathLine(view.plan.path)], "ok");
     } else if (view.error) {
       setNote(view.error, "bad");
     } else {

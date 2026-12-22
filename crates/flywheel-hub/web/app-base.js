@@ -576,7 +576,7 @@ const notify = window.FwHubNotify({
 });
 const worktrees = window.FwHubWorktree({ $, el, icon, api });
 const launcher = window.FwHubLauncher({
-  $, el, api, state, worktrees, age,
+  $, el, api, state, store, worktrees, age,
   defer: (key, fn) => net.defer(key, fn),
   agentDefaults: (kind) => ({
     model: settings.get(`agents.${kind}.model`, "") || "",
@@ -592,9 +592,12 @@ const launcher = window.FwHubLauncher({
   selectedKind: () => selectedKind(),
   selectKind: (kind) => {
     const radio = sessionForm.querySelector(`input[name="kind"][value="${kind}"]`);
-    if (radio && !radio.disabled) radio.checked = true;
+    if (!radio || radio.disabled) return false;
+    radio.checked = true;
     updateSessionPlaceholder();
+    return true;
   },
+  programOf: (kind) => (kindsHere().find((k) => k.kind === kind) || {}).program || "",
   refresh: () => refresh(),
   createSession: (body, place) => createSession(body, place),
   onRollups: () => {

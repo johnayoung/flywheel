@@ -1029,7 +1029,10 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       });
     };
     const account = ctx.$("#sc-account");
-    account.onchange = () => list(agent.value, account.value || (agent.value === session.kind ? session.account || "" : ""));
+    account.onchange = () => {
+      models.show(null);
+      list(agent.value, account.value || (agent.value === session.kind ? session.account || "" : ""));
+    };
     const sync = () => {
       const kind = agent.value;
       const same = kind === session.kind;

@@ -945,18 +945,31 @@ window.FwHubFlywheel = function (ctx) {
 
   const modelText = (kind) => (kind ? `default ${window.FwHubAgents.label(kind)} model` : "project's model");
 
+  let accountsAsked = 0;
+
   async function loadAccounts(key) {
+    const asked = ++accountsAsked;
     const workspace = (ui.workspaceId && workspaceById(ui.workspaceId)) || workspaceFor(key);
     const workspaceId = workspace ? workspace.id : null;
     const shared = window.FwHubAccounts;
-    const agents = (await shared.agents(api, via(key))).filter((a) => a.supported);
-    if (ui.folder !== key) return;
+    const all = shared.agents(api, via(key));
     const remembered = workspaceId ? shared.read(workerAccountKey(workspaceId)) ?? `claude/${shared.remembered(workspaceId)}` : "";
-    const worker = { run: "", model: "", effort: "" };
-    ui.runs = { folder: key, workspaceId, agents, worker, autopilot: { run: "", model: "", effort: "" } };
-    const picked = runOf(remembered);
-    if (picked && (!picked.account || shared.ready(picked.account))) worker.run = remembered;
-    renderDrawer();
+    const [kind, name] = remembered.split("/");
+    const unchecked = name && kind !== "claude" ? [{ kind, supported: true, note: "", accounts: [{ name }] }] : [];
+    const runs = { folder: key, workspaceId, agents: [], worker: { run: "", model: "", effort: "" }, autopilot: { run: "", model: "", effort: "" }, picked: false };
+    const listed = (agents) => {
+      if (asked !== accountsAsked || ui.folder !== key) return;
+      ui.runs = runs;
+      runs.agents = agents.filter((a) => a.supported);
+      const known = runOf(remembered);
+      const run = known && (!known.account || shared.ready(known.account)) ? remembered : "";
+      if (!runs.picked && run !== runs.worker.run) Object.assign(runs.worker, { run, model: "" });
+      const open = document.activeElement;
+      if (open && open.matches("select.fw-account")) open.addEventListener("blur", () => setTimeout(renderDrawer), { once: true });
+      else renderDrawer();
+    };
+    listed([...(await shared.agents(api, via(key), "claude")), ...unchecked]);
+    listed(await all);
   }
 
   function runOf(value) {
@@ -1021,6 +1034,7 @@ window.FwHubFlywheel = function (ctx) {
     run.addEventListener("change", () => {
       pick.run = run.value;
       pick.model = "";
+      if (runs && daemon === "worker") runs.picked = true;
       if (daemon === "worker" && runs && runs.workspaceId) shared.write(workerAccountKey(runs.workspaceId), run.value);
       sync();
     });

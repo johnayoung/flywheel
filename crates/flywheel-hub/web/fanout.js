@@ -817,11 +817,17 @@ window.FwHubFanout = function (ctx) {
       row.hidden = true;
       return row;
     });
-    window.FwHubAccounts.agents(api).then((agents) => permissions.forEach((p, i) => {
+    const listAccounts = (agents) => permissions.forEach((p, i) => {
       const known = agents.find((a) => a.kind === p.agent.kind);
-      window.FwHubAccounts.fill(p.account, el, known ? known.accounts : [], "");
-      accountFields[i].hidden = !known || !known.accounts.length;
-    }));
+      if (!known) return;
+      window.FwHubAccounts.fill(p.account, el, known.accounts, p.account.value);
+      accountFields[i].hidden = !known.accounts.length;
+    });
+    const everyAccount = window.FwHubAccounts.agents(api);
+    window.FwHubAccounts.agents(api, "", "claude")
+      .then(listAccounts)
+      .then(() => everyAccount)
+      .then((agents) => listAccounts(agents.filter((a) => a.kind !== "claude")));
     optionFields[0].push(field("Grader timeout", "seconds, each", timeout));
     const permissionRows = optionFields.map((row) => el("div", { className: "fo-two" }, row));
     const formNode = el(

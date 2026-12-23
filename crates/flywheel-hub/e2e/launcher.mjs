@@ -402,6 +402,53 @@ try {
     await page.screenshot({ path: path.join(out, `desktop-launcher-${theme}.png`) });
   }
 
+  const lists = await openHub({ viewport: { width: 1440, height: 900 } });
+  const lp = lists.page;
+  let release;
+  const held = () => new Promise((r) => (release = r));
+  let gate = held();
+  await lists.context.route(/\/api\/accounts$/, async (route) => {
+    await gate;
+    await route.fallback();
+  });
+  await lists.context.route(/\/api\/flywheel\/panel\?/, (route) => route.fulfill({
+    json: { folder: dirs.atlas, source: ".flywheel.toml", store: "", worker: {}, autopilot: {}, phases: [], runs: [], live: [], claims: [], alerts: [], pauses: [] },
+  }));
+  const optionsOf = (sel) => lp.evaluate((q) => [...(document.querySelector(q)?.options || [])].map((o) => o.value), sel);
+  const drawer = async (remembered) => {
+    await lp.evaluate(({ id, folder, value }) => {
+      flywheel.close();
+      localStorage.setItem(`fw-hub.worker-account.${id}`, value);
+      flywheel.open(folder, id);
+    }, { id: ws.id, folder: dirs.atlas, value: remembered });
+    await until("the drawer lists Claude's logins", async () => (await optionsOf("[data-fw-worker-account]")).includes("claude/work"), 5000);
+  };
+  const runNow = () => lp.locator("[data-fw-worker-account]").inputValue();
+  await drawer("codex/work");
+  check(!(await optionsOf("[data-fw-worker-account]")).includes("gemini/work") && await runNow() === "codex/work", "worker drawer: Claude's logins show before Codex answers, the remembered Codex login kept");
+  await lp.locator("[data-fw-worker-account]").selectOption("claude/work");
+  release();
+  await lp.locator("[data-fw-worker-account]").blur();
+  await until("the other agents' logins arrive", async () => (await optionsOf("[data-fw-worker-account]")).includes("codex/work"), 5000);
+  check(await runNow() === "claude/work", "worker drawer: a login picked while Codex was checked stays picked");
+  gate = held();
+  await drawer("codex/stale");
+  check(await runNow() === "codex/stale", "worker drawer: a remembered login shows while it is checked");
+  release();
+  await until("the check answers", async () => await runNow() === "", 5000).catch(() => {});
+  check(await runNow() === "", "worker drawer: a remembered login that is signed out is dropped once known");
+  gate = held();
+  await lp.evaluate((id) => { flywheel.close(); fanout.openLaunch(id); }, ws.id);
+  const claudeLogin = 'select[aria-label="Claude Code account"], select[aria-label="Claude account"]';
+  const codexLogin = 'select[aria-label="Codex account"]';
+  await until("the fan-out form lists Claude's logins", async () => (await optionsOf(claudeLogin)).includes("work"), 5000).catch(() => {});
+  check((await optionsOf(claudeLogin)).includes("work") && !(await optionsOf(codexLogin)).includes("work"), "fan-out: Claude's logins do not wait for Codex");
+  await lp.evaluate((sel) => { document.querySelector(sel).value = "work"; }, claudeLogin);
+  release();
+  await until("Codex's logins arrive", async () => (await optionsOf(codexLogin)).includes("work"), 5000).catch(() => {});
+  check((await optionsOf(codexLogin)).includes("work") && await lp.locator(claudeLogin).inputValue() === "work", "fan-out: Codex's logins join, the Claude pick stays");
+  await lists.context.close();
+
   const phone = await openHub({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const pp = phone.page;
   await steadyChecks(pp, phone.net, "phone");

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use clap::Args;
+use flywheel_core::lifecycle::estimate_mark;
 use flywheel_eval::estimate::{self, History};
 use flywheel_eval::oracle::Oracle;
 use flywheel_eval::proc::{self, Locking, Spec};
@@ -173,9 +174,10 @@ fn print_estimate(
     tasks: usize,
     k: u32,
 ) {
+    let mark = estimate_mark(e.cost_estimated, e.mean_usd);
     let _ = writeln!(
         out,
-        "{} trials: ${:.2} expected, ${:.2} at P90 (cost CV {:.0}%); about {:.1} h of wall time",
+        "{} trials: {mark}${:.2} expected, {mark}${:.2} at P90 (cost CV {:.0}%); about {:.1} h of wall time",
         e.cells,
         e.mean_usd,
         e.p90_usd,
@@ -220,6 +222,9 @@ pub(crate) fn estimate(ctx: &Ctx, a: &EstimateArgs, out: &mut dyn Write) -> Resu
     let hashes: Vec<String> = variants.iter().map(|v| v.hash.clone()).collect();
     let e = estimate::estimate(&manifest, &hashes, a.k, a.parallel, &history);
     print_estimate(out, &e, &history, ids.len(), a.k);
+    if let Err(why) = refuse_unpriced(&variants) {
+        writeln!(out, "{why}").ok();
+    }
     Ok(0)
 }
 
@@ -326,6 +331,39 @@ pub fn run_plan(plan_file: &Path, out: &mut dyn Write) -> Result<i32, String> {
     Ok(0)
 }
 
+pub fn refuse_unpriced(variants: &[ResolvedVariant]) -> Result<(), String> {
+    for v in variants.iter().filter(|v| !v.is_claude()) {
+        let why = match v.model.as_deref() {
+            None => "names no model, so its price is not known".to_owned(),
+            Some(model) if !crate::pricing::has_price(model) => {
+                format!("runs {model}, which has no known price")
+            }
+            Some(_) => continue,
+        };
+        return Err(format!(
+            "variant {} {why}, and {} reports no cost, so a budget cannot hold it. \
+             Set a model with a list price, or run it without --budget",
+            v.name, v.agent
+        ));
+    }
+    Ok(())
+}
+
+pub fn estimate_note(variants: &[ResolvedVariant]) -> Option<String> {
+    let runs = |agent: &str| variants.iter().any(|v| v.agent == agent);
+    let gemini = runs("gemini");
+    (gemini || runs("codex")).then(|| {
+        format!(
+            "costs marked ~ are estimates from list prices{}",
+            if gemini {
+                "; Gemini's can be low, because agy leaves out its subagents' tokens"
+            } else {
+                ""
+            }
+        )
+    })
+}
+
 fn hub_capture(state_dir: &Path) -> Result<serde_json::Value, String> {
     let endpoint = flywheel_hub::endpoint::Endpoint::running(state_dir)?
         .ok_or_else(|| format!("no hub runs for {}", state_dir.display()))?;
@@ -378,6 +416,9 @@ fn replay_run(
                 serde_json::from_str(&row.resolved_json).map_err(|e| e.to_string())?;
             variants.push(v);
         }
+        if a.budget.or(run.budget_usd).is_some() {
+            refuse_unpriced(&variants)?;
+        }
         if let Some(budget) = a.budget {
             store
                 .set_run_budget(run_id, Some(budget))
@@ -425,20 +466,34 @@ fn replay_run(
         {
             stats::Metric::parse(m)?;
         }
+        let unpriced = refuse_unpriced(&variants);
+        if a.budget.is_some() {
+            unpriced.clone()?;
+        }
         let history = History::from_trials(&all);
         let hashes: Vec<String> = variants.iter().map(|v| v.hash.clone()).collect();
         let sub = subset(&manifest, &ids);
         let e = estimate::estimate(&sub, &hashes, a.k, a.parallel, &history);
         print_estimate(out, &e, &history, ids.len(), a.k);
-        let budget = match a.budget {
-            Some(b) => b,
-            None if e.p90_usd > EXPLICIT_BUDGET_ABOVE => {
+        let budget = match (a.budget, &unpriced) {
+            (Some(b), _) => Some(b),
+            (None, Err(why)) if e.p90_usd > EXPLICIT_BUDGET_ABOVE => {
+                return Err(format!(
+                    "the estimate is ${:.2} at P90, above ${EXPLICIT_BUDGET_ABOVE:.0}, and needs a budget: {why}",
+                    e.p90_usd
+                ));
+            }
+            (None, Err(why)) => {
+                writeln!(out, "no spend cap: {why}").ok();
+                None
+            }
+            (None, Ok(())) if e.p90_usd > EXPLICIT_BUDGET_ABOVE => {
                 return Err(format!(
                     "the estimate is ${:.2} at P90, above ${EXPLICIT_BUDGET_ABOVE:.0}: pass --budget USD to go ahead",
                     e.p90_usd
                 ));
             }
-            None => (e.p90_usd * 1.1 * 100.0).ceil() / 100.0,
+            (None, Ok(())) => Some((e.p90_usd * 1.1 * 100.0).ceil() / 100.0),
         };
         for v in &variants {
             pin(&store, v)?;
@@ -453,7 +508,7 @@ fn replay_run(
             k: a.k,
             seed: a.seed,
             primary_metrics: a.primary.clone(),
-            budget_usd: Some(budget),
+            budget_usd: budget,
             pipeline: "full".into(),
             parallel: a.parallel,
             status: RunStatus::Running,
@@ -480,11 +535,15 @@ fn replay_run(
             .map_err(|e| e.to_string())?;
         let _ = writeln!(
             out,
-            "run {run_id}: {} cells, budget ${budget:.2}",
-            cells.len()
+            "run {run_id}: {} cells, {}",
+            cells.len(),
+            budget.map_or_else(|| "no budget".into(), |b| format!("budget ${b:.2}"))
         );
         (run, set_dir, manifest, variants)
     };
+    if let Some(note) = estimate_note(&variants) {
+        writeln!(out, "{note}").ok();
+    }
     for v in &variants {
         run_canary(ctx, v)?;
     }
@@ -537,7 +596,7 @@ fn replay_run(
     let progress = |p: &Progress| {
         let r = &p.row;
         eprintln!(
-            "[{}/{}] {:<44} {:<12} {:<12} {:>4} turns ${:>6.2}  spent ${:.2}",
+            "[{}/{}] {:<44} {:<12} {:<12} {:>4} turns {}${:>6.2}  spent {}${:.2}",
             p.done,
             p.total,
             r.trial_id,
@@ -547,7 +606,9 @@ fn replay_run(
                 _ => r.oracle.clone().unwrap_or_else(|| "-".into()),
             },
             r.turns,
+            estimate_mark(r.cost_estimated(), r.cost_usd),
             r.cost_usd,
+            estimate_mark(p.spent_estimated, p.spent),
             p.spent
         );
     };
@@ -584,9 +645,11 @@ fn replay_run(
             next_prior,
             remaining,
         } => {
+            let trials = store.trials(&run.run_id).map_err(|e| e.to_string())?;
+            let mark = estimate_mark(trials.iter().any(TrialRow::cost_estimated), spent);
             let _ = writeln!(
                 err,
-                "run {} paused at the budget: ${spent:.2} spent, the next cell is about ${next_prior:.2}, {remaining} cells left.\n\
+                "run {} paused at the budget: {mark}${spent:.2} spent, the next cell is about ${next_prior:.2}, {remaining} cells left.\n\
                  Continue with: fw eval replay --resume {} --budget USD",
                 run.run_id, run.run_id
             );
@@ -673,12 +736,16 @@ pub(crate) fn runs(ctx: &Ctx, a: &RunsArgs, out: &mut dyn Write) -> Result<i32, 
     for r in rows {
         let _ = writeln!(
             out,
-            "{:<32} {:<12} {:<8} {}/{} ${:.2}{}  {}",
+            "{:<32} {:<12} {:<8} {}/{} {}${:.2}{}  {}",
             r["run_id"].as_str().unwrap_or(""),
             r["set"].as_str().unwrap_or(""),
             r["status"].as_str().unwrap_or(""),
             r["done"],
             r["total"],
+            estimate_mark(
+                r["cost_estimated"] == true,
+                r["spent_usd"].as_f64().unwrap_or(0.0)
+            ),
             r["spent_usd"].as_f64().unwrap_or(0.0),
             r["budget_usd"]
                 .as_f64()
@@ -756,9 +823,12 @@ pub(crate) fn report(ctx: &Ctx, a: &ReportArgs, out: &mut dyn Write) -> Result<i
 #[derive(Debug, Args)]
 pub struct ReviewArgs {
     pub run: String,
-    /// The reader model.
-    #[arg(long, default_value = "haiku")]
-    pub model: String,
+    /// The agent that reads: claude or codex.
+    #[arg(long, default_value = "claude")]
+    pub agent: String,
+    /// The reader model [default: haiku; codex: gpt-6-luna].
+    #[arg(long)]
+    pub model: Option<String>,
     #[arg(long, default_value_t = 40)]
     pub max_turns: u32,
     /// Seed of the pass sample (runs with more than 200 passes).
@@ -783,6 +853,8 @@ pub struct DecideArgs {
 
 pub(crate) fn review(ctx: &Ctx, a: &ReviewArgs, out: &mut dyn Write) -> Result<i32, String> {
     use flywheel_eval::review;
+    use flywheel_eval::review::Reader;
+    let reader = reader(&a.agent, a.model.as_deref(), a.max_turns)?;
     let store = ctx.store()?;
     let run = store.run(&a.run).map_err(|e| e.to_string())?;
     let trials = store.trials(&a.run).map_err(|e| e.to_string())?;
@@ -792,14 +864,13 @@ pub(crate) fn review(ctx: &Ctx, a: &ReviewArgs, out: &mut dyn Write) -> Result<i
     } else {
         SetDir::frozen(&ctx.evals, &run.set_name, run.set_version)
     };
-    let reader = review::AgentReader::new(&a.model, a.max_turns, None);
     let picked = review::pick(&trials, a.seed);
     let _ = writeln!(
         out,
         "reading {} of {} trials with {}",
         picked.len(),
         trials.len(),
-        a.model
+        reader.model()
     );
     store
         .set_analysis_hash(&a.run, &review::analysis_hash())
@@ -852,7 +923,7 @@ pub(crate) fn review(ctx: &Ctx, a: &ReviewArgs, out: &mut dyn Write) -> Result<i
                 &a.run,
                 &flywheel_eval::store::ReviewRow {
                     trial_id: id.clone(),
-                    reader_model: reader_model_name(&reader),
+                    reader_model: reader.model(),
                     verdict,
                     confidence,
                     evidence_json: evidence,
@@ -865,7 +936,6 @@ pub(crate) fn review(ctx: &Ctx, a: &ReviewArgs, out: &mut dyn Write) -> Result<i
             .map_err(|e| e.to_string())?;
     }
     if !a.no_coordinator && !findings.is_empty() {
-        use flywheel_eval::review::Reader;
         match reader.read(&review::coordinator_prompt(&findings), &run_dir) {
             Ok(summary) => {
                 let path = review::summary_path(&run_dir);
@@ -887,9 +957,25 @@ pub(crate) fn review(ctx: &Ctx, a: &ReviewArgs, out: &mut dyn Write) -> Result<i
     Ok(0)
 }
 
-fn reader_model_name(reader: &flywheel_eval::review::AgentReader) -> String {
-    use flywheel_eval::review::Reader;
-    reader.model()
+fn reader(
+    agent: &str,
+    model: Option<&str>,
+    max_turns: u32,
+) -> Result<flywheel_eval::review::AgentReader, String> {
+    use flywheel_eval::review::{AgentReader, CODEX_READER_MODEL};
+    match agent {
+        "claude" | "claude-code" => Ok(AgentReader::new(model.unwrap_or("haiku"), max_turns, None)),
+        "codex" => {
+            let model = model.unwrap_or(CODEX_READER_MODEL);
+            Ok(AgentReader::codex(model, max_turns))
+        }
+        "gemini" => Err(format!(
+            "gemini cannot read transcripts: {}, so nothing would keep the reader from \
+             changing files. Use --agent claude or codex",
+            flywheel_agents::gemini::NO_READ_ONLY
+        )),
+        other => Err(format!("--agent {other:?}: claude or codex")),
+    }
 }
 
 pub(crate) fn decide(ctx: &Ctx, a: &DecideArgs, out: &mut dyn Write) -> Result<i32, String> {

@@ -27,6 +27,7 @@ use flywheel_core::audit::StopFlag;
 use flywheel_core::faults::{FaultClass, classify_error};
 use flywheel_core::harness::{DEFAULT_AGENT_ID, HarnessError, ShutdownSignal};
 use flywheel_core::invoker_client::ProgressProbe as CoreProgressProbe;
+use flywheel_core::lifecycle::estimate_mark;
 use flywheel_core::loaders::py_str_repr;
 use flywheel_core::telemetry_file::runs_dir_for_logs_root;
 use flywheel_core::workflow::{
@@ -118,8 +119,11 @@ pub fn format_heartbeat(row: &LiveRunRow, now: DateTime<Utc>) -> String {
         "working (iteration 1 in progress; totals land at iteration boundaries)".to_owned()
     } else {
         format!(
-            "tokens={} cost=${:.4} turns={}",
-            row.tokens_total, row.cost_usd_total, row.turns_total
+            "tokens={} cost={}${:.4} turns={}",
+            row.tokens_total,
+            estimate_mark(row.cost_estimated, row.cost_usd_total),
+            row.cost_usd_total,
+            row.turns_total
         )
     };
     let detail = truncate(&row.last_detail, HEARTBEAT_DETAIL_MAX_WIDTH);
@@ -2337,6 +2341,7 @@ mod tests {
             last_ts: Some(Utc::now()),
             tokens_total: 0,
             cost_usd_total: 0.0,
+            cost_estimated: false,
             turns_total: 0,
             iterations_completed,
             awaiting_instruction: None,

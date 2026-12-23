@@ -174,6 +174,7 @@ fn startup_failure(error_type: &str, message: String) -> CompletedRun {
         stop: Default::default(),
         usage: None,
         total_cost_usd: None,
+        cost_estimated: false,
         num_turns: None,
         native_session_id: None,
         tool_interactions: Vec::new(),

@@ -3,6 +3,7 @@ use crate::auth::{
     GEMINI_API_KEY_ENV, GOOGLE_CREDENTIALS_ENV, OAUTH_TOKEN_ENV, OPENAI_API_KEY_ENV,
 };
 use crate::submit::{ContainerConfig, ContainerLog, ContainerSubmitStrategy, HostInvokeBuilder};
+use flywheel_core::agents_invoke::{AgentCredential, CredentialSource};
 use flywheel_core::deadline_config::DeadlineClass;
 use flywheel_core::harness::DEFAULT_AGENT_ID;
 use flywheel_orchestrator::policy::WorkPolicy;
@@ -28,6 +29,11 @@ pub enum ConfigError {
     NoCodexCredential,
     #[error("{CODEX_LOGIN_DIR_ENV}={dir:?} {why}: sign in with `CODEX_HOME=DIR codex login`")]
     CodexLoginDir { dir: String, why: &'static str },
+    #[error(
+        "the Codex login at {dir:?} {why}, so --sandbox container cannot use it for --account: \
+         `fw hub account check NAME --agent codex` prints how to sign it in"
+    )]
+    CodexAccount { dir: String, why: &'static str },
     #[error(
         "the container backend found no Gemini credential: export {GEMINI_API_KEY_ENV}, or \
          {GEMINI_ADC_ENV}=true with {GOOGLE_CREDENTIALS_ENV} naming a credentials file. agy's \
@@ -118,20 +124,38 @@ fn set<'a>(env: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
     env.get(name).map(String::as_str).filter(|v| !v.is_empty())
 }
 
+fn codex_login(dir: &str) -> Result<ContainerAuth, &'static str> {
+    let path = std::path::Path::new(dir);
+    if !path.is_absolute() {
+        return Err("is not an absolute path");
+    }
+    if !path.join("auth.json").is_file() {
+        return Err("holds no Codex login");
+    }
+    Ok(ContainerAuth::codex_login(dir))
+}
+
+fn account_auth(policy: &WorkPolicy) -> Result<Option<ContainerAuth>, ConfigError> {
+    let Some(AgentCredential {
+        source: CredentialSource::HomeDir(dir),
+        ..
+    }) = &policy.agent_credential
+    else {
+        return Ok(None);
+    };
+    let dir = dir.display().to_string();
+    match codex_login(&dir) {
+        Ok(auth) => Ok(Some(auth)),
+        Err(why) => Err(ConfigError::CodexAccount { dir, why }),
+    }
+}
+
 fn codex_auth(env: &BTreeMap<String, String>) -> Result<ContainerAuth, ConfigError> {
     if let Some(dir) = set(env, CODEX_LOGIN_DIR_ENV) {
-        let path = std::path::Path::new(dir);
-        let refused = |why| ConfigError::CodexLoginDir {
+        return codex_login(dir).map_err(|why| ConfigError::CodexLoginDir {
             dir: dir.to_owned(),
             why,
-        };
-        if !path.is_absolute() {
-            return Err(refused("is not an absolute path"));
-        }
-        if !path.join("auth.json").is_file() {
-            return Err(refused("holds no Codex login"));
-        }
-        return Ok(ContainerAuth::codex_login(dir));
+        });
     }
     let key = set(env, OPENAI_API_KEY_ENV)
         .or_else(|| set(env, CODEX_API_KEY_ENV))
@@ -219,12 +243,15 @@ pub fn container_config_from_policy(
     }
     .ok_or(ConfigError::MissingModel)?;
     let agent_id = policy.agent_id.as_deref().unwrap_or(DEFAULT_AGENT_ID);
-    let auth = resolve_agent_auth(
-        agent_id,
-        &container.auth,
-        env,
-        Some(container.auth_env.as_str()).filter(|name| !name.is_empty()),
-    )?;
+    let auth = match account_auth(policy)? {
+        Some(named) => Some(named),
+        None => resolve_agent_auth(
+            agent_id,
+            &container.auth,
+            env,
+            Some(container.auth_env.as_str()).filter(|name| !name.is_empty()),
+        )?,
+    };
     let config = build_container_config(
         &container.image,
         resolved_model,
@@ -270,7 +297,7 @@ pub fn maybe_wrap_for_backend(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::docker::default_management_timeout;
+    use crate::docker::{VolumeMount, default_management_timeout};
     use flywheel_orchestrator::strategy::{InvokeFn, PlainDirectoryStrategy};
 
     fn env(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -489,6 +516,39 @@ mod tests {
         let (resolved, mounts) = cfg.auth.unwrap().resolve(&BTreeMap::new()).unwrap();
         assert_eq!(resolved, env(&[("CODEX_HOME", "/home/agent/.codex")]));
         assert_eq!(mounts[0].to_flag(), format!("{named}:/home/agent/.codex"));
+    }
+
+    #[test]
+    fn a_named_codex_account_mounts_its_own_login_directory_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let named = tmp.path().join("hub/codex-accounts/work");
+        let other = tmp.path().join("other");
+        for dir in [&named, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("auth.json"), "{}").unwrap();
+        }
+        let other = other.display().to_string();
+        let given = env(&[(CODEX_LOGIN_DIR_ENV, &other), (OPENAI_API_KEY_ENV, "sk")]);
+        let mut policy = with_auth(AUTO_AUTH);
+        policy.agent_id = Some("codex".into());
+        policy.agent_credential = Some(AgentCredential {
+            env: "CODEX_HOME".into(),
+            source: CredentialSource::HomeDir(named.clone()),
+            removed_env: Vec::new(),
+            cli_args: vec!["-c".into(), "hooks.state={}".into()],
+        });
+        let config = || container_config_from_policy(&policy, Some("m"), &given);
+        let auth = config().unwrap().unwrap().auth.unwrap();
+        assert!(auth.launch().extra_cli_args.is_empty());
+        let (resolved, mounts) = auth.resolve(&BTreeMap::new()).unwrap();
+        assert_eq!(resolved, env(&[("CODEX_HOME", "/home/agent/.codex")]));
+        let flags: Vec<String> = mounts.iter().map(VolumeMount::to_flag).collect();
+        assert_eq!(flags, [format!("{}:/home/agent/.codex", named.display())]);
+
+        std::fs::remove_file(named.join("auth.json")).unwrap();
+        let err = config().unwrap_err().to_string();
+        assert!(err.contains("holds no Codex login"), "{err}");
+        assert!(err.contains("fw hub account check"), "{err}");
     }
 
     #[test]

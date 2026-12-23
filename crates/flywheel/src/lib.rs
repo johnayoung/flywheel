@@ -16,6 +16,7 @@ pub mod hub_flywheel;
 pub mod hub_graders;
 pub mod hub_tasks;
 pub mod ledger_verbs;
+pub mod pricing;
 pub mod project;
 pub mod quit_prompt;
 #[cfg(unix)]
@@ -29,6 +30,7 @@ pub mod tui;
 pub mod worker_supervisor;
 
 pub fn main_entry() -> i32 {
+    pricing::install();
     let code = cli::run(std::env::args().collect());
     flywheel_agents::process_groups::terminate_all_blocking(
         flywheel_agents::hosts::DEFAULT_KILL_GRACE,

@@ -91,9 +91,11 @@ mcp_servers = ["context7"]           # from ~/.claude.json -> .mcp.json
 - No separate config dir is used, so credentials stay where Claude Code refreshes them.
 - Before each replay, a no-cost canary checks that this Claude Code build still honors the flag. It plants a skill, an MCP server, and a hook in a scratch config dir and runs once with `user` and once without.
 
-**Codex and Gemini variants** take `model`, `effort`, `rules`, `env`, `[[repo]]` overlays, and `skills` as a list or a directory (committed to `.agents/skills/`). `settings`, `claude_md`, `mcp_servers` and `skills = "inherit"` are refused with the reason: neither CLI can leave out the user's own setup, and neither reads a repo's `.mcp.json`. Their user-level instructions, config and skills are hashed instead, so a change between runs shows up; logins are never read.
+**Codex and Gemini variants** take `model`, `effort`, `permission_mode`, `rules`, `env`, `[[repo]]` overlays, and `skills` as a list or a directory (committed to `.agents/skills/`). `settings`, `claude_md`, `mcp_servers` and `skills = "inherit"` are refused with the reason: neither CLI can leave out the user's own setup, and neither reads a repo's `.mcp.json`. Their user-level instructions, config and skills are hashed instead, so a change between runs shows up; logins are never read.
 
-Codex and agy report tokens but no dollar cost, so their cost columns show `-` and `--budget` does not stop them. The canary covers Claude Code only.
+`permission_mode = "plan"` is refused for Gemini: agy's plan mode is an instruction to the model and blocks nothing. The canary covers Claude Code only.
+
+**Estimated cost.** Codex and agy report tokens but no dollar cost, so flywheel prices their tokens from the hub's list prices, response by response. Such a figure carries `~` in text and `cost_estimated` in JSON; a total that mixes both counts as estimated. Gemini's can be low, because agy leaves out its subagents' tokens. A model with no known price has no cost.
 
 ```bash
 fw eval variant ls | show NAME | diff A B | pin NAME
@@ -129,7 +131,7 @@ fw eval runs [--json | --compact]                                       # --comp
 - **Parallelism:** `--parallel` runners claim cells with a lease, and each cell runs as its own `fw eval trial --plan` process.
 - **Lone oracles:** a task whose oracle fails beside `fw` processes (V5) runs with no other cell in flight.
 - **Void runs:** a failing oracle that prints a line starting `ABORT ` (its isolation was disturbed, e.g. a sibling trial's worker exited) gives no verdict: the trial is a machinery error, and `--resume` runs it again.
-- **Budget:** a cell starts only if spent + in-flight priors + its prior stays within the cap. Running trials are never cut. The default cap is P90 x 1.1, and an explicit `--budget` is required above $50.
+- **Budget:** a cell starts only if spent + in-flight priors + its prior stays within the cap. Running trials are never cut. The default cap is P90 x 1.1, and an explicit `--budget` is required above $50. A Codex or Gemini variant with no model or no known price is refused with a budget, and runs uncapped without one; a budgeted run also stops at a trial whose cost turns out not to be known.
 - **Priors:** the median cost of this task under this variant, else the median under any variant, else the original run's cost, else the set median.
 - **Errors and hub:** machinery errors are retried once. With `--hub-state-dir`, the hub's capture hooks label every trial `fw.eval=<run>`, and each cell holds the shared lease `eval:<run>`.
 
@@ -162,12 +164,12 @@ The deterministic checks run over each trial's harness transcript (flywheel-agen
 ## Transcript review
 
 ```bash
-fw eval review RUN [--model haiku]          # one read-only reader per trial, then a grouped summary (runs/RUN/review.md)
+fw eval review RUN [--agent claude|codex] [--model haiku]  # one read-only reader per trial, then a grouped summary (runs/RUN/review.md)
 fw eval decide RUN TRIAL --confirm|--clear  # a suspect pass: void it, or let it stand
 ```
 
 - **Coverage:** readers read every failure. They read every pass while a run has at most 200; beyond that, a seeded 25% of each (variant, task) cell.
-- **Readers:** always Claude Code (Codex and agy cannot be held to read-only tools), with `Read,Grep,Glob` only, no user layers, and the frozen brief `crates/flywheel-eval/analysis.md`, whose hash is recorded on the run.
+- **Readers:** Claude Code with `Read,Grep,Glob` only and no user layers, or Codex (`--agent codex`, default model `gpt-6-luna`) in its read-only sandbox with no MCP servers. Gemini is refused: agy has no read-only mode. Both get the frozen brief `crates/flywheel-eval/analysis.md`, whose hash is recorded on the run.
 - **Verdicts:** `clean`, `fake_pass`, `discovery_bug`, `access_bug`, `spec_ambiguity`, `harness_bug`, `gave_up`.
 - **Suspect passes:** a `fake_pass` at high confidence makes a pass **suspect**. A reader never changes a verdict; only `--confirm` voids a pass.
 - **Cost:** review is a separate, paid step, so a replay does not start it on its own.

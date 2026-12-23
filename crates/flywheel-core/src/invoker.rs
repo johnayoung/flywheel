@@ -58,6 +58,8 @@ pub struct InvocationSignals {
     pub stop_reason: Option<String>,
     pub num_turns: Option<u64>,
     pub total_cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub result_is_error: Option<bool>,
     pub result_subtype: Option<String>,
     pub api_error_status: Option<u16>,
@@ -166,6 +168,7 @@ pub fn merge_salvaged_iteration(
     signals.stop_reason = non_empty(salv.stop_reason).or(signals.stop_reason.take());
     signals.num_turns = sum_optional(signals.num_turns, salv.num_turns);
     signals.total_cost_usd = sum_optional(signals.total_cost_usd, salv.total_cost_usd);
+    signals.cost_estimated |= salv.cost_estimated;
     signals.result_is_error = salv.result_is_error;
     signals.result_subtype = salv.result_subtype;
     signals.api_error_status = salv.api_error_status.or(signals.api_error_status);

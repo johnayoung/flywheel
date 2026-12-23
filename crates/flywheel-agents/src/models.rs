@@ -252,6 +252,8 @@ pub struct CompletedRun {
     pub usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num_turns: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

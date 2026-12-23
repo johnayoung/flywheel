@@ -201,6 +201,14 @@ try {
   check(trial && trial.diff, "the trial shows its final diff");
   await page.screenshot({ path: path.join(out, "desktop-eval-trial.png") });
 
+  const costs = (on) => on.evaluate(() => ({
+    board: document.querySelector("#dlg-eval").textContent,
+    titles: [...document.querySelectorAll("#dlg-eval .ev-mark")].map((m) => m.title).join(" "),
+  }));
+  const reported = await costs(page);
+  check(trial && trial.facts.cost === "$0.40" && !/~\$/.test(reported.board + reported.titles),
+    `a cost the agent reported carries no mark (${trial && trial.facts.cost})`);
+
   await page.keyboard.press("Escape");
   await page.locator("#dlg-eval").evaluate((d) => d.open && d.close());
   await page.locator(".fw-chip", { hasText: "bare" }).first().click();
@@ -245,6 +253,26 @@ try {
   });
   check(fit && fit.right <= 391 && fit.over === 0, `phone: the board fits the screen (${JSON.stringify(fit)})`);
   await pp.screenshot({ path: path.join(out, "phone-eval-board.png") });
+
+  const fresh = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const priced = await fresh.newPage();
+  await priced.route(/\/api\/flywheel\/eval\?/, async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    body.cost_estimated = true;
+    for (const o of body.overall || []) o.cost_estimated = true;
+    for (const t of body.tasks || []) for (const marks of Object.values(t.marks)) for (const m of marks) m.cost_estimated = true;
+    await route.fulfill({ response, json: body });
+  });
+  await priced.goto(`${baseUrl}/login?token=${token}`);
+  await priced.waitForURL(`${baseUrl}/`);
+  await priced.locator(`#rail-tiles .rail-tile[data-id="${ws.id}"]`).click();
+  await priced.locator(repoChip).click({ timeout: SETTLE_MS });
+  await priced.locator("[data-ev-open]").first().click({ timeout: SETTLE_MS });
+  await priced.waitForSelector("#dlg-eval[open] .ev-mark", { timeout: SETTLE_MS }).catch(() => {});
+  const estimated = await costs(priced);
+  check(/graded · ~\$[\d.]+ of \$10\.00/.test(estimated.board) && (estimated.board.match(/~\$/g) || []).length > 2 && /~\$0\.40/.test(estimated.titles),
+    "an estimated cost carries ~ on the board, its cells and its marks");
 } finally {
   if (browser) await browser.close();
   hub.kill("SIGTERM");

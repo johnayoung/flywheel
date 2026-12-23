@@ -129,7 +129,6 @@ fn unpinnable_setups_are_refused() {
     for (agent, key) in [
         ("codex", "setting_sources = [\"project\"]"),
         ("gemini", "settings = \"settings.json\""),
-        ("gemini", "permission_mode = \"plan\""),
         ("codex", "[user]\nskills = \"inherit\""),
         ("gemini", "[user]\nmcp_servers = [\"context7\"]"),
     ] {
@@ -142,6 +141,15 @@ fn unpinnable_setups_are_refused() {
             "{err}"
         );
     }
+    let err = env
+        .resolve("agent = \"gemini\"\npermission_mode = \"plan\"")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("a gemini variant cannot set permission_mode = \"plan\"")
+            && err.contains("does not block edits or commands"),
+        "{err}"
+    );
     let err = env.resolve("agent = \"qwen\"").unwrap_err().to_string();
     assert!(err.contains("claude, codex, or gemini"), "{err}");
 }
@@ -184,6 +192,24 @@ fn codex_and_gemini_variants_pin_what_they_can_and_record_the_rest() {
                 .is_file()
         );
         assert!(!repo.path().join(".claude").exists());
+    }
+}
+
+#[test]
+fn a_variant_takes_the_permission_modes_its_agent_enforces() {
+    let env = Env::new();
+    for (agent, modes) in [
+        ("claude", &["bypassPermissions", "plan", "default"][..]),
+        ("codex", &["bypassPermissions", "plan", "default"]),
+        ("gemini", &["bypassPermissions", "default"]),
+    ] {
+        let unset = env.resolve(&format!("agent = \"{agent}\"")).unwrap();
+        for mode in modes {
+            let text = format!("agent = \"{agent}\"\npermission_mode = \"{mode}\"");
+            let v = env.resolve(&text).unwrap();
+            assert_eq!(v.permission_mode, *mode);
+            assert_eq!(v.hash == unset.hash, *mode == "bypassPermissions");
+        }
     }
 }
 

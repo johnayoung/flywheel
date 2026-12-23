@@ -1729,6 +1729,7 @@ fn one_sided_spend_windows_sum_every_counter_and_skip_unknown_activity(store: &d
         cache_creation_tokens: 3,
         cache_read_tokens: 4,
         total_cost_usd: 0.25,
+        cost_estimated: false,
     };
     for window in [
         SpendWindow {
@@ -1746,6 +1747,46 @@ fn one_sided_spend_windows_sum_every_counter_and_skip_unknown_activity(store: &d
             "{window:?}"
         );
     }
+}
+
+fn an_estimated_cost_marks_every_spend_total_that_holds_it(store: &dyn HarnessStore) {
+    let outcome = estimated_spend(store);
+    assert!(outcome.is_ok(), "{outcome:?}");
+}
+
+fn estimated_spend(store: &dyn HarnessStore) -> Result<(), StoreError> {
+    ensure_lifecycle(store, "r1", "t");
+    let mut reported = Attempt::new(1, t(10), "r1");
+    reported.add_cost(1.0, false);
+    reported.last_activity_at = Some(t(10));
+    let mut estimated = Attempt::new(2, t(20), "r1");
+    estimated.add_cost(0.5, true);
+    estimated.last_activity_at = Some(t(20));
+    store.save_attempt("r1", &reported, None)?;
+    let all = SpendWindow::default();
+    assert!(!store.summarize_spend(&all)?.cost_estimated);
+    store.save_attempt("r1", &estimated, None)?;
+    assert!(
+        store
+            .load_attempt("r1", 2)?
+            .is_some_and(|a| a.cost_estimated())
+    );
+    let total = store.summarize_spend(&all)?;
+    assert!(total.cost_estimated && total.total_cost_usd == 1.5);
+    assert!(total.to_string().ends_with("cost_usd=~1.5000"), "{total}");
+    let before = SpendWindow {
+        since: None,
+        until: Some(t(15)),
+    };
+    let early = store.summarize_spend(&before)?;
+    assert!(!early.cost_estimated, "{early:?}");
+    assert!(early.to_string().ends_with("cost_usd=1.0000"), "{early}");
+    let after = SpendWindow {
+        since: Some(t(15)),
+        until: None,
+    };
+    assert!(store.summarize_spend(&after)?.cost_estimated);
+    Ok(())
 }
 
 fn resaving_an_older_definition_keeps_its_original_created_at(store: &dyn HarnessStore) {
@@ -1963,6 +2004,10 @@ const CASES: &[(&str, Case)] = &[
     (
         "save_attempt_upsert_replaces_agent_context",
         save_attempt_upsert_replaces_agent_context,
+    ),
+    (
+        "an_estimated_cost_marks_every_spend_total_that_holds_it",
+        an_estimated_cost_marks_every_spend_total_that_holds_it,
     ),
     (
         "one_sided_spend_windows_sum_every_counter_and_skip_unknown_activity",

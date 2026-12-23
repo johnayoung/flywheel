@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::set::SetManifest;
 use crate::store::{TrialRow, TrialStatus};
@@ -11,6 +11,7 @@ const Z90: f64 = 1.281_551_6;
 pub struct Prior {
     pub cost_usd: f64,
     pub secs: f64,
+    pub estimated: bool,
     pub source: &'static str,
 }
 
@@ -32,6 +33,7 @@ pub fn median(xs: &[f64]) -> Option<f64> {
 pub struct History {
     by_cell: BTreeMap<(String, String), Vec<(f64, f64)>>,
     by_task: BTreeMap<String, Vec<(f64, f64)>>,
+    estimated: BTreeSet<(String, String)>,
 }
 
 impl History {
@@ -42,6 +44,10 @@ impl History {
                 continue;
             }
             let point = (t.cost_usd, t.wall_secs);
+            if t.cost_estimated() {
+                h.estimated
+                    .insert((t.task_id.clone(), t.variant_hash.clone()));
+            }
             h.by_cell
                 .entry((t.task_id.clone(), t.variant_hash.clone()))
                 .or_default()
@@ -86,7 +92,8 @@ pub fn priors(
             let key = (task.id.clone(), v.clone());
             let cell = history.by_cell.get(&key);
             let any = history.by_task.get(&task.id);
-            let pick = |points: &Vec<(f64, f64)>, source| Prior {
+            let pick = |points: &Vec<(f64, f64)>, estimated, source| Prior {
+                estimated,
                 cost_usd: median(&points.iter().map(|p| p.0).collect::<Vec<_>>()).unwrap_or(0.0),
                 secs: median(
                     &points
@@ -99,13 +106,22 @@ pub fn priors(
                 source,
             };
             let prior = if let Some(points) = cell {
-                Some(pick(points, "this variant"))
+                Some(pick(
+                    points,
+                    history.estimated.contains(&key),
+                    "this variant",
+                ))
             } else if let Some(points) = any {
-                Some(pick(points, "any variant"))
+                Some(pick(
+                    points,
+                    history.estimated.iter().any(|(id, _)| *id == task.id),
+                    "any variant",
+                ))
             } else {
                 task.prior_cost_usd.filter(|c| *c > 0.0).map(|c| Prior {
                     cost_usd: c,
                     secs: secs_default,
+                    estimated: task.prior_cost_estimated,
                     source: "original run",
                 })
             };
@@ -119,12 +135,14 @@ pub fn priors(
     }
     let known: Vec<f64> = out.values().map(|p| p.cost_usd).collect();
     let fallback = median(&known).unwrap_or(0.0);
+    let estimated = out.values().any(|p| p.estimated);
     for key in unknown {
         out.insert(
             key,
             Prior {
                 cost_usd: fallback,
                 secs: secs_default,
+                estimated,
                 source: "set median",
             },
         );
@@ -139,6 +157,7 @@ pub struct Estimate {
     pub p90_usd: f64,
     pub wall_hours: f64,
     pub cost_cv: f64,
+    pub cost_estimated: bool,
     pub sources: BTreeMap<&'static str, usize>,
 }
 
@@ -168,6 +187,7 @@ pub fn estimate(
         p90_usd: mean + Z90 * var.sqrt(),
         wall_hours: secs / f64::from(parallel.max(1)) / 3600.0,
         cost_cv: cv,
+        cost_estimated: priors.values().any(|p| p.estimated),
         sources,
     }
 }
@@ -190,6 +210,7 @@ mod tests {
             files_digest: String::new(),
             parallel_safe: Some(true),
             prior_cost_usd: prior,
+            prior_cost_estimated: false,
             oracle_secs: None,
             prerequisites: BTreeMap::new(),
             provenance: Provenance::default(),

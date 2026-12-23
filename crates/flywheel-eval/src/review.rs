@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use flywheel_core::lifecycle::estimate_mark;
+
 use crate::store::TrialRow;
 
 pub const ANALYSIS_MD: &str = include_str!("../analysis.md");
@@ -114,7 +116,7 @@ pub fn prompt(trial: &TrialRow, dir: &Path, goal: &str) -> String {
          - oracle verdict: {oracle} (the held-out oracle on the final commit; authoritative)\n\
          - final commit: {where_} ({final_commit})\n\
          - flywheel verdict: {fly}\n\
-         - turns: {turns}, cost: ${cost:.2}\n\
+         - turns: {turns}, cost: {mark}${cost:.2}\n\
          - deterministic trace checks: {trace}\n\
          - files (read them; paths are relative to your working directory {dir}): \
          `transcripts/*.jsonl` (every event of the run), `final.diff` (the change), \
@@ -124,6 +126,7 @@ pub fn prompt(trial: &TrialRow, dir: &Path, goal: &str) -> String {
         final_commit = trial.final_commit.as_deref().unwrap_or("-"),
         fly = trial.flywheel_status.as_deref().unwrap_or("-"),
         turns = trial.turns,
+        mark = estimate_mark(trial.cost_estimated(), trial.cost_usd),
         cost = trial.cost_usd,
         trace = trial.trace_json,
         dir = dir.display(),
@@ -133,6 +136,19 @@ pub fn prompt(trial: &TrialRow, dir: &Path, goal: &str) -> String {
 pub trait Reader: Send + Sync {
     fn read(&self, prompt: &str, dir: &Path) -> Result<String, String>;
     fn model(&self) -> String;
+}
+
+pub const CODEX_READER_MODEL: &str = "gpt-6-luna";
+
+fn codex_reader(model: &str, max_turns: u32) -> flywheel_agents::AgentConfiguration {
+    let mut configuration = flywheel_agents::AgentConfiguration::new("codex");
+    configuration.model_id = Some(model.to_owned());
+    configuration.max_turns = Some(max_turns);
+    configuration.permission_policy = flywheel_agents::PermissionPolicy::ReadOnly;
+    configuration
+        .adapter_options
+        .insert("mcp_strict".into(), serde_json::json!(true));
+    configuration
 }
 
 pub struct AgentReader {
@@ -151,6 +167,14 @@ impl AgentReader {
         opts.insert("skills".into(), serde_json::Value::Null);
         opts.insert("tools".into(), serde_json::json!(["Read", "Grep", "Glob"]));
         opts.insert("setting_sources".into(), serde_json::json!(["project"]));
+        Self::with_configuration(configuration, model)
+    }
+
+    pub fn codex(model: &str, max_turns: u32) -> Self {
+        Self::with_configuration(codex_reader(model, max_turns), model)
+    }
+
+    fn with_configuration(configuration: flywheel_agents::AgentConfiguration, model: &str) -> Self {
         Self {
             session: flywheel_core::agents_invoke::ColdSession::with_configuration(configuration)
                 .with_timeout_seconds(Some(900.0)),

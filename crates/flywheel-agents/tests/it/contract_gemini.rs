@@ -829,3 +829,22 @@ async fn model_discovery_groups_efforts_and_starts_no_conversation() {
     assert!(failed.models.is_empty());
     assert!(failed.warnings[0].contains("Authentication required"));
 }
+
+#[tokio::test]
+async fn a_priced_run_is_an_estimate_and_an_unpriced_model_has_no_cost() {
+    for (priced, usd) in [("gemini-4-hydrogen-high", Some(39.0)), ("another", None)] {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = AgentRuntime::new().with_prices(Arc::new(move |model, tokens| {
+            (model == priced).then_some(tokens.input as f64)
+        }));
+        let run = runtime
+            .run(
+                scenario(dir.path(), "happy").request(),
+                RunOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.total_cost_usd, usd);
+        assert_eq!(run.cost_estimated, usd.is_some());
+    }
+}

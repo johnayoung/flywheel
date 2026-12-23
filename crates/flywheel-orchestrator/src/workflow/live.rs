@@ -2,7 +2,7 @@ use std::io::Write;
 
 use chrono::{DateTime, Utc};
 use flywheel_core::audit::StopFlag;
-use flywheel_core::lifecycle::Status;
+use flywheel_core::lifecycle::{Attempt, Status, estimate_mark};
 use flywheel_core::store::{AttemptStore, LifecycleFilter, LifecycleStore, StoreError, TaskStore};
 use flywheel_core::task::Grader;
 
@@ -26,6 +26,7 @@ pub struct LiveRunRow {
     pub last_ts: Option<DateTime<Utc>>,
     pub tokens_total: u64,
     pub cost_usd_total: f64,
+    pub cost_estimated: bool,
     pub turns_total: u64,
     pub iterations_completed: u64,
     pub awaiting_instruction: Option<String>,
@@ -111,6 +112,7 @@ where
             last_ts,
             tokens_total: tokens,
             cost_usd_total: cost,
+            cost_estimated: lc.attempts.iter().any(Attempt::cost_estimated),
             turns_total: turns,
             iterations_completed: iters_completed,
             awaiting_instruction,
@@ -136,8 +138,11 @@ fn format_totals(row: &LiveRunRow) -> String {
         return "tokens=0 cost=-- turns=0".to_owned();
     }
     format!(
-        "tokens={} cost=${:.4} turns={}",
-        row.tokens_total, row.cost_usd_total, row.turns_total
+        "tokens={} cost={}${:.4} turns={}",
+        row.tokens_total,
+        estimate_mark(row.cost_estimated, row.cost_usd_total),
+        row.cost_usd_total,
+        row.turns_total
     )
 }
 
@@ -259,7 +264,7 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
     use chrono::Duration;
-    use flywheel_core::lifecycle::{Attempt, Lifecycle, Outcome};
+    use flywheel_core::lifecycle::{Lifecycle, Outcome};
     use flywheel_core::store::{AttemptStore, LifecycleStore, TaskStore};
     use flywheel_core::store_memory::InMemoryStore;
     use flywheel_core::task::{CommandGrader, ManualGrader, Task};
@@ -468,6 +473,7 @@ mod tests {
             last_ts: Some(t0() + Duration::seconds(150)),
             tokens_total: 1234,
             cost_usd_total: 0.0567,
+            cost_estimated: false,
             turns_total: 4,
             iterations_completed: 5,
             awaiting_instruction: None,
@@ -488,6 +494,7 @@ mod tests {
             last_ts: Some(t0()),
             tokens_total: 0,
             cost_usd_total: 0.0,
+            cost_estimated: false,
             turns_total: 0,
             iterations_completed: 0,
             started_at: Some(t0() + Duration::seconds(300)),
@@ -507,6 +514,7 @@ mod tests {
             last_ts: None,
             tokens_total: 0,
             cost_usd_total: 0.0,
+            cost_estimated: false,
             turns_total: 0,
             iterations_completed: 0,
             started_at: None,
@@ -525,6 +533,7 @@ mod tests {
             last_ts: Some(t0()),
             tokens_total: 10,
             cost_usd_total: 1.23456,
+            cost_estimated: false,
             turns_total: 1,
             iterations_completed: 2,
             awaiting_instruction: Some("Confirm the migration is safe.".into()),

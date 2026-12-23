@@ -64,6 +64,7 @@ impl Fixture {
             files_digest: String::new(),
             parallel_safe: None,
             prior_cost_usd: None,
+            prior_cost_estimated: false,
             oracle_secs: None,
             prerequisites: BTreeMap::new(),
             provenance: Provenance::default(),

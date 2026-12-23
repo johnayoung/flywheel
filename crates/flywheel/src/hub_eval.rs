@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use flywheel_eval::set::SetDir;
-use flywheel_eval::store::{EvalStore, TrialStatus};
+use flywheel_eval::store::{EvalStore, TrialRow, TrialStatus};
 use flywheel_orchestrator::policy::WorkPolicy;
 use flywheel_orchestrator::workflow::store_partition;
 use serde_json::{Value, json};
@@ -46,7 +46,7 @@ pub fn runs(store: &EvalStore) -> Result<Vec<Value>, String> {
         let variants = store.run_variants(&r.run_id).map_err(|e| e.to_string())?;
         let count =
             |pred: &dyn Fn(TrialStatus) -> bool| trials.iter().filter(|t| pred(t.status())).count();
-        rows.push(json!({
+        let mut row = json!({
             "run_id": r.run_id,
             "set": format!("{}@v{}", r.set_name, r.set_version),
             "k": r.k,
@@ -61,7 +61,11 @@ pub fn runs(store: &EvalStore) -> Result<Vec<Value>, String> {
             "budget_usd": r.budget_usd,
             "started_at": r.started_at,
             "ended_at": r.ended_at,
-        }));
+        });
+        if trials.iter().any(TrialRow::cost_estimated) {
+            row["cost_estimated"] = json!(true);
+        }
+        rows.push(row);
     }
     Ok(rows)
 }
@@ -129,6 +133,9 @@ pub fn trial(
                    "decision": r.operator_decision, "model": r.reader_model})
         });
     let mut row_json = serde_json::to_value(&row).map_err(|e| e.to_string())?;
+    if row.cost_estimated() {
+        row_json["cost_estimated"] = json!(true);
+    }
     row_json["trace"] = serde_json::from_str(&row.trace_json).unwrap_or(Value::Null);
     Ok(json!({
         "row": row_json,

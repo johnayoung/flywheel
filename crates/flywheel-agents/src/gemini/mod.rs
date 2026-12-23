@@ -8,7 +8,7 @@ pub mod session;
 
 pub use acp::{GeminiControl, build_acp_plan, start_acp_agent};
 pub use faults::classify_gemini_fault;
-pub use options::GeminiOptions;
+pub use options::{GeminiOptions, NO_READ_ONLY, PLAN_NOT_ENFORCED};
 pub use probe::{probe_gemini, probe_gemini_in};
 
 use crate::BoxFuture;
@@ -127,6 +127,7 @@ impl AgentAdapter for GeminiAdapter {
             update: "agy update",
             sign_in: "agy login",
             sign_in_check: &["login", "--status"],
+            sign_in_check_since: None,
             reads_shared_skills: true,
         }
     }

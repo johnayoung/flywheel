@@ -69,6 +69,7 @@ pub struct Progress {
     pub done: usize,
     pub total: usize,
     pub spent: f64,
+    pub spent_estimated: bool,
 }
 
 pub struct Drive<'a> {
@@ -293,6 +294,12 @@ pub fn drive(d: &Drive<'_>) -> Result<Stopped, EvalStoreError> {
                     };
                     match recorded {
                         Ok(row) => {
+                            if d.budget_usd.is_some() && row.cost_unknown() {
+                                floor.lock().stopped.get_or_insert(Stopped::Halted(format!(
+                                    "trial {} recorded no cost, so the budget cannot hold",
+                                    row.trial_id
+                                )));
+                            }
                             let trials = d.store.trials(d.run_id).unwrap_or_default();
                             let done = trials
                                 .iter()
@@ -308,6 +315,7 @@ pub fn drive(d: &Drive<'_>) -> Result<Stopped, EvalStoreError> {
                                 done,
                                 total,
                                 spent: trials.iter().map(|t| t.cost_usd).sum(),
+                                spent_estimated: trials.iter().any(TrialRow::cost_estimated),
                             });
                         }
                         Err(e) => {

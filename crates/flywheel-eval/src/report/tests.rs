@@ -15,6 +15,7 @@ fn task(id: &str, kind: TaskKind, tier: Tier) -> SetTask {
         files_digest: String::new(),
         parallel_safe: Some(true),
         prior_cost_usd: None,
+        prior_cost_estimated: false,
         oracle_secs: None,
         prerequisites: BTreeMap::new(),
         provenance: Provenance::default(),
@@ -163,4 +164,39 @@ fn the_report_counts_contamination_as_failure_and_keeps_dont_act_apart() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn an_estimated_cost_is_marked_and_a_reported_one_reads_as_before() {
+    let reported = vec![
+        t("t1", "ha", 1, "pass", None, 2.0, 10),
+        t("t1", "hb", 1, "pass", None, 4.0, 10),
+    ];
+    let mut mixed = reported.clone();
+    mixed[1].set_cost_basis(crate::store::CostBasis::Estimated);
+    let manifest = SetManifest {
+        name: "core".into(),
+        version: Some(1),
+        project_id: "p".into(),
+        repo: "/r".into(),
+        created_at: Utc::now(),
+        tasks: vec![task("t1", TaskKind::Build, Tier::Regression)],
+        hash: Some("h".into()),
+    };
+    let build = |trials: &[TrialRow]| {
+        build(&run(), &variants(), trials, &manifest, &Filter::default()).unwrap()
+    };
+    let plain = build(&reported);
+    let json = serde_json::to_string(&plain).unwrap();
+    assert!(!json.contains("cost_estimated"), "{json}");
+    let text = render(&plain, true);
+    assert!(!text.contains('~') && !text.contains("estimated"), "{text}");
+
+    let marked = build(&mixed);
+    assert!(marked.cost_estimated && marked.comparisons[0].cost_estimated);
+    assert!(!marked.overall[0].cost_estimated && marked.overall[1].cost_estimated);
+    let text = render(&marked, true);
+    assert!(text.contains("~$6.00 of $50.00"), "{text}");
+    assert!(text.contains(" $2.00") && text.contains("~$4.00"), "{text}");
+    assert!(text.contains("(estimated from list prices)"), "{text}");
 }

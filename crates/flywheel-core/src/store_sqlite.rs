@@ -913,6 +913,9 @@ fn list_lifecycle_rows(
     Ok(lifecycles)
 }
 
+const COST_IS_ESTIMATED: &str = "CASE WHEN json_valid(agent_context_json)
+     THEN COALESCE(json_extract(agent_context_json, '$.cost_basis') = 'estimated', 0) ELSE 0 END";
+
 fn summarize_spend_rows(
     conn: &Connection,
     p: &str,
@@ -921,11 +924,14 @@ fn summarize_spend_rows(
     if window.is_unbounded() {
         return conn
             .query_row(
-                "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
-                        COALESCE(SUM(cache_creation_input_tokens), 0),
-                        COALESCE(SUM(cache_read_input_tokens), 0),
-                        COALESCE(SUM(total_cost_usd), 0.0)
-                 FROM attempts WHERE project_id = ?1",
+                &format!(
+                    "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+                            COALESCE(SUM(cache_creation_input_tokens), 0),
+                            COALESCE(SUM(cache_read_input_tokens), 0),
+                            COALESCE(SUM(total_cost_usd), 0.0),
+                            COALESCE(MAX({COST_IS_ESTIMATED}), 0)
+                     FROM attempts WHERE project_id = ?1"
+                ),
                 params![p],
                 |row| {
                     Ok(SpendSummary {
@@ -934,17 +940,18 @@ fn summarize_spend_rows(
                         cache_creation_tokens: row.get(2)?,
                         cache_read_tokens: row.get(3)?,
                         total_cost_usd: row.get(4)?,
+                        cost_estimated: row.get(5)?,
                     })
                 },
             )
             .map_err(db);
     }
     let mut stmt = conn
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT input_tokens, output_tokens, cache_creation_input_tokens,
-                    cache_read_input_tokens, total_cost_usd, last_activity_at
-             FROM attempts WHERE project_id = ?1 AND last_activity_at IS NOT NULL",
-        )
+                    cache_read_input_tokens, total_cost_usd, last_activity_at, {COST_IS_ESTIMATED}
+             FROM attempts WHERE project_id = ?1 AND last_activity_at IS NOT NULL"
+        ))
         .map_err(db)?;
     let rows = stmt
         .query_map(params![p], |row| {
@@ -955,13 +962,14 @@ fn summarize_spend_rows(
                 row.get::<_, u64>(3)?,
                 row.get::<_, f64>(4)?,
                 row.get::<_, String>(5)?,
+                row.get::<_, bool>(6)?,
             ))
         })
         .map_err(db)?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(db)?;
     let mut summary = SpendSummary::default();
-    for (input, output, cache_creation, cache_read, cost, activity) in rows {
+    for (input, output, cache_creation, cache_read, cost, activity, estimated) in rows {
         if !window.includes(Some(ts(&activity)?)) {
             continue;
         }
@@ -970,6 +978,7 @@ fn summarize_spend_rows(
         summary.cache_creation_tokens += cache_creation;
         summary.cache_read_tokens += cache_read;
         summary.total_cost_usd += cost;
+        summary.cost_estimated |= estimated;
     }
     Ok(summary)
 }

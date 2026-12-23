@@ -29,7 +29,7 @@ Concurrency is not a sandbox axis: it is the `concurrency` key (worker pool size
 
 `max_cost_usd`, `max_tokens`, and `wall_clock_seconds` are enforced in the harness iteration loop via `HarnessConfig` (`crates/flywheel-core/src/harness/mod.rs`; breach handling in `finalize_budget_breach`, `harness/attempt.rs`):
 
-- **Per-run cumulative.** Cost sums `total_cost_usd` across all attempts; tokens sum `Attempt.total_tokens`; wall-clock measures elapsed from the earliest attempt's `started_at`.
+- **Per-run cumulative.** Cost sums `total_cost_usd` across all attempts (an estimate for codex and gemini); tokens sum `Attempt.total_tokens`; wall-clock measures elapsed from the earliest attempt's `started_at`.
 - **Checked after the per-iteration rollup, before grading** — a breach pre-empts the grade, so a run that blew its budget never gets to pass.
 - **Terminal `Status.FAILED`, non-retryable** (the ABORT path, not the retryable THRASH path).
 - **Order: cost, then tokens, then wall-clock.** The first breach ends the run.

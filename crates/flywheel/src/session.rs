@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use flywheel_core::audit::{FileCursor, read_records_since};
-use flywheel_core::lifecycle::Status;
+use flywheel_core::lifecycle::{Status, estimate_mark};
 use flywheel_core::redaction::{
     ComposedRedactor, EnvValueRedactor, Redactor, compose, default_policy,
 };
@@ -691,7 +691,10 @@ fn classify_normalized(record: &SdkMessageRecord, sequence: u64) -> Option<Vec<T
             let cost = inner
                 .get("total_cost_usd")
                 .and_then(as_number)
-                .map(|c| format!(" cost=${c:.4}"))
+                .map(|c| {
+                    let estimated = inner.get("cost_estimated") == Some(&Value::Bool(true));
+                    format!(" cost={}${c:.4}", estimate_mark(estimated, c))
+                })
                 .unwrap_or_default();
             vec![entry(
                 record.ts,

@@ -575,3 +575,71 @@ async fn model_discovery_pages_and_hides() {
     assert!(failed.models.is_empty());
     assert!(failed.warnings[0].contains("no such client"));
 }
+
+async fn priced(builder: ScenarioBuilder) -> (CompletedRun, MemorySink) {
+    let sink = MemorySink::new();
+    let runtime = AgentRuntime::new().with_prices(Arc::new(|model, tokens| {
+        (model == "gpt-fake").then_some(tokens.input as f64)
+    }));
+    let run = runtime
+        .run(
+            builder.request(),
+            RunOptions::default().with_sink(Arc::new(sink.clone())),
+        )
+        .await
+        .unwrap();
+    (run, sink)
+}
+
+#[tokio::test]
+async fn a_priced_run_estimates_its_own_responses_and_its_subagents() {
+    for (name, resume, usd) in [
+        ("happy", false, 11.0),
+        ("subagent", false, 18.0),
+        ("resumed", true, 11.0),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut builder = scenario(dir.path(), name);
+        if resume {
+            builder = builder.option("resume", json!("codex-1"));
+        }
+        let (run, sink) = priced(builder).await;
+        assert_eq!(run.total_cost_usd, Some(usd), "{name}");
+        assert!(run.cost_estimated, "{name}");
+        let finished = &sink.events_of(EventType::SessionFinished)[0].payload;
+        assert_eq!(finished["total_cost_usd"], json!(usd), "{name}");
+        assert_eq!(finished["cost_estimated"], json!(true), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_run_cut_short_still_estimates_what_it_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let (run, _) = priced(scenario(dir.path(), "interrupt").timeout(1.0)).await;
+    assert_eq!(run.failure.unwrap().error_type, "timeout");
+    assert_eq!(run.total_cost_usd, Some(11.0));
+    assert!(run.cost_estimated);
+}
+
+#[tokio::test]
+async fn a_model_changed_mid_turn_is_priced_as_the_new_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = AgentRuntime::new().with_prices(Arc::new(|model, _| {
+        Some(if model == "gpt-new" { 100.0 } else { 1.0 })
+    }));
+    let mut active = runtime
+        .start(
+            scenario(dir.path(), "model_change").request(),
+            RunOptions::default(),
+        )
+        .await
+        .unwrap();
+    while let Some(event) = active.events.recv().await {
+        if event.kind == EventType::AssistantMessage {
+            break;
+        }
+    }
+    let control = active.control.clone().unwrap();
+    control.set_model(Some("gpt-new".into())).await.unwrap();
+    assert_eq!(active.finish().await.total_cost_usd, Some(101.0));
+}

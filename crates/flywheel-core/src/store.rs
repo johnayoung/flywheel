@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::event_serde::EventSerdeError;
 use crate::events::{DomainEvent, DomainEventKind, EventReplayError};
-use crate::lifecycle::{Attempt, Lifecycle, Status};
+use crate::lifecycle::{Attempt, Lifecycle, Status, estimate_mark};
 use crate::task::{GraderType, Task};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 15;
@@ -418,6 +418,8 @@ pub struct SpendSummary {
     pub cache_creation_tokens: u64,
     pub cache_read_tokens: u64,
     pub total_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
 }
 
 impl SpendSummary {
@@ -427,6 +429,7 @@ impl SpendSummary {
         self.cache_creation_tokens += attempt.cache_creation_input_tokens;
         self.cache_read_tokens += attempt.cache_read_input_tokens;
         self.total_cost_usd += attempt.total_cost_usd;
+        self.cost_estimated |= attempt.cost_estimated();
     }
 
     pub fn total_tokens(&self) -> u64 {
@@ -775,11 +778,12 @@ impl fmt::Display for SpendSummary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "in={} out={} cache_create={} cache_read={} cost_usd={:.4}",
+            "in={} out={} cache_create={} cache_read={} cost_usd={}{:.4}",
             self.input_tokens,
             self.output_tokens,
             self.cache_creation_tokens,
             self.cache_read_tokens,
+            estimate_mark(self.cost_estimated, self.total_cost_usd),
             self.total_cost_usd
         )
     }

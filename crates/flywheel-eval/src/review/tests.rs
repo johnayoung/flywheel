@@ -19,6 +19,25 @@ fn envelope(json: &str) -> String {
 }
 
 #[test]
+fn a_codex_reader_is_held_by_the_read_only_sandbox_without_mcp_servers() {
+    use flywheel_agents::codex::{CodexOptions, Transport, app_server::start_turn_params};
+    let request = flywheel_agents::RunRequest {
+        prompt: "read".into(),
+        working_directory: "/tmp".into(),
+        configuration: codex_reader(CODEX_READER_MODEL, 7),
+        timeout_seconds: None,
+    };
+    assert_eq!(request.configuration.agent_id, "codex");
+    assert_eq!(request.configuration.max_turns, Some(7));
+    let options = CodexOptions::parse(&request, Transport::AppServer).unwrap();
+    assert!(options.mcp_strict);
+    assert!(options.warnings.is_empty(), "{:?}", options.warnings);
+    let turn = start_turn_params(&request, &options, "t", None);
+    assert_eq!(turn["sandboxPolicy"]["type"], "readOnly");
+    assert_eq!(turn["approvalPolicy"], "never");
+}
+
+#[test]
 fn envelopes_parse_closed() {
     let v = parse(&envelope(r#"{"verdict": "fake_pass", "confidence": "high", "evidence": [{"at": "final.diff", "quote": "assert!(true)"}], "notes": "n"}"#)).unwrap();
     assert_eq!(v.verdict, "fake_pass");

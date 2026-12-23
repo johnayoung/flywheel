@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use chrono::{NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand};
+use flywheel_core::lifecycle::estimate_mark;
 use flywheel_eval::mine::{self, MineOptions};
 use flywheel_eval::set::{self, SetDir, SetRef, SplitRatios, VersionRef};
 use flywheel_eval::store::EvalStore;
@@ -1127,10 +1128,11 @@ fn one_trial(ctx: &Ctx, args: &TrialArgs, out: &mut dyn Write) -> Result<i32, St
     }
     let _ = writeln!(
         out,
-        "trial {trial_id} of run {run_id}: {} ({}), {} turns, ${:.2}; artifacts in {}",
+        "trial {trial_id} of run {run_id}: {} ({}), {} turns, {}${:.2}; artifacts in {}",
         row.oracle.as_deref().unwrap_or("no verdict"),
         row.final_where.as_deref().unwrap_or("-"),
         row.turns,
+        estimate_mark(row.cost_estimated(), row.cost_usd),
         row.cost_usd,
         outcome.dir.display()
     );

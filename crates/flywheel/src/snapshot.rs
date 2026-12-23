@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use flywheel_core::invoker_client::GateBinding;
-use flywheel_core::lifecycle::{Lifecycle, Status};
+use flywheel_core::lifecycle::{Attempt, Lifecycle, Status};
 use flywheel_core::store::{LifecycleFilter, LifecycleStore, StoreError, TaskStore};
 use flywheel_core::task::Grader;
 use flywheel_core::telemetry_file::{JsonStyle, python_json_dumps};
@@ -33,6 +33,7 @@ pub struct LiveRunRow {
     pub last_ts: Option<DateTime<Utc>>,
     pub tokens_total: u64,
     pub cost_usd_total: f64,
+    pub cost_estimated: bool,
     pub turns_total: u64,
     pub iterations_completed: u64,
     pub awaiting_instruction: Option<String>,
@@ -122,6 +123,7 @@ fn live_row_from_lifecycle<S: TaskStore + ?Sized>(
         last_ts,
         tokens_total: tokens,
         cost_usd_total: cost,
+        cost_estimated: lc.attempts.iter().any(Attempt::cost_estimated),
         turns_total: turns,
         iterations_completed: iters_completed,
         awaiting_instruction,
@@ -142,6 +144,7 @@ pub struct RowSnapshot {
     pub idle_seconds: Option<i64>,
     pub tokens: u64,
     pub cost_usd: f64,
+    pub cost_estimated: bool,
     pub turns: u64,
     pub iterations_completed: u64,
     pub last_kind: String,
@@ -156,6 +159,7 @@ pub struct SummaryData {
     pub task_counts: Vec<(String, u64)>,
     pub tokens_total: u64,
     pub cost_usd_total: f64,
+    pub cost_estimated: bool,
     pub runtime_seconds: i64,
     pub landing: usize,
 }
@@ -167,6 +171,7 @@ impl SummaryData {
             task_counts: Vec::new(),
             tokens_total: 0,
             cost_usd_total: 0.0,
+            cost_estimated: false,
             runtime_seconds: 0,
             landing: 0,
         }
@@ -212,6 +217,7 @@ fn row_snapshot(row: &LiveRunRow, now: DateTime<Utc>) -> RowSnapshot {
         idle_seconds: row.last_ts.map(|t| elapsed_seconds(now, t)),
         tokens: row.tokens_total,
         cost_usd: row.cost_usd_total,
+        cost_estimated: row.cost_estimated,
         turns: row.turns_total,
         iterations_completed: row.iterations_completed,
         last_kind: row.last_kind.clone(),
@@ -246,6 +252,7 @@ pub fn build_snapshot<S: LifecycleStore + TaskStore + ?Sized>(
         task_counts: counts,
         tokens_total: live.iter().map(|r| r.tokens_total).sum(),
         cost_usd_total: live.iter().fold(0.0, |total, r| total + r.cost_usd_total),
+        cost_estimated: live.iter().any(|r| r.cost_estimated),
         runtime_seconds: elapsed_seconds(now, started_at),
         landing: 0,
     };
@@ -284,6 +291,7 @@ pub fn apply_landing(snapshot: &mut DashboardSnapshot, entries: &[QueueEntry], n
             idle_seconds: None,
             tokens: 0,
             cost_usd: 0.0,
+            cost_estimated: false,
             turns: 0,
             iterations_completed: 0,
             last_kind: LANDING_ROW_KIND.to_owned(),
@@ -309,7 +317,7 @@ pub fn snapshot_to_json(snapshot: &DashboardSnapshot) -> Value {
         .rows
         .iter()
         .map(|r| {
-            json!({
+            let mut row = json!({
                 "run_id": r.run_id,
                 "task_id": r.task_id,
                 "status": r.status,
@@ -324,7 +332,11 @@ pub fn snapshot_to_json(snapshot: &DashboardSnapshot) -> Value {
                 "last_kind": r.last_kind,
                 "last_detail": r.last_detail,
                 "awaiting_instruction": r.awaiting_instruction,
-            })
+            });
+            if r.cost_estimated {
+                row["cost_estimated"] = Value::Bool(true);
+            }
+            row
         })
         .collect();
     let cost_usd_total = if snapshot.rows.is_empty() && snapshot.summary.cost_usd_total == 0.0 {
@@ -332,7 +344,7 @@ pub fn snapshot_to_json(snapshot: &DashboardSnapshot) -> Value {
     } else {
         Value::from(snapshot.summary.cost_usd_total)
     };
-    json!({
+    let mut value = json!({
         "summary": {
             "active_workers": snapshot.summary.active_workers,
             "task_counts": Value::Object(counts),
@@ -341,7 +353,11 @@ pub fn snapshot_to_json(snapshot: &DashboardSnapshot) -> Value {
             "runtime_seconds": snapshot.summary.runtime_seconds,
         },
         "rows": rows,
-    })
+    });
+    if snapshot.summary.cost_estimated {
+        value["summary"]["cost_estimated"] = Value::Bool(true);
+    }
+    value
 }
 
 pub fn python_json_dumps_indented(value: &Value) -> String {
@@ -506,7 +522,6 @@ impl WorkSource for CachedWorkSource {
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use flywheel_core::lifecycle::Attempt;
     use flywheel_core::store::AttemptStore;
     use flywheel_core::store_memory::InMemoryStore;
     use flywheel_core::task::{ManualGrader, Task};
@@ -790,7 +805,7 @@ mod tests {
 
     #[test]
     fn a_parked_row_carries_the_gate_instance_the_dashboard_pins_decisions_to() {
-        use flywheel_core::lifecycle::{Attempt, Outcome};
+        use flywheel_core::lifecycle::Outcome;
         use flywheel_core::store::AttemptStore;
         let store = InMemoryStore::new();
         let now = at(0, 0);
@@ -923,6 +938,7 @@ mod tests {
                 task_counts: vec![("done".to_owned(), 2), ("fresh".to_owned(), 1)],
                 tokens_total: 0,
                 cost_usd_total: 1.5,
+                cost_estimated: false,
                 runtime_seconds: 3,
                 landing: 0,
             },

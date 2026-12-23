@@ -13,7 +13,7 @@ use crate::invoker_client::{
     CONTROL_COMMAND_APPROVE, CONTROL_COMMAND_INTERRUPT, CONTROL_COMMAND_REJECT,
     CONTROL_COMMAND_SAY, CONTROL_COMMAND_SET_MODEL, ControlPlane, GatePin, ProgressProbe,
 };
-use crate::lifecycle::{Lifecycle, Status};
+use crate::lifecycle::{Lifecycle, Status, estimate_mark};
 use crate::loaders::{TaskLoadError, load_task_file};
 use crate::recovery_summarizer::{AgentsSummarizerInvoke, SummarizerInvoke};
 use crate::store::{
@@ -310,7 +310,11 @@ pub fn summarize_live_message(msg: &Value) -> (String, String) {
             let cost = payload
                 .get("total_cost_usd")
                 .and_then(Value::as_f64)
-                .map(|c| format!(" cost=${c:.4}"))
+                .map(|c| {
+                    let estimated =
+                        payload.get("cost_estimated").and_then(Value::as_bool) == Some(true);
+                    format!(" cost={}${c:.4}", estimate_mark(estimated, c))
+                })
                 .unwrap_or_default();
             (
                 "RESULT".to_owned(),

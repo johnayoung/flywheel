@@ -1,6 +1,5 @@
 use super::starts::{Opened, running_agent};
 use super::{CreateSession, Hub, HubError, HubEvent, RemoveOptions, SessionView};
-use crate::accounts;
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::config::SpecRole;
 use crate::flywheel::FlywheelProvider;
@@ -572,6 +571,7 @@ impl Hub {
             .or_else(|| author.as_ref().map(|a| a.kind))
             .filter(|k| k.is_agent())
             .unwrap_or(SessionKind::DEFAULT_AGENT);
+        let account = self.login_of_author(&record.spec.name, author.as_ref(), kind)?;
         let (workspace_id, folder) = self.spec_workspace(&record.spec.folder)?;
         let name = validate_name(&format!("build-{}", record.spec.name))?;
         let view = self.create_session(CreateSession {
@@ -581,10 +581,7 @@ impl Hub {
             kind,
             prompt: Some(specs::build_prompt(&record.spec.name, &export)),
             launch: self.role_launch(kind, SpecRole::Build).unwrap_or_default(),
-            account: author
-                .as_ref()
-                .filter(|a| a.kind == kind)
-                .and_then(|a| self.login_of_author(a)),
+            account,
             top_level: true,
             ..CreateSession::default()
         })?;
@@ -749,10 +746,25 @@ impl Hub {
         .into())
     }
 
-    fn login_of_author(&self, author: &SessionRecord) -> Option<String> {
-        let login = author.account.as_deref()?;
-        let home = accounts::store_of(author.kind) == Some(accounts::Store::Home);
-        (home && accounts::codex::exists(self.state_dir(), login)).then(|| login.to_owned())
+    fn login_of_author(
+        &self,
+        spec: &str,
+        author: Option<&SessionRecord>,
+        kind: SessionKind,
+    ) -> Result<Option<String>, HubError> {
+        let Some(login) = author
+            .filter(|a| a.kind == kind)
+            .and_then(|a| a.account.as_deref())
+        else {
+            return Ok(None);
+        };
+        self.check_account(kind, login).map_err(|e| {
+            StateError::Invalid(format!(
+                "spec {spec} stays on its author's account, and no other login is used in its \
+                 place: {e}"
+            ))
+        })?;
+        Ok(Some(login.to_owned()))
     }
 
     fn spec_session(
@@ -855,7 +867,7 @@ impl Hub {
         let session = self.spec_session(
             &record.spec.folder,
             kind,
-            old.as_ref().and_then(|o| self.login_of_author(o)),
+            self.login_of_author(&record.spec.name, old.as_ref(), kind)?,
             self.unique_session_name(&spec_session_name(&record.spec.name)),
             specs::resume_prompt(&record),
             Some(id),

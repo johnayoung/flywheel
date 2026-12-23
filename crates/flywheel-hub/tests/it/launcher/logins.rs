@@ -31,7 +31,7 @@ async fn start() -> (TestHub, String) {
              exec sleep 600\n",
         root = root.display()
     );
-    for agent in ["codex", "gemini"] {
+    for agent in ["claude", "codex", "gemini"] {
         support::write_script(&root.join(agent), &script);
     }
     let wid = hub.workspace().await;
@@ -514,27 +514,55 @@ async fn a_session_an_agent_starts_runs_on_the_callers_login_or_the_one_it_names
     hub.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_spec_keeps_its_authors_login_when_resumed_and_when_built() {
-    let (hub, wid) = start().await;
-    allow_starts(&hub);
-    add(&hub, "work", true).await;
-    let (lead, launch) = new_on(&hub, &wid, "work", "lead").await;
-    tool(
-        &hub,
-        &launch,
-        "spec_start",
-        json!({"request": "add a dark mode"}),
-    )
-    .await;
-    let author = session_where(&hub, "spec author", |s| {
-        s["kind"] == "codex" && s["id"] != lead["id"]
+const TOKEN: &str = "sk-ant-oat01-spec";
+const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+async fn account(hub: &TestHub, kind: &str, name: &str) {
+    if kind == "codex" {
+        add(hub, name, true).await;
+    } else {
+        let state = hub.dir.path().join("state");
+        let added = flywheel_hub::accounts::add(&state, name, TOKEN, false);
+        assert!(added.is_ok(), "{added:?}");
+    }
+}
+
+fn on_login(hub: &TestHub, kind: &str, launch: &Launch, account: Option<&str>) {
+    if kind == "codex" {
+        let home = launch.env.get("CODEX_HOME").map(PathBuf::from);
+        assert_eq!(home == Some(login_home(hub, "work")), account.is_some());
+    } else {
+        let token = launch.env.get(TOKEN_ENV).map(String::as_str);
+        assert_eq!(token == Some(TOKEN), account.is_some());
+    }
+}
+
+async fn end(hub: &TestHub, id: &str) {
+    hub.ok(Method::POST, &format!("/api/sessions/{id}/kill"), None)
+        .await;
+    hub.wait_exited(id).await;
+}
+
+async fn asked_spec(hub: &TestHub, wid: &str, kind: &str, login: Option<&str>) -> (String, String) {
+    let mut lead = json!({"workspace_id": wid, "kind": kind, "prompt": "lead",
+                          "cols": 80, "rows": 24});
+    if let Some(login) = login {
+        lead["account"] = login.into();
+    }
+    let lead = hub.ok(Method::POST, "/api/sessions", Some(lead)).await;
+    let launch = launch_of(hub, &lead).await;
+    let request = json!({"request": "add a dark mode"});
+    tool(hub, &launch, "spec_start", request).await;
+    let author = session_where(hub, "spec author", |s| {
+        s["kind"] == kind && s["id"] != lead["id"]
     })
     .await;
-    let launch = launch_of(&hub, &author).await;
-    runs_on(&hub, &launch, "work");
+    end(hub, support::text(&lead, "id")).await;
+    assert_eq!(author["account"].as_str(), login, "{author}");
+    let launch = launch_of(hub, &author).await;
+    on_login(hub, kind, &launch, login);
     let said = tool(
-        &hub,
+        hub,
         &launch,
         "spec_ask",
         json!({"name": "dark-mode", "request": "add a dark mode",
@@ -548,38 +576,116 @@ async fn a_spec_keeps_its_authors_login_when_resumed_and_when_built() {
         Some(json!({"qid": "q1", "choice": 0})),
     )
     .await;
+    let author = support::text(&author, "id").to_owned();
+    end(hub, &author).await;
+    (spec, author)
+}
 
-    let author = author["id"].as_str().unwrap();
-    hub.ok(Method::POST, &format!("/api/sessions/{author}/kill"), None)
-        .await;
-    hub.wait_exited(author).await;
-    let resumed = hub
-        .ok(
-            Method::POST,
-            &format!("/api/specs/{spec}/resume"),
-            Some(json!({})),
-        )
-        .await;
-    let launch = launch_of(&hub, &resumed["session"]).await;
-    runs_on(&hub, &launch, "work");
+async fn drafted(hub: &TestHub, spec: &str, launch: &Launch) {
+    let submit = format!("/api/specs/{spec}/submit");
+    hub.ok(Method::POST, &submit, Some(json!({}))).await;
+    tool(hub, launch, "spec_draft", json!({ "draft": draft() })).await;
+}
 
-    hub.ok(
-        Method::POST,
-        &format!("/api/specs/{spec}/submit"),
-        Some(json!({})),
-    )
-    .await;
-    tool(&hub, &launch, "spec_draft", json!({ "draft": draft() })).await;
+async fn approve(hub: &TestHub, spec: &str) -> Value {
     let (owner, work) = (std::sync::Arc::clone(&hub.hub), Work::new(hub.dir.path()));
-    let approved =
-        tokio::task::spawn_blocking(move || owner.spec_approve(&spec, &work, None).unwrap())
-            .await
-            .unwrap();
+    let spec = spec.to_owned();
+    let approved = tokio::task::spawn_blocking(move || {
+        owner
+            .spec_approve(&spec, &work, None)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    let Ok(Ok(view)) = approved else {
+        panic!("not approved: {approved:?}");
+    };
+    view
+}
+
+async fn spec_stays_on(kind: &str, login: Option<&str>) {
+    let (hub, wid) = start().await;
+    allow_starts(&hub);
+    account(&hub, kind, "work").await;
+    let (spec, _) = asked_spec(&hub, &wid, kind, login).await;
+    let resume = format!("/api/specs/{spec}/resume");
+    let resumed = hub.ok(Method::POST, &resume, Some(json!({}))).await;
+    let launch = launch_of(&hub, &resumed["session"]).await;
+    on_login(&hub, kind, &launch, login);
+    drafted(&hub, &spec, &launch).await;
+    let approved = approve(&hub, &spec).await;
     assert!(approved.get("build_error").is_none(), "{approved}");
     let build = session_where(&hub, "build session", |s| s["name"] == "build-dark-mode").await;
-    let launch = launch_of(&hub, &build).await;
-    runs_on(&hub, &launch, "work");
+    assert_eq!(build["account"].as_str(), login, "{build}");
+    on_login(&hub, kind, &launch_of(&hub, &build).await, login);
     hub.stop().await;
+}
+
+async fn spec_says_its_account_is_gone(kind: &str) {
+    let (hub, wid) = start().await;
+    allow_starts(&hub);
+    account(&hub, kind, "work").await;
+    let (spec, author) = asked_spec(&hub, &wid, kind, Some("work")).await;
+    let remove = format!("/api/accounts/{kind}/work");
+    hub.ok(Method::DELETE, &remove, None).await;
+    let resume = format!("/api/specs/{spec}/resume");
+    let said = refused(&hub, &resume, json!({})).await;
+    assert!(
+        said.contains("no other login is used") && said.contains("\"work\""),
+        "{said}"
+    );
+    let view = hub
+        .ok(Method::GET, &format!("/api/specs/{spec}"), None)
+        .await;
+    assert_eq!(view["spec"]["session_id"], author.as_str(), "{view}");
+
+    account(&hub, kind, "work").await;
+    let resumed = hub.ok(Method::POST, &resume, Some(json!({}))).await;
+    let launch = launch_of(&hub, &resumed["session"]).await;
+    drafted(&hub, &spec, &launch).await;
+    end(&hub, support::text(&resumed["session"], "id")).await;
+    hub.ok(Method::DELETE, &remove, None).await;
+    let approved = approve(&hub, &spec).await;
+    let said = support::text(&approved, "build_error");
+    assert!(
+        said.contains("no other login is used") && said.contains("\"work\""),
+        "{said}"
+    );
+    let listed = hub.ok(Method::GET, "/api/sessions", None).await;
+    let unbuilt = listed["sessions"]
+        .as_array()
+        .is_some_and(|all| all.iter().all(|s| s["name"] != "build-dark-mode"));
+    assert!(unbuilt, "{listed}");
+    hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claude_spec_keeps_its_authors_account_when_resumed_and_when_built() {
+    spec_stays_on("claude", Some("work")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_spec_keeps_its_authors_login_when_resumed_and_when_built() {
+    spec_stays_on("codex", Some("work")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claude_spec_on_the_default_login_stays_there() {
+    spec_stays_on("claude", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_spec_on_the_default_login_stays_there() {
+    spec_stays_on("codex", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claude_spec_whose_account_was_removed_says_so_and_starts_nothing() {
+    spec_says_its_account_is_gone("claude").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_spec_whose_login_was_removed_says_so_and_starts_nothing() {
+    spec_says_its_account_is_gone("codex").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

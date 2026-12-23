@@ -507,12 +507,19 @@ impl RunFlags {
                 SANDBOX_BACKENDS.join(", ")
             ));
         }
+        let agent = self
+            .agent
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| policy.agent());
+        let known = flywheel_agents::default_registry().ids();
+        if !known.iter().any(|id| id == agent) {
+            return invalid(format!(
+                "--agent must be one of {}, got {agent:?}",
+                known.join(", ")
+            ));
+        }
         if let Some(account) = &self.account {
-            let agent = self
-                .agent
-                .as_deref()
-                .filter(|a| !a.is_empty())
-                .unwrap_or_else(|| policy.agent());
             if backend == "container" && agent == CLAUDE_CODE_AGENT {
                 return invalid(
                     "--account is not supported with --sandbox container for Claude Code (its \
@@ -829,6 +836,32 @@ mod tests {
         };
         set_before.sandbox.permission_mode = "plan".into();
         RunFlags::default().apply(&mut set_before).unwrap_err();
+    }
+
+    #[test]
+    fn an_agent_with_no_adapter_is_refused_from_the_flag_and_from_the_policy() {
+        let known = "claude-code, codex, gemini";
+        for name in ["nonsense", "claude"] {
+            let flags = RunFlags {
+                agent: Some(name.into()),
+                account: Some("work".into()),
+                ..RunFlags::default()
+            };
+            let err = applied(flags).unwrap_err();
+            assert!(err.contains(known) && err.contains(name), "{err}");
+            let mut held = WorkPolicy {
+                agent_id: Some(name.into()),
+                ..WorkPolicy::default()
+            };
+            let err = RunFlags::default().apply(&mut held).unwrap_err();
+            assert!(err.to_string().contains(known), "{err}");
+            let codex = RunFlags {
+                agent: Some("codex".into()),
+                ..RunFlags::default()
+            };
+            codex.apply(&mut held).unwrap();
+            assert_eq!(held.agent(), "codex");
+        }
     }
 
     #[test]

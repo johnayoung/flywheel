@@ -472,8 +472,9 @@
         <p class="agent-warn" id="agent-warn" role="alert" hidden></p>
         <p class="wt-note" id="wt-note" aria-live="polite"></p>
         <p class="account-note" id="agent-account-note" hidden></p>
+        <p class="account-note" id="agent-model-note" aria-live="polite" hidden></p>
         <div class="tpl-save" id="tpl-save" hidden>
-          <input id="tpl-name" maxlength="100" autocomplete="off" spellcheck="false" placeholder="template name" aria-label="Template name">
+          <input id="tpl-name" maxlength="100" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore spellcheck="false" placeholder="template name" aria-label="Template name">
           <button type="button" class="slab ghost" id="tpl-save-go">Save template</button>
         </div>
         <p class="form-error" id="tpl-error" role="alert"></p>
@@ -490,16 +491,16 @@
           <span class="ns-k">Worktree</span>
           <label class="wt-toggle"><input type="checkbox" id="wt-on" disabled><span class="wt-what" id="wt-what"></span></label>
           <span class="wt-fields" id="wt-fields" hidden>
-            <input id="wt-task" maxlength="64" autocomplete="off" spellcheck="false" placeholder="task" aria-label="Worktree task: names the directory and the branch">
-            <input id="wt-base" list="wt-bases" autocomplete="off" spellcheck="false" aria-label="Worktree base: a branch or commit">
+            <input id="wt-task" maxlength="64" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore spellcheck="false" placeholder="task" aria-label="Worktree task: names the directory and the branch">
+            <input id="wt-base" list="wt-bases" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore spellcheck="false" aria-label="Worktree base: a branch or commit">
             <datalist id="wt-bases"></datalist>
           </span>
         </div>
         <div class="ns-agent" id="ns-agent">
           <div class="ns-agent-rows" id="agent-opts">
-            <label class="ns-row" id="ns-model"><span class="ns-k">Model</span>
-              <input id="agent-model" list="agent-models" maxlength="100" autocomplete="off" spellcheck="false"><svg aria-hidden="true"><use href="#i-chev"/></svg></label>
-            <datalist id="agent-models"></datalist>
+            <div class="ns-row" id="ns-model"><label class="ns-k" for="agent-model">Model</label>
+              <select id="agent-model"></select>
+              <input id="agent-model-other" maxlength="100" autocomplete="off" spellcheck="false" placeholder="full model id" aria-label="Model id" hidden></div>
             <div class="ns-row" id="ns-effort"><span class="ns-k">Effort</span>
               <span class="ns-fixed" id="ns-effort-fixed" hidden></span>
               <span class="ns-options" id="agent-efforts"></span></div>
@@ -516,7 +517,7 @@
           <p class="ns-shell" id="ns-shell" hidden></p>
         </div>
         <div class="ns-row" id="ns-name"><label class="ns-k" for="session-name">Name</label>
-          <input name="name" maxlength="100" autocomplete="off" spellcheck="false" id="session-name">
+          <input name="name" maxlength="100" autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore spellcheck="false" id="session-name">
           <label class="ns-place" id="place-pick" hidden><span>in</span>
             <select id="session-place" aria-label="Show in">
               <option value="pane">the focused pane</option>
@@ -981,6 +982,7 @@
 <script src="/assets/vendor/addon-search/addon-search.js"></script>
 <script src="/assets/fmt.js"></script>
 <script src="/assets/agents.js"></script>
+<script src="/assets/models.js"></script>
 <script src="/assets/commands.js"></script>
 <script src="/assets/replies.js"></script>
 <script src="/assets/reply-marks.js"></script>

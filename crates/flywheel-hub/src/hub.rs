@@ -26,6 +26,7 @@ mod links;
 mod log;
 pub mod loops;
 pub mod map;
+mod models;
 mod quota;
 mod relaunches;
 pub mod reviews;
@@ -533,6 +534,7 @@ pub struct Hub {
     reviews: crate::reviews::ReviewStore,
     specs: crate::specs::SpecStore,
     capture: telemetry::Capture,
+    models: Arc<crate::models::Catalog>,
     audit: std::sync::OnceLock<crate::audit::AuditRecorder>,
     auto_handoffs: Mutex<auto_handoff::AutoHandoffs>,
     ended: ended::EndedRuntime,
@@ -649,6 +651,7 @@ impl Hub {
             reviews: crate::reviews::ReviewStore::new(&options.state_dir),
             specs: crate::specs::SpecStore::new(&options.state_dir),
             capture: telemetry::Capture::load(&options.state_dir),
+            models: Arc::default(),
             auto_handoffs: auto_handoff::new_state(),
             ended: ended::EndedRuntime::default(),
             commands: CommandBook::new(

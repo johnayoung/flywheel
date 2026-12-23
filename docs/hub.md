@@ -44,7 +44,7 @@ Syntax, flags, files: [hub-reference](hub/reference.md); `fw hub <verb> --help` 
 |---|---|
 | Server | `start` `stop` `upgrade` `status` `logs` `serve` `install-service` `doctor` `drive` |
 | Sign-in and access | `open` `url` `token` `tls` `peer` `machine` `share` |
-| Sessions | `ls` `new` `send` `read` `wait` `attach` `kill` `close` `change` `relaunch` `continue` `starts` `ends` `explain` `import` `template` `queue` `broadcast` `label` `watch` `loop` `lease` `budget` `sweep` `artifacts` `verdict` `conversations` `account` |
+| Sessions | `ls` `new` `send` `read` `wait` `attach` `kill` `close` `change` `relaunch` `continue` `starts` `ends` `explain` `import` `template` `queue` `broadcast` `label` `watch` `loop` `lease` `budget` `sweep` `artifacts` `verdict` `conversations` `account` `models` |
 | Agent output | `commands` `search` `activity` `tail` `fleet` `inbox` `holds` `needs` `decisions` `rulings` `insights` `map` `velocity` `capture` `digest` `record` |
 | Git and agents together | `review` `merge` `pr` `handoff` `ask-review` `fanout` `autopilot` `worker` |
 | Settings | `config` `plugin` `perms` |

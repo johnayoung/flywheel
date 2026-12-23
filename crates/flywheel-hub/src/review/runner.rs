@@ -78,6 +78,12 @@ pub struct Spec<'a> {
     pub limit: usize,
 }
 
+#[derive(Default)]
+pub struct EnvChange {
+    pub set: Vec<(String, String)>,
+    pub remove: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunError {
     NotFound(String),
@@ -160,6 +166,10 @@ fn drain(mut from: impl Read, limit: usize) -> (Vec<u8>, bool) {
 }
 
 pub fn run(spec: &Spec<'_>) -> Result<Output, RunError> {
+    run_with_env(spec, &EnvChange::default())
+}
+
+pub fn run_with_env(spec: &Spec<'_>, env: &EnvChange) -> Result<Output, RunError> {
     let _slot = Slot::take()?;
     let mut command = Command::new(spec.program);
     command
@@ -185,6 +195,10 @@ pub fn run(spec: &Spec<'_>) -> Result<Output, RunError> {
     for name in GIT_ENV_REMOVED {
         command.env_remove(name);
     }
+    for name in &env.remove {
+        command.env_remove(name);
+    }
+    command.envs(env.set.iter().map(|(name, value)| (name, value)));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

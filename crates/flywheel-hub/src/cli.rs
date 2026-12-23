@@ -76,6 +76,9 @@ enum HubCommand {
     /// Accounts beside each CLI's own login (Claude tokens, Codex logins) a
     /// session can launch with instead: ls, add, check, rm.
     Account(crate::account_cli::AccountArgs),
+    /// The models each agent's CLI offers now, with their effort levels:
+    /// what `new --model` and `--effort` can name.
+    Models(crate::models_cli::ModelsArgs),
     /// A workspace's launch templates: ls, save, rm.
     Template(crate::template_cli::TemplateArgs),
     /// Type text into a session (pasted, bracketed-paste aware).
@@ -962,6 +965,7 @@ fn dispatch_verb(
         HubCommand::New(args) => script::new(&args, out, err),
         HubCommand::Conversations(args) => script::conversations(&args, out, err),
         HubCommand::Account(args) => crate::account_cli::main(&args, out, err),
+        HubCommand::Models(args) => crate::models_cli::models(&args, out, err),
         HubCommand::Template(args) => crate::template_cli::main(&args, out, err),
         HubCommand::Send(args) => script::send(&args, out, err),
         HubCommand::Read(args) => script::read(&args, out, err),

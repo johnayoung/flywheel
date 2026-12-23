@@ -3,6 +3,7 @@
 window.FwHubFanout = function (ctx) {
   const { $, el, icon, api, state, age, sessionById, workspaceById, folderLabel, openSession, toast } = ctx;
   const Agents = window.FwHubAgents;
+  const Models = window.FwHubModels;
 
   const MIN = 2;
   const MAX = 6;
@@ -696,20 +697,65 @@ window.FwHubFanout = function (ctx) {
     return el("select", { "aria-label": label }, options.map(([v, label]) => el("option", { value: v, textContent: label, selected: v === (value || "") })));
   }
 
+  function accountOf(kind) {
+    const of = form && form.permissions.find((p) => p.agent.kind === kind);
+    return of ? of.account.value : "";
+  }
+
+  function listModels() {
+    if (form) for (const row of form.cands.children) row.list();
+  }
+
+  function offerEfforts() {
+    if (!form) return;
+    const rows = [...form.cands.children];
+    for (const { agent, fields } of form.permissions) {
+      const effort = fields.find((o) => o.row);
+      if (!effort) continue;
+      const limits = rows.filter((row) => row.read().kind === agent.kind).map((row) => row.efforts());
+      Models.offerEfforts(el, effort.select, effort.choices, limits, (was) => {
+        form.effortNote.textContent = `Not every ${agent.label} model here has ${was} effort: CLI default instead.`;
+        form.effortNote.hidden = false;
+      });
+    }
+  }
+
   function candidateRow(kind, model) {
     const kindSelect = el(
       "select",
       { "aria-label": "Agent", className: "fo-kind" },
       Agents.list.map(({ kind: k }) => el("option", { value: k, textContent: k, selected: k === kind, disabled: !kindAvailable(k) })),
     );
-    const listId = `fo-models-${Math.random().toString(36).slice(2, 8)}`;
-    const models = el("datalist", { id: listId });
-    const modelInput = el("input", { type: "text", value: model || "", placeholder: "model (CLI default)", spellcheck: false, autocomplete: "off", "aria-label": "Model" });
-    modelInput.setAttribute("list", listId);
-    const fill = () => models.replaceChildren(...((Agents.of(kindSelect.value) || { fanout: { models: [] } }).fanout.models).map((m) => el("option", { value: m })));
-    kindSelect.addEventListener("change", fill);
-    fill();
-    const row = el("li", { className: "fo-cand-row" }, kindSelect, modelInput, models);
+    const modelSelect = el("select", { "aria-label": "Model" });
+    const other = el("input", { type: "text", maxLength: 100, placeholder: "full model id", spellcheck: false, autocomplete: "off", "aria-label": "Model id" });
+    const picker = Models.picker(el, modelSelect, { other, onPick: offerEfforts });
+    picker.setDefault("model (CLI default)");
+    picker.set(model);
+    let shown = null;
+    let entry = null;
+    const show = (next) => {
+      entry = next;
+      picker.show(next);
+      offerEfforts();
+    };
+    kindSelect.addEventListener("change", () => {
+      picker.set("");
+      row.list();
+    });
+    const row = el("li", { className: "fo-cand-row" }, kindSelect, el("span", { className: "fo-model" }, modelSelect, other));
+    row.list = () => {
+      const from = { kind: kindSelect.value, account: accountOf(kindSelect.value) };
+      const key = Models.key(from);
+      if (key === shown) return;
+      shown = key;
+      show(Models.peek(from));
+      Models.load(api, from, (next) => {
+        if (shown !== key || !row.isConnected) return false;
+        show(next);
+        return true;
+      });
+    };
+    row.efforts = () => Models.effortsOf(entry, picker.value());
     row.append(el("button", {
       type: "button",
       className: "icon",
@@ -717,10 +763,11 @@ window.FwHubFanout = function (ctx) {
       "aria-label": "Remove this agent",
       onclick: () => {
         if (row.parentElement.children.length > MIN) row.remove();
+        offerEfforts();
         launchCount();
       },
     }, icon("x")));
-    row.read = () => ({ kind: kindSelect.value, model: modelInput.value.trim() });
+    row.read = () => ({ kind: kindSelect.value, model: picker.value() });
     return row;
   }
 
@@ -792,6 +839,7 @@ window.FwHubFanout = function (ctx) {
     for (const [k, m] of defaults) cands.append(candidateRow(k, m));
     const addCand = el("button", { type: "button", className: "text-btn", onclick: () => {
       if (cands.children.length < MAX) cands.append(candidateRow(Agents.fallback.kind, ""));
+      listModels();
       launchCount();
     } }, icon("plus"), "agent");
     const graders = el("ol", { className: "fo-grader-rows" },
@@ -822,7 +870,9 @@ window.FwHubFanout = function (ctx) {
       if (!known) return;
       window.FwHubAccounts.fill(p.account, el, known.accounts, p.account.value);
       accountFields[i].hidden = !known.accounts.length;
+      listModels();
     });
+    const effortNote = el("p", { className: "fo-note", role: "status", hidden: true });
     const everyAccount = window.FwHubAccounts.agents(api);
     window.FwHubAccounts.agents(api, "", "claude")
       .then(listAccounts)
@@ -842,7 +892,7 @@ window.FwHubFanout = function (ctx) {
       el("div", { className: "fo-two" }, field("Base branch", "every worktree starts here", base, bases), field("Name", "", name)),
       seed ? seedNote(seed) : null,
       field("Prompt", "", prompt),
-      group("Agents", `${MIN}-${MAX}, a model each`, cands, addCand),
+      group("Agents", `${MIN}-${MAX}, a model each`, cands, addCand, effortNote),
       group("Graders", "run by the hub with /bin/sh -c in each worktree; not added to the prompt (a task's prompt lists its visible graders, as the worker's does). A script named by absolute path is pinned (changed, it fails every grading); one inside the repo is protected.", graders, addGrader),
       el("details", { className: "fo-more" },
         el("summary", { textContent: "options: permissions, accounts, timeout, protected paths" }),
@@ -853,7 +903,7 @@ window.FwHubFanout = function (ctx) {
       error,
       el("footer", { className: "sheet-foot" }, el("button", { type: "button", className: "slab ghost", "data-close": true, textContent: "Cancel" }), submit),
     );
-    form = { node: formNode, workspace, folder, base, bases, name, prompt, cands, addCand, graders, permissions, timeout, protect, commit, error, submit, seed: seed || null };
+    form = { node: formNode, workspace, folder, base, bases, name, prompt, cands, addCand, graders, permissions, timeout, protect, commit, error, submit, effortNote, seed: seed || null };
     if (seed) {
       name.value = seed.task_id;
       prompt.value = seed.prompt;
@@ -870,7 +920,9 @@ window.FwHubFanout = function (ctx) {
       error.hidden = !text;
       if (text) error.textContent = text;
     };
-    for (const { agent, fields } of permissions) {
+    for (const { agent, fields, account } of permissions) {
+      account.addEventListener("change", listModels);
+      for (const o of fields) if (o.row) o.select.addEventListener("change", () => (effortNote.hidden = true));
       if (agent.fanout.warning) for (const o of fields) o.select.addEventListener("change", warn);
     }
     formNode.addEventListener("submit", (event) => {
@@ -883,6 +935,7 @@ window.FwHubFanout = function (ctx) {
       folder.value = seed.folder;
       loadBases();
     }
+    listModels();
     launchCount();
     launch.showModal();
     prompt.focus();

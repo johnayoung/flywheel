@@ -22,6 +22,7 @@ async fn start() -> (TestHub, String) {
         "#!/bin/sh\n\
              case \"$1 $2\" in\n\
              'login status') [ -e \"$CODEX_HOME/signed-in\" ]; exit $? ;;\n\
+             'debug models') cat \"$CODEX_HOME/models.json\" || exit 4; exit 0 ;;\n\
              'logout '*) echo \"$CODEX_HOME\" >> '{root}/logouts'; rm \"$CODEX_HOME/signed-in\"; exit 0 ;;\n\
              esac\n\
              at='{root}/launches/'$FLYWHEEL_HUB_SESSION\n\
@@ -859,4 +860,46 @@ async fn gemini_says_it_has_no_accounts_wherever_one_is_asked_for() {
     assert!(out.contains(why), "{out}");
     assert!(!state.join("gemini-accounts").exists());
     hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_are_listed_per_login_and_a_cli_that_cannot_list_says_so() {
+    let (hub, _) = start().await;
+    add(&hub, "work", true).await;
+    support::write(
+        &login_home(&hub, "work").join("models.json"),
+        r#"{"models":[{"slug":"gpt-work","display_name":"GPT-Work","visibility":"list","priority":1,
+            "supported_reasoning_levels":[{"effort":"low"},{"effort":"persistent"}]}]}"#,
+    );
+    let listed = hub
+        .ok(Method::GET, "/api/models?kind=codex&account=work", None)
+        .await;
+    let work = &listed["agents"][0];
+    assert_eq!(work["account"], "work");
+    assert_eq!(
+        work["models"],
+        json!([{ "id": "gpt-work", "label": "GPT-Work", "efforts": ["low"] }])
+    );
+    assert!(work["fetched_at"].is_string() && work.get("error").is_none());
+
+    std::fs::remove_file(hub.dir.path().join("gemini")).unwrap();
+    let every = hub.ok(Method::GET, "/api/models", None).await;
+    let every = every["agents"].as_array().unwrap();
+    assert_eq!(every.len(), 3);
+    for agent in every {
+        assert_eq!(agent["models"], json!([]), "{agent}");
+        let error = agent["error"].as_str().unwrap();
+        assert_eq!(error.contains("not installed"), agent["kind"] == "gemini");
+    }
+
+    for refused in [
+        "/api/models?kind=codex&account=nobody",
+        "/api/models?kind=gemini&account=work",
+        "/api/models?kind=shell",
+        "/api/models?kind=nope",
+        "/api/models?account=work",
+    ] {
+        let (status, _) = hub.call(Method::GET, refused, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    }
 }

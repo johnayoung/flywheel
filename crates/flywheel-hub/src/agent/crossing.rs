@@ -299,12 +299,16 @@ mod tests {
             (Claude, "gpt-6-luna", "haiku"),
             (Claude, "gemini-4-hydrogen-low", "haiku"),
             (Claude, "claude-opus-5-5-low", "haiku"),
-            (Codex, "haiku", "gpt-6-luna"),
-            (Codex, "claude-haiku-5-5", "gpt-6-luna"),
-            (Codex, "gemini-4-hydrogen-low", "gpt-6-luna"),
-            (Gemini, "sonnet", "gemini-4-hydrogen-low"),
-            (Gemini, "claude-haiku-5-5", "gemini-4-hydrogen-low"),
-            (Gemini, "gpt-6-luna", "gemini-4-hydrogen-low"),
+            (Codex, "haiku", "fw hub models --agent codex"),
+            (Codex, "claude-haiku-5-5", "fw hub models --agent codex"),
+            (
+                Codex,
+                "gemini-4-hydrogen-low",
+                "fw hub models --agent codex",
+            ),
+            (Gemini, "sonnet", "fw hub models --agent gemini"),
+            (Gemini, "claude-haiku-5-5", "fw hub models --agent gemini"),
+            (Gemini, "gpt-6-luna", "fw hub models --agent gemini"),
         ] {
             let why = check_model(kind, bad).unwrap_err();
             assert!(why.contains(names) && why.contains(bad), "{why}");

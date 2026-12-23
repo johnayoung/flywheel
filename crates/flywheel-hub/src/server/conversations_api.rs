@@ -59,6 +59,23 @@ pub(super) async fn agent_accounts(State(app): State<AppState>) -> ApiResult<Res
     Ok(Json(json!({ "agents": agents })).into_response())
 }
 
+#[derive(Deserialize)]
+pub(super) struct ModelsQuery {
+    #[serde(default)]
+    kind: Option<SessionKind>,
+    #[serde(default)]
+    account: Option<String>,
+}
+
+pub(super) async fn agent_models(
+    State(app): State<AppState>,
+    ApiQuery(query): ApiQuery<ModelsQuery>,
+) -> ApiResult<Response> {
+    let hub = Arc::clone(&app.hub);
+    let agents = blocking(move || hub.agent_models(query.kind, query.account.as_deref())).await?;
+    Ok(Json(json!({ "agents": agents })).into_response())
+}
+
 fn account_kind(name: &str) -> Result<SessionKind, AccountError> {
     let kind = SessionKind::parse(name)
         .filter(|k| k.is_agent())

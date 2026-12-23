@@ -10,8 +10,9 @@ window.FwHubLauncher = function (ctx) {
   const accountBox = $("#ao-account");
   const accountSelect = $("#agent-account");
   const promptInput = $("#agent-prompt");
-  const modelInput = $("#agent-model");
-  const models = $("#agent-models");
+  const Models = window.FwHubModels;
+  const modelSelect = $("#agent-model");
+  const modelNote = $("#agent-model-note");
   const warn = $("#agent-warn");
   const tplPick = $("#tpl-pick");
   const tplSelect = $("#tpl-select");
@@ -26,8 +27,11 @@ window.FwHubLauncher = function (ctx) {
     const select = el("select", { id: option.id }, option.choices.map(([value, label]) => el("option", { value, textContent: label })));
     const named = !option.row && agent.options.filter((o) => !o.row).length > 1;
     const field = el("label", { className: `ns-option${named ? " named" : ""}`, hidden: true }, el("span", { textContent: option.label }), select);
-    select.addEventListener("change", () => updateWarning());
-    return { kind: agent.kind, key: option.key, row: option.row, field, select };
+    select.addEventListener("change", () => {
+      if (option.row) noteEffort("");
+      updateWarning();
+    });
+    return { kind: agent.kind, key: option.key, row: option.row, choices: option.choices, field, select };
   }));
   $("#agent-options").append(...optionFields.filter((o) => !o.row).map((o) => o.field));
   $("#agent-efforts").append(...optionFields.filter((o) => o.row).map((o) => o.field));
@@ -216,19 +220,82 @@ window.FwHubLauncher = function (ctx) {
     });
   }
 
+  const model = Models.picker(el, modelSelect, {
+    other: $("#agent-model-other"),
+    onPick: () => {
+      noteEffort("");
+      offerEfforts();
+    },
+  });
+  let modelsKey = null;
+  let modelsEntry = null;
+  let droppedEffort = "";
+
+  function drawModelNote() {
+    const unlisted = modelsEntry && !modelsEntry.models.length && !accountsLoading;
+    const list = unlisted ? `${Agents.label(kind)}'s model list could not be loaded; Other... takes any model id.` : "";
+    modelNote.textContent = [list, droppedEffort].filter(Boolean).join(" ");
+    modelNote.title = unlisted ? modelsEntry.error || "" : "";
+    modelNote.hidden = !modelNote.textContent;
+  }
+  function noteEffort(text) {
+    droppedEffort = text;
+    drawModelNote();
+  }
+
+  function offerEfforts() {
+    const effort = optionFields.find((o) => o.kind === kind && o.row);
+    if (!effort) return;
+    const of = kind;
+    const id = model.value() || ctx.hubDefault(`agents.${kind}.model`) || "";
+    const untouched = filled.has(of) && same(picksOf(of), filled.get(of));
+    Models.offerEfforts(el, effort.select, effort.choices, [Models.effortsOf(modelsEntry, id)], (was) => {
+      if (untouched) filled.set(of, picksOf(of));
+      if (of === kind) noteEffort(`${id} has no ${was} effort: CLI default instead.`);
+      mark();
+    });
+  }
+
+  function showModels(entry) {
+    modelsEntry = entry;
+    model.show(entry);
+    drawModelNote();
+    offerEfforts();
+  }
+
+  function loadModels() {
+    const workspace = ctx.workspaceById(workspaceId);
+    const account = accountsLoading ? window.FwHubAccounts.remembered(workspaceId, kind) : chosenAccount();
+    const from = { base: ctx.machinePrefix(workspace && workspace.machine), kind, account };
+    const key = Agents.is(kind) && workspace ? Models.key(from) : "";
+    if (key === modelsKey) {
+      drawModelNote();
+      return;
+    }
+    modelsKey = key;
+    showModels(key ? Models.peek(from) : null);
+    if (!key) return;
+    Models.load(api, from, (entry) => {
+      if (modelsKey !== key) return false;
+      showModels(entry);
+      return true;
+    });
+  }
+
   const optionsOf = (of) => optionFields.filter((o) => o.kind === of);
   const typedModels = new Map();
   const filled = new Map();
   const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
   const picksOf = (of) => ({
-    model: of === kind ? modelInput.value : typedModels.get(of) || "",
+    model: of === kind ? model.value() : typedModels.get(of) || "",
     options: Object.fromEntries(optionsOf(of).map((o) => [o.key, o.select.value])),
   });
-  function setPicks(of, { model, options }) {
-    if (of === kind) modelInput.value = model;
-    else typedModels.set(of, model);
+  function setPicks(of, { model: wanted, options }) {
+    if (of === kind) model.set(wanted);
+    else typedModels.set(of, wanted);
     for (const o of optionsOf(of)) {
+      if (o.row) Models.offerEfforts(el, o.select, o.choices, []);
       const want = options[o.key] || "";
       o.select.value = [...o.select.options].some((x) => x.value === want) ? want : "";
     }
@@ -255,7 +322,6 @@ window.FwHubLauncher = function (ctx) {
     if (!Agents.is(kind) || tplSelect.value) return;
     const defaults = defaultsOf(kind);
     const picks = picksOf(kind);
-    picks.model = picks.model.trim();
     if (Agents.of(kind).warning(picks.options)) picks.options = { ...defaults.options, effort: picks.options.effort };
     ctx.store.set(lastKey(kind), { defaults, picks });
   }
@@ -265,7 +331,7 @@ window.FwHubLauncher = function (ctx) {
     const now = agent ? picksOf(kind) : null;
     const defaults = agent ? defaultsOf(kind) : null;
     const set = (id, on) => $(id).classList.toggle("set", !!on);
-    set("#ns-model", agent && now.model.trim() !== defaults.model);
+    set("#ns-model", agent && now.model !== defaults.model);
     set("#ns-effort", agent && now.options.effort);
     set("#ns-permissions", agent && !same(permissionsOf(now.options), defaults.options));
     set("#ns-login", agent && chosenAccount());
@@ -294,8 +360,9 @@ window.FwHubLauncher = function (ctx) {
   }
 
   function setKind(next) {
-    if (Agents.is(kind)) typedModels.set(kind, modelInput.value);
+    if (Agents.is(kind)) typedModels.set(kind, model.value());
     kind = next;
+    noteEffort("");
     const agent = Agents.of(kind);
     agentRows.classList.toggle("none", !agent);
     const program = ctx.programOf(kind);
@@ -308,12 +375,11 @@ window.FwHubLauncher = function (ctx) {
     $("#agent-efforts").hidden = !!effortNote;
     $("#tpl-save-toggle").hidden = !agent;
     if (!agent) showTemplateSave(false);
-    models.replaceChildren(...(agent ? agent.models : []).map((m) => el("option", { value: m })));
     const fromHub = agent ? ctx.hubDefault(`agents.${kind}.model`) : null;
-    modelInput.placeholder = fromHub !== null ? `hub default: ${fromHub}` : "CLI default";
-    modelInput.title = agent && program ? `Runs ${program}` : "";
+    model.setDefault(fromHub !== null ? `hub default: ${fromHub}` : "CLI default");
+    modelSelect.title = agent && program ? `Runs ${program}` : "";
     if (agent && !filled.has(kind)) fill(kind);
-    else modelInput.value = typedModels.get(kind) || "";
+    else model.set(typedModels.get(kind));
     updateWarning();
     loadConversations();
     loadAccounts();
@@ -369,6 +435,7 @@ window.FwHubLauncher = function (ctx) {
     accountNote.hidden = !accountNote.textContent;
     drawQuota();
     renderConversations();
+    loadModels();
     mark();
   }
   accountSelect.addEventListener("change", () => {
@@ -453,8 +520,7 @@ window.FwHubLauncher = function (ctx) {
     const prompt = promptText();
     if (resumeSelect.value) body.resume = resumeSelect.value;
     else if (prompt.trim()) body.prompt = prompt;
-    const model = modelInput.value.trim();
-    if (model) body.model = model;
+    if (model.value()) body.model = model.value();
     for (const [key, value] of Object.entries(chosen())) if (value) body[key] = value;
     const account = chosenAccount();
     if (account) body.account = account;
@@ -469,7 +535,8 @@ window.FwHubLauncher = function (ctx) {
     typedModels.clear();
     filled.clear();
     kind = "shell";
-    modelInput.value = "";
+    modelsKey = null;
+    model.set("");
     for (const o of optionFields) o.select.value = "";
     promptInput.value = "";
     clearTemplate();
@@ -484,7 +551,9 @@ window.FwHubLauncher = function (ctx) {
     const untouched = [...filled.keys()].filter((of) => same(picksOf(of), filled.get(of)));
     workspaceId = id;
     folder = null;
+    noteEffort("");
     untouched.forEach(fill);
+    modelsKey = null;
     clearTemplate();
     updateWarning();
     loadConversations();
@@ -572,6 +641,8 @@ window.FwHubLauncher = function (ctx) {
       if (!template.worktree) ctx.worktrees.use(false);
     }
     const gone = optionFields.filter((o) => o.kind === kind && template[o.key] && o.select.value !== template[o.key]);
+    noteEffort("");
+    offerEfforts();
     if (gone.length) {
       note(`${gone.map((o) => `${o.key} ${template[o.key]}`).join(" and ")} is no longer offered for ${kind}: CLI default instead. Save the template again to keep that.`);
     }

@@ -1670,7 +1670,11 @@ mod tests {
         assert_eq!(WorkerScope::choices_of(&argv), Some(whole));
         let gemini = Some(SessionKind::Gemini);
         let refused = WorkerScope::default().with_model(gemini, "haiku");
-        assert!(refused.unwrap_err().contains("gemini-4-hydrogen-low"));
+        assert!(
+            refused
+                .unwrap_err()
+                .contains("fw hub models --agent gemini")
+        );
         let argv: Vec<String> = [WORKER_MARKER.to_owned()]
             .into_iter()
             .chain(codex.flags())

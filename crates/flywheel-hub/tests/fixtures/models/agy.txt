@@ -1,0 +1,8 @@
+Fetching available models...
+gemini-4-neon-high	Gemini Neon (High)
+gemini-4-neon-xhigh	Gemini Neon (XHigh)
+gemini-4-neon-medium	Gemini Neon (Medium)
+gemini-4-neon-low	Gemini Neon (Low)
+gemini-pro-orchestrator-neon	Orchestrator (Neon)
+gemini-pro-orchestrator	Orchestrator (Carbon)
+claude-opus-5-5-low	Claude Opus 5.5 (Low)

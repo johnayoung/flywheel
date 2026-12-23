@@ -534,6 +534,7 @@ function renderRepoPicker() {
       autocomplete: "off",
       spellcheck: false,
       "aria-label": "Filter folders",
+      ...window.FwHubModels.NOT_FOR_PASSWORD_MANAGERS,
       oninput: (event) => {
         const q = event.target.value.trim().toLowerCase();
         let first = null;

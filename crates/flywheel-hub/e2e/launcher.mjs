@@ -29,8 +29,9 @@ const bin = path.join(tmp, "bin");
 const home = path.join(tmp, "home");
 fs.mkdirSync(bin);
 fs.mkdirSync(home);
-for (const agent of ["claude", "codex", "agy"]) {
-  fs.writeFileSync(path.join(bin, agent), "#!/bin/sh\necho \"fake $(basename \"$0\")\"\nexec cat\n", { mode: 0o755 });
+const listed = path.join(root, "crates/flywheel-hub/tests/fixtures/models");
+for (const [agent, asked, fixture] of [["claude", "-p", "claude.jsonl"], ["codex", "debug", "codex.json"], ["agy", "models", "agy.txt"]]) {
+  fs.writeFileSync(path.join(bin, agent), `#!/bin/sh\n[ "$1" = ${asked} ] && exec cat '${path.join(listed, fixture)}'\necho "fake ${agent}"\nexec cat\n`, { mode: 0o755 });
 }
 const identity = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" };
 const dirs = {};
@@ -67,9 +68,15 @@ const AGENTS = {
     risky: ["agent-gemini-mode", "dangerously-skip-permissions"],
   },
 };
+const MODELS = {
+  claude: ["Opus 5.6 (opus)", "Fable 5.2 (fable)", "Sonnet 5.6 (sonnet)", "Haiku 5.5 (haiku)"],
+  codex: ["GPT-6.3-Astra", "GPT-6.2-Sol", "GPT-6-Luna"],
+  gemini: ["Gemini Neon (High) · gemini-4-neon-high", "Gemini Neon (XHigh) · gemini-4-neon-xhigh", "Gemini Neon (Medium) · gemini-4-neon-medium", "Gemini Neon (Low) · gemini-4-neon-low", "Orchestrator (Neon) · gemini-pro-orchestrator-neon", "Orchestrator (Carbon) · gemini-pro-orchestrator", "Claude Opus 5.5 (Low)"],
+};
+const FIRST = { claude: "opus", codex: "gpt-6.3-astra", gemini: "gemini-4-neon-high" };
 const TEMPLATES = {
   claude: { name: "planner", kind: "claude", prompt: "review it", model: "opus", effort: "high", permission_mode: "plan", worktree: true },
-  codex: { name: "runner", kind: "codex", prompt: "run it", model: "gpt-6-luna", effort: "low", approval: "never", sandbox: "workspace-write", worktree: true },
+  codex: { name: "runner", kind: "codex", prompt: "run it", model: "gpt-6.1-terra", effort: "low", approval: "never", sandbox: "workspace-write", worktree: true },
   gemini: { name: "scanner", kind: "gemini", prompt: "scan it", model: "gemini-4-neon-low", permission_mode: "accept-edits", worktree: true },
 };
 
@@ -112,6 +119,13 @@ try {
       await new Promise((r) => setTimeout(r, net.slow));
       await route.fulfill({ json: listed }).catch(() => {});
     });
+    await context.route(/\/api\/models\?/, async (route) => {
+      const asked = new URL(route.request().url());
+      asked.searchParams.delete("account");
+      await new Promise((r) => setTimeout(r, net.slow));
+      if (net.unlisted) await route.fulfill({ status: 500, json: { error: "no list" } }).catch(() => {});
+      else await route.continue({ url: asked.href }).catch(() => {});
+    });
     await context.route(/\/conversations\?/, async (route) => {
       const kind = new URL(route.request().url()).searchParams.get("kind");
       const now = Date.now();
@@ -143,11 +157,16 @@ try {
     document.querySelector("#dlg-session").returnValue = "cancel";
   });
   const listsIn = (pg, kind) => pg.waitForFunction((k) => k === "shell"
-    || (document.querySelectorAll("#agent-resume option").length > 2 && (k === "gemini" || !document.querySelector("#ao-account").hidden)), kind);
+    || (document.querySelectorAll("#agent-model option").length > 2 && document.querySelectorAll("#agent-resume option").length > 2 && (k === "gemini" || !document.querySelector("#ao-account").hidden)), kind);
   const pickKind = async (pg, kind) => {
     await pg.locator(`.kind-card.${kind}`).click();
     await listsIn(pg, kind);
   };
+  const typeModel = async (id) => {
+    await page.locator("#agent-model").selectOption({ label: "Other..." });
+    await page.locator("#agent-model-other").fill(id);
+  };
+  const modelOptions = (pg = page) => pg.evaluate(() => [...document.querySelector("#agent-model").options].map((o) => o.textContent));
   const openForm = async (kind, pg = page) => {
     await pg.evaluate((id) => openSessionDialog(id), ws.id);
     await pg.waitForSelector("#dlg-session[open]");
@@ -251,9 +270,13 @@ try {
       }
       await page.locator(`#${id}`).selectOption("");
     }
-    await page.locator("#agent-model").fill(" some-model ");
-    checkSame(await launch(), plain(kind, { model: "some-model" }), `${kind}: model`);
-    await page.locator("#agent-model").fill("");
+    checkSame(await modelOptions(), ["CLI default", ...MODELS[kind], "Other..."], `${kind}: the models its CLI lists, in its order`);
+    await typeModel(" some-model ");
+    check(await page.evaluate(() => document.activeElement.id === "agent-model-other"), `${kind}: Other... asks for the id at once`);
+    checkSame(await launch(), plain(kind, { model: "some-model" }), `${kind}: a model typed under Other...`);
+    await page.locator("#agent-model").selectOption({ index: 1 });
+    checkSame(await launch(), plain(kind, { model: FIRST[kind] }), `${kind}: a listed model`);
+    await page.locator("#agent-model").selectOption("");
     await page.locator("#agent-prompt").fill("kept");
     await page.locator("#agent-resume").selectOption(`${kind}-2`);
     checkSame(await launch(), plain(kind, { resume: `${kind}-2` }), `${kind}: resume a conversation`);
@@ -324,7 +347,7 @@ try {
   await page.keyboard.press("Escape");
   await openForm("claude");
   check(await page.locator("#agent-account").inputValue() === "work", "claude's remembered login still applies");
-  await page.locator("#agent-model").fill("haiku");
+  await page.locator("#agent-model").selectOption("haiku");
   await page.locator("#agent-mode").selectOption("acceptEdits");
   await page.locator("#agent-effort").selectOption("low");
   await launch();
@@ -347,11 +370,55 @@ try {
   await page.evaluate(() => settings.set("agents.claude.permission_mode", ""));
 
   await fresh("claude");
-  await page.locator("#agent-model").fill("opus");
+  await page.locator("#agent-model").selectOption("opus");
   await pickKind(page, "codex");
   check(await page.locator("#agent-model").inputValue() === "", "a model typed for Claude is not sent to Codex");
   await pickKind(page, "claude");
   check(await page.locator("#agent-model").inputValue() === "opus", "it is back with Claude");
+
+  await fresh("codex");
+  const levels = () => page.evaluate(() => [...document.querySelector("#agent-codex-effort").options].map((o) => o.value));
+  const note = () => page.locator("#agent-model-note").textContent();
+  await page.locator("#agent-codex-effort").selectOption("ultra");
+  await page.locator("#agent-model").selectOption("gpt-6-luna");
+  checkSame(await levels(), ["", "low", "medium", "high", "xhigh", "max"], "effort: only what the picked model takes");
+  check(await page.locator("#agent-codex-effort").inputValue() === "" && /gpt-6-luna has no ultra effort: CLI default/.test(await note()), `effort: one it does not take goes back to the default and says so (${await note()})`);
+  await typeModel("gpt-next");
+  checkSame(await levels(), ["", "low", "medium", "high", "xhigh", "max", "ultra"], "effort: an unknown model is offered every level");
+  check(await note() === "", "effort: the note goes with the next pick");
+  const guarded = await page.evaluate(() => ["agent-model-other", "session-name", "wt-task", "wt-base", "tpl-name"].filter((id) => {
+    const n = document.getElementById(id);
+    return !(n.hasAttribute("data-1p-ignore") && n.getAttribute("data-lpignore") === "true" && n.hasAttribute("data-bwignore"));
+  }));
+  checkSame(guarded, [], "password managers are told to leave every text field alone");
+
+  await page.reload();
+  await page.waitForFunction(() => state.workspaces.length === 2);
+  net.slow = 700;
+  await page.evaluate((id) => openSessionDialog(id), ws.id);
+  await page.locator(".kind-card.claude").click();
+  await page.locator("#agent-model").click();
+  const during = await page.waitForResponse(/\/api\/models\?/).then(() => page.waitForTimeout(200)).then(() => page.evaluate(() => ({ open: document.querySelector("#agent-model").matches(":open"), options: document.querySelector("#agent-model").options.length })));
+  checkSame(during, { open: true, options: 2 }, "a list that arrives while the menu is open does not change it");
+  await page.keyboard.press("Escape");
+  await page.locator("#agent-prompt").focus();
+  check(await page.waitForFunction(() => document.querySelector("#agent-model").options.length === 6, null, { timeout: 5000 }).then(() => true, () => false), "it is there once the menu closes");
+  net.slow = 0;
+  await page.evaluate(() => document.querySelector("#dlg-session").close("cancel"));
+
+  net.unlisted = true;
+  await page.reload();
+  await page.waitForFunction(() => state.workspaces.length === 2);
+  await page.evaluate((id) => openSessionDialog(id), ws.id);
+  await page.locator(".kind-card.claude").click();
+  await page.waitForFunction(() => /could not be loaded/.test(document.querySelector("#agent-model-note").textContent));
+  checkSame(await modelOptions(), ["CLI default", "list could not be loaded", "Other..."], "no list: the default and Other... are still there");
+  await page.screenshot({ path: path.join(out, "desktop-launcher-no-list.png") });
+  await typeModel("claude-next");
+  checkSame(await launch(), plain("claude", { model: "claude-next" }), "no list: Other... launches");
+  net.unlisted = false;
+  await page.reload();
+  await page.waitForFunction(() => state.workspaces.length === 2);
 
   const spots = (pg) => pg.evaluate(() => Object.fromEntries(
     ["#dlg-session", "#tpl-select", "#kind-picker", ...[...document.querySelectorAll(".ns-row")].map((n, i) => (n.dataset.spot = i, `.ns-row[data-spot="${i}"]`)), "#session-submit", ".ns-foot .ghost"]
@@ -472,6 +539,8 @@ try {
   await lp.locator("[data-fw-worker-account]").blur();
   await until("the other agents' logins arrive", async () => (await optionsOf("[data-fw-worker-account]")).includes("codex/work"), 5000);
   check(await runNow() === "claude/work", "worker drawer: a login picked while Codex was checked stays picked");
+  await until("the drawer lists Claude's models", async () => (await optionsOf("[data-fw-worker-model]")).includes("haiku"), 5000).catch(() => {});
+  checkSame(await optionsOf("[data-fw-worker-model]"), ["", "opus", "fable", "sonnet", "haiku"], "worker drawer: the models are the ones the CLI lists");
   gate = held();
   await drawer("codex/stale");
   check(await runNow() === "codex/stale", "worker drawer: a remembered login shows while it is checked");
@@ -488,6 +557,28 @@ try {
   release();
   await until("Codex's logins arrive", async () => (await optionsOf(codexLogin)).includes("work"), 5000).catch(() => {});
   check((await optionsOf(codexLogin)).includes("work") && await lp.locator(claudeLogin).inputValue() === "work", "fan-out: Codex's logins join, the Claude pick stays");
+  const rows = () => lp.evaluate(() => [...document.querySelectorAll(".fo-cand-row")].map((r) => [r.querySelector(".fo-kind").value, r.querySelector(".fo-model select").selectedOptions[0].textContent]));
+  await until("the fan-out's models are named", async () => /5\.6/.test((await rows())[0][1]), 5000).catch(() => {});
+  checkSame(await rows(), [["claude", "Opus 5.6 (opus)"], ["claude", "Sonnet 5.6 (sonnet)"], ["codex", "model (CLI default)"]], "fan-out: the candidates start on listed models");
+  const third = lp.locator(".fo-cand-row").nth(2);
+  await third.locator(".fo-model select").selectOption("gpt-6-luna");
+  const foEffort = 'select[aria-label="Codex effort"]';
+  check(!(await optionsOf(foEffort)).includes("ultra"), "fan-out: an effort one of its models does not take is not offered");
+  await third.locator(".fo-model select").selectOption({ label: "Other..." });
+  await third.locator('input[aria-label="Model id"]').fill("gpt-next");
+  check((await optionsOf(foEffort)).includes("ultra"), "fan-out: an unknown model is offered every level");
+  let candidates = null;
+  await lists.context.route(/\/api\/fanouts$/, (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    candidates = route.request().postDataJSON().candidates;
+    return route.fulfill({ status: 400, json: { error: "refused by the test" } });
+  });
+  await lp.locator('textarea[placeholder^="The task"]').fill("go");
+  await lp.locator('input[aria-label="Grader command"]').fill("true");
+  await lp.screenshot({ path: path.join(out, "desktop-fanout-models.png") });
+  await lp.locator('dialog[open] button[type="submit"]').click();
+  await until("the fan-out is posted", () => candidates, 5000);
+  checkSame(candidates.map((c) => [c.kind, c.model]), [["claude", "opus"], ["claude", "sonnet"], ["codex", "gpt-next"]], "fan-out: each candidate is sent with its model");
   await lists.context.close();
 
   const phone = await openHub({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });

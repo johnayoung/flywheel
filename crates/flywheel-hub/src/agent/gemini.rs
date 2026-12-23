@@ -24,7 +24,7 @@ pub const TRAITS: Traits = Traits {
     screen_file: "gemini.toml",
     screen_rules: include_str!("../../detect/gemini.toml"),
     install: "install Google's Antigravity CLI (https://antigravity.google)",
-    models: "one `agy models` lists (gemini-4-hydrogen-low, gemini-4-carbon-high, gemini-4-neon-high, ...)",
+    models: "one `fw hub models --agent gemini` lists (gemini-*, its effort in the name)",
     expected: false,
     update_args: Some(&["update"]),
 };

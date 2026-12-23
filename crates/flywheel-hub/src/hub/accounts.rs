@@ -1,7 +1,9 @@
 use super::{Hub, HubError};
 use crate::accounts::{self, Account, AccountError, codex};
-use crate::agent::SessionKind;
+use crate::agent::{self, SessionKind};
 use crate::conversations::Conversation;
+use crate::report;
+use crate::review::runner::EnvChange;
 use crate::state::{SessionRecord, StateError};
 use crate::telemetry::reduce::RateWindow;
 use serde::Serialize;
@@ -111,6 +113,39 @@ impl Hub {
 
     pub(crate) fn check_account(&self, kind: SessionKind, name: &str) -> Result<(), HubError> {
         accounts::check(kind, self.state_dir(), name, &self.options.agents).map_err(|e| invalid(&e))
+    }
+
+    pub(super) fn login_env(
+        &self,
+        kind: SessionKind,
+        account: Option<&str>,
+    ) -> Result<(EnvChange, Option<accounts::Launch>), HubError> {
+        let mut env = EnvChange {
+            set: Vec::new(),
+            remove: agent::inherited_agent_env()
+                .chain([report::SOCKET_ENV, report::SECRET_ENV])
+                .map(str::to_owned)
+                .collect(),
+        };
+        let mut login = None;
+        if let Some(account) = account.filter(|_| kind.traits().takes_account) {
+            let mut found = accounts::launch(
+                kind,
+                self.state_dir(),
+                account,
+                self.options.codex_home.as_deref(),
+            )
+            .map_err(|e| invalid(&e))?;
+            env.set.append(&mut found.env);
+            env.remove
+                .extend(found.env_remove.iter().map(|name| (*name).to_owned()));
+            login = Some(found);
+        } else if std::env::var_os(codex::HOME_ENV)
+            .is_some_and(|home| codex::is_login_home(Path::new(&home)))
+        {
+            env.remove.push(codex::HOME_ENV.to_owned());
+        }
+        Ok((env, login))
     }
 
     pub(crate) fn chosen_account(

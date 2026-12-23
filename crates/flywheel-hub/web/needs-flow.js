@@ -987,6 +987,8 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
   }
 
   let successorSeq = 0;
+  let modelsSeq = 0;
+  let successorModels = null;
   async function successorAccounts(session, kind) {
     const seq = ++successorSeq;
     const select = ctx.$("#sc-account");
@@ -1012,7 +1014,8 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     if (start) return;
     const agents = window.FwHubAgents;
     const agent = ctx.$("#sc-agent");
-    const model = ctx.$("#sc-model");
+    if (!successorModels) successorModels = window.FwHubModels.picker(el, ctx.$("#sc-model"));
+    const models = successorModels;
     const offered = pending.kind || session.kind;
     agent.replaceChildren(...agents.list.map(({ kind, label }) => el("option", { value: kind, textContent: label })));
     agent.value = offered;
@@ -1020,12 +1023,16 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       const kind = agent.value;
       const same = kind === session.kind;
       const asked = kind === offered ? pending.model || "" : "";
-      const names = agents.of(kind).models;
-      model.replaceChildren(
-        ...(asked ? [] : [el("option", { value: "", textContent: same ? "same as before" : "its default" })]),
-        ...(asked && !names.includes(asked) ? [asked, ...names] : names).map((name) => el("option", { value: name, textContent: name })),
-      );
-      model.value = asked;
+      models.setDefault(asked ? null : same ? "same as before" : "its default");
+      models.show(null);
+      models.set(asked);
+      const from = { base: ctx.machinePrefix(session.machine), kind, account: same ? session.account || "" : "" };
+      const listing = ++modelsSeq;
+      window.FwHubModels.load(ctx.api, from, (entry) => {
+        if (listing !== modelsSeq) return false;
+        models.show(entry);
+        return true;
+      });
       ctx.$("#sc-runs-hint").textContent = same
         ? "Continues with the old session's options."
         : `${agents.label(kind)} starts on its own login and model, with permissions no wider than ${session.name}'s.`;

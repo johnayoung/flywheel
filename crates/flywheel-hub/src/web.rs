@@ -118,6 +118,7 @@ const ASSETS: &[(&str, &[u8], &str)] = &[
     ("worktree.js", include_bytes!("../web/worktree.js"), JS),
     ("fmt.js", include_bytes!("../web/fmt.js"), JS),
     ("agents.js", include_bytes!("../web/agents.js"), JS),
+    ("models.js", include_bytes!("../web/models.js"), JS),
     ("launcher.js", include_bytes!("../web/launcher.js"), JS),
     ("review.js", include_bytes!("../web/review.js"), JS),
     ("explain.js", include_bytes!("../web/explain.js"), JS),
@@ -816,12 +817,12 @@ mod tests {
         assert_eq!(sheets.first().unwrap().as_str(), "app.css");
         let shell = INDEX_HTML.matches("=\"/assets/").count();
         assert!(
-            shell + lazy.len() <= 96,
+            shell + lazy.len() <= 112,
             "{shell} shell assets and {} lazy ones",
             lazy.len()
         );
         assert!(
-            SERVICE_WORKER.contains("data.urls.slice(0, 96)"),
+            SERVICE_WORKER.contains("data.urls.slice(0, 112)"),
             "the service worker's bound moved: keep this test's in step"
         );
     }

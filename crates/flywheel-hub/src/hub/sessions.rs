@@ -730,31 +730,9 @@ impl Hub {
             ("FLYWHEEL_HUB_WORKSPACE".into(), record.workspace_id.clone()),
         ];
         let mut generation = None;
-        let mut env_remove: Vec<String> = agent::inherited_agent_env()
-            .chain([report::SOCKET_ENV, report::SECRET_ENV])
-            .map(str::to_owned)
-            .collect();
-        let mut login = None;
-        if let Some(account) = record
-            .account
-            .as_deref()
-            .filter(|_| kind.traits().takes_account)
-        {
-            let mut found = crate::accounts::launch(
-                kind,
-                &self.options.state_dir,
-                account,
-                self.options.codex_home.as_deref(),
-            )
-            .map_err(|e| StateError::Invalid(e.to_string()))?;
-            env.append(&mut found.env);
-            env_remove.extend(found.env_remove.iter().map(|name| (*name).to_owned()));
-            login = Some(found);
-        } else if std::env::var_os(crate::accounts::codex::HOME_ENV)
-            .is_some_and(|home| crate::accounts::codex::is_login_home(std::path::Path::new(&home)))
-        {
-            env_remove.push(crate::accounts::codex::HOME_ENV.to_owned());
-        }
+        let (login_env, login) = self.login_env(kind, record.account.as_deref())?;
+        env.extend(login_env.set);
+        let env_remove = login_env.remove;
         if kind.is_agent() {
             let key = self
                 .board()

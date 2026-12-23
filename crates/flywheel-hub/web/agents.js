@@ -15,7 +15,6 @@ window.FwHubAgents = (() => {
     label: "Claude",
     product: "Claude Code",
     icon: "claude",
-    models: ["opus", "sonnet", "haiku", "fable", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"],
     update: "claude update",
     options: [
       {
@@ -40,7 +39,6 @@ window.FwHubAgents = (() => {
       ? "Bypass permissions: the agent runs every tool -- shell commands, file edits, network -- without asking. Use it only where a mistake costs nothing (a throwaway worktree or container)."
       : ""),
     fanout: {
-      models: ["opus", "sonnet", "haiku", "fable", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
       candidates: ["opus", "sonnet"],
       options: [
         {
@@ -81,7 +79,6 @@ window.FwHubAgents = (() => {
     label: "Codex",
     product: "Codex",
     icon: "codex",
-    models: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
     update: "codex update",
     estimatesCost: true,
     noEndsTurn: true,
@@ -118,7 +115,6 @@ window.FwHubAgents = (() => {
         : "No sandbox: Codex commands can touch anything your user can.";
     },
     fanout: {
-      models: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"],
       candidates: [""],
       options: [
         {
@@ -150,17 +146,6 @@ window.FwHubAgents = (() => {
     },
   };
 
-  const geminiModels = [
-    ...["low", "medium", "high", "xhigh"].map((e) => `gemini-4-neon-${e}`),
-    ...["low", "medium", "high"].map((e) => `gemini-4-carbon-${e}`),
-    ...["low", "medium", "high", "xhigh"].map((e) => `gemini-helium-${e}`),
-    ...["low", "medium", "high", "xhigh"].map((e) => `gemini-4-hydrogen-${e}`),
-    "gemini-pro-orchestrator-neon",
-    "gemini-pro-orchestrator",
-    ...["low", "medium", "high"].map((e) => `claude-opus-5-5-${e}`),
-    ...["low", "medium", "high"].map((e) => `claude-sonnet-5-5-${e}`),
-  ];
-
   const geminiModes = [
     ["", "CLI default: edits and safe commands without asking"],
     ["default", "default: ask before edits and commands"],
@@ -177,7 +162,6 @@ window.FwHubAgents = (() => {
     product: "Gemini",
     icon: "gemini",
     effortNote: "part of the model's name",
-    models: geminiModels,
     update: "agy update",
     options: [{ key: "permission_mode", id: "agent-gemini-mode", label: "Permissions", choices: geminiModes }],
     unchecked: (launch) => launch.permission_mode === "dangerously-skip-permissions",
@@ -186,7 +170,6 @@ window.FwHubAgents = (() => {
       ? "Skip permissions: Gemini runs every tool -- shell commands, file edits, network -- without asking. Use it only where a mistake costs nothing (a throwaway worktree or container)."
       : ""),
     fanout: {
-      models: geminiModels,
       candidates: [],
       options: [{ key: "permission_mode", label: "Gemini permissions", choices: geminiModes }],
       warning: (launch) => (launch.permission_mode === "dangerously-skip-permissions"

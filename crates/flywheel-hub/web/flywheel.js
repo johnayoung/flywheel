@@ -1031,17 +1031,25 @@ window.FwHubFlywheel = function (ctx) {
     run.value = pick.run;
     const model = el("select", { className: "fw-account", "aria-label": `${daemon} model`, title: `The model of that agent (fw ${daemon} --model)` });
     model.setAttribute(`data-fw-${daemon}-model`, "");
+    const models = window.FwHubModels.picker(el, model);
+    let listed = null;
     const sync = () => {
       const picked = runOf(run.value);
       run.title = picked && picked.note ? `${base}. ${picked.note}` : base;
       run.classList.toggle("fw-account-token", !!(picked && picked.account));
       const agent = picked && window.FwHubAgents.of(picked.kind);
       model.disabled = disabled || !agent;
-      model.replaceChildren(
-        el("option", { value: "", textContent: modelText(picked && picked.kind) }),
-        ...(agent ? agent.models.map((name) => el("option", { value: name, textContent: name })) : []),
-      );
-      model.value = pick.model;
+      models.setDefault(modelText(picked && picked.kind));
+      models.show(null);
+      models.set(pick.model);
+      const from = agent ? { base: via(key), kind: picked.kind, account: picked.account ? picked.account.name : "" } : null;
+      listed = from && window.FwHubModels.key(from);
+      if (!from) return;
+      window.FwHubModels.load(api, from, (entry) => {
+        if (listed !== window.FwHubModels.key(from)) return false;
+        models.show(entry);
+        return model.isConnected;
+      });
     };
     run.addEventListener("change", () => {
       pick.run = run.value;

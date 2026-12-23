@@ -205,6 +205,8 @@
 }
 .fo-cands, .fo-grader-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: .4rem; counter-reset: cand; }
 .fo-cand-row { display: grid; grid-template-columns: 1.6rem 7rem minmax(0, 1fr) 1.6rem; align-items: center; gap: .4rem; counter-increment: cand; }
+.fo-model { display: flex; gap: .4rem; min-width: 0; }
+.fo-model > * { flex: 1; min-width: 0; }
 .fo-cand-row::before { content: "c" counter(cand); color: var(--ink-3); font-size: 10.5px; }
 .fo-grader-row { display: grid; grid-template-columns: 8rem minmax(0, 1fr) 1.6rem; align-items: center; gap: .4rem; }
 .fo-cand-row input, .fo-grader-row input {

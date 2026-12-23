@@ -134,9 +134,8 @@
 .ns-row.risk { background: color-mix(in srgb, var(--alert) 12%, transparent); box-shadow: -3px 0 var(--alert); }
 .ns-row.risk :is(.ns-k, select) { color: var(--alert); }
 
-#ns-model input { padding-right: 1.6rem; }
-#ns-model input::-webkit-calendar-picker-indicator { position: absolute; right: 0; width: 1.6rem; height: 1.6rem; margin: 0; padding: 0; opacity: 0; cursor: pointer; }
-#ns-model svg { position: absolute; right: .35rem; width: .7rem; height: .7rem; color: var(--ink-3); transform: rotate(90deg); pointer-events: none; }
+.with-other { flex: 0 1 6.5rem !important; }
+#ns-model input { border-color: var(--rule-2); }
 .ns-folder { display: flex; align-items: center; gap: .6rem; }
 .ns-folder b { flex: none; max-width: 65%; overflow: hidden; color: var(--ink); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .ns-folder small { flex: 1; min-width: 0; color: var(--ink-3); font-size: 10.5px; }

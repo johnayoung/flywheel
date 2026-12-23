@@ -23,7 +23,7 @@ pub const TRAITS: Traits = Traits {
     screen_file: "codex.toml",
     screen_rules: include_str!("../../detect/codex.toml"),
     install: "npm install -g @openai/codex",
-    models: "one Codex lists (gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol, gpt-6.3-astra, ...)",
+    models: "one `fw hub models --agent codex` lists (gpt-*)",
     expected: false,
     update_args: Some(&["update"]),
 };

@@ -68,6 +68,8 @@ pub mod machine_cli;
 pub mod machines;
 pub mod map;
 mod map_cli;
+pub mod models;
+mod models_cli;
 pub mod needs;
 mod needs_cli;
 pub mod net;

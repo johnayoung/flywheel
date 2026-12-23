@@ -1,7 +1,7 @@
 use super::master::Master;
 use super::{
-    BROADCAST_DEPTH, DRAIN_AFTER_EXIT, Emulator, ExitInfo, InputQueue, InputsSeen, PtySession,
-    Recent, RecentExport, Shared, new_epoch, pty_size,
+    BROADCAST_DEPTH, DRAIN_AFTER_EXIT, Emulator, ExitInfo, InputQueue, InputsSeen, Lent,
+    PtySession, Recent, RecentExport, Shared, new_epoch, pty_size,
 };
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,8 @@ pub(crate) struct PtyMeta {
     pub pid: Option<u32>,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default)]
+    pub lent: Option<(u16, u16)>,
     pub output_bytes: u64,
     #[serde(default)]
     pub epoch: Option<u64>,
@@ -92,6 +94,7 @@ impl PtySession {
                 pid: self.pid,
                 cols: shared.size.cols,
                 rows: shared.size.rows,
+                lent: shared.lent.map(|lent| (lent.size.cols, lent.size.rows)),
                 output_bytes: shared.output_bytes,
                 epoch: Some(shared.epoch),
                 inputs,
@@ -137,6 +140,10 @@ impl PtySession {
             scrollback_lines,
         } = adopt;
         let size = pty_size(export.meta.cols, export.meta.rows);
+        let lent = export.meta.lent.map(|(cols, rows)| Lent {
+            size: pty_size(cols, rows),
+            due: true,
+        });
         let mut screen = Emulator::new(size.cols, size.rows, scrollback_lines);
         screen.process(&export.snapshot);
         let _ = screen.take_replies();
@@ -175,6 +182,7 @@ impl PtySession {
                     reaped: true,
                     output_bytes: export.meta.output_bytes,
                     size,
+                    lent: None,
                     epoch: export.meta.epoch.unwrap_or_else(new_epoch),
                     recent: Recent::restore(export.meta.recent.clone(), export.meta.output_bytes),
                 }),
@@ -198,6 +206,7 @@ impl PtySession {
                 reaped: exited.is_some(),
                 output_bytes: export.meta.output_bytes,
                 size,
+                lent,
                 epoch: export.meta.epoch.unwrap_or_else(new_epoch),
                 recent: Recent::restore(export.meta.recent.clone(), export.meta.output_bytes),
             }),
@@ -332,6 +341,41 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rows_lent_to_read_a_dialog_come_back_though_the_session_was_paused() {
+        let session = shell();
+        assert!(session.lend_rows(240));
+        assert_eq!(session.size(), (80, 240));
+        assert!(!session.lend_rows(240), "it has them already");
+        assert!(session.pause(Duration::from_secs(5)));
+        session.give_rows_back().unwrap();
+        assert_eq!(session.size(), (80, 240), "a paused terminal keeps still");
+        let export = session.handoff_export();
+        let adopted = PtySession::adopt(
+            Adopt {
+                master: Some(dup(session.master_fd().unwrap())),
+                pidfd: session.pidfd().map(dup),
+                export,
+                scrollback_lines: 1000,
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(adopted.size(), (80, 240));
+        adopted.resume();
+        assert_eq!(adopted.size(), (80, 24), "the new hub gives them back");
+        assert!(adopted.pause(Duration::from_secs(5)));
+        session.resume();
+        assert_eq!(session.size(), (80, 24), "so does the old one");
+
+        assert!(session.lend_rows(240));
+        session.resize(100, 50).unwrap();
+        session.give_rows_back().unwrap();
+        assert_eq!(session.size(), (100, 50), "a client's own size stays");
+        session.kill(Duration::ZERO);
+        session.release();
     }
 
     #[test]

@@ -885,7 +885,7 @@ impl Hub {
         let pty = self
             .live_session(&record.id)
             .ok_or("the session has no terminal on this hub")?;
-        let mut dialog = Dialog { pty, grown: None };
+        let dialog = Dialog { pty };
         let mut rows = dialog.rows();
         let shown = match record.kind {
             SessionKind::Claude => {
@@ -1142,7 +1142,6 @@ const REDRAW_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct Dialog {
     pty: std::sync::Arc<crate::pty::PtySession>,
-    grown: Option<(u16, u16)>,
 }
 
 impl Dialog {
@@ -1150,12 +1149,10 @@ impl Dialog {
         self.pty.screen_text(TextSource::Visible).lines
     }
 
-    fn whole(&mut self, shows: impl Fn(&[String]) -> bool) -> Vec<String> {
-        let (cols, rows) = self.pty.size();
-        if rows >= WHOLE_ROWS || self.pty.resize(cols, WHOLE_ROWS).is_err() {
+    fn whole(&self, shows: impl Fn(&[String]) -> bool) -> Vec<String> {
+        if !self.pty.lend_rows(WHOLE_ROWS) {
             return self.rows();
         }
-        self.grown = Some((cols, rows));
         let mut seen = Vec::new();
         crate::daemon::wait_until(REDRAW_WAIT, || {
             seen = self.rows();
@@ -1167,10 +1164,7 @@ impl Dialog {
 
 impl Drop for Dialog {
     fn drop(&mut self) {
-        if let Some((cols, rows)) = self.grown.take()
-            && self.pty.size() == (cols, WHOLE_ROWS)
-            && let Err(e) = self.pty.resize(cols, rows)
-        {
+        if let Err(e) = self.pty.give_rows_back() {
             eprintln!("fw hub: a terminal kept {WHOLE_ROWS} rows after an answer: {e}");
         }
     }

@@ -110,8 +110,15 @@ struct Shared {
     reaped: bool,
     output_bytes: u64,
     size: PtySize,
+    lent: Option<Lent>,
     epoch: u64,
     recent: Recent,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Lent {
+    size: PtySize,
+    due: bool,
 }
 
 fn new_epoch() -> u64 {
@@ -339,6 +346,7 @@ impl PtySession {
                 reaped: false,
                 output_bytes: 0,
                 size,
+                lent: None,
                 epoch: new_epoch(),
                 recent: Recent::new(0),
             }),
@@ -670,7 +678,30 @@ impl PtySession {
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> std::io::Result<()> {
-        let size = pty_size(cols, rows);
+        self.set_size(pty_size(cols, rows), None)
+    }
+
+    pub fn lend_rows(&self, rows: u16) -> bool {
+        let size = self.lock().size;
+        let lent = Lent { size, due: false };
+        rows > size.rows
+            && self.set_size(pty_size(size.cols, rows), Some(lent)).is_ok()
+            && self.lock().lent.is_some()
+    }
+
+    pub fn give_rows_back(&self) -> std::io::Result<()> {
+        if let Some(lent) = &mut self.lock().lent {
+            lent.due = true;
+        }
+        self.settle_rows()
+    }
+
+    fn settle_rows(&self) -> std::io::Result<()> {
+        let due = self.lock().lent.filter(|lent| lent.due);
+        due.map_or(Ok(()), |lent| self.set_size(lent.size, None))
+    }
+
+    fn set_size(&self, size: PtySize, lent: Option<Lent>) -> std::io::Result<()> {
         if self.is_paused() {
             return Ok(());
         }
@@ -681,6 +712,7 @@ impl PtySession {
             }
             let changed = shared.size.cols != size.cols || shared.size.rows != size.rows;
             shared.size = size;
+            shared.lent = lent;
             shared.screen.resize(size.cols, size.rows);
             if changed {
                 let seq = shared.output_bytes;
@@ -856,6 +888,9 @@ impl PtySession {
         self.queue.pausing.store(false, Ordering::Release);
         drop(state);
         self.queue.pause_changed.notify_all();
+        if let Err(e) = self.settle_rows() {
+            eprintln!("fw hub: a terminal kept its rows after an answer: {e}");
+        }
         self.close_io();
     }
 

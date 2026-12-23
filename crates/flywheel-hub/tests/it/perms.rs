@@ -195,6 +195,10 @@ impl TestHub {
     }
 
     async fn agent(&self, kind: &str) -> (String, HashMap<String, String>) {
+        self.agent_wide(kind, 120).await
+    }
+
+    async fn agent_wide(&self, kind: &str, cols: u16) -> (String, HashMap<String, String>) {
         let ws = self
             .post(
                 "/api/workspaces",
@@ -204,7 +208,7 @@ impl TestHub {
         let session = self
             .post(
                 "/api/sessions",
-                json!({ "workspace_id": ws["id"], "kind": kind, "cols": 120, "rows": 30 }),
+                json!({ "workspace_id": ws["id"], "kind": kind, "cols": cols, "rows": 30 }),
             )
             .await;
         let id = session["id"].as_str().unwrap().to_owned();
@@ -960,4 +964,74 @@ where
         out.push(h.await.unwrap());
     }
     out
+}
+
+const HEREDOC: &str = r#"cat > retry_policy.py <<'EOF'
+import random
+
+
+def delay(attempt, base=0.5, cap=30.0):
+    """Return a full-jitter delay in seconds for the given attempt, never longer than the cap that the caller passes in here."""
+	# a tab-indented line
+    if attempt < 1:
+        raise ValueError("attempt starts at 1")
+
+    return random.uniform(0, min(cap, base * 2 ** attempt))
+EOF
+python3 -I retry_policy.py && echo "all good""#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dialog_cut_by_a_short_screen_is_read_whole_answered_and_given_its_size_back() {
+    let hub = TestHub::start().await;
+    let whole = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("detect/fixtures/claude-354-wrapped-heredoc-44.txt"),
+    )
+    .unwrap();
+    let rows: Vec<&str> = whole.lines().collect();
+    let (body, footer) = rows.split_at(rows.len() - 2);
+    let cut = [&body[14..], &[" \u{2191} 14 more lines"], &footer[1..]].concat();
+    let root = hub.dir.path();
+    std::fs::write(root.join("whole"), rows.join("\r\n")).unwrap();
+    std::fs::write(root.join("cut"), cut.join("\r\n")).unwrap();
+    support::write_script(
+        &root.join("claude"),
+        &format!(
+            "#!/bin/sh\nenv > '{d}/claude.env.tmp' && mv '{d}/claude.env.tmp' '{d}/claude.env'\n\
+             stty raw -echo min 0 time 1\nlast=\n\
+             while :; do\nnow=$(stty size)\n\
+             if [ \"$now\" != \"$last\" ]; then\nlast=$now\necho \"$now\" >> '{d}/sizes'\n\
+             printf '\\033[H\\033[2J'\n\
+             if [ \"${{now% *}}\" -ge 100 ]; then cat '{d}/whole'; else cat '{d}/cut'; fi\nfi\n\
+             key=$(dd bs=1 count=1 2>/dev/null)\n\
+             [ -z \"$key\" ] || printf '%s' \"$key\" >> '{d}/claude.answer'\ndone\n",
+            d = root.display()
+        ),
+    );
+    let (sid, env) = hub.agent_wide("claude", 44).await;
+    hub.screen_shows(&sid, "more lines").await;
+    let input = json!({ "tool_name": "Bash", "tool_input": { "command": HEREDOC } });
+    hook(&env, "PreToolUse", input.clone());
+    hook(&env, "PermissionRequest", input);
+    support::status_is(&hub, &sid, "blocked").await;
+    let pending = hub.get(&format!("/api/perms?session={sid}")).await["pending"].clone();
+    let body = hub
+        .based(json!({ "session": sid, "rules": ["Bash(python3 -I retry_policy.py)"] }))
+        .await;
+    let body = json!({ "session": sid, "rules": body["rules"], "base": body["base"],
+        "confirm": true, "answer": true, "request_key": pending["request"]["key"] });
+    let done = hub.post("/api/perms/allow", body).await;
+    assert_eq!(done["answered"], true, "{done}");
+    assert_eq!(hub.answer("claude").await, "1");
+    let sizes = root.join("sizes");
+    support::eventually_async("the size before the answer", support::WAIT, async || {
+        let sizes = support::typed(&sizes);
+        if sizes == "30 44\n240 44\n30 44\n" {
+            Ok(())
+        } else {
+            Err(sizes)
+        }
+    })
+    .await;
+    hub.shutdown().await;
 }

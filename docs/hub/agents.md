@@ -26,20 +26,20 @@ Desktop and phone alike, unless a cell says otherwise. Codex below 0.156.0 is re
 | Working, waiting on you, done, failed | yes | yes | yes |
 | Ready, before the first prompt | yes | yes (read from the screen) | yes (read from the screen) |
 | Current tool, subagents | yes | yes | yes |
-| Commands still running after a turn | yes | no: Flywheel does not read Codex's background terminals | yes |
+| Commands still running after a turn | yes | yes | yes |
 
 | Waiting on you | Claude Code | Codex | Gemini |
 |---|---|---|---|
 | Allow a permission from Needs you | yes | yes | yes |
 | Refuse one, and the turn goes on | partial: Flywheel's card takes only yes; refuse in the session or by the phone's buttons | partial: Codex's No ends the turn | partial: agy's No ends the turn |
-| Agent's own question | partial: Flywheel's card opens the session; the phone has buttons there | yes | partial: Flywheel's card opens the session; the phone has buttons there |
+| Agent's own question | partial: Flywheel's card opens the session; the phone has buttons there | yes | yes |
 | `ask_operator` cards | yes | yes | yes |
 | Permission rules: view, always allow, suggestions | yes | partial: Codex has no per-file rule, only command prefixes | no: Flywheel writes none; agy's own dialog can |
 
 | Context and cost | Claude Code | Codex | Gemini |
 |---|---|---|---|
 | Context used, tokens | yes | yes | yes |
-| Subagents' tokens and cost | yes | no: Flywheel reads only the main conversation's file | yes |
+| Subagents' tokens and cost | yes | yes (cost estimated) | yes (cost estimated) |
 | Cost | yes | partial: Codex reports none; an estimate from list prices (`~$`) | partial: agy reports none; an estimate from list prices (`~$`) |
 | Quota, and refusing a start near its limit | yes | yes | yes |
 | Resume after a usage limit | yes | yes | yes |

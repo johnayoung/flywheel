@@ -173,6 +173,50 @@ async fn a_model_or_an_account_of_another_agent_is_refused_and_the_worker_model_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_effort_goes_with_its_model_and_is_checked_for_its_agent() {
+    let mut hub = trio().await;
+    let own = json!({ "model": "opus", "effort": "xhigh" });
+    let lead = member(&mut hub, CLAUDE, "lead", own.clone()).await;
+    for (name, extra, has) in [
+        ("same", json!({}), own),
+        (
+            "less",
+            json!({"effort": "low"}),
+            json!({"model": "opus", "effort": "low"}),
+        ),
+        (
+            "other",
+            json!({"model": "haiku"}),
+            json!({"model": "haiku"}),
+        ),
+        (
+            "crossed",
+            json!({"agent": "codex", "effort": "ultra"}),
+            json!({"effort": "ultra", "approval": "on-request", "sandbox": "read-only"}),
+        ),
+    ] {
+        let mut args = json!({ "name": name, "prompt": "Goal: x" });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        lead.ok(START, args).await;
+        let view = hub.named(name).await.expect("it started");
+        assert_eq!(view["launch"], has, "{name}");
+    }
+    for (args, names) in [
+        (json!({"effort": "ultra"}), "xhigh"),
+        (json!({"agent": "gemini", "effort": "high"}), "model's name"),
+    ] {
+        let mut start = json!({ "name": "w", "prompt": "Goal: x" });
+        for (key, value) in args.as_object().unwrap() {
+            start[key] = value.clone();
+        }
+        let (error, said) = lead.tool(START, start).await;
+        assert!(error && said.contains(names), "{said}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_that_waits_for_approval_keeps_its_agent() {
     let mut hub = trio().await;
     let lead = member(&mut hub, CLAUDE, "lead", launch(CLAUDE)).await;

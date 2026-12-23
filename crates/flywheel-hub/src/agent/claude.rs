@@ -3,7 +3,7 @@ use super::*;
 pub const TRAITS: Traits = Traits {
     name: "claude",
     label: "Claude Code",
-    launch_fields: &["model", "permission_mode"],
+    launch_fields: &["model", "effort", "permission_mode"],
     env_markers: &[
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
@@ -36,6 +36,8 @@ pub const TRAITS: Traits = Traits {
     expected: true,
     update_args: Some(&["update"]),
 };
+
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 const HOOKS: &[(&str, Option<&str>)] = &[
     ("SessionStart", None),
@@ -425,6 +427,12 @@ pub fn detail(event: &str, qualifier: Option<&str>, payload: &serde_json::Value)
 }
 
 pub(super) fn check_launch(launch: &AgentLaunch) -> Result<(), String> {
+    one_of(
+        launch.effort.as_deref(),
+        EFFORTS,
+        "effort",
+        "claude --effort",
+    )?;
     if launch.approval.is_some() || launch.sandbox.is_some() {
         return Err(
             "approval and sandbox are Codex policies; Claude takes a permission mode".into(),
@@ -445,12 +453,14 @@ pub(super) fn option_args(launch: &AgentLaunch) -> Vec<String> {
     if launch.permission_mode.as_deref() == Some(READ_ONLY_MODE) {
         return flags(&[
             ("--model", &launch.model),
+            ("--effort", &launch.effort),
             ("--permission-mode", &Some(READ_ONLY_BASE.to_owned())),
             ("--disallowedTools", &Some(EDIT_TOOLS.to_owned())),
         ]);
     }
     flags(&[
         ("--model", &launch.model),
+        ("--effort", &launch.effort),
         ("--permission-mode", &launch.permission_mode),
     ])
 }

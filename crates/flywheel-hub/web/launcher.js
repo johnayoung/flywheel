@@ -24,12 +24,13 @@ window.FwHubLauncher = function (ctx) {
 
   const optionFields = Agents.list.flatMap((agent) => agent.options.map((option) => {
     const select = el("select", { id: option.id }, option.choices.map(([value, label]) => el("option", { value, textContent: label })));
-    const named = agent.options.length > 1;
+    const named = !option.row && agent.options.filter((o) => !o.row).length > 1;
     const field = el("label", { className: `ns-option${named ? " named" : ""}`, hidden: true }, el("span", { textContent: option.label }), select);
     select.addEventListener("change", () => updateWarning());
-    return { kind: agent.kind, key: option.key, field, select };
+    return { kind: agent.kind, key: option.key, row: option.row, field, select };
   }));
-  $("#agent-options").append(...optionFields.map((o) => o.field));
+  $("#agent-options").append(...optionFields.filter((o) => !o.row).map((o) => o.field));
+  $("#agent-efforts").append(...optionFields.filter((o) => o.row).map((o) => o.field));
   const chosen = () => Object.fromEntries(optionFields.filter((o) => o.kind === kind).map((o) => [o.key, o.select.value]));
 
   let kind = "shell";
@@ -233,6 +234,8 @@ window.FwHubLauncher = function (ctx) {
     }
   }
 
+  const permissionsOf = ({ effort: _effort, ...permissions }) => permissions;
+
   function defaultsOf(of) {
     const { model, ...options } = ctx.agentDefaults(of);
     return { model, options };
@@ -253,7 +256,7 @@ window.FwHubLauncher = function (ctx) {
     const defaults = defaultsOf(kind);
     const picks = picksOf(kind);
     picks.model = picks.model.trim();
-    if (Agents.of(kind).warning(picks.options)) picks.options = defaults.options;
+    if (Agents.of(kind).warning(picks.options)) picks.options = { ...defaults.options, effort: picks.options.effort };
     ctx.store.set(lastKey(kind), { defaults, picks });
   }
 
@@ -263,7 +266,8 @@ window.FwHubLauncher = function (ctx) {
     const defaults = agent ? defaultsOf(kind) : null;
     const set = (id, on) => $(id).classList.toggle("set", !!on);
     set("#ns-model", agent && now.model.trim() !== defaults.model);
-    set("#ns-permissions", agent && !same(now.options, defaults.options));
+    set("#ns-effort", agent && now.options.effort);
+    set("#ns-permissions", agent && !same(permissionsOf(now.options), defaults.options));
     set("#ns-login", agent && chosenAccount());
     set("#ns-resume", agent && resumeSelect.value);
     set("#ns-name", $("#session-name").value.trim() || (!$("#place-pick").hidden && $("#session-place").value !== "pane"));
@@ -298,6 +302,10 @@ window.FwHubLauncher = function (ctx) {
     $("#ns-shell").hidden = !!agent;
     $("#ns-shell").textContent = `A shell has no model, permissions, login or conversation to pick.${program ? ` It opens ${program}.` : ""}`;
     for (const o of optionFields) o.field.hidden = o.kind !== kind;
+    const effortNote = (agent && agent.effortNote) || "";
+    $("#ns-effort-fixed").textContent = effortNote;
+    $("#ns-effort-fixed").hidden = !effortNote;
+    $("#agent-efforts").hidden = !!effortNote;
     $("#tpl-save-toggle").hidden = !agent;
     if (!agent) showTemplateSave(false);
     models.replaceChildren(...(agent ? agent.models : []).map((m) => el("option", { value: m })));

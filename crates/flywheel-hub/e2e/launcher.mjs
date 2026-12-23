@@ -53,9 +53,10 @@ const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", process.e
 });
 
 const AGENTS = {
-  claude: { options: { "agent-mode": ["permission_mode", ["manual", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]] }, risky: ["agent-mode", "bypassPermissions"] },
+  claude: { options: { "agent-effort": ["effort", ["low", "medium", "high", "xhigh", "max"]], "agent-mode": ["permission_mode", ["manual", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]] }, risky: ["agent-mode", "bypassPermissions"] },
   codex: {
     options: {
+      "agent-codex-effort": ["effort", ["low", "medium", "high", "xhigh", "max", "ultra"]],
       "agent-approval": ["approval", ["on-request", "never"]],
       "agent-sandbox": ["sandbox", ["read-only", "workspace-write", "danger-full-access"]],
     },
@@ -67,8 +68,8 @@ const AGENTS = {
   },
 };
 const TEMPLATES = {
-  claude: { name: "planner", kind: "claude", prompt: "review it", model: "opus", permission_mode: "plan", worktree: true },
-  codex: { name: "runner", kind: "codex", prompt: "run it", model: "gpt-6-luna", approval: "never", sandbox: "workspace-write", worktree: true },
+  claude: { name: "planner", kind: "claude", prompt: "review it", model: "opus", effort: "high", permission_mode: "plan", worktree: true },
+  codex: { name: "runner", kind: "codex", prompt: "run it", model: "gpt-6-luna", effort: "low", approval: "never", sandbox: "workspace-write", worktree: true },
   gemini: { name: "scanner", kind: "gemini", prompt: "scan it", model: "gemini-4-neon-low", permission_mode: "accept-edits", worktree: true },
 };
 
@@ -223,6 +224,7 @@ try {
     await page.locator("#agent-resume").selectOption("");
     check(await page.locator("#agent-prompt").inputValue() === "kept", `${kind}: the prompt typed before picking a conversation is back`);
     if (kind === "gemini") {
+      check(/part of the model's name/.test(await page.locator("#ns-effort").innerText()), "gemini: the form says where its effort is");
       check(await page.evaluate(() => document.querySelector("#ao-account").hidden && /only one/.test(document.querySelector("#ns-login").textContent)), "gemini: one login, said in words, no picker");
     } else {
       check(await page.locator('#agent-account option[value="stale"]').isDisabled(), `${kind}: a signed-out login cannot be picked`);
@@ -286,18 +288,19 @@ try {
   check(await page.locator("#agent-account").inputValue() === "work", "claude's remembered login still applies");
   await page.locator("#agent-model").fill("haiku");
   await page.locator("#agent-mode").selectOption("acceptEdits");
+  await page.locator("#agent-effort").selectOption("low");
   await launch();
   await page.keyboard.press("Escape");
   await openForm();
-  const again = await page.evaluate(() => ({ kind: selectedKind(), model: document.querySelector("#agent-model").value, mode: document.querySelector("#agent-mode").value }));
-  checkSame(again, { kind: "claude", model: "haiku", mode: "acceptEdits" }, "the last model and permissions are in place");
+  const again = await page.evaluate(() => ({ kind: selectedKind(), model: document.querySelector("#agent-model").value, mode: document.querySelector("#agent-mode").value, effort: document.querySelector("#agent-effort").value }));
+  checkSame(again, { kind: "claude", model: "haiku", mode: "acceptEdits", effort: "low" }, "the last model, effort and permissions are in place");
   await page.locator("#agent-mode").selectOption("bypassPermissions");
   const warned = await page.evaluate(() => ({ text: document.querySelector("#agent-warn").checkVisibility(), row: document.querySelector("#ns-permissions").classList.contains("risk") }));
   checkSame(warned, { text: true, row: true }, "widened permissions are marked on their row and spelled out");
   await launch();
   await page.keyboard.press("Escape");
   await openForm();
-  check(await page.locator("#agent-mode").inputValue() === "" && await page.locator("#agent-model").inputValue() === "haiku", "a widened permission is never remembered; the model is");
+  check(await page.locator("#agent-mode").inputValue() === "" && await page.locator("#agent-model").inputValue() === "haiku" && await page.locator("#agent-effort").inputValue() === "low", "a widened permission is never remembered; the model and the effort are");
   await page.keyboard.press("Escape");
   await page.evaluate(() => settings.set("agents.claude.permission_mode", "plan"));
   await openForm();
@@ -363,7 +366,7 @@ try {
     order.push(await page.evaluate(() => document.activeElement.id || document.activeElement.textContent.trim()));
     if (order.at(-1) === "session-submit") break;
   }
-  checkSame(order, ["agent-prompt", "ns-folder", "wt-on", "agent-model", "agent-approval", "agent-sandbox", "agent-account", "agent-resume", "session-name", ...(await page.locator("#place-pick").isVisible() ? ["session-place"] : []), "tpl-save-toggle", "Cancel", "session-submit"].slice(0, order.length), "keyboard: focus walks the form top to bottom");
+  checkSame(order, ["agent-prompt", "ns-folder", "wt-on", "agent-model", "agent-codex-effort", "agent-approval", "agent-sandbox", "agent-account", "agent-resume", "session-name", ...(await page.locator("#place-pick").isVisible() ? ["session-place"] : []), "tpl-save-toggle", "Cancel", "session-submit"].slice(0, order.length), "keyboard: focus walks the form top to bottom");
   await page.locator("#ns-folder").focus();
   await page.keyboard.press("Enter");
   await page.waitForSelector("#ns-folder-pop:popover-open");

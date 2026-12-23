@@ -1,6 +1,15 @@
 "use strict";
 
 window.FwHubAgents = (() => {
+  const effort = (id, levels) => ({
+    key: "effort",
+    id,
+    row: "effort",
+    label: "Effort",
+    choices: [["", "CLI default"], ...levels.map((level) => [level, level])],
+  });
+  const claudeEfforts = ["low", "medium", "high", "xhigh", "max"];
+  const codexEfforts = [...claudeEfforts, "ultra"];
   const claude = {
     kind: "claude",
     label: "Claude",
@@ -23,6 +32,7 @@ window.FwHubAgents = (() => {
           ["bypassPermissions", "bypassPermissions: no checks at all"],
         ],
       },
+      effort("agent-effort", claudeEfforts),
     ],
     unchecked: (launch) => launch.permission_mode === "bypassPermissions",
     uncheckedText: "This template runs Claude with bypassPermissions: every tool -- shell commands, file edits, network -- runs without asking.",
@@ -44,6 +54,7 @@ window.FwHubAgents = (() => {
             ["bypassPermissions", "bypassPermissions: no checks at all"],
           ],
         },
+        { ...effort("", claudeEfforts), label: "Claude effort" },
       ],
       warning: (launch) => (launch.permission_mode === "bypassPermissions"
         ? "bypassPermissions: every Claude agent runs every tool (shell, edits, network) without asking."
@@ -96,6 +107,7 @@ window.FwHubAgents = (() => {
           ["danger-full-access", "danger-full-access: no sandbox"],
         ],
       },
+      effort("agent-codex-effort", codexEfforts),
     ],
     unchecked: (launch) => launch.approval === "never" && launch.sandbox === "danger-full-access",
     uncheckedText: "This template runs Codex with no sandbox and no approvals: it runs anything, anywhere, without asking.",
@@ -119,6 +131,7 @@ window.FwHubAgents = (() => {
           label: "Codex sandbox",
           choices: [["", "CLI default"], ["workspace-write", "workspace-write"], ["read-only", "read-only"], ["danger-full-access", "danger-full-access"]],
         },
+        { ...effort("", codexEfforts), label: "Codex effort" },
       ],
       warning: null,
     },
@@ -163,6 +176,7 @@ window.FwHubAgents = (() => {
     label: "Gemini",
     product: "Gemini",
     icon: "gemini",
+    effortNote: "part of the model's name",
     models: geminiModels,
     update: "agy update",
     options: [{ key: "permission_mode", id: "agent-gemini-mode", label: "Permissions", choices: geminiModes }],

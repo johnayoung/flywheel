@@ -316,8 +316,39 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
         ]
     );
 
+    let plain = hub
+        .ok(
+            reqwest::Method::POST,
+            "/api/sessions",
+            Some(json!({ "workspace_id": wid, "kind": "claude" })),
+        )
+        .await;
+    let args = hub.launched("claude").await;
+    let id = plain["agent_session_id"].as_str().unwrap();
+    assert_eq!(args[..3], ["--session-id", id, "--settings"]);
+    assert_eq!(args.len(), 4, "nothing chosen adds no flag: {args:?}");
+
+    for (kind, level, flags) in [
+        ("claude", "xhigh", vec!["--effort", "xhigh"]),
+        (
+            "codex",
+            "ultra",
+            vec!["-c", "model_reasoning_effort=\"ultra\""],
+        ),
+    ] {
+        hub.ok(
+            reqwest::Method::POST,
+            "/api/sessions",
+            Some(json!({ "workspace_id": wid, "kind": kind, "effort": level })),
+        )
+        .await;
+        let args = hub.launched(kind).await;
+        assert_eq!(args[4..], flags, "{kind}");
+    }
+
     for (body, needle) in [
         (json!({ "kind": "shell", "model": "opus" }), "shell"),
+        (json!({ "kind": "claude", "effort": "ultra" }), "effort"),
         (json!({ "kind": "shell", "prompt": "hi" }), "prompt"),
         (
             json!({ "kind": "claude", "permission_mode": "yolo" }),
@@ -355,12 +386,13 @@ async fn templates_are_saved_listed_replaced_and_removed_and_survive_a_restart()
             &path,
             Some(json!({
                 "name": "Fix tests", "kind": "claude", "prompt": "Fix the tests.\nRun them.",
-                "model": "sonnet", "permission_mode": "plan", "worktree": true,
+                "model": "sonnet", "effort": "high", "permission_mode": "plan", "worktree": true,
             })),
         )
         .await;
     assert_eq!(saved["workspace_id"], json!(wid));
     assert_eq!(saved["name"], "Fix tests");
+    assert_eq!(saved["effort"], "high");
     assert_eq!(saved["worktree"], true);
     hub.ok(
         reqwest::Method::POST,

@@ -5,7 +5,7 @@ pub mod hooks;
 pub const TRAITS: Traits = Traits {
     name: "codex",
     label: "Codex",
-    launch_fields: &["model", "approval", "sandbox"],
+    launch_fields: &["model", "effort", "approval", "sandbox"],
     env_markers: &["CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED"],
     conversation_keys: &["session_id", "thread-id"],
     preassigned_conversation: false,
@@ -26,6 +26,8 @@ pub const TRAITS: Traits = Traits {
     expected: false,
     update_args: Some(&["update"]),
 };
+
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
 
 const ON_FAILURE: &str = "on-failure";
 
@@ -249,6 +251,12 @@ pub(super) fn check_launch(launch: &AgentLaunch) -> Result<(), String> {
         );
     }
     one_of(
+        launch.effort.as_deref(),
+        EFFORTS,
+        "effort",
+        "codex -c model_reasoning_effort",
+    )?;
+    one_of(
         launch.approval.as_deref(),
         APPROVALS,
         "approval policy",
@@ -259,6 +267,12 @@ pub(super) fn check_launch(launch: &AgentLaunch) -> Result<(), String> {
 
 pub(super) fn option_args(launch: &AgentLaunch) -> Vec<String> {
     let mut args = flags(&[("-m", &launch.model)]);
+    if let Some(effort) = &launch.effort {
+        args.extend([
+            "-c".to_owned(),
+            format!("model_reasoning_effort={}", toml_string(effort)),
+        ]);
+    }
     if launch.approval.as_deref() == Some(ON_FAILURE) {
         args.extend([
             "-c".to_owned(),

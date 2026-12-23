@@ -20,7 +20,7 @@ fw hub commands "$id" --last > next.sh  # its newest shell block
   - Claude: a token from `claude setup-token`, run as the other account; Claude's `env` setting outranks it.
   - Codex: `add work --agent codex` prints the `CODEX_HOME=... codex login` to run; `account check` says if it took. Settings, conversations, skills and rules stay the ones in `~/.codex`; plugins and MCP logins are the login's own.
   - A Codex conversation resumes only under its own login; for another, `continue SESSION --prompt TEXT --account NAME`.
-- **First prompt** (`--prompt`, 32 KiB): create only. **Model**: `claude --model` / `codex -m` / `agy --model` (effort is in agy's names).
+- **First prompt** (`--prompt`, 32 KiB): create only. **Model**: `claude --model` / `codex -m` / `agy --model` ; `--effort` for Claude and Codex (in agy's model names).
 - **Permissions**: Claude `--permission-mode` (`bypassPermissions` warns, marks it `unchecked`); Codex `-a` approval, `-s` sandbox; Gemini `default` (asks), `accept-edits`, `auto`, `plan` (an instruction, not enforced), `read-only` (the hub's hook, below), `dangerously-skip-permissions` (unset, agy itself approves edits and safe commands); reapplied on relaunch and restore.
 - **Templates** (per workspace): kind, prompt, model, permissions, worktree; a taken name needs `--replace` or `--edit`. Launch: palette, `new --template NAME` (flags win). Defaults: `[agents.*]`.
 

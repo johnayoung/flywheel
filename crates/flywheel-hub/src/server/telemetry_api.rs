@@ -201,6 +201,7 @@ impl mcp::Host for AgentHost {
                 }),
             agent: args.agent.clone(),
             model: args.model.clone(),
+            effort: args.effort.clone(),
             account: args.account.clone(),
             read_only: false,
             top_level: args.top_level,

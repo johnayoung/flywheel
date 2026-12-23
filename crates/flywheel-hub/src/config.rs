@@ -468,6 +468,7 @@ impl AgentDefaults {
         };
         AgentLaunch {
             model: pick(&launch.model, &defaults.model),
+            effort: pick(&launch.effort, &defaults.effort),
             permission_mode: pick(&launch.permission_mode, &defaults.permission_mode),
             approval: pick(&launch.approval, &defaults.approval),
             sandbox: pick(&launch.sandbox, &defaults.sandbox),
@@ -1182,8 +1183,7 @@ pub fn resolve(
         AgentLaunch {
             model: claude_file.model,
             permission_mode: claude_file.permission_mode,
-            approval: None,
-            sandbox: None,
+            ..AgentLaunch::default()
         },
         &mut errors,
     );
@@ -1192,9 +1192,9 @@ pub fn resolve(
         SessionKind::Codex,
         AgentLaunch {
             model: codex_file.model,
-            permission_mode: None,
             approval: codex_file.approval,
             sandbox: codex_file.sandbox,
+            ..AgentLaunch::default()
         },
         &mut errors,
     );
@@ -1204,8 +1204,7 @@ pub fn resolve(
         AgentLaunch {
             model: gemini_file.model,
             permission_mode: gemini_file.permission_mode,
-            approval: None,
-            sandbox: None,
+            ..AgentLaunch::default()
         },
         &mut errors,
     );

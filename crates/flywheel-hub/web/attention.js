@@ -489,6 +489,7 @@ window.FwHubAttention = function (ctx) {
     const bits = [pending.folder ? `in ${dir(pending.folder)}` : `in ${session.name}'s folder`];
     if (pending.worktree) bits.push(`new worktree ${pending.worktree.task}`);
     if (pending.launch && pending.launch.model) bits.push(pending.launch.model);
+    if (pending.launch && pending.launch.effort) bits.push(`effort ${pending.launch.effort}`);
     return bits.join(", ");
   }
 

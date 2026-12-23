@@ -42,6 +42,10 @@ pub(crate) struct LaunchFlags {
     /// agy --model.
     #[arg(long)]
     pub model: Option<String>,
+    /// How hard the model thinks: Claude or Codex (low, medium, high,
+    /// xhigh, max; Codex also ultra). Gemini's is in its model's name.
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<String>,
     /// Claude: --permission-mode (manual, acceptEdits, plan, auto,
     /// dontAsk, bypassPermissions -- the last skips every check). Gemini:
     /// agy's mode (default, which asks; accept-edits, auto, plan,
@@ -77,6 +81,7 @@ impl LaunchFlags {
         }
         for (key, value) in [
             ("model", &self.model),
+            ("effort", &self.effort),
             ("permission_mode", &self.permission_mode),
             ("approval", &self.approval),
             ("sandbox", &self.sandbox),
@@ -199,6 +204,7 @@ fn prompt_preview(template: &Value) -> String {
 fn options_label(template: &Value) -> String {
     let parts: Vec<String> = [
         ("model", ""),
+        ("effort", "effort "),
         ("permission_mode", ""),
         ("approval", "approval "),
         ("sandbox", "sandbox "),
@@ -322,6 +328,7 @@ fn save_body(
             "kind",
             "prompt",
             "model",
+            "effort",
             "permission_mode",
             "approval",
             "sandbox",

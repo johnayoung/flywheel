@@ -83,6 +83,7 @@ pub struct StartArgs {
     pub worktree: Option<(String, Option<String>)>,
     pub agent: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub machine: Option<String>,
     pub account: Option<String>,
     pub top_level: bool,
@@ -479,6 +480,7 @@ fn start_tool() -> Value {
                 },
                 "agent": agent_arg("yours"),
                 "model": { "type": "string", "description": "Optional: its model, one its agent runs. Default: hub.toml sessions.worker_model for a Claude worker, else yours." },
+                "effort": { "type": "string", "description": "Optional: how hard its model thinks: Claude low, medium, high, xhigh, max; Codex also ultra; Gemini has it in the model's name. Default: yours if it runs your model, else its CLI's." },
                 "account": { "type": "string", "description": "Optional: one of this hub's accounts for its agent (default: the CLI's own login). Default: yours." },
                 "top_level": { "type": "boolean", "description": "Optional: it answers to the operator, not you (a standing lead): no parent, its report goes to the operator's board." },
                 "machine": {
@@ -1333,6 +1335,7 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                         .map(|task| (task, given(args.get("worktree"), "base"))),
                     agent: given(Some(args), "agent"),
                     model: given(Some(args), "model"),
+                    effort: given(Some(args), "effort"),
                     machine: given(Some(args), "machine"),
                     account: given(Some(args), "account"),
                     top_level: args.get("top_level").and_then(Value::as_bool) == Some(true),

@@ -421,6 +421,12 @@ pub fn tools_screen(rows: &[String]) -> bool {
 }
 
 pub(super) fn check_launch(launch: &AgentLaunch) -> Result<(), String> {
+    if launch.effort.is_some() {
+        return Err(
+            "Gemini's effort is the end of its model's name (gemini-4-hydrogen-high): pick that model"
+                .into(),
+        );
+    }
     if launch.approval.is_some() || launch.sandbox.is_some() {
         return Err(
             "an approval policy and a sandbox are Codex's; Gemini takes a permission mode".into(),

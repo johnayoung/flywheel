@@ -14,7 +14,7 @@ const LOG_NAMES: &[&str] = &[
     "raw",
 ];
 
-const LOG_LETTERS: &str = "nHhTtPpdDSesfbBNm%";
+const LOG_LETTERS: &str = "nHhTtPpdDSesfbBNm";
 const LOG_PEOPLE: &str = "nNeElLdDrtiIsh";
 const LOG_COLORS: &[&str] = &["Cred", "Cgreen", "Cblue", "Creset"];
 const LOG_LAYOUTS: &[&str] = &[
@@ -86,6 +86,9 @@ fn hex_escape(text: &str) -> Option<&str> {
 }
 
 fn after_log_placeholder(text: &str) -> Option<&str> {
+    if let Some(rest) = text.strip_prefix('%') {
+        return Some(rest);
+    }
     let text = text.strip_prefix(['+', '-', ' ']).unwrap_or(text);
     if let Some(rest) = LOG_COLORS.iter().find_map(|c| text.strip_prefix(c)) {
         return Some(rest);

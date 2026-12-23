@@ -17,7 +17,7 @@ window.FwHubEvals = function (ctx) {
     pending: "not run yet",
   };
   const pct = (x) => (x === null || x === undefined ? "n/a" : `${Math.round(x * 100)}%`);
-  const money = (x) => (x === null || x === undefined ? "n/a" : dollars(x));
+  const money = (x, estimated) => (x === null || x === undefined ? "n/a" : dollars(x, estimated));
   const signed = (x, unit) => `${x >= 0 ? "+" : ""}${x.toFixed(1)}${unit}`;
 
   const board = el("dialog", { id: "dlg-eval", className: "sheet ev-sheet", "aria-label": "Eval run" });
@@ -130,7 +130,7 @@ window.FwHubEvals = function (ctx) {
             el("td", { textContent: pct(o.success) }),
             el("td", { textContent: pct(o.pass_at_k) }),
             el("td", { textContent: pct(o.pass_hat_k) }),
-            el("td", { textContent: money(o.cost_per_success) }),
+            el("td", { textContent: money(o.cost_per_success, o.cost_estimated) }),
             el("td", { textContent: o.turns_per_success === null ? "n/a" : String(Math.round(o.turns_per_success)) }),
             el("td", { textContent: pct(o.abstain_accuracy) }),
           )),
@@ -173,13 +173,13 @@ window.FwHubEvals = function (ctx) {
                     el("button", {
                       type: "button",
                       className: `ev-mark ${m.mark}${ui.trial === m.trial ? " open" : ""}`,
-                      title: `${m.trial}: ${MARK_LABEL[m.mark] || m.mark} · ${dollars(m.cost_usd)}`,
+                      title: `${m.trial}: ${MARK_LABEL[m.mark] || m.mark} · ${dollars(m.cost_usd, m.cost_estimated)}`,
                       "aria-label": `${m.trial}: ${m.mark}`,
                       dataset: { evTrial: m.trial, evMark: m.mark },
                       onclick: () => openTrial(m.trial),
                     })),
                 ),
-                cell && cell.n ? el("small", { textContent: `${cell.passes}/${cell.n} · ${money(cell.cost_per_success)}` }) : null,
+                cell && cell.n ? el("small", { textContent: `${cell.passes}/${cell.n} · ${money(cell.cost_per_success, (t.marks[l] || []).some((m) => m.cost_estimated))}` }) : null,
               );
             }),
           )),
@@ -205,7 +205,7 @@ window.FwHubEvals = function (ctx) {
         ["validity", row.validity || "unchecked"],
         ["final commit", `${(row.final_commit || "").slice(0, 10)} (${row.final_where || "-"})`],
         ["flywheel", row.flywheel_status || "-"],
-        ["cost", dollars(row.cost_usd)],
+        ["cost", dollars(row.cost_usd, row.cost_estimated)],
         ["turns", String(row.turns)],
         ["attempts", String(row.attempts)],
         ["agent time", `${Math.round(row.agent_secs / 60)} min`],
@@ -248,7 +248,7 @@ window.FwHubEvals = function (ctx) {
         el("span", { className: "sheet-kicker", textContent: "eval run" }),
         el("h2", { textContent: ui.run || "" }),
         r && !r.error
-          ? el("span", { className: "fo-sub", textContent: `${r.set} · k=${r.k} · ${r.status} · ${r.trials_graded}/${r.trials_total} graded${r.trials_infra ? `, ${r.trials_infra} infra` : ""}${r.trials_pending ? `, ${r.trials_pending} pending` : ""} · ${dollars(r.spent_usd)}${r.budget_usd ? ` of ${dollars(r.budget_usd)}` : ""}` })
+          ? el("span", { className: "fo-sub", textContent: `${r.set} · k=${r.k} · ${r.status} · ${r.trials_graded}/${r.trials_total} graded${r.trials_infra ? `, ${r.trials_infra} infra` : ""}${r.trials_pending ? `, ${r.trials_pending} pending` : ""} · ${dollars(r.spent_usd, r.cost_estimated)}${r.budget_usd ? ` of ${dollars(r.budget_usd)}` : ""}` })
           : null,
       ),
       el("div", { className: "fo-head-actions" }, el("button", { type: "button", className: "icon", "data-close": true, title: "Close (Esc)", "aria-label": "Close eval run" }, icon("x"))),
@@ -320,7 +320,7 @@ window.FwHubEvals = function (ctx) {
         "div",
         { className: "fw-run-sub" },
         el("small", { textContent: `${done}/${total} trials · k=${run.k}` }),
-        el("small", { className: "fw-run-cost", textContent: `${dollars(run.spent_usd)}${run.budget_usd ? ` of ${dollars(run.budget_usd)}` : ""}` }),
+        el("small", { className: "fw-run-cost", textContent: `${dollars(run.spent_usd, run.cost_estimated)}${run.budget_usd ? ` of ${dollars(run.budget_usd)}` : ""}` }),
       ),
       run.status === "paused"
         ? el("small", { className: "fw-run-error", textContent: `paused at its budget: fw eval replay --resume ${run.run_id} --budget USD` })

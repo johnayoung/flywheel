@@ -97,6 +97,8 @@ pub struct PanelPlan {
     pub total: usize,
     pub verified: usize,
     pub spend_usd: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub verified_24h: usize,
     pub needs: usize,
     pub running: usize,
@@ -122,6 +124,8 @@ pub struct LiveRun {
     pub idle_seconds: Option<i64>,
     pub tokens: u64,
     pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub last_detail: String,
     pub worker_id: Option<String>,
     pub awaiting: Option<String>,
@@ -155,6 +159,8 @@ pub struct RecentRun {
     pub updated_at: Option<DateTime<Utc>>,
     pub tokens: u64,
     pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     #[serde(default)]
     pub error: String,
     pub graders: Vec<GraderOutcome>,
@@ -180,6 +186,8 @@ pub struct TaskRun {
     pub error: String,
     pub tokens: u64,
     pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub attempts: Vec<RunAttempt>,
 }
 
@@ -193,6 +201,8 @@ pub struct RunAttempt {
     pub ended_at: Option<DateTime<Utc>>,
     pub tokens: u64,
     pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub graders: Vec<GraderOutcome>,
     #[serde(default)]
     pub checks: Vec<serde_json::Value>,
@@ -1366,6 +1376,7 @@ mod tests {
             total: 3,
             verified: 2,
             spend_usd: 1.25,
+            cost_estimated: false,
             verified_24h: 1,
             needs: 0,
             running: 0,
@@ -1383,6 +1394,7 @@ mod tests {
         );
         let mut value = serde_json::to_value(&summary).unwrap();
         assert_eq!(value["plans"][0]["verified_24h"], 1);
+        assert_eq!(value["plans"][0].get("cost_estimated"), None);
         value.as_object_mut().unwrap().remove("plans");
         let older: FlywheelSummary = serde_json::from_value(value).unwrap();
         assert!(older.plans.is_empty());
@@ -1401,6 +1413,7 @@ mod tests {
             idle_seconds: Some(1),
             tokens: 10,
             cost_usd: 0.0,
+            cost_estimated: false,
             last_detail: String::new(),
             worker_id: None,
             awaiting: None,
@@ -1431,6 +1444,15 @@ mod tests {
         });
         let run: LiveRun = serde_json::from_value(old).unwrap();
         assert_eq!(run.last_tool, None);
+        assert!(!run.cost_estimated);
+        let mut value = serde_json::to_value(&run).unwrap();
+        assert_eq!(value.get("cost_estimated"), None);
+        value["cost_estimated"] = true.into();
+        assert!(
+            serde_json::from_value::<LiveRun>(value)
+                .unwrap()
+                .cost_estimated
+        );
     }
 
     #[cfg(unix)]

@@ -752,7 +752,7 @@ window.FwHubFlywheel = function (ctx) {
         graderChips(run.graders),
         el("small", {
           className: "fw-run-cost",
-          textContent: `${run.attempts} attempt${run.attempts === 1 ? "" : "s"} · ${tokens(run.tokens)} tok · ${dollars(run.cost_usd)}`,
+          textContent: `${run.attempts} attempt${run.attempts === 1 ? "" : "s"} · ${tokens(run.tokens)} tok · ${dollars(run.cost_usd, run.cost_estimated)}`,
         }),
       ),
       run.error ? el("small", { className: "fw-run-error", textContent: run.error, title: run.error }) : null,
@@ -781,7 +781,7 @@ window.FwHubFlywheel = function (ctx) {
           run.attempt ? `attempt ${run.attempt}` : null,
           run.iteration ? `iter ${run.iteration}` : null,
           `${tokens(run.tokens)} tok`,
-          dollars(run.cost_usd),
+          dollars(run.cost_usd, run.cost_estimated),
           run.worker_id,
           run.awaiting ? `awaiting: ${run.awaiting}` : run.last_detail,
         ].filter(Boolean).join(" · "),

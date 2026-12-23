@@ -765,6 +765,7 @@ fn fold_plans(
                 total: plan.tasks.len(),
                 verified: 0,
                 spend_usd: 0.0,
+                cost_estimated: false,
                 verified_24h: 0,
                 needs: 0,
                 running: 0,
@@ -777,6 +778,7 @@ fn fold_plans(
                     .flat_map(|lc| &lc.attempts)
                     .map(|a| a.total_cost_usd)
                     .sum::<f64>();
+                out.cost_estimated |= task_runs.iter().any(|lc| cost_estimated(lc));
                 if let Some(latest) = task_runs.first()
                     && latest.status == Status::Done
                 {
@@ -866,6 +868,7 @@ fn live_runs(core: &dyn HarnessStore, now: DateTime<Utc>) -> Result<Vec<LiveRun>
             iteration: row.iteration,
             tokens: row.tokens_total,
             cost_usd: row.cost_usd_total,
+            cost_estimated: row.cost_estimated,
             last_detail: row.last_detail,
             worker_id: row.worker_id,
             awaiting: row.awaiting_instruction,
@@ -901,6 +904,12 @@ fn grader_outcomes(
         .collect())
 }
 
+fn cost_estimated(lc: &Lifecycle) -> bool {
+    lc.attempts
+        .iter()
+        .any(flywheel_core::lifecycle::Attempt::cost_estimated)
+}
+
 fn recent_run(core: &dyn HarnessStore, lc: &Lifecycle) -> Result<RecentRun, String> {
     let latest = lc.attempts.last();
     let graders = match latest {
@@ -922,6 +931,7 @@ fn recent_run(core: &dyn HarnessStore, lc: &Lifecycle) -> Result<RecentRun, Stri
             .attempts
             .iter()
             .fold(0.0, |total, a| total + a.total_cost_usd),
+        cost_estimated: cost_estimated(lc),
         error: lc.error.clone(),
         graders,
     })
@@ -953,6 +963,7 @@ fn task_runs(core: &dyn HarnessStore, task_id: &str) -> Result<Vec<TaskRun>, Str
                         ended_at: a.ended_at,
                         tokens: a.total_tokens(),
                         cost_usd: a.total_cost_usd,
+                        cost_estimated: a.cost_estimated(),
                         graders: grader_outcomes(core, &lc.run_id, a.number)?,
                         checks: checks.next().map(|c| c.checks).unwrap_or_default(),
                     })
@@ -966,6 +977,7 @@ fn task_runs(core: &dyn HarnessStore, task_id: &str) -> Result<Vec<TaskRun>, Str
                 error: lc.error.clone(),
                 tokens: attempts.iter().map(|a| a.tokens).sum(),
                 cost_usd: attempts.iter().fold(0.0, |total, a| total + a.cost_usd),
+                cost_estimated: cost_estimated(lc),
                 attempts,
             })
         })
@@ -1969,6 +1981,22 @@ mod tests {
         );
         let held = plans[0].tasks.iter().find(|t| t.id == "held").unwrap();
         assert_eq!(held.status.as_deref(), Some("interrupted"));
+    }
+
+    #[test]
+    fn a_plan_that_mixes_reported_and_estimated_cost_counts_as_estimated() {
+        let now = Utc::now();
+        let reported = run("t", "r-1", Status::Done, now, &[0.5, 1.0]);
+        let mut mixed = reported.clone();
+        mixed.attempts[1].add_cost(0.25, true);
+        for (lc, estimated) in [(reported, false), (mixed, true)] {
+            assert_eq!(cost_estimated(&lc), estimated);
+            let files = vec![files("01-plan", false, &["t"])];
+            let plans = fold_plans(files, &[lc], &HashMap::new(), now);
+            assert_eq!(plans[0].cost_estimated, estimated);
+            let json = serde_json::to_value(&plans[0]).unwrap();
+            assert_eq!(json.get("cost_estimated").is_some(), estimated);
+        }
     }
 
     #[test]

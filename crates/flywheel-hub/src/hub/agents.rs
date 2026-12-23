@@ -10,7 +10,7 @@ use crate::pty::PtySession;
 use crate::report::Report;
 use crate::state::SessionRecord;
 use crate::status::AgentStatus;
-use crate::telemetry::{Draft, What};
+use crate::telemetry::{Draft, What, now_ms};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -209,16 +209,9 @@ impl Hub {
         }
         let record = self.store().session(&report.session).cloned();
         if let Ok(record) = record {
-            self.recover_lost_end(&record, &[], self.settled_by_screen(&record.id));
+            self.refresh_commands(&record);
+            self.recover_lost_end(&record, &[], true);
         }
-    }
-
-    fn settled_by_screen(&self, id: &str) -> bool {
-        let board = self.board();
-        board
-            .generation(id)
-            .and_then(|generation| board.raw_status(id, generation))
-            .is_some_and(|(status, _, reported)| status == AgentStatus::Idle && !reported)
     }
 
     pub(super) fn recover_lost_end(&self, record: &SessionRecord, read: &[Draft], at_once: bool) {
@@ -253,8 +246,32 @@ impl Hub {
     pub(crate) fn record_usage_fallback(&self, record: &SessionRecord) {
         match record.kind {
             SessionKind::Claude => self.claude_usage_fallback(record),
-            SessionKind::Gemini => self.gemini_usage(record),
-            SessionKind::Codex | SessionKind::Shell => {}
+            SessionKind::Codex if !self.telemetry.hooked(&record.id) => {}
+            SessionKind::Codex | SessionKind::Gemini => {
+                let totals = self.counted_usage(record);
+                self.telemetry.record(
+                    &record.id,
+                    totals
+                        .into_iter()
+                        .map(|what| Draft::new(now_ms(), what))
+                        .collect(),
+                );
+            }
+            SessionKind::Shell => {}
         }
+    }
+
+    pub(super) fn counted_usage(&self, record: &SessionRecord) -> Option<What> {
+        let view = self
+            .commands
+            .usage(record, chrono::Local::now().date_naive())?;
+        let tokens = &view.total.tokens;
+        Some(What::Usage {
+            input: tokens.input,
+            output: tokens.output,
+            cache_read: tokens.cache_read,
+            cache_write: tokens.cache_write_5m + tokens.cache_write_1h,
+            cost_usd: view.total.priced.then_some(view.total.cost_usd),
+        })
     }
 }

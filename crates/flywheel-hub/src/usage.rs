@@ -2,6 +2,7 @@ mod codex;
 
 pub use codex::{
     CODEX_UNKNOWN_MODEL, CodexCursor, CodexLine, CodexTotals, codex_line, codex_usage,
+    own_history_from,
 };
 
 use crate::agentlog::{self, Event, Format, Line};

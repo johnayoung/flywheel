@@ -1,3 +1,5 @@
+mod question;
+
 use super::super::telemetry::name_session;
 use super::{Hub, Wiring, options_of};
 use crate::agent::{self, SessionKind, gemini as cli};
@@ -326,29 +328,6 @@ impl Hub {
         self.telemetry.record(session, drafts);
     }
 
-    pub(super) fn gemini_usage(&self, record: &SessionRecord) {
-        let Some(view) = self
-            .commands
-            .usage(record, chrono::Local::now().date_naive())
-        else {
-            return;
-        };
-        let tokens = &view.total.tokens;
-        self.telemetry.record(
-            &record.id,
-            vec![Draft::new(
-                now_ms(),
-                What::Usage {
-                    input: tokens.input,
-                    output: tokens.output,
-                    cache_read: tokens.cache_read,
-                    cache_write: 0,
-                    cost_usd: view.total.priced.then_some(view.total.cost_usd),
-                },
-            )],
-        );
-    }
-
     pub(in crate::hub) fn gemini_compacted(&self, report: &Report) -> bool {
         let payload = report.payload.as_ref().unwrap_or(&Value::Null);
         let Some(root) = payload["rootConversationId"].as_str() else {
@@ -480,6 +459,10 @@ fn connect(hub: &Weak<Hub>, pty: &Weak<PtySession>, id: &str) -> Option<()> {
             press(ERASE_AT_START)?;
         }
         eprintln!("fw hub: session {id}: someone is typing: agy connects the hub's tools later");
+        return Some(());
+    }
+    if hub.upgrade()?.gemini_took_a_prompt(id) {
+        press(ERASE_BEFORE_CURSOR)?;
         return Some(());
     }
     press(b"\r")?;

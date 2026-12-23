@@ -404,3 +404,264 @@ async fn no_key_follows_when_a_dialog_covers_the_command_or_the_screen_is_closed
     drawn.typed_stays("/mcp\r", 3 * SEEN).await;
     drawn.hub.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hub_takes_back_its_command_when_a_prompt_was_taken_before_its_enter() {
+    let (drawn, agent) = connecting().await;
+    agent.prompted("fix the parser").await;
+    drawn.draw(&format!("⣯ Running command... 4s\n{}", gemini_line("/mcp")));
+    drawn.typed_is("/mcp\x7f\x7f\x7f\x7f").await;
+    drawn.typed_stays("/mcp\x7f\x7f\x7f\x7f", SEEN).await;
+    drawn.hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_prompt_within_the_settle_time_after_a_lost_stop_still_makes_two_turns() {
+    for started_first in [false, true] {
+        let mut drawn = Drawn::start(&fixture("codex-idle")).await;
+        rollout(&drawn.hub, &[]);
+        let agent = drawn.agent("codex").await;
+        agent
+            .says("SessionStart", json!({"source": "startup"}))
+            .await;
+        agent.prompted("fix it").await;
+        drawn.draw(&fixture("codex-working"));
+        drawn.status_is(&agent, "working").await;
+        drawn.status_stays(&agent, "working", SEEN).await;
+        let end = json!({"type": "task_complete", "last_agent_message": "Fixed it."});
+        rollout(&drawn.hub, &[end]);
+        drawn.draw(&fixture("codex-idle"));
+        drawn.status_stays(&agent, "working", SEEN).await;
+        let mut finished = 0;
+        let started = json!({"type": "task_started"});
+        if started_first {
+            rollout(&drawn.hub, std::slice::from_ref(&started));
+            support::eventually_async("the lost end", support::WAIT, async || {
+                finished += drawn.finished(&agent);
+                (finished > 0).then_some(())
+            })
+            .await;
+        }
+        agent.prompted("again").await;
+        if !started_first {
+            rollout(&drawn.hub, &[started]);
+        }
+        drawn.draw(&fixture("codex-working"));
+        drawn.status_is(&agent, "working").await;
+        let lost = flywheel_hub::report::LOST_AFTER + SEEN;
+        drawn.status_stays(&agent, "working", lost).await;
+        assert_eq!(finished + drawn.finished(&agent), 1, "{started_first}");
+        agent
+            .says("Stop", json!({"last_assistant_message": "Done again."}))
+            .await;
+        drawn.finished_once(&agent).await;
+        let turns = drawn.turns(&agent).await;
+        assert_eq!(turns["session"]["turns"], 2, "{turns}");
+        drawn.hub.stop().await;
+    }
+}
+
+impl Drawn {
+    async fn background_is(&self, agent: &Agent, want: u64) {
+        support::eventually_async("the background count", support::WAIT, async || {
+            let session = self.turns(agent).await["session"].clone();
+            if session["background"] == want {
+                Ok(())
+            } else {
+                Err(session)
+            }
+        })
+        .await;
+    }
+}
+
+fn ran(id: &str, status: &str) -> Value {
+    json!({"type": "item_completed", "item":
+        {"type": "CommandExecution", "id": id, "status": status}})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_command_left_running_at_the_end_of_a_turn_shows_until_its_rollout_says_it_ended() {
+    let drawn = Drawn::start(&fixture("codex-idle")).await;
+    rollout(&drawn.hub, &[]);
+    let agent = drawn.agent("codex").await;
+    agent
+        .says("SessionStart", json!({"source": "startup"}))
+        .await;
+    agent.prompted("serve it").await;
+    let call = |id: &str, command: &str| json!({"tool_name": "Bash", "tool_use_id": id, "tool_input": {"command": command}});
+    agent
+        .says("PreToolUse", call("exec-1", "python3 -m http.server"))
+        .await;
+    agent.says("PreToolUse", call("exec-2", "sleep 1")).await;
+    agent
+        .says(
+            "PreToolUse",
+            merged(call("exec-3", "sleep 9"), &json!({"agent_id": "kid"})),
+        )
+        .await;
+    rollout(&drawn.hub, &[ran("exec-2", "completed")]);
+    agent
+        .says("Stop", json!({"last_assistant_message": "Serving."}))
+        .await;
+    drawn.background_is(&agent, 1).await;
+    let detail = drawn.turns(&agent).await;
+    let shells: Vec<&Value> = detail["session"]["work"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| w["source"] == "shell")
+        .collect();
+    assert_eq!(shells.len(), 1, "{detail}");
+    assert_eq!(shells[0]["title"], "python3 -m http.server");
+    assert_eq!(shells[0]["status"], "active");
+    drawn.status_is(&agent, "done").await;
+    rollout(
+        &drawn.hub,
+        &[ran("exec-9", "completed"), ran("exec-1", "failed")],
+    );
+    drawn.background_is(&agent, 0).await;
+
+    agent.prompted("try again").await;
+    agent.says("PreToolUse", call("exec-4", "rm x")).await;
+    rollout(&drawn.hub, &[ran("exec-4", "declined")]);
+    agent.says("Interrupt", json!({})).await;
+    drawn.background_is(&agent, 0).await;
+    drawn.hub.stop().await;
+}
+
+fn dialog(at: usize, of: usize, question: &str, rows: &[&str], footer: &str) -> String {
+    let rule = "─".repeat(COLS);
+    format!(
+        "● Asking\n\nQuestion\n{rule}\n\nQuestion {at}/{of}: {question}\n\n{}\n\n  {footer}\nGemini\n",
+        rows.join("\n")
+    )
+}
+
+const MENU: &str = "↑/↓ Navigate · → Next · enter Select · esc Skip";
+const TYPED: &str = "enter Submit All · esc Back";
+
+impl Drawn {
+    async fn asking(&self, agent: &Agent, questions: Value) -> Value {
+        agent.says("SessionStart", json!({})).await;
+        agent.prompted("ask me").await;
+        let call = json!({"id": "q1", "name": "ask_question", "args": {"questions": questions}});
+        agent.says("PreToolUse", json!({"toolCall": call})).await;
+        self.status_is(agent, "blocked").await;
+        let ask = self.turns(agent).await["session"]["ask"].clone();
+        assert_eq!(ask["source"], "dialog", "{ask}");
+        ask
+    }
+
+    async fn answered(&self, agent: &Agent, body: Value) -> (reqwest::StatusCode, Value) {
+        let path = format!("/api/sessions/{}/answer", agent.id);
+        self.hub.call(Method::POST, &path, Some(body)).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gemini_question_is_answered_from_its_card_one_checked_key_at_a_time() {
+    let drawn = Drawn::start(&fixture("gemini-idle")).await;
+    let agent = drawn.agent("gemini").await;
+    let drink = |cursor: usize| {
+        let row =
+            |n: usize, label: &str| format!("{} {n}. {label}", if n == cursor { ">" } else { " " });
+        let rows = [row(1, "Tea"), row(2, "Coffee"), row(3, "Write-in...")];
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        dialog(1, 2, "Which drink?", &rows, MENU)
+    };
+    let snacks = |nuts: &str, rest: &[&str], footer: &str| {
+        let nuts = format!("  1. [{nuts}] Nuts");
+        let rows: Vec<&str> = [nuts.as_str(), "> 2. [ ] Cake", "  3. Write-in..."]
+            .into_iter()
+            .chain(rest.iter().copied())
+            .collect();
+        dialog(2, 2, "Which snacks?", &rows, footer)
+    };
+    drawn.draw(&drink(1));
+    let ask = drawn
+        .asking(
+            &agent,
+            json!([
+                {"question": "Which drink?", "options": ["Tea", "Coffee"]},
+                {"question": "Which snacks?", "options": ["Nuts", "Cake"], "is_multi_select": true},
+            ]),
+        )
+        .await;
+    let holds = drawn.hub.ok(Method::GET, "/api/holds", None).await;
+    let hold = format!("ask:{}:{}", agent.id, ask["since"]);
+    assert!(holds.to_string().contains(&hold), "{holds}");
+    let answer = json!({"since": ask["since"], "answers": [
+        {"index": 1}, {"indices": [0], "text": "none\tof  those"}]});
+    let steps = async {
+        drawn.typed_is("2").await;
+        drawn.typed_stays("2", SEEN).await;
+        drawn.draw(&snacks(" ", &[], MENU));
+        drawn.typed_is("21").await;
+        drawn.typed_stays("21", SEEN).await;
+        drawn.draw(&snacks("x", &[], MENU));
+        drawn.typed_is("213").await;
+        drawn.draw(&snacks("x", &["", "  Your answer:", ""], TYPED));
+        drawn.typed_is("213none of those").await;
+        drawn.draw(&snacks("x", &["", "  Your answer:", "  none of"], TYPED));
+        drawn.typed_stays("213none of those", SEEN).await;
+        drawn.draw(&snacks(
+            "x",
+            &["", "  Your answer:", "  none of", "those"],
+            TYPED,
+        ));
+        drawn.typed_is("213none of those\r").await;
+        drawn.draw(&fixture("gemini-working"));
+    };
+    let ((status, done), ()) = tokio::join!(drawn.answered(&agent, answer), steps);
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(done["results"][0]["result"], "sent", "{done}");
+    assert_eq!(done["hold"], hold);
+    assert_eq!(
+        done["text"],
+        "1. Which drink: Coffee\n2. Which snacks: Nuts, none\tof  those"
+    );
+    drawn.hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_key_is_typed_when_the_screen_does_not_show_the_gemini_question_that_was_asked() {
+    let tea = ["> 1. Tea", "  2. Coffee", "  3. Write-in..."];
+    let asked = json!([{"question": "tea or coffee?", "options": ["Tea", "Coffee"]}]);
+    let swapped = ["> 1. Coffee", "  2. Tea", "  3. Write-in..."];
+    for screen in [
+        fixture("gemini-idle"),
+        fixture("gemini-approval-command"),
+        dialog(1, 1, "delete it?", &tea, MENU),
+        dialog(1, 1, "tea or coffee?", &swapped, MENU),
+        dialog(2, 2, "tea or coffee?", &tea, MENU),
+    ] {
+        let drawn = Drawn::start(&screen).await;
+        let agent = drawn.agent("gemini").await;
+        drawn.asking(&agent, asked.clone()).await;
+        let body = json!({"answers": [{"index": 0}]});
+        let (status, done) = drawn.answered(&agent, body).await;
+        assert_eq!(status, 409, "{done}");
+        assert!(
+            done.to_string().contains("answer it in the session"),
+            "{done}"
+        );
+        assert_eq!(drawn.typed(), "", "{screen}");
+        drawn.hub.stop().await;
+    }
+
+    let drawn = Drawn::start(&fixture("gemini-question")).await;
+    let agent = drawn.agent("gemini").await;
+    let ask = drawn.asking(&agent, asked).await;
+    let hold = format!("ask:{}:{}", agent.id, ask["since"]);
+    let body = json!({"holds": [hold], "answer": "coffee"});
+    let url = "/api/holds/answer";
+    let answered = drawn.hub.ok(Method::POST, url, Some(body));
+    let shown = async {
+        drawn.typed_is("2").await;
+        drawn.draw(&fixture("gemini-working"));
+    };
+    let (done, ()) = tokio::join!(answered, shown);
+    assert_eq!(done["results"][0]["ok"], true, "{done}");
+    drawn.hub.stop().await;
+}

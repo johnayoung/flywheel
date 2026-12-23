@@ -1,5 +1,6 @@
 use super::Hub;
 use crate::state::SessionState;
+use crate::telemetry::ask::DIALOG;
 
 const BRIEF_TITLE_CHARS: usize = 120;
 pub const HANDOVER_MAX_CHARS: usize = 3000;
@@ -122,7 +123,7 @@ impl Hub {
             .telemetry()
             .snapshot(from)
             .and_then(|snap| snap.ask)
-            .filter(|ask| ask.prompt.is_none());
+            .filter(|ask| ask.prompt.is_none() && ask.source != DIALOG);
         let watches: Vec<_> = self
             .watches(Some(from))
             .into_iter()
@@ -251,7 +252,7 @@ impl Hub {
             .telemetry()
             .snapshot(id)
             .and_then(|snap| snap.ask)
-            .filter(|ask| ask.prompt.is_none())
+            .filter(|ask| ask.prompt.is_none() && ask.source != DIALOG)
         {
             lines.push(format!(
                 "You are waiting on the operator for: {} (their answer comes as your next \

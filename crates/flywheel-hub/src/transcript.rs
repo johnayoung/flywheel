@@ -12,7 +12,7 @@ use crate::replies::{AgentReply, ReplyLog, ReplyView};
 use crate::state::{SessionRecord, StateError};
 use crate::usage::{
     CodexCursor, RollupBuilder, SessionUsage, Turn, UsageArchive, UsageView, claude_usage,
-    codex_usage,
+    codex_usage, own_history_from,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -38,6 +38,7 @@ struct Tail {
     format: Format,
     conversation: Option<String>,
     usage_only: bool,
+    own_from: Option<u64>,
     codex: CodexCursor,
 }
 
@@ -75,6 +76,7 @@ impl Tail {
             format,
             conversation,
             usage_only: false,
+            own_from: None,
             codex: CodexCursor::default(),
         }
     }
@@ -92,6 +94,7 @@ impl Tail {
             format: saved.format,
             conversation: saved.conversation,
             usage_only: saved.usage_only,
+            own_from: saved.own_from,
             codex: saved.codex,
         }
     }
@@ -104,6 +107,7 @@ impl Tail {
             offset: self.position(),
             identity: self.identity(),
             usage_only: self.usage_only,
+            own_from: self.own_from,
             codex: self.codex.clone(),
         }
     }
@@ -122,6 +126,7 @@ impl Tail {
             log,
             format,
             usage_only,
+            own_from,
             codex,
             ..
         } = self;
@@ -131,7 +136,7 @@ impl Tail {
                 if let Some(drafts) = telemetry.as_deref_mut().filter(|_| !*usage_only) {
                     drafts.extend(format.drafts(bytes));
                 }
-                line(*format, *usage_only, codex, bytes, start, each);
+                line(*format, *usage_only, own_from, codex, bytes, start, each);
             }
         });
     }
@@ -140,6 +145,7 @@ impl Tail {
 fn line(
     format: Format,
     usage_only: bool,
+    own_from: &mut Option<u64>,
     codex: &mut CodexCursor,
     bytes: &[u8],
     start: u64,
@@ -147,17 +153,27 @@ fn line(
 ) {
     let text = !usage_only && format.has_reply(bytes);
     let usage = format.has_usage(bytes);
-    if !text && !usage {
+    let opens = usage_only && start == 0 && format == Format::Codex;
+    if !text && !usage && !opens {
         return;
     }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return;
     };
+    if opens {
+        *own_from = own_history_from(&value);
+    }
     let parsed = agentlog::parse(format, &value, start);
     if usage {
         let turn = match format {
             Format::Claude | Format::Gemini => claude_usage(&parsed),
-            Format::Codex => codex_usage(&parsed).and_then(|l| codex.feed(l)),
+            Format::Codex => codex_usage(&parsed).and_then(|l| {
+                if usage_only {
+                    codex.feed_subagent(l, value["ordinal"].as_u64(), *own_from)
+                } else {
+                    codex.feed(l)
+                }
+            }),
         };
         if let Some(turn) = turn {
             each(Item::Usage(turn));
@@ -219,6 +235,8 @@ struct SavedTail {
     identity: Option<(u64, u64)>,
     #[serde(default)]
     usage_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    own_from: Option<u64>,
     #[serde(default)]
     codex: CodexCursor,
 }
@@ -509,6 +527,12 @@ impl SessionCommands {
         tail
     }
 
+    fn note_spawned(&mut self, path: Option<PathBuf>) {
+        if let Some(path) = path.filter(|p| !self.spawned.contains(p)) {
+            self.spawned.push(path);
+        }
+    }
+
     fn follow_subagents(&mut self, main: &Path, conversation: Option<&str>) {
         let Some(dir) = main
             .file_stem()
@@ -718,6 +742,8 @@ impl CommandBook {
                     if let Some(path) = agent::codex::named_rollout(payload) {
                         log.hinted = Some(path);
                     }
+                    let spawned = agent::codex::subagent_rollout(payload);
+                    log.note_spawned(spawned);
                     if let Some((turn, message)) = agent::codex::final_message(event, payload) {
                         let turn = turn.unwrap_or_else(|| format!("notify-{}", log.next_seq));
                         if log.notified.len() == MAX_PENDING_NOTIFY {
@@ -731,9 +757,7 @@ impl CommandBook {
                         .as_str()
                         .zip(self.gemini_home.as_deref())
                         .and_then(|(id, home)| agent::gemini::transcript(home, id));
-                    if let Some(path) = spawned.filter(|p| !log.spawned.contains(p)) {
-                        log.spawned.push(path);
-                    }
+                    log.note_spawned(spawned);
                 }
                 SessionKind::Shell => {}
             }
@@ -911,11 +935,10 @@ impl CommandBook {
                 Format::Claude => {
                     log.follow_subagents(&tail.path.clone(), conversation.as_deref());
                 }
-                Format::Gemini => {
+                Format::Codex | Format::Gemini => {
                     let found = std::mem::take(&mut log.spawned);
-                    log.follow(found, Format::Gemini, conversation.as_deref());
+                    log.follow(found, tail.format, conversation.as_deref());
                 }
-                Format::Codex => {}
             }
             log.tail = Some(tail);
         }
@@ -2247,6 +2270,82 @@ mod tests {
         let usage = book.usage(&record, today).unwrap();
         assert_eq!(usage.total.tokens.input, 1250);
         assert_eq!(usage.total.tokens.output, 155);
+    }
+
+    #[test]
+    fn a_codex_subagents_own_tokens_count_once_and_inherited_ones_never() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex");
+        let main = "01a07c85-9201-7123-8801-041350ceed6a";
+        let kid = "01a07c85-9201-7123-8801-041350ceed6b";
+        let fork = "01a07c85-9201-7123-8801-041350ceed6c";
+        let store = dir.path().join("commands");
+        let open = || CommandBook::new(None, Some(home.clone()), Some(store.clone()));
+        let record = record(SessionKind::Codex, dir.path(), main);
+        let day = home.join("sessions/2026/11/02");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout =
+            |thread: &str| day.join(format!("rollout-2026-11-02T10-00-00-{thread}.jsonl"));
+        let row = |ordinal: u64, kind: &str, payload: serde_json::Value| {
+            json!({"timestamp": chrono::Utc::now().to_rfc3339(), "ordinal": ordinal,
+                "type": kind, "payload": payload})
+            .to_string()
+                + "\n"
+        };
+        let count = |ordinal: u64, total: u64, last: u64| {
+            row(
+                ordinal,
+                "event_msg",
+                json!({"type": "token_count", "info": {
+                    "total_token_usage": {"input_tokens": total, "output_tokens": 0},
+                    "last_token_usage": {"input_tokens": last, "output_tokens": 0}}}),
+            )
+        };
+        let model = |ordinal| row(ordinal, "turn_context", json!({"model": "gpt-5-codex"}));
+        append(&rollout(main), &(model(1) + &count(2, 1000, 1000)));
+        append(
+            &rollout(kid),
+            &(row(0, "session_meta", json!({"id": kid})) + &model(1) + &count(2, 50, 50)),
+        );
+        let inherited = row(
+            0,
+            "session_meta",
+            json!({"id": fork, "subagent_history_start_ordinal": 4}),
+        );
+        append(
+            &rollout(fork),
+            &(inherited
+                + &row(1, "session_meta", json!({"id": main}))
+                + &model(2)
+                + &count(3, 1000, 1000)
+                + &count(5, 1007, 7)),
+        );
+        let hook = |thread: &str| json!({"session_id": main, "agent_id": thread, "transcript_path": rollout(thread)});
+        let today = chrono::Local::now().date_naive();
+        let book = open();
+        book.refresh_all(&record);
+        let input = |book: &CommandBook| book.usage(&record, today).unwrap().total.tokens.input;
+        assert_eq!(input(&book), 1000);
+        for thread in [kid, fork, kid] {
+            book.note_report("s1", SessionKind::Codex, "SubagentStart", &hook(thread));
+        }
+        assert!(book.refresh_all(&record).usage_changed);
+        assert_eq!(input(&book), 1057);
+        let stray = json!({"session_id": main, "agent_id": kid, "transcript_path": rollout(main)});
+        book.note_report("s1", SessionKind::Codex, "SubagentStop", &stray);
+        assert!(!book.refresh_all(&record).usage_changed);
+        drop(book);
+        let book = open();
+        book.note_report("s1", SessionKind::Codex, "SubagentStop", &hook(kid));
+        assert!(
+            !book.refresh_all(&record).usage_changed,
+            "read on, not again"
+        );
+        append(&rollout(kid), &count(3, 80, 30));
+        append(&rollout(main), &count(3, 1200, 200));
+        assert!(book.refresh_all(&record).usage_changed);
+        assert_eq!(input(&book), 1287);
+        assert!(book.usage(&record, today).unwrap().total.priced);
     }
 
     #[test]

@@ -75,6 +75,13 @@ enum Resolved {
 }
 
 impl TargetResult {
+    pub(crate) fn sent(record: &SessionRecord) -> Self {
+        Self {
+            result: Outcome::Sent,
+            ..Self::about(&record.id, Some(record))
+        }
+    }
+
     fn refused(target: &str, record: Option<&SessionRecord>, why: String) -> Self {
         let mut result = Self::about(target, record);
         result.result = Outcome::Refused;

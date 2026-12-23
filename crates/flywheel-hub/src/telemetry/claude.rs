@@ -381,6 +381,7 @@ fn declared(tool: &str, input: &Value) -> Option<What> {
             about: str_of(input, "about")
                 .map(summary::text)
                 .filter(|a| !a.is_empty()),
+            dialog: false,
         }),
         "TodoWrite" => Some(What::PlanSet {
             source: "todo".to_owned(),

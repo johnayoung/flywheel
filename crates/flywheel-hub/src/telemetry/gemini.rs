@@ -1,4 +1,4 @@
-use super::event::{Draft, What};
+use super::event::{AskKind, AskQuestion, Draft, QuestionType, What};
 use super::summary;
 use crate::report::LOST_AFTER;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ const MCP_CALL: &str = "call_mcp_tool";
 const MCP_NAME: &str = "mcp_";
 const SPAWN: &str = "invoke_subagent";
 const QUESTION: &str = "ask_question";
+const MAX_CHOICES: usize = 8;
 const COMMAND: &str = "run_command";
 const EDITS: [&str; 3] = [
     "replace_file_content",
@@ -42,6 +43,12 @@ struct Open {
     passed: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct Idle {
+    since: Instant,
+    cut: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct Screen<'a> {
     pub cut: bool,
@@ -68,7 +75,7 @@ pub struct Track {
     open: Vec<Open>,
     background: Vec<String>,
     compaction: Option<(PathBuf, u64)>,
-    idle_since: Option<Instant>,
+    idle: Option<Idle>,
     ended: Option<&'static str>,
     declined: bool,
     continues: bool,
@@ -161,7 +168,12 @@ fn questions(args: &Value) -> Value {
                     }))
                 })
                 .collect();
-            Some(json!({ "question": str_of(q, "question")?, "options": options }))
+            let multi = q.get("is_multi_select").and_then(Value::as_bool);
+            Some(json!({
+                "question": str_of(q, "question")?,
+                "options": options,
+                "multiSelect": multi.unwrap_or(false),
+            }))
         })
         .collect();
     json!({ "questions": asked })
@@ -238,13 +250,17 @@ impl Track {
     }
 
     pub fn lost_end(&mut self, now: Instant, cut: bool) -> Vec<Step> {
-        let lost = self
-            .idle_since
-            .is_some_and(|since| now.saturating_duration_since(since) >= LOST_AFTER);
-        if !lost {
+        let idle = self
+            .idle
+            .filter(|idle| now.saturating_duration_since(idle.since) >= LOST_AFTER);
+        let Some(idle) = idle else {
             return Vec::new();
-        }
-        vec![self.end_root(if cut { INTERRUPT } else { "Stop" })]
+        };
+        vec![self.end_unsaid(idle.cut || cut)]
+    }
+
+    fn end_unsaid(&mut self, cut: bool) -> Step {
+        self.end_root(if cut { INTERRUPT } else { "Stop" })
     }
 
     fn end_root(&mut self, event: &'static str) -> Step {
@@ -257,7 +273,7 @@ impl Track {
         self.turn = false;
         self.waiting = false;
         self.declined = false;
-        self.idle_since = None;
+        self.idle = None;
         self.ended = Some(event);
         self.step(event, None, extra)
     }
@@ -280,7 +296,7 @@ impl Track {
                 ..Self::default()
             };
         }
-        let settled = self.idle_since.take().is_some();
+        let settled = self.idle.take();
         let agent = (conversation != root).then_some(conversation.as_str());
         match event {
             "SessionStart" => match agent {
@@ -295,7 +311,12 @@ impl Track {
         }
     }
 
-    fn invocation(&mut self, agent: Option<&str>, payload: &Value, settled: bool) -> Vec<Step> {
+    fn invocation(
+        &mut self,
+        agent: Option<&str>,
+        payload: &Value,
+        settled: Option<Idle>,
+    ) -> Vec<Step> {
         for open in &mut self.open {
             open.passed |= open.agent.as_deref() == agent;
         }
@@ -307,8 +328,8 @@ impl Track {
         let same = self.prompt.as_deref() == Some(prompt);
         let woken = first && same && std::mem::take(&mut self.may_wake);
         let mut steps = Vec::new();
-        if first && !woken && settled && self.turn {
-            steps.push(self.end_root("Stop"));
+        if let Some(idle) = settled.filter(|_| first && !woken && self.turn) {
+            steps.push(self.end_unsaid(idle.cut));
         }
         self.worked = self.worked && self.running && !first;
         self.running = true;
@@ -458,7 +479,7 @@ impl Track {
             self.worked = true;
         }
         if is_pending(payload) {
-            self.idle_since = None;
+            self.idle = None;
             if std::mem::replace(&mut self.waiting, true) {
                 return Vec::new();
             }
@@ -483,7 +504,10 @@ impl Track {
             return vec![self.end_turn("Stop", json!({}))];
         }
         let settling = state == "idle" && self.turn && !self.child_running();
-        self.idle_since = settling.then(|| self.idle_since.unwrap_or_else(Instant::now));
+        self.idle = settling.then(|| Idle {
+            since: self.idle.map_or_else(Instant::now, |idle| idle.since),
+            cut: screen.cut || self.idle.is_some_and(|idle| idle.cut),
+        });
         if std::mem::take(&mut self.waiting) {
             return vec![self.step(RESUMED, None, json!({}))];
         }
@@ -601,7 +625,59 @@ pub fn drafts(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
             },
         )];
     }
-    super::claude::hook_of("gemini", event, payload, ts)
+    let mut drafts = Vec::new();
+    if event == "PermissionRequest"
+        && payload["tool_name"] == "AskUserQuestion"
+        && payload.get("agent_id").is_none()
+    {
+        drafts.extend(asked(&payload["tool_input"]).map(|what| Draft::new(ts, what)));
+    }
+    drafts.extend(super::claude::hook_of("gemini", event, payload, ts));
+    drafts
+}
+
+fn asked(input: &Value) -> Option<What> {
+    let list = input.get("questions").and_then(Value::as_array)?;
+    if list.len() > super::ask::MAX_QUESTIONS {
+        return None;
+    }
+    let questions = list
+        .iter()
+        .map(|q| {
+            let options = q.get("options").and_then(Value::as_array)?;
+            let known: Vec<_> = options.iter().filter_map(super::ask::choice).collect();
+            let typable = known.len() == options.len() && (2..=MAX_CHOICES).contains(&known.len());
+            typable.then_some(AskQuestion {
+                text: summary::capped(str_of(q, "question")?, summary::QUESTION_CAP),
+                kind: if q["multiSelect"] == true {
+                    QuestionType::Multi
+                } else {
+                    QuestionType::Choice
+                },
+                options: known,
+                ..AskQuestion::default()
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let text = match questions.as_slice() {
+        [] => return None,
+        [only] => only.text.clone(),
+        many => format!("Gemini asks {} questions", many.len()),
+    };
+    Some(What::Asked {
+        kind: AskKind::Answer,
+        text,
+        command: None,
+        options: Vec::new(),
+        questions,
+        prompt: None,
+        hold: None,
+        cause: None,
+        recommendation: None,
+        context: None,
+        about: None,
+        dialog: true,
+    })
 }
 
 fn is_pending(payload: &Value) -> bool {

@@ -1,0 +1,36 @@
+Thursday, given that the kitchen is closed?
+? Which snacks?
+
+Question
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Question 1/2: Which drink should the office order for the long quarterly planning meeting that runs through the whole afternoon
+next Thursday, given that the kitchen is closed?
+
+> 1. Tea
+  2. Coffee
+  3. Sparkling water with a slice of lemon
+  4. Write-in...
+
+  ↑/↓ Navigate · → Next · enter Select · esc Skip
+LAB
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

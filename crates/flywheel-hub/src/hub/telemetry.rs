@@ -92,9 +92,15 @@ impl Hub {
     }
 
     pub(crate) fn record_rollout(&self, record: &SessionRecord, drafts: Vec<Draft>) {
-        let (ends, mut drafts): (Vec<Draft>, Vec<Draft>) = drafts
+        let (mut ends, mut drafts): (Vec<Draft>, Vec<Draft>) = drafts
             .into_iter()
             .partition(|d| matches!(d.what, What::BackgroundFinished { .. }));
+        if record.kind == SessionKind::Codex {
+            ends.retain(|end| {
+                matches!(&end.what, What::BackgroundFinished { task, .. }
+                    if self.telemetry.knows_command(&record.id, task))
+            });
+        }
         self.telemetry.record(&record.id, ends);
         let hooked = self.telemetry.hooked(&record.id);
         if hooked {
@@ -127,14 +133,12 @@ impl Hub {
         }
         self.note_answer_turn_end(&record.id, &drafts);
         if drafts.iter().any(|d| matches!(d.what, What::Usage { .. })) {
-            let priced = self
-                .commands
-                .usage(record, chrono::Local::now().date_naive())
-                .filter(|view| view.total.priced)
-                .map(|view| view.total.cost_usd);
+            let counted = self.counted_usage(record);
             for draft in &mut drafts {
-                if let What::Usage { cost_usd, .. } = &mut draft.what {
-                    *cost_usd = priced;
+                if let Some(counted) = &counted
+                    && matches!(draft.what, What::Usage { .. })
+                {
+                    draft.what = counted.clone();
                 }
             }
         }

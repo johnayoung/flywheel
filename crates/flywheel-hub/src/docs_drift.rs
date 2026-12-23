@@ -1,3 +1,4 @@
+use crate::agent::{AgentPrograms, SessionKind, Traits};
 use crate::config::KEYS;
 use crate::reference::{
     KEY_DOCS, MACHINE_FLAGS, REMOTE_FLAGS, SECTIONS, expand, long_flags, markers, needs_entry,
@@ -11,8 +12,9 @@ const PAGE_MAX_BYTES: usize = 30 * 1024;
 const GENERATED_MAX_BYTES: usize = 64 * 1024;
 const LINE_MAX_CHARS: usize = 400;
 
-const PAGES: [(&str, &str); 6] = [
+const PAGES: [(&str, &str); 7] = [
     ("hub.md", "hub"),
+    ("hub/agents.md", "hub-agents"),
     ("hub/reference.md", "hub-reference"),
     ("hub/api.md", "hub-api"),
     ("hub/security.md", "hub-security"),
@@ -20,7 +22,8 @@ const PAGES: [(&str, &str); 6] = [
     ("hub/internals.md", "hub-internals"),
 ];
 
-const REQUIRED: [(&str, &[&str]); 2] = [
+const REQUIRED: [(&str, &[&str]); 3] = [
+    ("hub/agents.md", &["agents"]),
     (
         "hub/reference.md",
         &["verbs", "serve-flags", "hub-toml", "keys"],
@@ -262,7 +265,14 @@ fn front_door_is_short_and_names_every_verb() {
         missing.is_empty(),
         "docs/hub.md ## Verbs misses {missing:?}"
     );
-    for page in ["reference", "api", "security", "workflows", "internals"] {
+    for page in [
+        "agents",
+        "reference",
+        "api",
+        "security",
+        "workflows",
+        "internals",
+    ] {
         assert!(
             front.contains(&format!("(hub/{page}.md")),
             "docs/hub.md links no hub/{page}.md"
@@ -296,6 +306,7 @@ fn anchors(text: &str) -> BTreeSet<String> {
 fn hub_doc_links_resolve() {
     let pages = [
         "hub.md",
+        "hub/agents.md",
         "hub/reference.md",
         "hub/api.md",
         "hub/security.md",
@@ -422,6 +433,85 @@ fn cli_md_hub_row_names_every_verb() {
     assert!(
         missing.is_empty(),
         "docs/cli.md `| Hub |` row misses {missing:?}"
+    );
+}
+
+fn agent_rows(page: &str) -> Vec<Vec<&str>> {
+    page.lines()
+        .filter(|line| line.starts_with("| ") && !line.contains("| Claude Code |"))
+        .map(cells)
+        .collect()
+}
+
+#[test]
+fn every_agent_gap_names_the_vendor_or_flywheel() {
+    let page = read_doc("hub/agents.md");
+    let programs = AgentPrograms::default();
+    let mut errors = Vec::new();
+    for row in agent_rows(&page) {
+        if row.len() != 1 + SessionKind::agents().count() {
+            errors.push(format!("{row:?}: not one cell per agent"));
+            continue;
+        }
+        for (kind, cell) in SessionKind::agents().zip(&row[1..]) {
+            if *cell == "yes" || (cell.starts_with("yes (") && cell.ends_with(')')) {
+                continue;
+            }
+            let cause = cell
+                .strip_prefix("no: ")
+                .or_else(|| cell.strip_prefix("partial: "));
+            let names = [
+                kind.traits().label,
+                programs.program(kind).unwrap_or_default(),
+                "Flywheel",
+            ];
+            if !cause.is_some_and(|cause| names.iter().any(|name| cause.starts_with(name))) {
+                errors.push(format!(
+                    "`{}`, {}: {cell:?} (write yes, or no/partial: a cause that opens with {})",
+                    row[0],
+                    kind.traits().label,
+                    names.join(" or ")
+                ));
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
+#[test]
+fn agent_page_agrees_with_the_traits() {
+    let page = read_doc("hub/agents.md");
+    let rows = agent_rows(&page);
+    type Declared = fn(&Traits) -> bool;
+    let declared: [(&str, Declared); 4] = [
+        ("Several logins", |t| t.takes_account),
+        (
+            "Default model per role (`sessions.worker_model`, `specs.models`)",
+            |t| t.takes_hub_models,
+        ),
+        ("Refuse one, and the turn goes on", |t| !t.no_ends_turn),
+        ("Cost", |t| !t.cost_from_prices),
+    ];
+    let mut errors = Vec::new();
+    for (name, holds) in declared {
+        let Some(row) = rows.iter().find(|row| row[0] == name) else {
+            errors.push(format!("no `{name}` row"));
+            continue;
+        };
+        for (kind, cell) in SessionKind::agents().zip(&row[1..]) {
+            let has = holds(kind.traits());
+            if cell.starts_with(if has { "no" } else { "yes" }) {
+                errors.push(format!(
+                    "`{name}`, {}: the page says {cell:?}, the traits say {has}",
+                    kind.traits().label
+                ));
+            }
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "docs/hub/agents.md disagrees with agent::Traits:\n{}",
+        errors.join("\n")
     );
 }
 

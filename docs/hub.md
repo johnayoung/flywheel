@@ -29,6 +29,7 @@ Windows: `fw hub serve` runs natively (ConPTY sessions, agent reports on a loopb
 
 | Page | Covers |
 |---|---|
+| [hub-agents](hub/agents.md) | every feature against Claude Code, Codex and Gemini; the cause of each gap |
 | [hub-reference](hub/reference.md) | verbs, flags, config files, UI settings, keys, env, state dir |
 | [hub-workflows](hub/workflows.md) | scripting, launcher, commands, cost, worktrees, review, PR + CI, handoff, peer review, fan-out, Flywheel, queue, activity, digests, permissions |
 | [hub-internals](hub/internals.md) | model, emulation, restore, upgrade, status, detection, `attach`, layout, UI, phone, search, recording, push, doctor |

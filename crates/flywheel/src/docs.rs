@@ -2,7 +2,7 @@ use std::io::Write;
 
 const PROG: &str = "fw";
 
-pub const TOPICS: [(&str, &str); 17] = [
+pub const TOPICS: [(&str, &str); 18] = [
     (
         "cli",
         "every verb, the interactive operator console, slash commands, and init.",
@@ -50,6 +50,10 @@ pub const TOPICS: [(&str, &str); 17] = [
     (
         "hub",
         "the web workspace of server-owned agent terminals: security, quickstart, feature map.",
+    ),
+    (
+        "hub-agents",
+        "every feature against Claude Code, Codex and Gemini, and the cause of each gap.",
     ),
     (
         "hub-reference",
@@ -102,6 +106,7 @@ pub fn source_text(topic: &str) -> Option<&'static str> {
         "eval" => include_str!("../doc_pages/eval.md"),
         "team-mode" => include_str!("../doc_pages/team-mode.md"),
         "hub" => include_str!("../doc_pages/hub.md"),
+        "hub-agents" => include_str!("../doc_pages/hub-agents.md"),
         "hub-reference" => include_str!("../doc_pages/hub-reference.md"),
         "hub-api" => include_str!("../doc_pages/hub-api.md"),
         "hub-security" => include_str!("../doc_pages/hub-security.md"),
@@ -232,6 +237,74 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), TOPICS.len(), "duplicate topic names");
+    }
+
+    fn capability_rows() -> [(&'static str, &'static str); 9] {
+        [
+            ("model_selection", "Agent and model"),
+            ("reasoning_selection", "Effort"),
+            ("rate_limit_events", "Limit readings before it is hit"),
+            (
+                "continues_conversations",
+                "Continue the conversation after a limit or worker restart",
+            ),
+            ("mid_turn_prompt_injection", "Say"),
+            ("mid_turn_interrupt", "Interrupt"),
+            ("mid_turn_model_change", "Change model mid-run"),
+            ("context_usage", "Context used"),
+            ("subagents", "Autopilot discovery"),
+        ]
+    }
+
+    #[test]
+    fn agents_page_agrees_with_the_declared_capabilities() {
+        const NOT_SHOWN: &[&str] = &["model_discovery"];
+        let registry = flywheel_agents::default_registry();
+        let declared: Vec<(String, serde_json::Value)> = ["claude-code", "codex", "gemini"]
+            .iter()
+            .map(|id| {
+                let adapter = registry.get(id).unwrap();
+                let descriptor = adapter.descriptor();
+                (
+                    descriptor.display_name.clone(),
+                    serde_json::to_value(descriptor.capabilities).unwrap(),
+                )
+            })
+            .collect();
+        let page = source_text("hub-agents").unwrap();
+        let (_, unattended) = page.split_once("\n## Unattended runs\n").unwrap();
+        let rows: Vec<Vec<&str>> = unattended
+            .lines()
+            .filter_map(|line| line.strip_prefix("| ")?.strip_suffix(" |"))
+            .map(|line| line.split(" | ").collect())
+            .collect();
+        let mut errors = Vec::new();
+        for (flag, name) in capability_rows() {
+            let Some(row) = rows.iter().find(|row| row[0] == name) else {
+                errors.push(format!("no `{name}` row for {flag}"));
+                continue;
+            };
+            for ((agent, capabilities), cell) in declared.iter().zip(&row[1..]) {
+                let has = capabilities[flag].as_bool().unwrap();
+                if cell.starts_with(if has { "no" } else { "yes" }) {
+                    errors.push(format!(
+                        "`{name}`, {agent}: the page says {cell:?}, {flag} is {has}"
+                    ));
+                }
+            }
+        }
+        for flag in declared[0].1.as_object().unwrap().keys() {
+            let differs = declared.iter().any(|(_, c)| c[flag] != declared[0].1[flag]);
+            let shown = capability_rows().iter().any(|(shown, _)| shown == flag);
+            if differs && !shown && !NOT_SHOWN.contains(&flag.as_str()) {
+                errors.push(format!("the agents differ on {flag}, which has no row"));
+            }
+        }
+        assert!(
+            errors.is_empty(),
+            "docs/hub/agents.md disagrees with AgentCapabilities:\n{}",
+            errors.join("\n")
+        );
     }
 
     #[test]

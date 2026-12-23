@@ -1,5 +1,7 @@
+use super::agents::codex::menu::Menu;
 use super::starts::running_agent;
 use super::{Hub, HubError};
+use crate::agent::SessionKind;
 use crate::broadcast::{Counts, TargetResult};
 use crate::holds::{self, Decision, Hold, HoldKind, NewDecision};
 use crate::needs::{Answer, AskAnswer};
@@ -183,7 +185,7 @@ fn refuses(answer: &str) -> bool {
     )
 }
 
-fn permission_answers(kind: crate::agent::SessionKind) -> Vec<String> {
+fn permission_answers(kind: SessionKind) -> Vec<String> {
     let mut answers = vec!["yes".to_owned()];
     if kind.traits().no_ends_turn {
         answers.push("no".into());
@@ -340,6 +342,17 @@ impl Hub {
                 permission_answers(record.kind),
             ));
         }
+        if let Some(menu) = self.menu_of(record) {
+            let mut hold = base(
+                format!("menu:{}:{since}", record.id),
+                HoldKind::NeedsInput,
+                holds::cause_of(&menu.question),
+                String::new(),
+                menu.options,
+            );
+            hold.question = menu.question;
+            return Some(hold);
+        }
         let snap = self.telemetry().snapshot(&record.id);
         let tool = snap.as_ref().and_then(|s| s.blocked_tool.clone());
         let summary = snap
@@ -368,6 +381,12 @@ impl Hub {
             question,
             vec!["yes".into()],
         ))
+    }
+
+    fn menu_of(&self, record: &SessionRecord) -> Option<Menu> {
+        (record.kind == SessionKind::Codex)
+            .then(|| self.codex_menu(record))
+            .flatten()
     }
 
     fn dialog_ask(&self, session: &str) -> Option<Ask> {
@@ -651,6 +670,13 @@ impl Hub {
                         Err(StateError::Conflict(note).into())
                     }
                 }
+            }
+            "menu" => {
+                let record = self.store().session(session)?.clone();
+                self.answer_codex_menu(&record, &current.question, &current.answers, answer)
+                    .inspect(|_| {
+                        self.record_decision(approval_decision(current.clone(), answer));
+                    })
             }
             "ask" => match self.dialog_ask(session) {
                 Some(ask) => {

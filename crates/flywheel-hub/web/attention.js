@@ -83,6 +83,8 @@ window.FwHubAttention = function (ctx) {
   let specHolds = [];
   const isCred = (h) => /^cred:/.test(h.id);
   let refusable = new Map();
+  let menus = new Map();
+  const isMenu = (h) => /^menu:/.test(h.id);
   let previousByHold = new Map();
   let snoozedHolds = [];
   const snoozedIds = () => new Set(snoozedHolds.map((h) => h.id));
@@ -118,6 +120,8 @@ window.FwHubAttention = function (ctx) {
         for (const g of listed.groups || []) {
           for (const h of g.holds || []) if (h.kind === "permission" && h.session && (h.answers || []).includes("no")) permits.set(h.session, h.id);
         }
+        const choices = new Map();
+        for (const g of listed.groups || []) for (const h of g.holds || []) if (isMenu(h) && h.session) choices.set(h.session, h);
         const previous = new Map();
         for (const g of listed.groups || []) if (g.previous) for (const h of g.holds || []) previous.set(h.id, g.previous);
         const changed =
@@ -125,6 +129,7 @@ window.FwHubAttention = function (ctx) {
           JSON.stringify(leases) !== JSON.stringify(leaseHolds) ||
           JSON.stringify(specs) !== JSON.stringify(specHolds) ||
           JSON.stringify([...permits]) !== JSON.stringify([...refusable]) ||
+          JSON.stringify([...choices]) !== JSON.stringify([...menus]) ||
           JSON.stringify([...previous]) !== JSON.stringify([...previousByHold]) ||
           JSON.stringify(listed.snoozed || []) !== JSON.stringify(snoozedHolds);
         snoozedHolds = listed.snoozed || [];
@@ -133,6 +138,7 @@ window.FwHubAttention = function (ctx) {
         specHolds = specs;
         previousByHold = previous;
         refusable = permits;
+        menus = choices;
         if (!changed) return;
         ctx.rerender();
       })
@@ -154,7 +160,7 @@ window.FwHubAttention = function (ctx) {
     for (const g of holdGroups) {
       for (const h of g.holds) {
         ids.add(h.id);
-        if (h.kind === "permission" && h.session) blocked.add(h.session);
+        if ((h.kind === "permission" || isMenu(h)) && h.session) blocked.add(h.session);
       }
     }
     return { ids, blocked };
@@ -1119,7 +1125,24 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
+  function menuActions(menu) {
+    return el(
+      "div",
+      { className: "attn-ask attn-pending" },
+      el("p", { className: "attn-menu-asks", textContent: menu.question }),
+      el(
+        "div",
+        { className: "attn-options" },
+        (menu.answers || []).map((a) =>
+          el("button", { type: "button", className: "chip attn-option", textContent: a, onclick: (event) => answerPermit(menu.id, a, event.target.closest("li")) }),
+        ),
+      ),
+    );
+  }
+
   function permitActions(session) {
+    const menu = mode === "side" ? null : menus.get(session.id);
+    if (menu) return menuActions(menu);
     const id = mode === "side" ? null : refusable.get(session.id);
     if (!id) return null;
     const button = (label, answer, ghost) =>

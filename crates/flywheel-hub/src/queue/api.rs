@@ -1,13 +1,15 @@
 use super::deciding::{Decision, Facts, Presence, decide, exit_text, mid_turn_key};
-use super::input_line::unsent_on_screen;
+use super::input_line::{menu_took_the_input, unsent_on_screen};
 use super::runtime::{SessionHold, lock};
 use super::{
     ItemEdit, ItemState, ItemView, MAX_PENDING, NewItem, QueueBrief, QueueItem, QueueView,
     SessionQueue, parse_when, validate_text,
 };
+use crate::detect::ScreenState;
 use crate::hub::{Hub, HubError, HubEvent};
 use crate::state::{SessionRecord, SessionState, StateError, new_id};
 use crate::status::AgentStatus;
+use crate::vt::TextSource;
 use chrono::Utc;
 
 const RELAUNCH_HINT: &str = ": relaunch it and the queue carries on";
@@ -45,6 +47,50 @@ impl Hub {
         }
     }
 
+    pub(crate) fn dialog_on_screen(&self, record: &SessionRecord) -> Option<String> {
+        let rows = self.shown_rows(record)?;
+        let verdict = self.detection().manifest(record.kind).evaluate(&rows);
+        (verdict.state == Some(ScreenState::Blocked)).then(|| {
+            format!(
+                "its screen shows a dialog ({}): answer it first",
+                verdict.detail.as_deref().unwrap_or("it waits on you")
+            )
+        })
+    }
+
+    fn shown_rows(&self, record: &SessionRecord) -> Option<Vec<String>> {
+        record
+            .runs_agent()
+            .then(|| self.live_session(&record.id))
+            .flatten()
+            .filter(|s| s.exit_info().is_none())
+            .map(|s| s.screen_text(TextSource::Visible).lines)
+    }
+
+    pub(crate) fn screen_refuses(&self, record: &SessionRecord) -> Option<String> {
+        self.dialog_on_screen(record).or_else(|| {
+            if !record.kind.traits().types_only_at_prompt {
+                return None;
+            }
+            let rows = self.shown_rows(record)?;
+            unsent_on_screen(record.kind, &rows).is_none().then(|| {
+                "its screen shows no prompt line to type into: open it and see what it asks"
+                    .to_owned()
+            })
+        })
+    }
+
+    pub(crate) fn enter_refused(&self, record: &SessionRecord, typed: &str) -> Option<String> {
+        if !record.kind.traits().types_only_at_prompt {
+            return None;
+        }
+        self.dialog_on_screen(record).or_else(|| {
+            let rows = self.shown_rows(record)?;
+            menu_took_the_input(record.kind, &rows, typed)
+                .then(|| "its screen shows a menu, not its prompt line".to_owned())
+        })
+    }
+
     pub(crate) fn paste_prompt(
         &self,
         id: &str,
@@ -60,6 +106,9 @@ impl Hub {
                 if unsent == 1 { "" } else { "s" }
             ))
             .into());
+        }
+        if let Some(why) = self.screen_refuses(&record) {
+            return Err(StateError::Conflict(format!("{}: {why}", record.label())).into());
         }
         self.paste_turn_held(id, text, true, true)
     }
@@ -172,6 +221,9 @@ impl Hub {
         if facts.presence == Presence::Ready && self.connecting_tools(&record.id) {
             facts.presence = Presence::Starting("connecting the hub's tools first");
         }
+        if facts.presence == Presence::Ready {
+            facts.screen = self.screen_refuses(record);
+        }
         facts
     }
 
@@ -208,6 +260,7 @@ impl Hub {
             typed_ago: runtime.typed_ago(&record.id),
             draft: self.unsent_input(record),
             editing: queue.head().is_some_and(|h| runtime.is_editing(&h.id)),
+            screen: None,
             quiet: self.tunables().queue_typing_quiet,
             ack: self.options.queue_ack_timeout,
             owner,

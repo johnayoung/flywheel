@@ -190,7 +190,13 @@ impl ScreenTracker {
                 Some(S::Blocked) => now(Blocked),
                 _ => None,
             },
-            _ => None,
+            (Done | Idle, _) => {
+                if state == Some(S::Blocked) {
+                    return self.settle(look, Blocked, || manifest(look, Blocked));
+                }
+                self.pending = None;
+                None
+            }
         }
     }
 
@@ -405,6 +411,36 @@ mod tests {
         run.look(0, W);
         run.look(100, None);
         assert_eq!(run.look(100 + SETTLE, None), Some(AgentStatus::Idle));
+    }
+
+    #[test]
+    fn a_dialog_opened_after_a_hooked_turn_blocks_once_it_stays() {
+        for kind in [SessionKind::Codex, SessionKind::Gemini, SessionKind::Claude] {
+            let mut run = Run::new(kind);
+            run.hooked = true;
+            run.report(AgentStatus::Done);
+            assert_eq!(run.look(0, B), None);
+            assert!(run.tracker.pending());
+            assert_eq!(run.look(100, I), None);
+            assert!(!run.tracker.pending());
+            assert_eq!(run.look(200 + SETTLE, B), None);
+            assert_eq!(
+                run.look(200 + 2 * SETTLE, B),
+                Some(AgentStatus::Blocked),
+                "{kind:?}"
+            );
+            assert_eq!(run.look(300 + 2 * SETTLE, I), None);
+            assert_eq!(run.look(300 + 3 * SETTLE, I), Some(AgentStatus::Idle));
+        }
+    }
+
+    #[test]
+    fn escape_from_a_reported_dialog_settles_at_the_prompt() {
+        let mut run = Run::new(SessionKind::Claude);
+        run.report(AgentStatus::Blocked);
+        assert_eq!(run.look(0, B), None);
+        assert_eq!(run.look(100, I), None);
+        assert_eq!(run.look(100 + SETTLE, I), Some(AgentStatus::Idle));
     }
 
     #[test]

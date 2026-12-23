@@ -583,7 +583,7 @@ fn fw_hub_explain_reads_a_saved_screen_against_local_overrides() {
     );
     assert!(
         out.contains(
-            "- folder_trust     blocked  condition 1: no line matches '(?i)^\\s*(?:enter continue\\b|press enter to continue\\b)' in the last 1 lines"
+            "- folder_trust       blocked  condition 1: no line matches '(?i)^\\s*(?:enter continue\\b|press enter to continue\\b)' in the last 1 lines"
         ),
         "{out}"
     );
@@ -685,4 +685,26 @@ fn claude_2_1_354_dialogs_are_read_like_the_older_ones() {
         Manifest::bundled(claude).evaluate(&closed).state,
         Some(Blocked)
     );
+}
+
+#[test]
+fn codex_near_its_limit_waits_on_the_operator() {
+    let codex = SessionKind::Codex;
+    assert_reads(
+        codex,
+        "codex-rate-limit-switch",
+        Some(Blocked),
+        Some("rate_limit_switch"),
+    );
+    let mut older = fixture("codex-rate-limit-switch");
+    for row in &mut older {
+        if row.contains("enter select") {
+            *row = "  Press enter to confirm or esc to go back".into();
+        }
+    }
+    let manifest = Manifest::bundled(codex);
+    assert_eq!(manifest.evaluate(&older).state, Some(Blocked));
+    let mut answered = fixture("codex-rate-limit-switch");
+    answered.extend(fixture("codex-idle"));
+    assert_eq!(manifest.evaluate(&answered).state, Some(Idle));
 }

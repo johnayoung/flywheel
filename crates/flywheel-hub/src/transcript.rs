@@ -1371,6 +1371,14 @@ impl Hub {
             && outcome == WriteOutcome::Queued
         {
             std::thread::sleep(ENTER_DELAY);
+            if let Some(why) = self.enter_refused(&record, text) {
+                return Err(StateError::Conflict(format!(
+                    "{}: a dialog opened while the hub typed, so it did not press Enter ({why}). \
+                     Clear what is left in its input (Ctrl-U), then send again",
+                    record.label()
+                ))
+                .into());
+            }
             outcome = session.write(key.bytes().to_vec());
             len += key.bytes().len();
         }

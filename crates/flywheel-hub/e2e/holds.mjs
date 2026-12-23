@@ -46,13 +46,27 @@ exec cat >/dev/null
 `,
   { mode: 0o755 },
 );
+const screenOf = (name) => fs.readFileSync(path.join(root, `crates/flywheel-hub/detect/fixtures/${name}.txt`), "utf8").replace(/\n/g, "\r\n");
+const menuScreen = path.join(tmp, "menu.txt");
+fs.writeFileSync(menuScreen, screenOf("codex-rate-limit-switch"));
+fs.writeFileSync(
+  path.join(bin, "codex"),
+  `#!/bin/sh
+cat "$MENU_SCREEN"
+stty raw -echo
+dd bs=1 count=1 of="$RAWS/menu.raw" 2>/dev/null
+printf '\\033[2J\\033[H\\342\\200\\272 \\r\\n\\r\\n  ? for shortcuts\\r\\n'
+exec cat >> "$RAWS/menu.raw"
+`,
+  { mode: 0o755 },
+);
 const repo = path.join(tmp, "repo");
 fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
 const state = path.join(tmp, "state");
 const port = process.env.PORT ? Number(process.env.PORT) : 0;
 let base = "";
 const hub = spawn(fw, ["hub", "serve", "--state-dir", state, "--port", String(port), "--no-flywheel"], {
-  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw, RAWS: raws, TRUST_SCREEN: trustScreen },
+  env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/bin/sh", CLAUDE_CONFIG_DIR: claudeConfig, FW_BIN: fw, RAWS: raws, TRUST_SCREEN: trustScreen, MENU_SCREEN: menuScreen },
   stdio: ["ignore", "ignore", "inherit"],
 });
 
@@ -208,6 +222,41 @@ try {
     offered && typed.every((t) => t === "\x1b[B\r") && trusted.length === 2 && trusted.every((d) => d.answer === "yes (once)" && d.batch && d.batch === trusted[0].batch),
     `Yes to all (once) moves every grouped folder-trust prompt from No to Yes and confirms (${JSON.stringify({ offered, typed, decisions: trusted.map((d) => [d.answer, d.batch]) })})`,
   );
+
+  const menu = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "codex", name: "m1", cols: 100, rows: 30 });
+  await page.evaluate(() => attention.openQueue());
+  const card = (root) => `${root} li:has(.attn-menu-asks)`;
+  await page.waitForSelector(card("#dlg-needs"), { timeout: 20000 }).catch(() => {});
+  const asked = await page.locator(card("#dlg-needs")).first().evaluate((li) => ({
+    asks: li.querySelector(".attn-menu-asks").textContent,
+    options: [...li.querySelectorAll(".attn-option")].map((b) => b.textContent),
+  })).catch(() => null);
+  check(
+    asked && /Approaching rate limits/.test(asked.asks) && asked.options.join("|") === "Switch to gpt-6-luna|Keep current model|Keep current model (never show again)",
+    `a menu Codex opened by itself asks in Needs you with its own choices (${JSON.stringify(asked)})`,
+  );
+  await page.screenshot({ path: path.join(out, "desktop-menu.png") });
+  const chosen = pp.locator(".attn-menu-asks + .attn-options .attn-option:visible", { hasText: /^Keep current model$/ }).first();
+  await chosen.waitFor({ timeout: 15000 }).catch(() => {});
+  const phoneCard = await chosen.evaluate((b) => {
+    const li = b.closest("li");
+    const over = [...li.querySelectorAll("*")].filter((n) => n.getBoundingClientRect().right > window.innerWidth + 1).length;
+    return { heights: [...li.querySelectorAll(".attn-option")].map((x) => x.getBoundingClientRect().height), over };
+  }).catch(() => null);
+  check(phoneCard && phoneCard.over === 0 && phoneCard.heights.every((h) => h >= 44), `phone: the choices fit and are tap-sized (${JSON.stringify(phoneCard)})`);
+  await pp.screenshot({ path: path.join(out, "phone-menu.png") });
+  await chosen.tap({ timeout: 5000 }).catch(() => {});
+  const menuRaw = () => {
+    try {
+      return fs.readFileSync(path.join(raws, "menu.raw"), "utf8");
+    } catch {
+      return "";
+    }
+  };
+  await until("the choice is typed", () => menuRaw()).catch(() => {});
+  const gone = await page.waitForFunction(() => !document.querySelector("#dlg-needs .attn-menu-asks"), null, { timeout: 15000 }).then(() => true, () => false);
+  check(menuRaw() === "2" && gone, `a tap on a choice types only its number and the card goes (${JSON.stringify({ typed: menuRaw(), gone })})`);
+  await api("DELETE", `/api/sessions/${menu.id}`).catch(() => {});
 } finally {
   if (browser) await browser.close();
   hub.kill("SIGTERM");

@@ -51,6 +51,7 @@ fn facts(status_now: Option<StatusView>) -> Facts {
         typed_ago: None,
         draft: 0,
         editing: false,
+        screen: None,
         quiet: Duration::from_secs(8),
         ack: ACK_TIMEOUT,
         owner: None,
@@ -726,6 +727,11 @@ fn never_into_a_turn_while_compacting_or_someone_types() {
         ..working(10)
     };
     waits(&decide(&q, &held), "a review");
+    let asking = Facts {
+        screen: Some("its screen asks something".into()),
+        ..working(10)
+    };
+    waits(&decide(&q, &asking), "asks something");
 }
 
 #[test]

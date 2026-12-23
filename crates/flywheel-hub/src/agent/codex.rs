@@ -18,6 +18,7 @@ pub const TRAITS: Traits = Traits {
     cost_from_prices: true,
     defers_tools: false,
     ctrl_j_newline: false,
+    types_only_at_prompt: true,
     screen_file: "codex.toml",
     screen_rules: include_str!("../../detect/codex.toml"),
     install: "npm install -g @openai/codex",

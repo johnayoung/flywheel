@@ -2,11 +2,11 @@ use std::io::Write;
 
 use chrono::{DateTime, Utc};
 use flywheel_core::audit::StopFlag;
-use flywheel_core::lifecycle::{Attempt, Status, estimate_mark};
+use flywheel_core::lifecycle::{Attempt, ContextUse, Status, estimate_mark};
 use flywheel_core::store::{AttemptStore, LifecycleFilter, LifecycleStore, StoreError, TaskStore};
 use flywheel_core::task::Grader;
 
-use crate::history::short;
+use crate::history::{context_suffix, short};
 
 use super::WorkflowError;
 use super::args::LiveArgs;
@@ -27,6 +27,7 @@ pub struct LiveRunRow {
     pub tokens_total: u64,
     pub cost_usd_total: f64,
     pub cost_estimated: bool,
+    pub context: Option<ContextUse>,
     pub turns_total: u64,
     pub iterations_completed: u64,
     pub awaiting_instruction: Option<String>,
@@ -113,6 +114,7 @@ where
             tokens_total: tokens,
             cost_usd_total: cost,
             cost_estimated: lc.attempts.iter().any(Attempt::cost_estimated),
+            context: lc.attempts.last().and_then(Attempt::context_use),
             turns_total: turns,
             iterations_completed: iters_completed,
             awaiting_instruction,
@@ -133,16 +135,20 @@ fn format_breadcrumb(row: &LiveRunRow) -> String {
     format!("{attempt} {iter}")
 }
 
-fn format_totals(row: &LiveRunRow) -> String {
-    if row.iterations_completed == 0 {
-        return "tokens=0 cost=-- turns=0".to_owned();
-    }
+pub fn format_totals(row: &LiveRunRow) -> String {
+    let cost = if row.iterations_completed == 0 && row.cost_usd_total == 0.0 {
+        "--".to_owned()
+    } else {
+        format!(
+            "{}${:.4}",
+            estimate_mark(row.cost_estimated, row.cost_usd_total),
+            row.cost_usd_total
+        )
+    };
+    let context = context_suffix(row.context, " ");
     format!(
-        "tokens={} cost={}${:.4} turns={}",
-        row.tokens_total,
-        estimate_mark(row.cost_estimated, row.cost_usd_total),
-        row.cost_usd_total,
-        row.turns_total
+        "tokens={} cost={cost}{context} turns={}",
+        row.tokens_total, row.turns_total
     )
 }
 
@@ -474,6 +480,7 @@ mod tests {
             tokens_total: 1234,
             cost_usd_total: 0.0567,
             cost_estimated: false,
+            context: None,
             turns_total: 4,
             iterations_completed: 5,
             awaiting_instruction: None,
@@ -523,6 +530,23 @@ mod tests {
         assert_eq!(
             format_live_line(&c, now),
             "task-c  running  attempt=? iter=?  tokens=0 cost=-- turns=0  age=\u{2014}  idle=\u{2014}  (none)  (no activity yet)"
+        );
+        let mid_turn = LiveRunRow {
+            task_id: "task-d".into(),
+            iteration: None,
+            tokens_total: 900,
+            cost_usd_total: 0.0,
+            context: Some(ContextUse {
+                tokens: 34_000,
+                window: Some(200_000),
+            }),
+            turns_total: 0,
+            iterations_completed: 0,
+            ..base.clone()
+        };
+        assert_eq!(
+            format_totals(&mid_turn),
+            "tokens=900 cost=-- ctx=34000/200000 (17%) turns=0"
         );
         let parked = LiveRunRow {
             task_id: "parked".into(),

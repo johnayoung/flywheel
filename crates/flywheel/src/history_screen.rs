@@ -1,4 +1,4 @@
-use crate::dashboard::{TableHit, format_tokens, table_widths};
+use crate::dashboard::{TableHit, format_context, format_tokens, table_widths};
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use flywheel_core::lifecycle::{Status, estimate_mark};
@@ -9,7 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 
-pub const HISTORY_COLUMNS: [(&str, &str); 7] = [
+pub const HISTORY_COLUMNS: [(&str, &str); 8] = [
     ("phase", "phase"),
     ("task_id", "task"),
     ("status", "status"),
@@ -17,6 +17,7 @@ pub const HISTORY_COLUMNS: [(&str, &str); 7] = [
     ("runs", "runs"),
     ("tokens", "tokens"),
     ("cost", "cost"),
+    ("context", "ctx"),
 ];
 
 pub const HISTORY_HEADER: &str = "history - finished runs (enter=open, r=reload, esc=back)";
@@ -50,7 +51,7 @@ fn format_finished(ts: Option<DateTime<Utc>>) -> String {
     )
 }
 
-pub fn row_to_cells(row: &HistoryRow) -> [String; 7] {
+pub fn row_to_cells(row: &HistoryRow) -> [String; 8] {
     let run = &row.latest;
     [
         row.phase.clone().unwrap_or_else(|| "-".to_owned()),
@@ -64,6 +65,7 @@ pub fn row_to_cells(row: &HistoryRow) -> [String; 7] {
             estimate_mark(run.cost_estimated, run.cost_usd_total),
             run.cost_usd_total
         ),
+        format_context(run.context),
     ]
 }
 
@@ -71,7 +73,7 @@ pub struct HistoryScreen {
     fetch: FetchHistory,
     pub rows: Vec<HistoryRow>,
     pub visible_run_order: Vec<String>,
-    cells: Vec<[String; 7]>,
+    cells: Vec<[String; 8]>,
     cursor: usize,
     last_error: Option<String>,
     table_hit: Option<TableHit>,
@@ -287,6 +289,7 @@ mod tests {
             tokens_total: 1234,
             cost_usd_total: 0.5,
             cost_estimated: false,
+            context: None,
             turns_total: 9,
         }
     }

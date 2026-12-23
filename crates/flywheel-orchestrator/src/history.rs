@@ -3,7 +3,7 @@ use flywheel_core::event_serde::{event_kind, event_payload, format_timestamp};
 use flywheel_core::events::{
     DomainEvent, DomainEventKind, DomainEventPayload, HeldOutGateEvaluated,
 };
-use flywheel_core::lifecycle::{Attempt, Lifecycle, Status, StopReason, estimate_mark};
+use flywheel_core::lifecycle::{Attempt, ContextUse, Lifecycle, Status, StopReason, estimate_mark};
 use flywheel_core::redaction::{Redactor, default_policy};
 use flywheel_core::store::{
     AuditRecord, DomainEventStore, EventRecord, GraderResultRecord, GraderResultStore,
@@ -32,6 +32,7 @@ pub struct HistoryRun {
     pub tokens_total: u64,
     pub cost_usd_total: f64,
     pub cost_estimated: bool,
+    pub context: Option<ContextUse>,
     pub turns_total: u64,
 }
 
@@ -54,6 +55,7 @@ pub struct AttemptSummary {
     pub tokens: u64,
     pub cost_usd: f64,
     pub cost_estimated: bool,
+    pub context: Option<ContextUse>,
     pub error: String,
     pub stop_reason: Option<StopReason>,
     pub grader_results: Vec<GraderResultRecord>,
@@ -254,6 +256,7 @@ fn history_run_from_lifecycle(lifecycle: &Lifecycle) -> HistoryRun {
         tokens_total: attempts.iter().map(Attempt::total_tokens).sum(),
         cost_usd_total: attempts.iter().fold(0.0, |acc, a| acc + a.total_cost_usd),
         cost_estimated: attempts.iter().any(Attempt::cost_estimated),
+        context: attempts.last().and_then(Attempt::context_use),
         turns_total: attempts.iter().map(|a| a.turns).sum(),
     }
 }
@@ -725,6 +728,7 @@ where
             tokens: a.total_tokens(),
             cost_usd: a.total_cost_usd,
             cost_estimated: a.cost_estimated(),
+            context: a.context_use(),
             error: a.error.clone(),
             stop_reason: a.stop_reason.clone(),
             grader_results: receipts,
@@ -787,6 +791,20 @@ fn mark_estimated(mut value: Value, estimated: bool) -> Value {
     value
 }
 
+pub fn context_suffix(context: Option<ContextUse>, gap: &str) -> String {
+    context.map_or_else(String::new, |context| format!("{gap}ctx={context}"))
+}
+
+pub fn mark_context(mut value: Value, context: Option<ContextUse>) -> Value {
+    if let Some(context) = context {
+        value["context_tokens"] = Value::from(context.tokens);
+        if let Some(window) = context.window {
+            value["context_window"] = Value::from(window);
+        }
+    }
+    value
+}
+
 pub fn history_run_to_json(run: &HistoryRun) -> Value {
     let value = json!({
         "run_id": run.run_id,
@@ -802,7 +820,7 @@ pub fn history_run_to_json(run: &HistoryRun) -> Value {
         "cost_usd_total": run.cost_usd_total,
         "turns_total": run.turns_total,
     });
-    mark_estimated(value, run.cost_estimated)
+    mark_context(mark_estimated(value, run.cost_estimated), run.context)
 }
 
 fn history_label(row: &HistoryRow) -> String {
@@ -820,8 +838,9 @@ fn format_history_line(row: &HistoryRow, width: usize) -> String {
     } else {
         format!("  -- {}", run.error)
     };
+    let context = context_suffix(run.context, "  ");
     format!(
-        "  {:<width$}  {:<17} {}  runs={runs_total}  tokens={}  cost={}${:.4}{suffix}",
+        "  {:<width$}  {:<17} {}  runs={runs_total}  tokens={}  cost={}${:.4}{context}{suffix}",
         history_label(row),
         run.status.as_str(),
         format_history_ts(run.finished_at),
@@ -1017,10 +1036,11 @@ pub fn render_run_detail_text(detail: &RunDetail) -> String {
     lines.push(format!("finished : {}", format_history_ts(run.finished_at)));
     lines.push(format!("retries  : {}", run.retries));
     lines.push(format!(
-        "totals   : tokens={} cost={}${:.4} turns={}",
+        "totals   : tokens={} cost={}${:.4}{} turns={}",
         run.tokens_total,
         estimate_mark(run.cost_estimated, run.cost_usd_total),
         run.cost_usd_total,
+        context_suffix(run.context, " "),
         run.turns_total
     ));
     if !run.error.is_empty() {
@@ -1033,14 +1053,15 @@ pub fn render_run_detail_text(detail: &RunDetail) -> String {
         lines.push("attempts :".to_owned());
         for a in &detail.attempts {
             let mut line = format!(
-                "  {}  {:<18} iter={} turns={} tokens={} cost={}${:.4}",
+                "  {}  {:<18} iter={} turns={} tokens={} cost={}${:.4}{}",
                 a.number,
                 a.outcome,
                 a.iterations,
                 a.turns,
                 a.tokens,
                 estimate_mark(a.cost_estimated, a.cost_usd),
-                a.cost_usd
+                a.cost_usd,
+                context_suffix(a.context, " ")
             );
             if !a.error.is_empty() {
                 line.push_str(&format!("  -- {}", short(&a.error, 80)));
@@ -1091,7 +1112,7 @@ pub fn run_detail_to_json(detail: &RunDetail) -> Value {
         "phase": detail.phase,
         "goal": detail.task.as_ref().map(|t| t.goal.clone()),
         "agent_output": detail.agent_output,
-        "attempts": detail.attempts.iter().map(|a| mark_estimated(json!({
+        "attempts": detail.attempts.iter().map(|a| mark_context(mark_estimated(json!({
             "number": a.number,
             "outcome": a.outcome,
             "started_at": iso(a.started_at),
@@ -1104,7 +1125,7 @@ pub fn run_detail_to_json(detail: &RunDetail) -> Value {
             "stop_reason": a.stop_reason,
             "grader_results": a.grader_results.iter().map(grader_result_to_json).collect::<Vec<_>>(),
             "checks": a.checks.iter().map(check_to_json).collect::<Vec<_>>(),
-        }), a.cost_estimated)).collect::<Vec<_>>(),
+        }), a.cost_estimated), a.context)).collect::<Vec<_>>(),
         "grader_results": detail.grader_results.iter().map(grader_result_to_json).collect::<Vec<_>>(),
         "related_runs": detail.related_runs.iter().map(history_run_to_json).collect::<Vec<_>>(),
         "decisions": detail.decisions.iter().map(decision_to_json).collect::<Vec<_>>(),
@@ -1615,6 +1636,42 @@ mod tests {
             let event = DomainEvent::new(run_id, ts + Duration::seconds(i as i64), payload);
             version = store.append_domain_event(&event, version).unwrap().version;
         }
+    }
+
+    #[test]
+    fn context_use_shows_beside_tokens_and_cost_once_recorded() {
+        let store = InMemoryStore::new();
+        seed_two_attempt_run(&store, "run-x", "t1", ".flywheel/tasks/active/30-a/t1.json");
+        let mut second = store.load_attempt("run-x", 2).unwrap().unwrap();
+        second.set_context_use(ContextUse {
+            tokens: 34_000,
+            window: Some(200_000),
+        });
+        store.save_attempt("run-x", &second, None).unwrap();
+        let rows = collect_history_rows(&store, &HistoryQuery::default()).unwrap();
+        let text = render_history_text(&rows);
+        assert!(
+            text.contains("cost=$0.7500  ctx=34000/200000 (17%)"),
+            "{text}"
+        );
+        let json = history_run_to_json(&rows[0].latest);
+        assert_eq!(json["context_tokens"], 34_000);
+        assert_eq!(json["context_window"], 200_000);
+        let detail = collect_run_detail(&store, "run-x", &BTreeMap::new())
+            .unwrap()
+            .unwrap();
+        let text = render_run_detail_text(&detail);
+        assert!(
+            text.contains("tokens=450 cost=$0.2500 ctx=34000/200000 (17%)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("cost=$0.7500 ctx=34000/200000 (17%) turns=8"),
+            "{text}"
+        );
+        let attempts = &run_detail_to_json(&detail)["attempts"];
+        assert!(attempts[0].get("context_tokens").is_none());
+        assert_eq!(attempts[1]["context_tokens"], 34_000);
     }
 
     fn fixture_store() -> InMemoryStore {

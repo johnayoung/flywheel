@@ -17,7 +17,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use flywheel_core::invoker_client::{
     CONTROL_COMMAND_APPROVE, CONTROL_COMMAND_INTERRUPT, CONTROL_COMMAND_REJECT,
 };
-use flywheel_core::lifecycle::{Status, estimate_mark};
+use flywheel_core::lifecycle::{ContextUse, Status, estimate_mark};
 use flywheel_core::store::JsonObject;
 use flywheel_orchestrator::autopilot_activity::{
     AutopilotActivity, PHASE_IDLE, PHASE_RUNNING, PHASE_STARTING,
@@ -53,13 +53,14 @@ pub fn dashboard_help_text() -> String {
     HELP_LINES.join("\n")
 }
 
-pub const TABLE_COLUMNS: [(&str, &str); 7] = [
+pub const TABLE_COLUMNS: [(&str, &str); 8] = [
     ("task_id", "task"),
     ("status", "status"),
     ("pos", "attempt/iter"),
     ("age", "age"),
     ("tokens", "tokens"),
     ("cost", "cost"),
+    ("context", "ctx"),
     ("last_action", "last action"),
 ];
 
@@ -83,7 +84,7 @@ pub type Clock = Box<dyn FnMut() -> DateTime<Utc>>;
 #[derive(Debug, Clone)]
 struct RowMemo {
     snapshot: RowSnapshot,
-    cells: [String; 7],
+    cells: [String; 8],
     haystack: String,
     last_active_at: DateTime<Utc>,
     active: bool,
@@ -92,7 +93,7 @@ struct RowMemo {
 #[derive(Debug, Clone)]
 struct VisibleRow {
     run_id: String,
-    cells: [String; 7],
+    cells: [String; 8],
     active: bool,
 }
 
@@ -1107,7 +1108,7 @@ impl DashboardApp {
             })
             .collect();
         let labels: Vec<&str> = TABLE_COLUMNS.iter().map(|(_, label)| *label).collect();
-        let all_cells: Vec<[String; 7]> = self.visible.iter().map(|r| r.cells.clone()).collect();
+        let all_cells: Vec<[String; 8]> = self.visible.iter().map(|r| r.cells.clone()).collect();
         let widths = table_widths(&labels, &all_cells);
         let table = Table::new(rows, widths)
             .header(header)
@@ -1152,7 +1153,7 @@ impl TableHit {
     }
 }
 
-pub fn table_widths(labels: &[&str], cells: &[[String; 7]]) -> Vec<Constraint> {
+pub fn table_widths(labels: &[&str], cells: &[[String; 8]]) -> Vec<Constraint> {
     labels
         .iter()
         .enumerate()
@@ -1386,6 +1387,16 @@ pub fn format_tokens(tokens: u64) -> String {
     }
 }
 
+pub fn format_context(context: Option<ContextUse>) -> String {
+    let Some(context) = context else {
+        return "-".to_owned();
+    };
+    let tokens = format_tokens(context.tokens);
+    context
+        .percent()
+        .map_or(tokens.clone(), |percent| format!("{tokens} ({percent}%)"))
+}
+
 pub fn format_cost(cost_usd: f64) -> String {
     if cost_usd >= 1.0 {
         format!("${cost_usd:.2}")
@@ -1404,7 +1415,7 @@ pub fn truncate(text: &str, width: usize) -> String {
     out
 }
 
-pub fn row_to_cells(row: &RowSnapshot) -> [String; 7] {
+pub fn row_to_cells(row: &RowSnapshot) -> [String; 8] {
     let attempt = row
         .attempt
         .map_or_else(|| "?".to_owned(), |a| a.to_string());
@@ -1427,6 +1438,7 @@ pub fn row_to_cells(row: &RowSnapshot) -> [String; 7] {
             estimate_mark(row.cost_estimated, row.cost_usd),
             format_cost(row.cost_usd)
         ),
+        format_context(row.context),
         action,
     ]
 }
@@ -1454,6 +1466,7 @@ mod tests {
             tokens: 42,
             cost_usd: 0.123,
             cost_estimated: false,
+            context: None,
             turns: 1,
             iterations_completed: 1,
             last_kind: "ASSISTANT".to_owned(),
@@ -1723,10 +1736,10 @@ mod tests {
             "active=2  queued=3  done=5  failed=1  tokens=12k  cost=$1.23  runtime=2m05s"
         ));
         assert!(
-            text.contains("  task   status   attempt/iter  age  tokens  cost     last action"),
+            text.contains("  task   status   attempt/iter  age  tokens  cost     ctx  last action"),
             "{text}"
         );
-        assert!(text.contains("> alpha  running  1/2           3s   42      $0.1230  ASSISTANT Edit(file_path=README.md)"), "{text}");
+        assert!(text.contains("> alpha  running  1/2           3s   42      $0.1230  -    ASSISTANT Edit(file_path=README.md)"), "{text}");
     }
 
     #[test]
@@ -2136,6 +2149,7 @@ mod tests {
                 tokens_total: 10,
                 cost_usd_total: 0.1,
                 cost_estimated: false,
+                context: None,
                 turns_total: 1,
             },
             prior_runs: Vec::new(),
@@ -2695,6 +2709,13 @@ mod tests {
         assert_eq!(format_tokens(56_000), "56k");
         assert_eq!(format_tokens(36_000_000), "36.0M");
         assert_eq!(format_cost(1.234), "$1.23");
+        assert_eq!(format_context(None), "-");
+        let used = |window| ContextUse {
+            tokens: 34_000,
+            window,
+        };
+        assert_eq!(format_context(Some(used(None))), "34k");
+        assert_eq!(format_context(Some(used(Some(200_000)))), "34k (17%)");
         assert_eq!(format_cost(0.00123), "$0.0012");
         assert_eq!(truncate("short", 10), "short");
         assert_eq!(
@@ -2708,13 +2729,23 @@ mod tests {
         let cells = row_to_cells(&r);
         assert_eq!(
             cells,
-            ["alpha", "running", "?/2", "-", "42", "$0.1230", "ASSISTANT"]
+            [
+                "alpha",
+                "running",
+                "?/2",
+                "-",
+                "42",
+                "$0.1230",
+                "-",
+                "ASSISTANT"
+            ]
         );
         let widths = table_widths(
             &["a", "bb"],
             &[[
                 "x".into(),
                 "y".into(),
+                "".into(),
                 "".into(),
                 "".into(),
                 "".into(),

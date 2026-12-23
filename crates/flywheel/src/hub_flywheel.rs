@@ -5,16 +5,16 @@ use crate::tui::{open_store_bundle, process_environ};
 use chrono::{DateTime, Utc};
 use flywheel_core::audit::run_file_path;
 use flywheel_core::invoker_client::{CONTROL_COMMAND_INTERRUPT, CONTROL_COMMAND_SAY};
-use flywheel_core::lifecycle::{Lifecycle, Status};
+use flywheel_core::lifecycle::{Attempt, ContextUse, Lifecycle, Status};
 use flywheel_core::store::{HarnessStore, LifecycleFilter};
 use flywheel_core::store_memory::InMemoryStore;
 use flywheel_hub::autopilot::{GateDecided, GateDecision, GateRefused};
 use flywheel_hub::fanout::promote::{TaskDraft, TaskFilePlan, TaskSeed, TaskWritten};
 use flywheel_hub::flywheel::{
-    Alert, AlertKind, AttemptChecks, DaemonState, FlywheelPanel, FlywheelProvider, GraderOutcome,
-    LiveRun, Note, PanelClaim, PanelPause, PanelPauseClear, PanelPhase, PanelPlan, PanelTask,
-    PauseClearRefused, PauseTarget, PlanTask, RecentRun, RelandRefused, RunAttempt, RunEntry,
-    RunOutput, Steer, SteerRefused, Steered, TaskHistory, TaskLight, TaskRun, ToolCall,
+    Alert, AlertKind, AttemptChecks, ContextView, DaemonState, FlywheelPanel, FlywheelProvider,
+    GraderOutcome, LiveRun, Note, PanelClaim, PanelPause, PanelPauseClear, PanelPhase, PanelPlan,
+    PanelTask, PauseClearRefused, PauseTarget, PlanTask, RecentRun, RelandRefused, RunAttempt,
+    RunEntry, RunOutput, Steer, SteerRefused, Steered, TaskHistory, TaskLight, TaskRun, ToolCall,
     UntrustedRepoFile, WorkerScope, valid_run_id,
 };
 use flywheel_hub::util::path_identity as file_identity;
@@ -869,6 +869,7 @@ fn live_runs(core: &dyn HarnessStore, now: DateTime<Utc>) -> Result<Vec<LiveRun>
             tokens: row.tokens_total,
             cost_usd: row.cost_usd_total,
             cost_estimated: row.cost_estimated,
+            context: context_view(row.context),
             last_detail: row.last_detail,
             worker_id: row.worker_id,
             awaiting: row.awaiting_instruction,
@@ -904,6 +905,13 @@ fn grader_outcomes(
         .collect())
 }
 
+fn context_view(context: Option<ContextUse>) -> Option<ContextView> {
+    context.map(|context| ContextView {
+        tokens: context.tokens,
+        window: context.window,
+    })
+}
+
 fn cost_estimated(lc: &Lifecycle) -> bool {
     lc.attempts
         .iter()
@@ -932,6 +940,7 @@ fn recent_run(core: &dyn HarnessStore, lc: &Lifecycle) -> Result<RecentRun, Stri
             .iter()
             .fold(0.0, |total, a| total + a.total_cost_usd),
         cost_estimated: cost_estimated(lc),
+        context: context_view(latest.and_then(Attempt::context_use)),
         error: lc.error.clone(),
         graders,
     })
@@ -964,6 +973,7 @@ fn task_runs(core: &dyn HarnessStore, task_id: &str) -> Result<Vec<TaskRun>, Str
                         tokens: a.total_tokens(),
                         cost_usd: a.total_cost_usd,
                         cost_estimated: a.cost_estimated(),
+                        context: context_view(a.context_use()),
                         graders: grader_outcomes(core, &lc.run_id, a.number)?,
                         checks: checks.next().map(|c| c.checks).unwrap_or_default(),
                     })

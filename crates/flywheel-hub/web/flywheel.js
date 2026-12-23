@@ -735,6 +735,12 @@ window.FwHubFlywheel = function (ctx) {
 
   const runLabel = (status) => (status === "done" ? "verified" : status === "awaiting_approval" ? "awaiting" : status.replace("_", " "));
 
+  function context(use) {
+    if (!use) return null;
+    const share = use.window ? ` (${Math.round((use.tokens / use.window) * 100)}%)` : "";
+    return `ctx ${tokens(use.tokens)}${share}`;
+  }
+
   function runRow(run) {
     return el(
       "li",
@@ -753,7 +759,12 @@ window.FwHubFlywheel = function (ctx) {
         graderChips(run.graders),
         el("small", {
           className: "fw-run-cost",
-          textContent: `${run.attempts} attempt${run.attempts === 1 ? "" : "s"} · ${tokens(run.tokens)} tok · ${dollars(run.cost_usd, run.cost_estimated)}`,
+          textContent: [
+            `${run.attempts} attempt${run.attempts === 1 ? "" : "s"}`,
+            `${tokens(run.tokens)} tok`,
+            dollars(run.cost_usd, run.cost_estimated),
+            context(run.context),
+          ].filter(Boolean).join(" · "),
         }),
       ),
       run.error ? el("small", { className: "fw-run-error", textContent: run.error, title: run.error }) : null,
@@ -783,6 +794,7 @@ window.FwHubFlywheel = function (ctx) {
           run.iteration ? `iter ${run.iteration}` : null,
           `${tokens(run.tokens)} tok`,
           dollars(run.cost_usd, run.cost_estimated),
+          context(run.context),
           run.worker_id,
           run.awaiting ? `awaiting: ${run.awaiting}` : run.last_detail,
         ].filter(Boolean).join(" · "),

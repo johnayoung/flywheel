@@ -114,6 +114,13 @@ pub struct PlanTask {
     pub status: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextView {
+    pub tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveRun {
     pub run_id: String,
@@ -127,6 +134,8 @@ pub struct LiveRun {
     pub cost_usd: f64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cost_estimated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextView>,
     pub last_detail: String,
     pub worker_id: Option<String>,
     pub awaiting: Option<String>,
@@ -162,6 +171,8 @@ pub struct RecentRun {
     pub cost_usd: f64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cost_estimated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextView>,
     #[serde(default)]
     pub error: String,
     pub graders: Vec<GraderOutcome>,
@@ -204,6 +215,8 @@ pub struct RunAttempt {
     pub cost_usd: f64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cost_estimated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextView>,
     pub graders: Vec<GraderOutcome>,
     #[serde(default)]
     pub checks: Vec<serde_json::Value>,
@@ -1461,6 +1474,7 @@ mod tests {
             tokens: 10,
             cost_usd: 0.0,
             cost_estimated: false,
+            context: None,
             last_detail: String::new(),
             worker_id: None,
             awaiting: None,

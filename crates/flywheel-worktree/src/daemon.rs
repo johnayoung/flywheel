@@ -27,7 +27,6 @@ use flywheel_core::audit::StopFlag;
 use flywheel_core::faults::{FaultClass, classify_error};
 use flywheel_core::harness::{DEFAULT_AGENT_ID, HarnessError, ShutdownSignal};
 use flywheel_core::invoker_client::ProgressProbe as CoreProgressProbe;
-use flywheel_core::lifecycle::estimate_mark;
 use flywheel_core::loaders::py_str_repr;
 use flywheel_core::telemetry_file::runs_dir_for_logs_root;
 use flywheel_core::workflow::{
@@ -56,8 +55,8 @@ use flywheel_orchestrator::workflow::args::{
     DEFAULT_LEASE_SECONDS, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TURNS, DEFAULT_RECONCILE_SECONDS,
 };
 use flywheel_orchestrator::workflow::{
-    Access, LiveRunRow, collect_live_rows, default_store_registries, load_effective_policy,
-    open_stores_for, store_config_for,
+    Access, LiveRunRow, collect_live_rows, default_store_registries, format_totals,
+    load_effective_policy, open_stores_for, store_config_for,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -115,16 +114,10 @@ pub fn format_heartbeat(row: &LiveRunRow, now: DateTime<Utc>) -> String {
     let iter_str = row
         .iteration
         .map_or_else(|| "iter=?".to_owned(), |i| format!("iter={i}"));
-    let totals = if row.iterations_completed == 0 {
-        "working (iteration 1 in progress; totals land at iteration boundaries)".to_owned()
+    let totals = if row.iterations_completed == 0 && row.tokens_total == 0 {
+        "working (iteration 1 in progress; no usage reported yet)".to_owned()
     } else {
-        format!(
-            "tokens={} cost={}${:.4} turns={}",
-            row.tokens_total,
-            estimate_mark(row.cost_estimated, row.cost_usd_total),
-            row.cost_usd_total,
-            row.turns_total
-        )
+        format_totals(row)
     };
     let detail = truncate(&row.last_detail, HEARTBEAT_DETAIL_MAX_WIDTH);
     format!(
@@ -2342,6 +2335,7 @@ mod tests {
             tokens_total: 0,
             cost_usd_total: 0.0,
             cost_estimated: false,
+            context: None,
             turns_total: 0,
             iterations_completed,
             awaiting_instruction: None,
@@ -2383,10 +2377,12 @@ mod tests {
     #[test]
     fn heartbeat_renders_working_placeholder_before_the_first_iteration() {
         let line = format_heartbeat(&live_row("x", 0), Utc::now());
-        assert!(
-            line.contains("working (iteration 1 in progress; totals land at iteration boundaries)")
-        );
+        assert!(line.contains("working (iteration 1 in progress; no usage reported yet)"));
         assert!(!line.contains("tokens=0"));
+        let mut row = live_row("x", 0);
+        row.tokens_total = 900;
+        let line = format_heartbeat(&row, Utc::now());
+        assert!(line.contains(" tokens=900 cost=-- turns=0 "), "{line}");
     }
 
     #[test]

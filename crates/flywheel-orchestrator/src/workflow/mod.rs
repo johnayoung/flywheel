@@ -47,7 +47,9 @@ pub use init::{
     DetectedVerify, InitHost, ProductionInitHost, cmd_init, detect_verify,
     render_suggested_repo_file,
 };
-pub use live::{LiveRunRow, cmd_live, cmd_live_until, collect_live_rows, format_live_line};
+pub use live::{
+    LiveRunRow, cmd_live, cmd_live_until, collect_live_rows, format_live_line, format_totals,
+};
 pub use ops::{
     cmd_recheck_blocked, cmd_recover, cmd_resolve, cmd_resolve_releasing, format_recheck_line,
     recover_stranded_lifecycles,

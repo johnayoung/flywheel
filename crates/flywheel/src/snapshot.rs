@@ -1,9 +1,10 @@
 use chrono::{DateTime, Utc};
 use flywheel_core::invoker_client::GateBinding;
-use flywheel_core::lifecycle::{Attempt, Lifecycle, Status};
+use flywheel_core::lifecycle::{Attempt, ContextUse, Lifecycle, Status};
 use flywheel_core::store::{LifecycleFilter, LifecycleStore, StoreError, TaskStore};
 use flywheel_core::task::Grader;
 use flywheel_core::telemetry_file::{JsonStyle, python_json_dumps};
+use flywheel_orchestrator::history::mark_context;
 use flywheel_orchestrator::landing_queue::{LandingState, QueueEntry, landing_views};
 use flywheel_orchestrator::rollup::status_rows_for_items;
 use flywheel_orchestrator::sources::{WorkItem, WorkReport, WorkSource, WorkSourceError};
@@ -34,6 +35,7 @@ pub struct LiveRunRow {
     pub tokens_total: u64,
     pub cost_usd_total: f64,
     pub cost_estimated: bool,
+    pub context: Option<ContextUse>,
     pub turns_total: u64,
     pub iterations_completed: u64,
     pub awaiting_instruction: Option<String>,
@@ -124,6 +126,7 @@ fn live_row_from_lifecycle<S: TaskStore + ?Sized>(
         tokens_total: tokens,
         cost_usd_total: cost,
         cost_estimated: lc.attempts.iter().any(Attempt::cost_estimated),
+        context: lc.attempts.last().and_then(Attempt::context_use),
         turns_total: turns,
         iterations_completed: iters_completed,
         awaiting_instruction,
@@ -145,6 +148,7 @@ pub struct RowSnapshot {
     pub tokens: u64,
     pub cost_usd: f64,
     pub cost_estimated: bool,
+    pub context: Option<ContextUse>,
     pub turns: u64,
     pub iterations_completed: u64,
     pub last_kind: String,
@@ -218,6 +222,7 @@ fn row_snapshot(row: &LiveRunRow, now: DateTime<Utc>) -> RowSnapshot {
         tokens: row.tokens_total,
         cost_usd: row.cost_usd_total,
         cost_estimated: row.cost_estimated,
+        context: row.context,
         turns: row.turns_total,
         iterations_completed: row.iterations_completed,
         last_kind: row.last_kind.clone(),
@@ -292,6 +297,7 @@ pub fn apply_landing(snapshot: &mut DashboardSnapshot, entries: &[QueueEntry], n
             tokens: 0,
             cost_usd: 0.0,
             cost_estimated: false,
+            context: None,
             turns: 0,
             iterations_completed: 0,
             last_kind: LANDING_ROW_KIND.to_owned(),
@@ -336,7 +342,7 @@ pub fn snapshot_to_json(snapshot: &DashboardSnapshot) -> Value {
             if r.cost_estimated {
                 row["cost_estimated"] = Value::Bool(true);
             }
-            row
+            mark_context(row, r.context)
         })
         .collect();
     let cost_usd_total = if snapshot.rows.is_empty() && snapshot.summary.cost_usd_total == 0.0 {

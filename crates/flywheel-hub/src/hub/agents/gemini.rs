@@ -482,6 +482,10 @@ fn connect(hub: &Weak<Hub>, pty: &Weak<PtySession>, id: &str) -> Option<()> {
         eprintln!("fw hub: session {id}: someone is typing: agy connects the hub's tools later");
         return Some(());
     }
+    if hub.upgrade()?.gemini_took_a_prompt(id) {
+        press(ERASE_BEFORE_CURSOR)?;
+        return Some(());
+    }
     press(b"\r")?;
     if !wait_for(pty, SCREEN_WAIT, cli::tools_screen)? {
         eprintln!("fw hub: session {id}: agy's /mcp screen did not open");

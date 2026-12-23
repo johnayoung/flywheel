@@ -404,3 +404,13 @@ async fn no_key_follows_when_a_dialog_covers_the_command_or_the_screen_is_closed
     drawn.typed_stays("/mcp\r", 3 * SEEN).await;
     drawn.hub.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hub_takes_back_its_command_when_a_prompt_was_taken_before_its_enter() {
+    let (drawn, agent) = connecting().await;
+    agent.prompted("fix the parser").await;
+    drawn.draw(&format!("⣯ Running command... 4s\n{}", gemini_line("/mcp")));
+    drawn.typed_is("/mcp\x7f\x7f\x7f\x7f").await;
+    drawn.typed_stays("/mcp\x7f\x7f\x7f\x7f", SEEN).await;
+    drawn.hub.stop().await;
+}

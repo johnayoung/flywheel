@@ -707,7 +707,8 @@ try {
   const rp = await race.newPage();
   await rp.goto(`${base}/login?token=${token}#session=${agent.id}`);
   await rp.waitForSelector("#terminal .pane .xterm", { timeout: SETTLE_MS });
-  await rp.waitForSelector("#rail-all", { timeout: SETTLE_MS });
+  await rp.waitForSelector(".rail-tile.on", { timeout: SETTLE_MS });
+  await rp.waitForFunction(() => state.sessions.length > 0, null, { timeout: SETTLE_MS });
   if (!(await rp.evaluate(() => document.querySelector("#rail-all").classList.contains("on")))) await rp.click("#rail-all");
   const raceFold = rp.locator(".list-group.fold:not(.open)");
   if (await raceFold.count()) await raceFold.first().click();
@@ -839,7 +840,8 @@ try {
   const lab = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const lp = await lab.newPage();
   await lp.goto(`${base}/login?token=${token}`);
-  await lp.waitForSelector("#rail-all", { timeout: SETTLE_MS });
+  await lp.waitForSelector(".rail-tile.on", { timeout: SETTLE_MS });
+  await lp.waitForFunction(() => state.sessions.length > 0, null, { timeout: SETTLE_MS });
   if (!(await lp.evaluate(() => document.querySelector("#rail-all").classList.contains("on")))) await lp.click("#rail-all");
   const fold = lp.locator(".list-group.fold:not(.open)");
   if (await fold.count()) await fold.first().click();

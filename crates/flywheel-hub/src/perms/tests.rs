@@ -692,6 +692,84 @@ fn requests_are_read_off_codex_screens() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn requests_are_read_off_claude_2_1_354_screens() {
+    let cwd = Path::new("/work/lab/repo");
+    for (name, target) in [
+        (
+            "claude-354-permission-bash",
+            Target::Command {
+                command: "touch marker.txt".into(),
+            },
+        ),
+        (
+            "claude-354-permission-write",
+            Target::Edit {
+                path: cwd.join("notes.txt"),
+            },
+        ),
+        (
+            "claude-354-permission-edit",
+            Target::Edit {
+                path: cwd.join("notes.txt"),
+            },
+        ),
+        (
+            "claude-354-permission-read",
+            Target::Read {
+                path: "/etc/hostname".into(),
+            },
+        ),
+        (
+            "claude-354-permission-fetch",
+            Target::Fetch {
+                url: "https://example.com/".into(),
+            },
+        ),
+    ] {
+        let rows = fixture(name);
+        let shown = synth::claude::from_screen(&rows, cwd).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(shown.target, target, "{name}");
+        assert_eq!(
+            hub_side::yes_key(SessionKind::Claude, &rows),
+            Some("1"),
+            "{name}"
+        );
+    }
+    let hook = command("touch marker.txt");
+    let other = command("touch another.txt");
+    let shown = synth::claude::from_screen(&fixture("claude-354-permission-bash"), cwd).unwrap();
+    assert!(hub_side::same_request(&shown, &hook));
+    assert!(!hub_side::same_request(&shown, &other));
+    for not_a_permission in [
+        "claude-354-question",
+        "claude-354-question-multi",
+        "claude-354-question-submit",
+        "claude-354-plan",
+        "claude-354-plan-narrow",
+        "claude-354-trust",
+        "claude-354-trust-repository",
+        "claude-354-auto-mode-offer",
+    ] {
+        assert!(
+            synth::claude::from_screen(&fixture(not_a_permission), cwd).is_none(),
+            "{not_a_permission}"
+        );
+    }
+    for trust in [
+        "claude-354-trust",
+        "claude-354-trust-narrow",
+        "claude-354-trust-repository",
+    ] {
+        assert_eq!(
+            hub_side::trust_keys(&fixture(trust)).as_deref(),
+            Some("\x1b[B\r"),
+            "{trust}"
+        );
+    }
+}
+
 #[test]
 fn a_folder_trust_dialog_is_answered_yes_by_arrows_from_the_cursor() {
     let rows = |text: &str| text.lines().map(str::to_owned).collect::<Vec<_>>();

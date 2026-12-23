@@ -51,7 +51,7 @@ pub fn from_screen(rows: &[String], cwd: &Path) -> Option<Request> {
     let last = rows.iter().rposition(|r| !r.trim().is_empty())?;
     let footer = (last.saturating_sub(4)..=last)
         .rev()
-        .find(|&i| rows[i].contains("Esc to cancel"))?;
+        .find(|&i| rows[i].to_lowercase().contains("esc to cancel"))?;
     let top = rows[..footer].iter().rposition(|r| is_rule_line(r, '─'))?;
     let body: Vec<&str> = rows[top + 1..footer].to_vec();
     let mut lines = body.iter().copied().filter(|l| !l.trim().is_empty());
@@ -90,6 +90,19 @@ pub fn from_screen(rows: &[String], cwd: &Path) -> Option<Request> {
                 }
                 .into(),
                 Target::Edit {
+                    path: absolute(path, cwd),
+                },
+                "screen",
+            ))
+        }
+        "Read file" => {
+            let path = lines
+                .find_map(|l| l.trim().strip_prefix("Read(")?.strip_suffix(')'))
+                .filter(|path| !path.is_empty())?;
+            Some(Request::new(
+                SessionKind::Claude,
+                "Read".into(),
+                Target::Read {
                     path: absolute(path, cwd),
                 },
                 "screen",

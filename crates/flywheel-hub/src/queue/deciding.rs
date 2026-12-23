@@ -21,6 +21,7 @@ pub(crate) struct Facts {
     pub typed_ago: Option<Duration>,
     pub draft: usize,
     pub editing: bool,
+    pub screen: Option<String>,
     pub quiet: Duration,
     pub ack: Duration,
     pub owner: Option<String>,
@@ -187,6 +188,9 @@ fn guarded(head: &QueueItem, facts: &Facts) -> Decision {
     }
     if facts.editing {
         return wait("the next prompt is open in an editor");
+    }
+    if let Some(why) = &facts.screen {
+        return Decision::Wait(why.clone());
     }
     Decision::Deliver(head.id.clone())
 }

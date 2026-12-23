@@ -35,12 +35,24 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
+fn prompt_line(name: &str) -> String {
+    match name {
+        "codex" => "printf '\\342\\200\\272 \\r\\n  ? for shortcuts\\r\\n'\n".to_owned(),
+        "gemini" => {
+            let rule = "─".repeat(40);
+            format!("printf '%s\\r\\n' '{rule}' '>' '{rule}'\n")
+        }
+        _ => String::new(),
+    }
+}
+
 fn fake_agent(bin: &Path, log: &Path, name: &str) -> PathBuf {
     let path = bin.join(name);
+    let prompt = prompt_line(name);
     support::write_script(
         &path,
         &format!(
-            "#!/bin/sh\nn='{log}/{name}-'\"$FLYWHEEL_HUB_SESSION\"\npwd > \"$n.cwd\"\n\
+            "#!/bin/sh\n{prompt}n='{log}/{name}-'\"$FLYWHEEL_HUB_SESSION\"\npwd > \"$n.cwd\"\n\
              for a in \"$@\"; do printf '%s\\000' \"$a\"; done > \"$n.argv\"\n\
              stty raw -echo\nprintf '\\033[?2004h'\nexec cat > \"$n.in\"\n",
             log = log.display()

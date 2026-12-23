@@ -20,6 +20,7 @@ pub const TRAITS: Traits = Traits {
     cost_from_prices: true,
     defers_tools: false,
     ctrl_j_newline: false,
+    types_only_at_prompt: true,
     screen_file: "gemini.toml",
     screen_rules: include_str!("../../detect/gemini.toml"),
     install: "install Google's Antigravity CLI (https://antigravity.google)",

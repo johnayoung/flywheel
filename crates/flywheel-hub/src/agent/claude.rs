@@ -28,6 +28,7 @@ pub const TRAITS: Traits = Traits {
     cost_from_prices: false,
     defers_tools: true,
     ctrl_j_newline: true,
+    types_only_at_prompt: false,
     screen_file: "claude.toml",
     screen_rules: include_str!("../../detect/claude.toml"),
     install: "install Claude Code (https://docs.claude.com/en/docs/claude-code)",

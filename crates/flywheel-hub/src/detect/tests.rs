@@ -583,7 +583,7 @@ fn fw_hub_explain_reads_a_saved_screen_against_local_overrides() {
     );
     assert!(
         out.contains(
-            "- folder_trust     blocked  condition 1: no line matches '(?i)^\\s*(?:enter continue\\b|press enter to continue\\b)' in the last 1 lines"
+            "- folder_trust       blocked  condition 1: no line matches '(?i)^\\s*(?:enter continue\\b|press enter to continue\\b)' in the last 1 lines"
         ),
         "{out}"
     );
@@ -645,4 +645,66 @@ fn gemini_rules_read_captured_agy_screens() {
     ] {
         assert_reads(SessionKind::Gemini, name, Some(state), Some(rule));
     }
+}
+
+#[test]
+fn claude_2_1_354_dialogs_are_read_like_the_older_ones() {
+    let claude = SessionKind::Claude;
+    for (name, rule) in [
+        ("claude-354-permission-bash", "permission_prompt"),
+        ("claude-354-permission-write", "permission_prompt"),
+        ("claude-354-permission-edit", "permission_prompt"),
+        ("claude-354-permission-fetch", "permission_prompt"),
+        ("claude-354-permission-read", "permission_prompt"),
+        ("claude-354-question", "question"),
+        ("claude-354-question-narrow", "question"),
+        ("claude-354-question-multi", "question"),
+        ("claude-354-question-submit", "question"),
+        ("claude-354-plan", "plan_approval"),
+        ("claude-354-plan-narrow", "plan_approval"),
+        ("claude-354-trust", "folder_trust"),
+        ("claude-354-trust-narrow", "folder_trust"),
+        ("claude-354-trust-repository", "folder_trust"),
+        ("claude-354-auto-mode-offer", "auto_mode_offer"),
+    ] {
+        assert_reads(claude, name, Some(Blocked), Some(rule));
+    }
+    assert_eq!(
+        read(claude, "claude-354-trust-repository")
+            .detail
+            .as_deref(),
+        Some("asks whether to trust this folder")
+    );
+    assert_eq!(
+        read(claude, "claude-354-permission-edit").detail.as_deref(),
+        Some("Do you want to make this edit to notes.txt?")
+    );
+    let mut closed = fixture("claude-354-permission-bash");
+    closed.extend(fixture("claude-idle"));
+    assert_ne!(
+        Manifest::bundled(claude).evaluate(&closed).state,
+        Some(Blocked)
+    );
+}
+
+#[test]
+fn codex_near_its_limit_waits_on_the_operator() {
+    let codex = SessionKind::Codex;
+    assert_reads(
+        codex,
+        "codex-rate-limit-switch",
+        Some(Blocked),
+        Some("rate_limit_switch"),
+    );
+    let mut older = fixture("codex-rate-limit-switch");
+    for row in &mut older {
+        if row.contains("enter select") {
+            *row = "  Press enter to confirm or esc to go back".into();
+        }
+    }
+    let manifest = Manifest::bundled(codex);
+    assert_eq!(manifest.evaluate(&older).state, Some(Blocked));
+    let mut answered = fixture("codex-rate-limit-switch");
+    answered.extend(fixture("codex-idle"));
+    assert_eq!(manifest.evaluate(&answered).state, Some(Idle));
 }

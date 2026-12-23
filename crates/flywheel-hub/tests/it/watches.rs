@@ -22,8 +22,13 @@ fn fake_claude(bin: &Path, log: &Path) -> PathBuf {
         &format!(
             "#!/bin/sh\nn='{log}/claude-'\"$FLYWHEEL_HUB_SESSION\"\n\
              env > \"$n.env.tmp\" && mv \"$n.env.tmp\" \"$n.env\"\n\
-             stty raw -echo\nprintf '\\033[?2004h'\nexec cat >> \"$n.in\"\n",
-            log = log.display()
+             stty raw -echo\nprintf '\\033[?2004h'\n\
+             case \"$*\" in *new-folder*) sed 's/$/\r/' '{trust}';; esac\n\
+             exec cat >> \"$n.in\"\n",
+            log = log.display(),
+            trust = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("detect/fixtures/claude-354-trust.txt")
+                .display()
         ),
     );
     path
@@ -538,6 +543,42 @@ async fn a_started_child_reports_by_its_closing_message_and_holds_its_lead() {
         sleep(Duration::from_millis(50)).await;
     }
     shown_is(&t, &lead.id, "done").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_is_told_once_of_a_child_waiting_at_the_folder_trust_dialog() {
+    let t = TestHub::start().await;
+    let ws = t.workspace("w").await;
+    let lead = t.claude(&ws, "lead").await;
+    lead.fire("SessionStart", None).await;
+    lead.fire("UserPromptSubmit", None).await;
+    support::status_is(&t, &lead.id, "working").await;
+    t.call(
+        reqwest::Method::PUT,
+        &format!("/api/sessions/{}/start-policy", lead.id),
+        Some(json!({ "policy": "allowed" })),
+    )
+    .await;
+    let made = t
+        .post(
+            "/api/sessions",
+            json!({ "workspace_id": ws, "kind": "claude", "name": "c1", "prompt": "new-folder",
+                    "opened_by": lead.id, "cols": 120, "rows": 30 }),
+        )
+        .await;
+    let child = Agent {
+        id: made["id"].as_str().unwrap().to_owned(),
+        log: t.root.join("log"),
+    };
+    support::status_is(&t, &child.id, "blocked").await;
+    let items = watch_items(&t, &lead.id, 1).await;
+    let text = items[0]["text"].as_str().unwrap();
+    assert!(text.contains("-> blocked"), "{text}");
+    assert!(text.contains("asks whether to trust this folder"), "{text}");
+    assert_eq!(text.matches("-> blocked").count(), 1, "{text}");
+    child.env().await;
+    let typed = std::fs::read_to_string(t.root.join(format!("log/claude-{}.in", child.id)));
+    assert_eq!(typed.unwrap_or_default(), "", "the hub accepts no trust");
 }
 
 async fn hook_context(agent: &Agent, event: &str, payload: Value) -> Option<String> {

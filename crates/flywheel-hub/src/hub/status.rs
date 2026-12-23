@@ -288,6 +288,9 @@ impl Hub {
         {
             self.perms_note_blocked(id);
             self.note_confirmed_wait(id);
+            if let Some(view) = &transition.after.view {
+                self.note_dialog_between_turns(id, view.detail.as_deref());
+            }
         }
         if !matches!(before, Some(AgentStatus::Blocked | AgentStatus::Working))
             && self
@@ -303,6 +306,24 @@ impl Hub {
         self.emit(HubEvent::Status {
             session_id: id.to_owned(),
         });
+    }
+
+    fn note_dialog_between_turns(&self, id: &str, detail: Option<&str>) {
+        let read_off_screen =
+            matches!(self.board().source(id), Some(StatusSource::Manifest { .. }));
+        let told_already = self.telemetry().snapshot(id).is_some_and(|snap| {
+            matches!(
+                snap.status.as_str(),
+                "working" | "compacting" | "blocked" | "asking"
+            )
+        });
+        if read_off_screen && !told_already {
+            self.log_hub_event(
+                crate::telemetry::DIALOG_EVENT,
+                Some(id),
+                serde_json::json!({ "detail": detail }),
+            );
+        }
     }
 
     fn note_confirmed_wait(&self, id: &str) {

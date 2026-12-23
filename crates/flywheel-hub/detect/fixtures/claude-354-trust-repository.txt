@@ -1,0 +1,14 @@
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this repository?
+
+ │ /work/lab/repo
+ │ Opened from /work/lab/repo.worktrees
+ │ /review-f87074b4-b5d2
+
+ Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions
+
+ ❯ No, exit
+   Yes, I trust this repository
+
+ enter to confirm · esc to cancel

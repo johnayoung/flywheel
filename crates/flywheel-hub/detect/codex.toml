@@ -25,6 +25,18 @@ lines = 12
 any = ["hooks need review"]
 
 [[rule]]
+id = "rate_limit_switch"
+state = "blocked"
+detail = "asks whether to switch models near the rate limit"
+[[rule.when]]
+lines = 1
+line = ['(?i)^\s*(?:enter select\b|press enter to confirm\b)']
+[[rule.when]]
+lines = 14
+any = ["approaching rate limits"]
+line = ['^›\s*\d\.\s+\S']
+
+[[rule]]
 id = "approval"
 state = "blocked"
 detail = "asks for approval"

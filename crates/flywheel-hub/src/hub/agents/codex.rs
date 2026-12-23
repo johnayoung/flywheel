@@ -1,3 +1,5 @@
+pub(in crate::hub) mod menu;
+
 use super::{Hub, Wiring, options_of};
 use crate::agent::codex::{self as cli, hooks};
 use crate::agent::{self, SessionKind};

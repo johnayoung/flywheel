@@ -976,6 +976,94 @@ async fn codex_approval_prompts_block_until_answered() {
     hub.shutdown().await;
 }
 
+const CODEX_NEAR_LIMIT: &str = r#"composer() {
+  printf '\033[2J\033[H\342\200\272 \033[2mAsk Codex to do anything\033[0m\r\n\r\n  ? for shortcuts\r\n'
+}
+composer
+stty raw -echo
+while :; do
+  key=$(dd bs=1 count=1 2>/dev/null; printf x); key=${key%x}
+  [ -n "$key" ] || exit 0
+  printf '%s' "$key" >> KEYS
+  case "$key" in
+    m) printf '\033[2J\033[H'; sed 's/$/\r/' SCREEN ;;
+    2) composer ;;
+  esac
+done"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_offering_to_switch_models_waits_on_the_operator_and_gets_no_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    let screen =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("detect/fixtures/codex-rate-limit-switch.txt");
+    let tui = CODEX_NEAR_LIMIT
+        .replace("KEYS", &format!("'{}'", keys.display()))
+        .replace("SCREEN", &format!("'{}'", screen.display()));
+    flywheel_hub::install_crypto_provider();
+    let hub = TestHub::start_in(dir, "exec cat", &tui).await;
+    let workspace = hub
+        .post(
+            "/api/workspaces",
+            json!({ "name": "codex", "repos": [hub.repo()] }),
+        )
+        .await;
+    let mut events = hub.events("phone").await;
+    next_event(&mut events, "snapshot").await;
+    let session = hub
+        .post(
+            "/api/sessions",
+            json!({ "workspace_id": workspace["id"], "kind": "codex", "cols": 120, "rows": 34 }),
+        )
+        .await;
+    let sid = session["id"].as_str().unwrap().to_owned();
+    let (_, env) = launched(&hub, "codex").await;
+    status_becomes(&mut events, &sid, "idle").await;
+    let done = json!({ "type": "agent-turn-complete", "thread-id": "thr_9" });
+    send(&env, "codex", "notify", None, Some(done)).unwrap();
+    status_becomes(&mut events, &sid, "done").await;
+    let input = format!("/api/sessions/{sid}/input");
+    hub.post(&input, json!({ "data": "m" })).await;
+    let blocked = status_becomes(&mut events, &sid, "blocked").await;
+    assert_eq!(
+        blocked["status"]["detail"],
+        "asks whether to switch models near the rate limit"
+    );
+
+    let queue = format!("/api/sessions/{sid}/queue");
+    hub.post(&queue, json!({ "text": "go on" })).await;
+    let view = hub.get(&queue).await;
+    assert!(
+        view["waiting"].as_str().unwrap().contains("blocked"),
+        "{view}"
+    );
+    let holds = hub.get("/api/holds").await;
+    let hold = holds["groups"][0]["holds"][0].clone();
+    assert_eq!(
+        hold["answers"],
+        json!([
+            "Switch to gpt-6-luna",
+            "Keep current model",
+            "Keep current model (never show again)"
+        ]),
+        "{holds}"
+    );
+    let answer = async |answer: &str| {
+        let body = json!({ "holds": [hold["id"]], "answer": answer, "overrides": {} });
+        hub.post("/api/holds/answer", body).await["results"][0].clone()
+    };
+    let refused = answer("yes").await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(std::fs::read_to_string(&keys).unwrap(), "m");
+    let chosen = answer("Keep current model").await;
+    assert_eq!(chosen["ok"], true, "{chosen}");
+    status_becomes(&mut events, &sid, "idle").await;
+    assert!(std::fs::read_to_string(&keys).unwrap().starts_with("m2"));
+    let again = answer("Keep current model").await;
+    assert_eq!(again["ok"], false, "{again}");
+    hub.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_socket_checks_origin_auth_and_client_ids() {
     let hub = TestHub::start("exec cat", "exec cat").await;

@@ -84,11 +84,11 @@ window.FwHubPrompt = (function () {
     return "";
   }
 
-  const NOT_PERMISSION_DETAIL = /^(?:asks whether to trust this folder|asks a question|an MCP server asks for input|Claude is asking a question|Claude needs your input|Claude is waiting for your input)$/i;
+  const NOT_PERMISSION_DETAIL = /^(?:asks whether to trust this folder|asks whether to switch models near the rate limit|asks to approve its plan|asks whether to make auto mode the default|asks a question|an MCP server asks for input|Claude is asking a question|Claude needs your input|Claude is waiting for your input)$/i;
   const NOT_PERMISSION_FOOTER = [
     /^\s*enter to confirm\s*·\s*esc to cancel\s*$/i,
     /^\s*(?:enter continue\b|press enter to continue\b)/i,
-    /\benter to select\b.*\besc to cancel\s*$/i,
+    /\b(?:enter to select|space to toggle)\b.*\besc to cancel\s*$/i,
     /\benter to submit (?:answer|all)\b/i,
     /\benter (?:select|confirm)\b/i,
     /\bto submit\b.*\besc to cancel\s*$/i,
@@ -96,6 +96,7 @@ window.FwHubPrompt = (function () {
   const GEMINI_STATUS = /· ctx \d+%\s*$/;
   function asksPermission(detail, lines) {
     if (NOT_PERMISSION_DETAIL.test((detail || "").trim())) return false;
+    if (lines.some((line) => /^\s*do you want to allow claude to\b/i.test(line))) return true;
     for (let i = lines.length - 1; i >= 0; i--) {
       if (!lines[i].trim() || GEMINI_STATUS.test(lines[i])) continue;
       return !NOT_PERMISSION_FOOTER.some((re) => re.test(lines[i]));
@@ -174,6 +175,7 @@ window.FwHubPrompt = (function () {
       }
     }
     const width = Math.max(...lines.map((l) => l.trimEnd().length));
+    if (kind === "codex") for (const option of run) option.text = option.text.split(/\s{3,}/)[0];
     for (const option of run) option.first = option.text;
     run.forEach((option, i) => {
       const next = run[i + 1];
@@ -564,6 +566,8 @@ window.FwHubMobile = function (ctx) {
     quickFor = state.attached;
     const answer = (seq) => () => {
       if (answeredKey === key) return;
+      renderQuick();
+      if (quickKey !== key || bar.hidden) return;
       answeredKey = key;
       bar.hidden = true;
       updateBar();

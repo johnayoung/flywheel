@@ -35,6 +35,18 @@ pub(crate) fn unsent_on_screen(kind: SessionKind, rows: &[String]) -> Option<usi
     }
 }
 
+pub(crate) fn menu_took_the_input(kind: SessionKind, rows: &[String], typed: &str) -> bool {
+    let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
+    match kind {
+        SessionKind::Codex => {
+            codex::unsent(&rows).is_none()
+                && !typed.trim_start().starts_with(|c: char| c.is_ascii_digit())
+        }
+        SessionKind::Gemini => gemini::menu(&rows),
+        SessionKind::Claude | SessionKind::Shell => false,
+    }
+}
+
 pub(crate) fn gemini_text(rows: &[String]) -> Option<String> {
     let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
     gemini::text(&rows)
@@ -111,6 +123,39 @@ mod tests {
         assert_eq!(unsent_on_screen(SessionKind::Codex, &empty), Some(0));
         let held = rows("• Done.\n› fix the tests\n  ? for shortcuts\n");
         assert_eq!(unsent_on_screen(SessionKind::Codex, &held), Some(13));
+    }
+
+    #[test]
+    fn a_menu_or_a_dialog_is_no_prompt_line_and_takes_no_enter() {
+        let codex = SessionKind::Codex;
+        for name in [
+            "codex-rate-limit-switch",
+            "codex-hooks-review",
+            "codex-trust",
+        ] {
+            assert_eq!(unsent_on_screen(codex, &fixture(name)), None, "{name}");
+            assert!(
+                menu_took_the_input(codex, &fixture(name), "go on"),
+                "{name}"
+            );
+        }
+        let typed = rows("• Done.\n› 1. fix the tests\n  ? for shortcuts\n");
+        assert!(!menu_took_the_input(codex, &typed, "1. fix the tests"));
+        assert!(!menu_took_the_input(codex, &fixture("codex-idle"), "go on"));
+        let gemini = SessionKind::Gemini;
+        for name in ["gemini-approval-command", "gemini-trust", "gemini-question"] {
+            assert_eq!(unsent_on_screen(gemini, &fixture(name)), None, "{name}");
+            assert!(
+                menu_took_the_input(gemini, &fixture(name), "go on"),
+                "{name}"
+            );
+        }
+        for name in ["gemini-idle", "gemini-working", "gemini-completion"] {
+            assert!(
+                !menu_took_the_input(gemini, &fixture(name), "go on"),
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -123,7 +123,7 @@ A session lists `agent` (`state`, `detail`, `since`, `questions`), `agent_sessio
 | GET | `/api/flywheel/task?folder=&task=` | as a fan-out seed |
 | POST | `/api/flywheel/tasks` | `{"folder","task_id","goal","phase"?,"prerequisites"?,"checks":[{"run","name"?}]}`, two-step; 400 invalid |
 | GET | `/api/flywheel/autopilot?folder=` | `intake` (+ 20 newest decisions), its sessions here |
-| POST | `/api/flywheel/autopilot/start` | `{"folder","confirm":true,"agent"?,"model"?,"account"?}` -> 201 its session; 409 running |
+| POST | `/api/flywheel/autopilot/start` | `{"folder","confirm":true,"agent"?,"model"?,"effort"?,"account"?}` -> 201 its session; 409 running |
 | POST | `/api/flywheel/autopilot/stop` | `{"folder"}` -> 202 (Ctrl-C) |
 | POST | `/api/flywheel/autopilot/pause` | `{"folder"}` -> `{"paused","changed"}` |
 | POST | `/api/flywheel/autopilot/resume` | as `pause` |

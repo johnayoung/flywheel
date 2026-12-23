@@ -142,10 +142,13 @@ async fn a_model_or_an_account_of_another_agent_is_refused_and_each_worker_model
         args
     };
     for (args, names) in [
-        (json!({"agent": "codex", "model": "haiku"}), "gpt-6-luna"),
+        (
+            json!({"agent": "codex", "model": "haiku"}),
+            "fw hub models --agent codex",
+        ),
         (
             json!({"agent": "gemini", "model": "gpt-6-luna"}),
-            "gemini-4-hydrogen-low",
+            "fw hub models --agent gemini",
         ),
         (json!({"agent": "claude", "model": "gpt-6-luna"}), "haiku"),
         (json!({"agent": "gpt"}), "claude, codex or gemini"),
@@ -159,7 +162,10 @@ async fn a_model_or_an_account_of_another_agent_is_refused_and_each_worker_model
         assert!(error && said.contains(names), "{said}");
     }
     let (error, said) = codex.tool(START, start(json!({"model": "haiku"}))).await;
-    assert!(error && said.contains("gpt-6-luna"), "{said}");
+    assert!(
+        error && said.contains("fw hub models --agent codex"),
+        "{said}"
+    );
     assert!(hub.named("w").await.is_none());
 
     let model = async |lead: &Agent, name: &str, agent: Value| {
@@ -337,7 +343,10 @@ async fn a_session_is_replaced_by_one_of_another_agent() {
                    "agent": "codex", "model": "opus"}),
         )
         .await;
-    assert!(error && said.contains("gpt-6-luna"), "{said}");
+    assert!(
+        error && said.contains("fw hub models --agent codex"),
+        "{said}"
+    );
     let said = old
         .ok(
             "replace_session",

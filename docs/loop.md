@@ -59,7 +59,7 @@ The signal column names Claude Code stream-json message types and CLI flags. Re-
 
 ## Iteration envelope
 
-The envelope carries agent intent only; observed state comes from agent stream signals per the detection map above. Every iteration ends with a JSON envelope delimited by `<!-- LOOP_STATUS -->`.
+The envelope carries agent intent only; observed state comes from agent stream signals per the detection map above. Every iteration ends with a JSON envelope delimited by `<!-- LOOP_STATUS -->`. Spaces next to the comment markers may differ (`<!--/LOOP_STATUS-->`); nothing else in a fence may.
 
 ```html
 <!-- LOOP_STATUS -->

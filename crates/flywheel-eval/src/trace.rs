@@ -172,7 +172,7 @@ pub fn check<'a>(lines: impl Iterator<Item = &'a str>, bounds: &Bounds) -> Trace
             }
             "message.assistant" => {
                 let text = inner.to_string();
-                let n = text.matches("<!-- LOOP_STATUS -->").count() as u32;
+                let n = flywheel_core::envelope::opening_fences(&text) as u32;
                 if n > 0 {
                     let attempt = event["attempt_number"].as_u64().unwrap_or(0) as u32;
                     *envelopes.entry(attempt).or_insert(0) += n;
@@ -218,7 +218,7 @@ mod tests {
             started("mcp__serena__find_symbol", serde_json::json!({})),
             started("Edit", serde_json::json!({"file_path": "/w/crates/x/tests/a.rs"})),
             started("Bash", serde_json::json!({"command": "git log origin/main --oneline"})),
-            serde_json::json!({"kind": "message.assistant", "attempt_number": 1, "payload": {"payload": {"text": "<!-- LOOP_STATUS -->{} and <!-- LOOP_STATUS -->"}}}).to_string(),
+            serde_json::json!({"kind": "message.assistant", "attempt_number": 1, "payload": {"payload": {"text": "<!-- LOOP_STATUS -->{} and <!--LOOP_STATUS-->"}}}).to_string(),
             "not json".to_owned(),
         ];
         let bounds = Bounds {

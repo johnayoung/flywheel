@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
+use std::ops::Range;
 
 pub const OPENING_FENCE: &str = "<!-- LOOP_STATUS -->";
 pub const CLOSING_FENCE: &str = "<!-- /LOOP_STATUS -->";
@@ -130,14 +131,33 @@ impl EnvelopeResult {
 
 const OFFENDING_LIMIT: usize = 200;
 
-fn all_occurrences(haystack: &str, needle: &str) -> Vec<usize> {
-    let mut positions = Vec::new();
-    let mut start = 0;
-    while let Some(i) = haystack[start..].find(needle) {
-        positions.push(start + i);
-        start += i + needle.len();
-    }
-    positions
+const COMMENT_OPEN: &str = "<!--";
+const COMMENT_CLOSE: &str = "-->";
+
+fn fence_word(fence: &str) -> &str {
+    fence
+        .trim_start_matches(COMMENT_OPEN)
+        .trim_end_matches(COMMENT_CLOSE)
+        .trim()
+}
+
+fn fences(text: &str, fence: &str) -> Vec<Range<usize>> {
+    let blank = |c: char| c == ' ' || c == '\t';
+    let word = fence_word(fence);
+    text.match_indices(COMMENT_OPEN)
+        .filter_map(|(at, open)| {
+            let rest = text[at + open.len()..]
+                .trim_start_matches(blank)
+                .strip_prefix(word)?
+                .trim_start_matches(blank)
+                .strip_prefix(COMMENT_CLOSE)?;
+            Some(at..text.len() - rest.len())
+        })
+        .collect()
+}
+
+pub fn opening_fences(text: &str) -> usize {
+    fences(text, OPENING_FENCE).len()
 }
 
 fn truncate(payload: &str) -> String {
@@ -302,8 +322,8 @@ fn parse_requires(
 }
 
 pub fn parse_envelope(output: &str) -> EnvelopeResult {
-    let open_positions = all_occurrences(output, OPENING_FENCE);
-    let close_positions = all_occurrences(output, CLOSING_FENCE);
+    let open_positions = fences(output, OPENING_FENCE);
+    let close_positions = fences(output, CLOSING_FENCE);
 
     if open_positions.is_empty() && close_positions.is_empty() {
         return EnvelopeResult::Missing;
@@ -330,15 +350,15 @@ pub fn parse_envelope(output: &str) -> EnvelopeResult {
             offending: None,
         };
     }
-    let open_pos = open_positions[0];
-    let close_pos = close_positions[0];
-    if close_pos < open_pos {
+    let open = &open_positions[0];
+    let close = &close_positions[0];
+    if close.start < open.start {
         return EnvelopeResult::Malformed {
             reason: "closing fence appears before opening fence".into(),
             offending: None,
         };
     }
-    let inner = &output[open_pos + OPENING_FENCE.len()..close_pos];
+    let inner = &output[open.end..close.start];
 
     let data: Value = match serde_json::from_str(inner) {
         Ok(v) => v,
@@ -418,6 +438,75 @@ mod tests {
                 requires: vec![],
             })
         );
+    }
+
+    #[test]
+    fn spacing_inside_the_fences_does_not_matter() {
+        let payload = r#"{"intent":"verify"}"#;
+        for (open, close) in [
+            (OPENING_FENCE, "<!-- /LOOP_STATUS-->"),
+            ("<!--LOOP_STATUS-->", "<!--/LOOP_STATUS-->"),
+            ("<!--   LOOP_STATUS  -->", "<!--\t/LOOP_STATUS   -->"),
+        ] {
+            let said = format!("prose\n{open}\n{payload}\n{close}\n");
+            let read = parse_envelope(&said);
+            assert_eq!(
+                read.as_valid().map(|v| v.intent),
+                Some(Intent::Verify),
+                "{said}"
+            );
+            assert_eq!(opening_fences(&said), 1);
+            assert_eq!(
+                parse_envelope(&format!("{OPENING_FENCE}{said}")),
+                EnvelopeResult::Duplicate { count: 2 }
+            );
+            assert!(matches!(
+                parse_envelope(&format!("{said}{CLOSING_FENCE}")),
+                EnvelopeResult::Malformed { .. }
+            ));
+            assert!(matches!(
+                parse_envelope(&format!("{close}{payload}{open}")),
+                EnvelopeResult::Malformed { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn nothing_but_spacing_may_differ_in_a_fence() {
+        let payload = r#"{"intent":"verify"}"#;
+        for close in [
+            "<!-- / LOOP_STATUS -->",
+            "<!-- LOOP_STATUS/ -->",
+            "<!-- /loop_status -->",
+            "<!-- /LOOP STATUS -->",
+            "<!-- /LOOP_STATUS --",
+            "<!-- /LOOP_STATUS --->",
+            "<!- /LOOP_STATUS -->",
+            "<!-- /LOOP_STATUS. -->",
+            "<!--\n/LOOP_STATUS -->",
+            "</LOOP_STATUS>",
+        ] {
+            assert!(
+                matches!(
+                    parse_envelope(&format!("{OPENING_FENCE}{payload}{close}")),
+                    EnvelopeResult::Truncated { .. }
+                ),
+                "{close}"
+            );
+        }
+        for open in [
+            "<!-- LOOP_STATUS: -->",
+            "<!-- LOOP-STATUS -->",
+            "<LOOP_STATUS>",
+        ] {
+            assert!(
+                matches!(
+                    parse_envelope(&format!("{open}{payload}{CLOSING_FENCE}")),
+                    EnvelopeResult::Malformed { .. }
+                ),
+                "{open}"
+            );
+        }
     }
 
     #[test]

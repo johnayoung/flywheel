@@ -129,6 +129,8 @@ mod tests {
             Some(0)
         );
         assert_eq!(typed("fix it"), Some(6));
+        assert_eq!(unsent("gemini-mode-hint-narrow"), Some(0));
+        assert_eq!(typed("Fix mode: this..."), Some(17));
         assert_eq!(gemini_text(&screen("/mcp")).as_deref(), Some("/mcp"));
         assert_eq!(gemini_text(&screen("")).as_deref(), Some(""));
         assert_eq!(gemini_text(&fixture("gemini-mcp-screen")), None);

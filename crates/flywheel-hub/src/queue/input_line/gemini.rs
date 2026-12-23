@@ -1,6 +1,8 @@
 use super::{chars, is_rule};
 
 const MODE_HINT: [&str; 3] = ["(shift+tab", "to", "cycle)"];
+const CUT: &str = "...";
+const CUT_SLACK: usize = 4;
 const DIALOG_FOOTER: &str = "↑/↓ Navigate";
 const COMPLETION_FOOTER: &str = "tab Complete";
 
@@ -25,7 +27,10 @@ fn typed<'a>(rows: &[&'a str]) -> Option<Vec<&'a str>> {
         .chain(rows[top + 2..bottom].iter().copied())
         .collect();
     let words: Vec<&str> = typed.iter().flat_map(|r| r.split_whitespace()).collect();
-    let hint = words.get(1) == Some(&"mode:") && words.ends_with(&MODE_HINT);
+    let cut = bottom - top == 2
+        && first.ends_with(CUT)
+        && rows[top + 1].chars().count() + CUT_SLACK >= rows[top].chars().count();
+    let hint = words.get(1) == Some(&"mode:") && (cut || words.ends_with(&MODE_HINT));
     Some(if hint { Vec::new() } else { typed })
 }
 

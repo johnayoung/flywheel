@@ -5,8 +5,9 @@ The form every session starts from: agent, first prompt, and one row per setting
 ## Sub-features
 
 - `ns-common`: agent, prompt, Launch, with nothing to scroll; the last agent, folder, model, permissions and login are in place.
-- `ns-rows`: Folder, Worktree, Model, Effort, Permissions, Login, Conversation, Name; a row that differs from the default is lit, widened permissions are red with a warning.
+- `ns-rows`: Folder, Worktree, Model, Effort, Permissions, Login, Quota, Conversation, Name; a row that differs from the default is lit, widened permissions are red with a warning.
 - `ns-still`: switching agents, lists loading and warnings move no control; only the prompt box gives way.
+- `ns-quota`: what the chosen login has left (`#ns-quota-text`), red with `too low to start` near its limit, `no reading yet` without one.
 - `ns-template`: the header's picker fills the form; `save as template` in the footer; the palette launches one directly.
 - `ns-keyboard`: focus opens in the prompt, `Ctrl Enter` launches from anywhere, `Escape` closes the folder list before the form.
 

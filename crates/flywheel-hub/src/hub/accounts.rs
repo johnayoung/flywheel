@@ -29,6 +29,9 @@ pub struct AgentAccounts {
     pub supported: bool,
     pub binds_conversations: bool,
     pub note: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quota: Vec<RateWindow>,
+    pub quota_refuse_pct: f64,
     pub accounts: Vec<AccountView>,
 }
 
@@ -54,6 +57,8 @@ impl Hub {
                         || accounts::unsupported(kind),
                         |store| store.note().to_owned(),
                     ),
+                    quota: self.account_quota(kind, None),
+                    quota_refuse_pct: super::quota::REFUSE_PCT,
                     accounts: accounts::of(kind, self.state_dir())
                         .into_iter()
                         .map(|account| self.account_view(kind, account))
@@ -61,6 +66,20 @@ impl Hub {
                 }
             })
             .collect()
+    }
+
+    pub fn claude_accounts(&self) -> serde_json::Value {
+        let kind = SessionKind::Claude;
+        let accounts: Vec<AccountView> = accounts::list(self.state_dir())
+            .into_iter()
+            .map(|account| self.account_view(kind, account))
+            .collect();
+        serde_json::json!({
+            "accounts": accounts,
+            "note": accounts::CONNECTOR_NOTE,
+            "quota": self.account_quota(kind, None),
+            "quota_refuse_pct": super::quota::REFUSE_PCT,
+        })
     }
 
     pub fn account_named(&self, kind: SessionKind, name: &str) -> Option<AccountView> {

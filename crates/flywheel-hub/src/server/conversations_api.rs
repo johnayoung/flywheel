@@ -41,8 +41,8 @@ pub(super) async fn list(
 
 pub(super) async fn accounts(State(app): State<AppState>) -> ApiResult<Response> {
     let hub = Arc::clone(&app.hub);
-    let list = blocking(move || Ok(crate::accounts::list(hub.state_dir()))).await?;
-    Ok(Json(json!({ "accounts": list, "note": crate::accounts::CONNECTOR_NOTE })).into_response())
+    let listed = blocking(move || Ok(hub.claude_accounts())).await?;
+    Ok(Json(listed).into_response())
 }
 
 #[derive(Deserialize)]

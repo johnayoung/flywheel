@@ -366,3 +366,165 @@ async fn a_reviewer_of_another_agent_is_read_only_and_one_of_the_same_is_as_befo
     let same = hub.named("same").await.unwrap();
     assert_eq!(same["launch"], launch(CLAUDE));
 }
+
+struct Reviewed {
+    hub: TestHub,
+    repo: PathBuf,
+    asker: Agent,
+    range: (String, String),
+}
+
+impl Reviewed {
+    async fn new() -> Self {
+        let mut hub = trio().await;
+        let Ok(repo) = hub.root.join("repo").canonicalize() else {
+            panic!("no repo");
+        };
+        let asker = member(&mut hub, CLAUDE, "lead", launch(CLAUDE)).await;
+        let range = (
+            git(&repo, &["rev-parse", "HEAD~1"]),
+            git(&repo, &["rev-parse", "HEAD"]),
+        );
+        Self {
+            hub,
+            repo,
+            asker,
+            range,
+        }
+    }
+
+    fn agy_settings(&self) -> PathBuf {
+        self.hub.root.join("gemini-home/settings.json")
+    }
+
+    fn agy_trusts(&self, folders: &Value) -> String {
+        let text = json!({ "trustedWorkspaces": folders }).to_string();
+        support::write(&self.agy_settings(), &text);
+        text
+    }
+
+    async fn review(&self, asker: &Agent, name: &str) -> Value {
+        let (base, head) = &self.range;
+        let ask = json!({ "base": base, "head": head, "agent": GEMINI, "name": name });
+        asker.ok("request_review", ask).await;
+        let Some(view) = self.hub.named(name).await else {
+            panic!("no reviewer {name}");
+        };
+        view
+    }
+
+    fn session_trusts(&self, view: &Value) -> Value {
+        let file = self
+            .hub
+            .root
+            .join("state/gemini")
+            .join(support::text(view, "id"))
+            .join("settings.json");
+        let text = support::typed(&file);
+        match serde_json::from_str::<Value>(&text) {
+            Ok(settings) => settings["trustedWorkspaces"].clone(),
+            Err(e) => panic!("{e}: {text}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gemini_reviewers_worktree_is_trusted_for_its_session_when_the_main_checkout_is() {
+    let at = Reviewed::new().await;
+    let before = at.agy_trusts(&json!([at.repo]));
+    let view = at.review(&at.asker, "trusted").await;
+    let cwd = support::text(&view, "cwd");
+    assert_ne!(Path::new(cwd), at.repo);
+    assert_eq!(at.session_trusts(&view), json!([at.repo, cwd]));
+    assert_eq!(support::typed(&at.agy_settings()), before);
+    assert!(!at.hub.root.join("state/gemini/trusted").exists());
+
+    let id = support::text(&view, "id");
+    at.hub
+        .post(&format!("/api/sessions/{id}/kill"), json!({}))
+        .await;
+    support::eventually_async("the relaunch", WAIT, async || {
+        let path = format!("/api/sessions/{id}/relaunch");
+        let (status, said) = at
+            .hub
+            .call(reqwest::Method::POST, &path, Some(json!({})))
+            .await;
+        status.is_success().then_some(()).ok_or(said)
+    })
+    .await;
+    assert_eq!(at.session_trusts(&view), json!([at.repo, cwd]));
+
+    let link = at.hub.root.join("link");
+    std::os::unix::fs::symlink(&at.repo, &link).unwrap();
+    at.agy_trusts(&json!([link]));
+    let view = at.review(&at.asker, "linked").await;
+    assert_eq!(at.session_trusts(&view), json!([link, view["cwd"]]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gemini_reviewer_asks_for_trust_unless_the_main_checkout_itself_is_listed() {
+    let at = Reviewed::new().await;
+    let asks = async |name: &str| {
+        let view = at.review(&at.asker, name).await;
+        assert_eq!(at.session_trusts(&view), Value::Null, "{name}");
+    };
+    asks("missing").await;
+    support::write(&at.agy_settings(), "{ not json");
+    asks("broken").await;
+    at.agy_trusts(&json!({ "path": at.repo }));
+    asks("unexpected").await;
+    at.agy_trusts(&json!([at.repo.parent().unwrap()]));
+    asks("parent").await;
+    at.agy_trusts(&json!([at.repo.with_file_name("repo.worktrees")]));
+    asks("worktrees").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_other_gemini_session_gains_trust_from_the_main_checkout() {
+    let mut at = Reviewed::new().await;
+    at.agy_trusts(&json!([at.repo]));
+    let read_only = json!({ "permission_mode": "read-only", "worktree": { "task": "own" } });
+    let plain = member(&mut at.hub, GEMINI, "plain", read_only).await;
+    let plain = at.hub.named(&plain.name).await.unwrap();
+    assert_eq!(at.session_trusts(&plain), Value::Null);
+
+    let gemini = member(&mut at.hub, GEMINI, "gemini-lead", launch(GEMINI)).await;
+    let unheld = at.review(&gemini, "unheld").await;
+    assert_ne!(unheld["launch"]["permission_mode"], "read-only");
+    assert_eq!(at.session_trusts(&unheld), Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gemini_reviewer_in_a_worktree_the_hub_only_adopted_asks_for_trust() {
+    let at = Reviewed::new().await;
+    at.agy_trusts(&json!([at.repo]));
+    let path = at.repo.with_file_name("theirs");
+    let text = path.to_string_lossy();
+    git(&at.repo, &["worktree", "add", "-q", "-b", "theirs", &text]);
+    let start = |name: &str| flywheel_hub::hub::CreateSession {
+        workspace_id: at.hub.workspace.clone().unwrap(),
+        name: Some(name.to_owned()),
+        kind: flywheel_hub::agent::SessionKind::Gemini,
+        launch: flywheel_hub::agent::AgentLaunch::read_only(
+            flywheel_hub::agent::SessionKind::Gemini,
+        ),
+        shared_worktree: Some(flywheel_hub::git::WorktreeRef {
+            repo: at.repo.clone(),
+            path: path.clone(),
+            branch: "theirs".into(),
+            base: "main".into(),
+        }),
+        reviewing: Some(at.range.1.clone()),
+        ..Default::default()
+    };
+    at.asker.ok("adopt_worktree", json!({ "path": path })).await;
+    let request = start("adopted");
+    let hub = Arc::clone(&at.hub.hub);
+    tokio::task::spawn_blocking(move || hub.create_session(request).map(drop))
+        .await
+        .unwrap()
+        .unwrap();
+    let view = at.hub.named("adopted").await.unwrap();
+    assert_eq!(view["cwd"], json!(path));
+    assert_eq!(at.session_trusts(&view), Value::Null);
+}

@@ -83,6 +83,7 @@ A branch with a PR: a badge on its row (`#7`, checks), a PR section in Review, `
 - **Shell output to agent** (`Alt O`, a shell's header **to <agent>**, pane menu, `fw hub handoff SHELL AGENT --output`): the last command's output, else the last 200 lines; a companion shell: its own agent.
 - **Ask for a review** (`fw hub ask-review`, Review drawer, `review.ask`): a read-only reviewer of the other kind (`review.reviewer`; Claude `plan`, Codex `-a never -s read-only`, Gemini `read-only`) in the author's worktree, given `git diff <base>...HEAD`; one per author. Model: `--model` > author's > `agents.<kind>.model`.
 - **Gemini `read-only`**: agy has no enforced mode, so the hub's `PreToolUse` hook refuses edits (its artifacts dir excepted), unknown tools, and any command not known to only read; reads in the work run, others ask. No hook (none written, `report_command` off): not started.
+  Its folder is trusted for that session only when it is a `request_review` reviewer in a worktree the hub cut from a repo whose main checkout is itself in agy's `trustedWorkspaces`; else agy asks.
 - **Send findings to <author>** pastes the reviewer's latest reply back; closing the author closes its reviewers.
 
 ## Verified fan-out

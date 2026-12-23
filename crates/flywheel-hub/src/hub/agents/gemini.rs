@@ -3,6 +3,7 @@ use super::{Hub, Wiring, options_of};
 use crate::agent::{self, SessionKind, gemini as cli};
 use crate::conversations::{self, Conversation};
 use crate::daemon::wait_until;
+use crate::git;
 use crate::hub::HubError;
 use crate::hub::loops::UNTRUSTED;
 use crate::pty::PtySession;
@@ -47,7 +48,11 @@ impl Hub {
         let options = options_of(record);
         let theirs = cli::user_settings(self.gemini_home());
         let cwd = record.cwd.to_string_lossy();
-        let trusted = self.gemini_trusted().contains(&record.cwd);
+        let trusted = self.gemini_trusted().contains(&record.cwd)
+            || theirs
+                .as_ref()
+                .zip(wiring.review_checkout)
+                .is_some_and(|(theirs, checkout)| cli::trusts_checkout(theirs, checkout));
         let dir = self.gemini_dir(record);
         let written = dir.write(&cli::Wiring {
             report: wiring.report,
@@ -118,6 +123,23 @@ impl Hub {
         std::fs::read_to_string(self.state_dir().join(TRUSTED_FILE))
             .map(|text| text.lines().map(PathBuf::from).collect())
             .unwrap_or_default()
+    }
+
+    pub(super) fn gemini_review_checkout(&self, record: &SessionRecord) -> Option<PathBuf> {
+        let held = options_of(record).permission_mode.as_deref() == Some(cli::READ_ONLY_MODE);
+        let worktree = record
+            .worktree
+            .as_ref()
+            .filter(|w| held && record.reviewing.is_some() && w.path == record.cwd)?;
+        let adopted = self
+            .store()
+            .changes()
+            .iter()
+            .any(|change| change.worktree.path == worktree.path);
+        if adopted {
+            return None;
+        }
+        git::main_checkout_of(worktree)
     }
 
     pub(super) fn trust_in_gemini(&self, folder: &Path, dir: &Path) -> Result<(), String> {

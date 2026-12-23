@@ -1,4 +1,5 @@
 use super::*;
+use crate::util::Canonical;
 use serde_json::{Value, json};
 
 pub const TRAITS: Traits = Traits {
@@ -95,6 +96,18 @@ pub fn trusts(settings: &Value, folder: &Path) -> bool {
             list.iter()
                 .filter_map(Value::as_str)
                 .any(|dir| Path::new(dir) == folder)
+        })
+}
+
+pub fn trusts_checkout(settings: &Value, checkout: &Path) -> bool {
+    settings["trustedWorkspaces"]
+        .as_array()
+        .and_then(|list| list.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+        .is_some_and(|dirs| {
+            dirs.into_iter()
+                .map(Path::new)
+                .filter(|dir| dir.is_absolute())
+                .any(|dir| dir.canonical().is_ok_and(|dir| dir == checkout))
         })
 }
 
@@ -512,6 +525,24 @@ mod tests {
         assert!(plain.get("trustedWorkspaces").is_none());
         assert!(trusts(&theirs, Path::new("/repo")));
         assert!(!trusts(&theirs, Path::new("/repo/sub")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_is_trusted_only_by_its_own_entry_in_a_list_of_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::os::unix::fs::symlink(&repo, root.join("link")).unwrap();
+        let listed = |list: Value| trusts_checkout(&json!({ "trustedWorkspaces": list }), &repo);
+        assert!(listed(json!(["/gone", repo])));
+        assert!(listed(json!([root.join("link")])));
+        assert!(!listed(json!([root])));
+        assert!(!listed(json!([repo, 7])));
+        assert!(!listed(json!({ "path": repo })));
+        assert!(!listed(json!("repo")));
+        assert!(!trusts_checkout(&json!({}), &repo));
     }
 
     #[cfg(unix)]

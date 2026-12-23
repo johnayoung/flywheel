@@ -1,6 +1,6 @@
 use super::iterate::{
     Driven, RecoveryTrigger, build_observation, drive_iterations, envelope_payload,
-    envelope_protocol_error, transcript_graders,
+    envelope_protocol_error, refused_actions, transcript_graders,
 };
 use super::requires::{requires_json, serialize_requires, validate_blocked_requires_against_task};
 use super::state::{AttemptError, Run, object};
@@ -490,7 +490,10 @@ async fn run_attempt_body(
             )
         }
         envelope => {
-            let protocol_error = envelope_protocol_error(envelope);
+            let mut protocol_error = envelope_protocol_error(envelope);
+            if matches!(envelope, EnvelopeResult::Missing) {
+                protocol_error.push_str(&refused_actions(&result.signals.permission_denials));
+            }
             run.emit(
                 "harness.protocol_failure",
                 envelope_payload(envelope),

@@ -12,6 +12,7 @@ use crate::lifecycle::{Attempt, Outcome, Status, StopReason};
 use crate::store::{AttemptStore, DomainEventStore, GraderResultStore, LifecycleStore};
 use crate::task::{Grader, RubricGrader, Task, TranscriptGrader};
 use chrono::Utc;
+use serde_json::json;
 use std::sync::Arc;
 
 fn no_retries() -> HarnessConfig {
@@ -556,4 +557,43 @@ async fn stop_reason_is_set_on_every_finalized_attempt_and_survives_replay() {
     );
     let blocked = h.store.list_attempts("run-sr-all-blocked").unwrap();
     assert_eq!(only_attempt(&blocked).stop_reason, Some(StopReason::Crash));
+}
+
+#[tokio::test]
+async fn a_missing_envelope_names_the_actions_refused_in_the_turn() {
+    let refused =
+        |detail: serde_json::Value| json!({"tool_name": detail["tool_name"], "detail": detail});
+    let edit = refused(json!({
+        "tool_name": "write_to_file",
+        "tool_input": {"TargetFile": "/repo/calc.py", "CodeContent": "secret"},
+        "message": "flywheel runs unattended; write_to_file was not pre-approved",
+    }));
+    let claude = refused(json!({
+        "tool_name": "Write",
+        "denial": {"tool_name": "Write", "tool_input": {"file_path": "/repo/calc.py"}},
+    }));
+    for (run_id, denials, tail) in [
+        (
+            "run-sr-refused",
+            vec![edit.clone(), edit],
+            "; refused in this turn: write_to_file /repo/calc.py \
+             (flywheel runs unattended; write_to_file was not pre-approved)",
+        ),
+        ("run-sr-claude", vec![claude], ""),
+    ] {
+        let mut result = iteration(EnvelopeResult::Missing, vec![assistant()]);
+        result.signals.permission_denials = denials;
+        let (_, attempt) = reason_of(
+            run_id,
+            &task(vec![]),
+            &no_retries(),
+            scripted_invoker(vec![result]).0,
+        )
+        .await;
+        assert_eq!(attempt.stop_reason, Some(StopReason::ProtocolFailure));
+        assert_eq!(
+            attempt.error,
+            format!("protocol failure: missing iteration envelope{tail}")
+        );
+    }
 }

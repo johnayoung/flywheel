@@ -189,6 +189,50 @@ pub(super) fn envelope_payload(envelope: &EnvelopeResult) -> JsonObject {
     })
 }
 
+const REFUSALS_SHOWN: usize = 3;
+const REFUSED_TARGET_KEYS: [&str; 6] = [
+    "TargetFile",
+    "CommandLine",
+    "file_path",
+    "path",
+    "command",
+    "Url",
+];
+
+pub(super) fn refused_actions(denials: &[Value]) -> String {
+    let mut shown: Vec<String> = Vec::new();
+    for denial in denials {
+        let detail = denial.get("detail").unwrap_or(denial);
+        let detail = detail.get("denial").unwrap_or(detail);
+        let (Some(tool), Some(why)) = (
+            detail.get("tool_name").and_then(Value::as_str),
+            detail.get("message").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let target = REFUSED_TARGET_KEYS
+            .iter()
+            .find_map(|key| detail.get("tool_input")?.get(key)?.as_str())
+            .map(|target| format!(" {}", target.chars().take(120).collect::<String>()))
+            .unwrap_or_default();
+        let action = format!("{tool}{target} ({why})");
+        if !shown.contains(&action) {
+            shown.push(action);
+        }
+    }
+    if shown.is_empty() {
+        return String::new();
+    }
+    let more = shown.len().saturating_sub(REFUSALS_SHOWN);
+    shown.truncate(REFUSALS_SHOWN);
+    let more = if more > 0 {
+        format!(", and {more} more")
+    } else {
+        String::new()
+    };
+    format!("; refused in this turn: {}{more}", shown.join(", "))
+}
+
 pub(super) fn envelope_protocol_error(envelope: &EnvelopeResult) -> String {
     match envelope {
         EnvelopeResult::Missing => "protocol failure: missing iteration envelope".to_owned(),

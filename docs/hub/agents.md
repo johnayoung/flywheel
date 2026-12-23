@@ -16,7 +16,7 @@ Desktop and phone alike, unless a cell says otherwise. Codex below 0.156.0 is re
 | Effort at launch | no: Flywheel does not offer it | no: Flywheel does not offer it | yes (in the model's name) |
 | Permissions at launch | yes | yes | partial: agy's `plan` is not enforced; `read-only` is the hub's hook |
 | Default model per role (`sessions.worker_model`, `specs.models`) | yes | partial: Flywheel has one default for all roles (`agents.codex.model`) | partial: Flywheel has one default for all roles (`agents.gemini.model`) |
-| Several logins | yes | yes | no: agy has no way to choose a login |
+| Several logins | yes | yes | no: agy has no supported way to choose a login |
 | Resume under another login | yes | no: Codex encrypts parts of a conversation for its login (never tried with two) | no: agy has one login |
 | Setup check (`fw hub doctor`) | partial: Flywheel checks neither sign-in nor a minimum version | yes | yes |
 | Update from the hub | yes | yes | yes |
@@ -81,19 +81,19 @@ Desktop and phone alike, unless a cell says otherwise. Codex below 0.156.0 is re
 | Change model mid-run | yes | partial: Codex has it as an unfinished feature and refuses some model pairs | no: agy finishes the turn on the old model |
 | Context used | yes | yes | yes |
 | Tokens | yes | yes | partial: agy leaves out its subagents' |
-| Cost | yes | no: Codex reports none, and Flywheel does not use the hub's estimate here | no: agy reports none, and Flywheel does not use the hub's estimate here |
-| Several logins (`--account`) | yes | yes | no: agy has no way to choose a login |
+| Cost | yes | partial: Codex reports none; an estimate from list prices (`~$`) | partial: agy reports none; an estimate from list prices (`~$`), low without its subagents' tokens |
+| Several logins (`--account`) | yes | yes | no: agy has no supported way to choose a login |
 | Leave out your own setup (`--setting-sources`) | yes | no: Codex's app server always loads it | no: agy always loads it |
-| Setup check (`fw init`) | partial: Flywheel checks neither sign-in nor a minimum version | yes | yes |
+| Setup check (`fw init`) | yes | yes | yes |
 
 | Autopilot, evals, containers | Claude Code | Codex | Gemini |
 |---|---|---|---|
 | Autopilot discovery | yes | partial: Codex takes no inline subagents; one prompt covers all tiers | partial: agy takes no inline subagents; one prompt covers all tiers |
 | Eval variants | yes | partial: Codex's app server always loads your own setup, so it is hashed, not swapped | partial: agy always loads your own setup, so it is hashed, not swapped |
-| Permission mode of an eval variant | yes | no: Flywheel refuses the key | no: Flywheel refuses the key |
-| Eval budget (`--budget`) | yes | no: Codex reports no cost, and Flywheel does not estimate it here | no: agy reports no cost, and Flywheel does not estimate it here |
-| Reader of eval transcripts | yes | no: Flywheel uses Claude Code only; Codex's read-only sandbox could hold one | no: agy cannot be limited to reading |
+| Permission mode of an eval variant | yes | yes | partial: agy does not enforce `plan`, so it is refused |
+| Eval budget (`--budget`) | yes | yes (on estimated cost) | partial: agy leaves out its subagents' tokens, so the estimate can be low |
+| Reader of eval transcripts | yes | yes | no: agy cannot be limited to reading |
 | Run in a container | yes | yes (a login of its own, or a key) | partial: Flywheel takes a key or Google Cloud login; the plan login there is untested |
-| `--account` in a container | no: Flywheel refuses it; set the token variable | no: Flywheel refuses it; set `FLYWHEEL_CONTAINER_CODEX_HOME` | no: agy has no way to choose a login |
+| `--account` in a container | no: Flywheel refuses it; set the token variable | yes | no: agy has no supported way to choose a login |
 
 More: [hub-workflows](workflows.md), [hub-internals: Agent status](internals.md#agent-status), [agent-harness](../agent-harness.md), [eval](../eval.md), [containers](../container-backend.md#codex-and-gemini).

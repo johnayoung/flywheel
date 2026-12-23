@@ -813,6 +813,8 @@ async fn codex_status_from_its_screen_and_turn_complete_notify() {
             ),
             "-c".to_owned(),
             format!(r#"sandbox_workspace_write.writable_roots=["{artifacts}"]"#),
+            "-c".to_owned(),
+            "model_auto_compact_token_limit=400000".to_owned(),
         ]
     );
     status_becomes(&mut events, &sid, "idle").await;

@@ -356,6 +356,21 @@ pub fn covers(rule: &Rule, target: &Target, anchors: &Anchors) -> bool {
     }
 }
 
+pub fn opens_file(target: &Target) -> bool {
+    match target {
+        Target::Command { command } => {
+            shell::split(command).is_ok_and(|parts| parts.iter().any(|p| p.opens_file))
+        }
+        Target::Edit { .. } | Target::Read { .. } | Target::Fetch { .. } | Target::Tool { .. } => {
+            false
+        }
+    }
+}
+
+pub fn allows(rule: &Rule, target: &Target, anchors: &Anchors) -> bool {
+    covers(rule, target, anchors) && !opens_file(target)
+}
+
 pub fn subsumes(broad: &Rule, narrow: &Rule, anchors: &Anchors) -> bool {
     if broad.tool != narrow.tool {
         return broad.spec.is_none()

@@ -400,7 +400,12 @@ pub fn decide(
                 let Some(rule) = Rule::parse_any(raw) else {
                     continue;
                 };
-                if rule::covers(&rule, target, &anchors) {
+                let holds = if outcome == "allow" {
+                    rule::allows
+                } else {
+                    rule::covers
+                };
+                if holds(&rule, target, &anchors) {
                     let place = source
                         .path
                         .as_ref()
@@ -431,7 +436,11 @@ pub fn decide(
         outcome: "none",
         rule: None,
         path: None,
-        text: "no rule matches: the permission mode decides (Claude Code asks)".into(),
+        text: if rule::opens_file(target) {
+            "no command rule covers the file this redirects to: Claude Code checks it apart".into()
+        } else {
+            "no rule matches: the permission mode decides (Claude Code asks)".into()
+        },
     }
 }
 

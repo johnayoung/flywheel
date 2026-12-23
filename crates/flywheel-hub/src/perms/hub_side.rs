@@ -382,7 +382,7 @@ impl Hub {
             let covered = rules
                 .iter()
                 .filter_map(|r| rule::Rule::parse_any(r))
-                .any(|r| rule::covers(&r, &request.target, &anchors));
+                .any(|r| rule::allows(&r, &request.target, &anchors));
             if !covered {
                 notes.push(
                     "these rules do not cover the request the agent is blocked on".to_owned(),
@@ -491,7 +491,7 @@ impl Hub {
         if let Some(request) = record.and_then(|r| self.perms_request(r, folder)) {
             if !rules
                 .iter()
-                .any(|r| gemini::covers(r, &request.target, &anchors))
+                .any(|r| gemini::allows(r, &request.target, &anchors))
             {
                 notes.push(
                     "these rules do not cover the request the agent is blocked on".to_owned(),

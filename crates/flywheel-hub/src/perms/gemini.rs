@@ -88,6 +88,10 @@ pub fn covers(raw: &str, target: &Target, anchors: &Anchors) -> bool {
     read(raw).is_some_and(|rules| rules.iter().any(|r| rule::covers(r, target, anchors)))
 }
 
+pub fn allows(raw: &str, target: &Target, anchors: &Anchors) -> bool {
+    covers(raw, target, anchors) && !rule::opens_file(target)
+}
+
 pub fn subsumes(broad: &str, narrow: &str, anchors: &Anchors) -> bool {
     if broad.trim() == narrow.trim() {
         return true;
@@ -172,7 +176,8 @@ pub fn decide(source: &claude::Source, target: &Target, anchors: &Anchors) -> De
     ]
     .into_iter()
     .find_map(|(outcome, list)| {
-        let rule = list.iter().find(|r| covers(r, target, anchors))?;
+        let holds = if outcome == "allow" { allows } else { covers };
+        let rule = list.iter().find(|r| holds(r, target, anchors))?;
         Some((outcome, rule.clone()))
     });
     let Some((outcome, rule)) = found else {

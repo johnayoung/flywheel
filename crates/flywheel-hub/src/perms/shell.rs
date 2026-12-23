@@ -12,6 +12,13 @@ pub struct Part {
     pub substitution: bool,
     pub heredoc: bool,
     pub redirect: bool,
+    pub opens_file: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    File,
+    Delimiter,
 }
 
 struct Lexer<'a> {
@@ -20,7 +27,7 @@ struct Lexer<'a> {
     part: Part,
     part_start: usize,
     word: Option<(usize, String, bool)>,
-    want_target: bool,
+    want_target: Option<Target>,
 }
 
 impl Lexer<'_> {
@@ -30,25 +37,42 @@ impl Lexer<'_> {
 
     fn finish_word(&mut self, end: usize) {
         if let Some((start, text, quoted)) = self.word.take() {
-            if self.want_target {
-                self.want_target = false;
-            } else {
-                let raw = self.line[start..end].to_owned();
-                self.part.words.push(Word { raw, text, quoted });
+            match self.want_target.take() {
+                Some(Target::File) => self.part.opens_file |= text != "/dev/null",
+                Some(Target::Delimiter) => {}
+                None => {
+                    let raw = self.line[start..end].to_owned();
+                    self.part.words.push(Word { raw, text, quoted });
+                }
             }
         }
     }
 
+    fn open_file(&mut self) {
+        self.part.redirect = true;
+        self.part.opens_file |= self.want_target == Some(Target::File);
+        self.want_target = Some(Target::File);
+    }
+
     fn finish_part(&mut self, end: usize, next: usize) {
         self.finish_word(end);
+        self.part.opens_file |= self.want_target.take() == Some(Target::File);
         let mut part = std::mem::take(&mut self.part);
         part.raw = self.line[self.part_start..end].trim().to_owned();
         if !part.raw.is_empty() || !part.words.is_empty() {
             self.parts.push(part);
         }
-        self.want_target = false;
         self.part_start = next;
     }
+}
+
+fn descriptor(rest: &[(usize, char)]) -> Option<usize> {
+    let digits = rest.iter().take_while(|c| c.1.is_ascii_digit()).count();
+    let end = digits + usize::from(rest.get(digits).is_some_and(|c| c.1 == '-'));
+    let ended = rest
+        .get(end)
+        .is_none_or(|c| c.1.is_whitespace() || ";&|<>()".contains(c.1));
+    (end > 0 && ended).then_some(end)
 }
 
 pub fn split(line: &str) -> Result<Vec<Part>, String> {
@@ -60,7 +84,7 @@ pub fn split(line: &str) -> Result<Vec<Part>, String> {
         part: Part::default(),
         part_start: 0,
         word: None,
-        want_target: false,
+        want_target: None,
     };
     let mut i = 0usize;
     while i < chars.len() {
@@ -156,8 +180,7 @@ pub fn split(line: &str) -> Result<Vec<Part>, String> {
             '|' => lx.finish_part(at, end_of(i + 1)),
             '&' if next == Some('>') => {
                 lx.finish_word(at);
-                lx.part.redirect = true;
-                lx.want_target = true;
+                lx.open_file();
                 i += 2;
                 if chars.get(i).is_some_and(|c| c.1 == '>') {
                     i += 1;
@@ -174,8 +197,10 @@ pub fn split(line: &str) -> Result<Vec<Part>, String> {
                     lx.finish_word(at);
                 }
                 let mut j = i + 1;
+                let mut target = Target::File;
                 if c == '<' && chars.get(j).is_some_and(|c| c.1 == '<') {
                     lx.part.heredoc = true;
+                    target = Target::Delimiter;
                     j += 1;
                     if chars.get(j).is_some_and(|c| c.1 == '<') {
                         j += 1;
@@ -184,22 +209,17 @@ pub fn split(line: &str) -> Result<Vec<Part>, String> {
                     lx.part.substitution = true;
                 } else if c == '>' && chars.get(j).is_some_and(|c| c.1 == '>' || c.1 == '|') {
                     j += 1;
-                }
-                if chars.get(j).is_some_and(|c| c.1 == '&') {
+                } else if chars.get(j).is_some_and(|c| c.1 == '&') {
                     j += 1;
-                    while chars
-                        .get(j)
-                        .is_some_and(|c| c.1.is_ascii_digit() || c.1 == '-')
-                    {
-                        j += 1;
+                    if let Some(end) = descriptor(&chars[j..]) {
+                        i = j + end;
+                        continue;
                     }
-                    i = j;
-                    continue;
                 }
-                if !lx.part.heredoc {
-                    lx.part.redirect = true;
+                match target {
+                    Target::File => lx.open_file(),
+                    Target::Delimiter => lx.want_target = Some(target),
                 }
-                lx.want_target = true;
                 i = j;
                 continue;
             }

@@ -1019,6 +1019,17 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     const offered = pending.kind || session.kind;
     agent.replaceChildren(...agents.list.map(({ kind, label }) => el("option", { value: kind, textContent: label })));
     agent.value = offered;
+    const list = (kind, login) => {
+      const from = { base: ctx.machinePrefix(session.machine), kind, account: login };
+      const listing = ++modelsSeq;
+      window.FwHubModels.load(ctx.api, from, (entry) => {
+        if (listing !== modelsSeq) return false;
+        models.show(entry);
+        return true;
+      });
+    };
+    const account = ctx.$("#sc-account");
+    account.onchange = () => list(agent.value, account.value || (agent.value === session.kind ? session.account || "" : ""));
     const sync = () => {
       const kind = agent.value;
       const same = kind === session.kind;
@@ -1026,13 +1037,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       models.setDefault(asked ? null : same ? "same as before" : "its default");
       models.show(null);
       models.set(asked);
-      const from = { base: ctx.machinePrefix(session.machine), kind, account: same ? session.account || "" : "" };
-      const listing = ++modelsSeq;
-      window.FwHubModels.load(ctx.api, from, (entry) => {
-        if (listing !== modelsSeq) return false;
-        models.show(entry);
-        return true;
-      });
+      list(kind, same ? session.account || "" : "");
       ctx.$("#sc-runs-hint").textContent = same
         ? "Continues with the old session's options."
         : `${agents.label(kind)} starts on its own login and model, with permissions no wider than ${session.name}'s.`;

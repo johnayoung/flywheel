@@ -149,6 +149,36 @@ try {
   const sheetShown = await page.evaluate(() => ({ open: document.querySelector("#dlg-successor").open, title: document.querySelector("#sc-title").textContent, from: document.querySelector("#sc-from").textContent }));
   check(!lazyBefore && sheetShown.open && sheetShown.title === "Start the requested session" && /asks to start a claude session/.test(sheetShown.from), `Review opens the start sheet from the lazily loaded module (${JSON.stringify(sheetShown)})`);
   await page.evaluate(() => document.querySelector("#dlg-successor").close());
+  const byLogin = await page.evaluate(async () => {
+    const asked = [];
+    const answer = async (method, url) => {
+      const query = new URL(url, location.origin).searchParams;
+      if (url.startsWith("/api/models")) {
+        asked.push(query.get("account"));
+        const id = `opus-of-${query.get("account")}`;
+        return { agents: [{ kind: "claude", models: [{ id, label: id }], refreshing: false }] };
+      }
+      const accounts = ["work", "home"].map((name) => ({ name, signed_in: true }));
+      return { agents: [{ kind: "claude", supported: true, accounts }], accounts };
+    };
+    const ctx = { $: (at) => document.querySelector(at), api: answer, machinePrefix: () => "" };
+    const settled = async (ready) => {
+      for (let i = 0; i < 100 && !ready(); i++) await new Promise((r) => setTimeout(r, 50));
+    };
+    const models = () => [...ctx.$("#sc-model").options].map((o) => o.value).filter(Boolean);
+    const flow = window.FwHubNeedsFlow({ el, ctx });
+    flow.review({ id: "s", name: "old", kind: "claude", account: "work" }, { id: "h", prompt: "go on" }, false);
+    const login = ctx.$("#sc-account");
+    await settled(() => !login.disabled && models().includes("opus-of-work"));
+    const before = models();
+    login.value = "home";
+    login.dispatchEvent(new Event("change"));
+    await settled(() => models().includes("opus-of-home"));
+    const after = models();
+    ctx.$("#dlg-successor").close();
+    return { asked, before, after };
+  });
+  check(byLogin.before.join() === "opus-of-work" && byLogin.after.join() === "opus-of-home", `handoff sheet: another login lists its own models (${JSON.stringify(byLogin)})`);
   const cold = await desk.newPage();
   const deletes = [];
   cold.on("request", (r) => {

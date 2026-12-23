@@ -288,10 +288,7 @@ impl Hub {
             }
         }
         self.refresh_parents();
-        match self
-            .store()
-            .move_watches(from, to, crate::watch::MAX_PER_OWNER)
-        {
+        match self.pass_watches(from, to) {
             Ok(moved) => {
                 for watch in &moved {
                     self.log_hub_event(

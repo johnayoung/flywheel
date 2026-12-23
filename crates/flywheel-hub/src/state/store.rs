@@ -14,6 +14,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Default)]
+pub struct MovedWatches {
+    pub watches: Vec<crate::watch::Watch>,
+    pub joined: Vec<(crate::watch::Watch, String)>,
+}
+
 #[derive(Debug)]
 pub struct HubStore {
     path: PathBuf,
@@ -971,28 +977,54 @@ impl HubStore {
         per_owner: usize,
         per_hub: usize,
     ) -> Result<(), StateError> {
+        self.replace_watches(watch, &[], per_owner, per_hub)
+            .map(|_| ())
+    }
+
+    pub fn replace_watches(
+        &mut self,
+        mut watch: crate::watch::Watch,
+        gone: &[String],
+        per_owner: usize,
+        per_hub: usize,
+    ) -> Result<crate::watch::Watch, StateError> {
         self.session(&watch.owner)?;
+        let previous = self.doc.watches.clone();
+        self.doc.watches.retain(|w| !gone.contains(&w.id));
+        if let Some(at) = previous
+            .iter()
+            .filter(|w| gone.contains(&w.id))
+            .map(|w| w.cursor)
+            .min()
+        {
+            watch.cursor = watch.cursor.min(at);
+        }
+        if let Err(full) = self.room_for_watch(&watch.owner, per_owner, per_hub) {
+            self.doc.watches = previous;
+            return Err(full);
+        }
+        self.doc.watches.push(watch.clone());
+        self.save_or_rollback(|doc| doc.watches = previous)?;
+        Ok(watch)
+    }
+
+    fn room_for_watch(
+        &self,
+        owner: &str,
+        per_owner: usize,
+        per_hub: usize,
+    ) -> Result<(), StateError> {
         if self.doc.watches.len() >= per_hub {
             return Err(StateError::Conflict(format!(
                 "the hub holds {per_hub} watches already: remove some first"
             )));
         }
-        if self
-            .doc
-            .watches
-            .iter()
-            .filter(|w| w.owner == watch.owner)
-            .count()
-            >= per_owner
-        {
+        if self.doc.watches.iter().filter(|w| w.owner == owner).count() >= per_owner {
             return Err(StateError::Conflict(format!(
                 "that session has {per_owner} watches already: remove some first"
             )));
         }
-        self.doc.watches.push(watch);
-        self.save_or_rollback(|doc| {
-            doc.watches.pop();
-        })
+        Ok(())
     }
 
     pub fn changes(&self) -> &[crate::changes::Change] {
@@ -1118,13 +1150,13 @@ impl HubStore {
         from: &str,
         to: &str,
         per_owner: usize,
-    ) -> Result<Vec<crate::watch::Watch>, StateError> {
+    ) -> Result<MovedWatches, StateError> {
         let previous = self.doc.watches.clone();
         let previous_queue = self.doc.queues.get(from).cloned();
         let armer = self.session_name_or_id(from);
         let mut room =
             per_owner.saturating_sub(self.doc.watches.iter().filter(|w| w.owner == to).count());
-        let mut moved = Vec::new();
+        let mut moved = MovedWatches::default();
         let mut kept = Vec::with_capacity(self.doc.watches.len());
         for mut watch in std::mem::take(&mut self.doc.watches) {
             if watch.owner != from {
@@ -1144,20 +1176,23 @@ impl HubStore {
                     item.text = watch.text(batch);
                 }
             }
-            let duplicate = watch.time.is_none()
-                && kept
-                    .iter()
-                    .chain(previous.iter())
-                    .any(|w: &crate::watch::Watch| {
-                        w.owner == to
-                            && w.time.is_none()
-                            && (w.filter == watch.filter
-                                || (children && w.filter.children.as_deref() == Some(to)))
-                    });
-            if duplicate || room == 0 {
-                if !duplicate {
-                    kept.push(watch);
-                }
+            let twin = kept
+                .iter()
+                .chain(previous.iter())
+                .filter(|_| watch.time.is_none())
+                .find(|w: &&crate::watch::Watch| {
+                    w.owner == to
+                        && w.time.is_none()
+                        && (w.filter == watch.filter
+                            || (children && w.filter.children.as_deref() == Some(to)))
+                })
+                .map(|w| w.id.clone());
+            if let Some(twin) = twin {
+                moved.joined.push((watch, twin));
+                continue;
+            }
+            if room == 0 {
+                kept.push(watch);
                 continue;
             }
             room -= 1;
@@ -1166,7 +1201,7 @@ impl HubStore {
                 watch.inherited_from.get_or_insert_with(|| armer.clone());
             }
             watch.batch = None;
-            moved.push(watch.clone());
+            moved.watches.push(watch.clone());
             kept.push(watch);
         }
         self.doc.watches = kept;
@@ -1181,6 +1216,19 @@ impl HubStore {
             }
         })?;
         Ok(moved)
+    }
+
+    pub fn rewind_watch(&mut self, id: &str, cursor: i64) -> Result<(), StateError> {
+        let Some(at) = self
+            .doc
+            .watches
+            .iter()
+            .position(|w| w.id == id && w.cursor > cursor)
+        else {
+            return Ok(());
+        };
+        let previous = std::mem::replace(&mut self.doc.watches[at].cursor, cursor);
+        self.save_or_rollback(move |doc| doc.watches[at].cursor = previous)
     }
 
     pub fn set_watch_cursors(&mut self, cursors: &[(String, i64)]) -> Result<(), StateError> {

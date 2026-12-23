@@ -2551,6 +2551,39 @@ async fn a_replaced_leads_successor_hears_its_children() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_that_finishes_just_before_its_lead_is_replaced_reaches_the_successor() {
+    let mut hub = TestHub::start().await;
+    let top = hub.claude("top", None, json!({})).await;
+    hub.policy(&top, "allowed").await;
+    let lead = hub.claude("lead", Some(&top), json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let kid = hub.claude("kid", Some(&lead), json!({})).await;
+    for agent in [&top, &lead, &kid] {
+        agent.turn().await;
+    }
+    kid.hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    top.ok(
+        "replace_session",
+        json!({"to": "lead", "name": "lead-2", "prompt": "Carry on.", "final_prompt": "Wrap up."}),
+    )
+    .await;
+    lead.typed_has("Wrap up.").await;
+    kid.hook(
+        "Stop",
+        json!({"last_assistant_message": "Outcome: done, branch kid at abc. Merge it?"}),
+    )
+    .await;
+    lead.turn().await;
+    hub.gone(&lead.id).await;
+    let next = hub.named("lead-2").await.expect("the successor started");
+    let next = hub.agent(&next);
+    next.env(None).await;
+    next.turn().await;
+    next.typed_has("Outcome: done, branch kid at abc").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_waits_for_a_lead_goes_to_its_successor() {
     let mut hub = TestHub::start().await;
     let top = hub.claude("top", None, json!({})).await;

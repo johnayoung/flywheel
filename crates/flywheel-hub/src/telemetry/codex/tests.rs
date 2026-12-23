@@ -109,9 +109,14 @@ fn a_subagent_is_counted_and_its_tools_do_not_end_the_turn() {
 #[test]
 fn a_native_question_outlives_the_stop_and_ends_at_the_next_prompt() {
     let mut run = Capture::open("native-question");
+    assert!(run.after("UserPromptSubmit").ask.is_none());
+    let working = run.after("PreToolUse");
+    assert_eq!(working.status, "working");
+    let shown = working.ask.expect("the question shows when it is asked");
     let stopped = run.after("Stop");
     assert_eq!(stopped.status, "asking");
     let ask = stopped.ask.unwrap();
+    assert_eq!(ask, shown, "one question from the asking to the answer");
     assert_eq!((ask.kind, ask.questions.len()), (AskKind::Answer, 1));
     let question = &ask.questions[0];
     assert_eq!(question.text, "Tea or coffee?");

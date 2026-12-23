@@ -494,7 +494,8 @@ function initials(name) {
 
 function askingNow(session) {
   const agent = agentStatus(session);
-  return !!(agent && agent.state === "asking");
+  const snap = agent && agent.status === "working" ? sessionTelemetry.get(session.id) : null;
+  return !!(agent && (agent.state === "asking" || (snap && snap.ask && snap.ask.live)));
 }
 
 function workspaceNeeds(workspaceId) {
@@ -504,7 +505,7 @@ function workspaceNeeds(workspaceId) {
     if (workspaceId && session.workspace_id !== workspaceId) continue;
     const agent = agentStatus(session);
     if (!agent) continue;
-    if (agent.status === "blocked" || (agent.status === "done" && askingNow(session))) out.blocked += 1;
+    if (agent.status === "blocked" || askingNow(session)) out.blocked += 1;
     else if (agent.status === "done" && !graded.has(session.id)) out.done += 1;
     else if (agent.status === "working") out.working += 1;
   }

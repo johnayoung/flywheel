@@ -789,6 +789,7 @@ impl SessionState {
                 context,
                 about,
                 dialog,
+                live,
             } => {
                 event.work = self.turn.clone();
                 if agent.is_none() {
@@ -805,6 +806,7 @@ impl SessionState {
                         context: context.clone(),
                         about: about.clone(),
                         source: if *dialog { ask::DIALOG } else { "declared" }.to_owned(),
+                        live: *live,
                         since: ts,
                     });
                     if *dialog {
@@ -1054,7 +1056,7 @@ impl SessionState {
                 .clone()
                 .or_else(|| ending.map(str::to_owned));
             return Some(Ask {
-                since: if started.is_some() {
+                since: if started.is_some() && !declared.live {
                     ts
                 } else {
                     declared.since
@@ -1076,6 +1078,7 @@ impl SessionState {
             context: inferred.context,
             about: None,
             source: "inferred".to_owned(),
+            live: false,
             since: ts,
         })
     }
@@ -1536,6 +1539,11 @@ impl SessionState {
             ask: match status {
                 "asking" => self.ask.clone(),
                 "blocked" if self.dialog.is_some() => self.dialog.clone(),
+                "working" => self
+                    .ask
+                    .clone()
+                    .filter(|ask| ask.live)
+                    .or_else(|| self.held.clone()),
                 _ => self.held.clone(),
             },
             unanswered: self.ask.clone().filter(|_| self.ended),

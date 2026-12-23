@@ -22,6 +22,8 @@ pub struct BroadcastRequest {
     pub recipients: Vec<String>,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(skip)]
+    pub into_turn: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,7 +297,7 @@ impl Hub {
         let mut results = Vec::with_capacity(targets.len() + refused.len());
         for (selector, record) in &targets {
             let mut result = TargetResult::about(selector, Some(record));
-            match self.send_or_queue(&record.id, &prompt) {
+            match self.send_or_queue_from(&record.id, &prompt, None, request.into_turn) {
                 Ok(Delivery::Pasted { .. }) => result.result = Outcome::Sent,
                 Ok(Delivery::Queued { item, why, pending }) => {
                     result.result = Outcome::Queued;

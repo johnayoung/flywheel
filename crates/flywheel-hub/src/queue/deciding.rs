@@ -56,10 +56,9 @@ pub(crate) fn mid_turn_key(item: &QueueItem, facts: &Facts) -> Option<Submit> {
     if item.when != When::Done || item.watch.is_some() {
         return None;
     }
-    let from = item.from.as_deref()?;
     if item.priority {
         steering.urgent
-    } else if steering.lead.as_deref() == Some(from) {
+    } else if item.from.is_some() && steering.lead == item.from {
         steering.plain
     } else {
         None

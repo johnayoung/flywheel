@@ -976,6 +976,85 @@ async fn codex_approval_prompts_block_until_answered() {
     hub.shutdown().await;
 }
 
+const CODEX_WORKING: &str = r#"printf '\033[2J\033[H\342\200\272 Ask Codex to do anything\r\n\r\n  ? for shortcuts\r\n'
+sleep 2
+printf '\033[2J\033[H\342\200\242 Working (0s \342\200\242 esc to interrupt)\r\n\r\n\342\200\272 '
+(i=0; while [ $i -le 400 ]; do sleep 0.3; printf '\0337\033[1;12H%ss\0338' $i; i=$((i+1)); done) &
+read line
+printf 'told %s' "$line"
+sleep 60"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_question_has_its_card_while_the_turn_works_and_the_answer_goes_into_it() {
+    let hub = TestHub::start("exec cat", CODEX_WORKING).await;
+    let workspace = hub
+        .post(
+            "/api/workspaces",
+            json!({ "name": "codex", "repos": [hub.repo()] }),
+        )
+        .await;
+    let mut events = hub.events("phone").await;
+    next_event(&mut events, "snapshot").await;
+    let session = hub
+        .post(
+            "/api/sessions",
+            json!({ "workspace_id": workspace["id"], "kind": "codex", "cols": 100, "rows": 30 }),
+        )
+        .await;
+    let sid = session["id"].as_str().unwrap().to_owned();
+    let (_, env) = launched(&hub, "codex").await;
+    status_becomes(&mut events, &sid, "idle").await;
+    status_becomes(&mut events, &sid, "working").await;
+    let captured = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/codex/hooks/native-question.jsonl"),
+    )
+    .unwrap();
+    for line in captured.lines() {
+        let line: Value = serde_json::from_str(line).unwrap();
+        let event = line["event"].as_str().unwrap();
+        send(&env, "codex", event, None, Some(line["payload"].clone())).unwrap();
+        if event == "PreToolUse" {
+            break;
+        }
+    }
+    let card =
+        support::eventually_async("the question's card", Duration::from_secs(20), async || {
+            let holds = hub.get("/api/holds").await;
+            holds["groups"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|group| group["holds"].as_array())
+                .flatten()
+                .find(|h| h["session"] == sid.as_str())
+                .cloned()
+                .ok_or_else(|| holds.to_string())
+        })
+        .await;
+    assert_eq!(card["question"], "Tea or coffee?", "{card}");
+    assert_eq!(
+        hub.get(&format!("/api/sessions/{sid}")).await["agent"]["status"],
+        "working"
+    );
+    let done = hub
+        .post(
+            "/api/holds/answer",
+            json!({ "holds": [card["id"]], "answer": "Tea", "overrides": {} }),
+        )
+        .await;
+    assert_eq!(done["results"][0]["ok"], true, "{done}");
+    assert_eq!(done["results"][0]["said"], "sent", "{done}");
+    screen_shows(&hub, &sid, "told ").await;
+    assert_eq!(
+        hub.get(&format!("/api/sessions/{sid}")).await["agent"]["status"],
+        "working"
+    );
+    let queue = hub.get(&format!("/api/sessions/{sid}/queue")).await;
+    assert_eq!(queue["items"][0]["state"], "delivered", "{queue}");
+    hub.shutdown().await;
+}
+
 const CODEX_NEAR_LIMIT: &str = r#"composer() {
   printf '\033[2J\033[H\342\200\272 \033[2mAsk Codex to do anything\033[0m\r\n\r\n  ? for shortcuts\r\n'
 }

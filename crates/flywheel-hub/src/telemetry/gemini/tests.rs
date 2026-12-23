@@ -458,3 +458,33 @@ fn an_idle_line_no_stop_follows_ends_the_turn_and_newer_work_does_not() {
     assert_eq!(names(&track.lost_end(late, false)), ["Stop"]);
     assert!(track.lost_end(late, false).is_empty(), "once");
 }
+
+#[test]
+fn esc_before_the_first_working_line_is_an_interrupt_when_the_next_prompt_comes() {
+    let cut = Screen {
+        cut: true,
+        ..Screen::BLANK
+    };
+    let mut track = Track::default();
+    prompted(&mut track, "first");
+    let idle = status("idle", false);
+    assert!(track.status(&idle["payload"], cut).is_empty());
+    let late = Instant::now() + LOST_AFTER;
+    assert_eq!(names(&track.clone().lost_end(late, false)), [INTERRUPT]);
+    assert!(track.status(&idle["payload"], Screen::BLANK).is_empty());
+    assert_eq!(
+        names(&prompted(&mut track, "second")),
+        [INTERRUPT, "UserPromptSubmit"]
+    );
+
+    let mut track = Track::default();
+    prompted(&mut track, "first");
+    track.status(&idle["payload"], cut);
+    feed(&mut track, &status("working", false));
+    track.status(&idle["payload"], Screen::BLANK);
+    assert_eq!(
+        names(&prompted(&mut track, "second")),
+        ["Stop", "UserPromptSubmit"],
+        "a line left from the turn before does not count once this one worked"
+    );
+}

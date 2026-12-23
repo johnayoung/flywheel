@@ -1,0 +1,18 @@
+      35 36 37 38 39 40 41 42 43 44 45 46 47
+      48 49 50…)
+  ⎿  Waiting…
+
+────────────────────────────────────────────
+ Bash command
+ Print numbers 1 through 1100 with python3
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ (value cannot be shown in full — approval
+ withheld; one-time options only)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ tab to amend · esc to cancel

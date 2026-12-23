@@ -20,7 +20,9 @@ window.FwHubPrompt = (function () {
         continue;
       }
       const next = run[0];
-      if (option.n === next.n - 1 && next.index - option.index <= 4) run.unshift(option);
+      const apart = next.index - option.index;
+      const described = () => lines.slice(option.index + 1, next.index).every((line) => /^\s{4,}\S/.test(line));
+      if (option.n === next.n - 1 && (apart <= 4 || (apart <= 14 && described()))) run.unshift(option);
       else if (run[0].n === 1) break;
       else run = [option];
     }
@@ -99,7 +101,8 @@ window.FwHubPrompt = (function () {
     if (lines.some((line) => /^\s*do you want to allow claude to\b/i.test(line))) return true;
     for (let i = lines.length - 1; i >= 0; i--) {
       if (!lines[i].trim() || GEMINI_STATUS.test(lines[i])) continue;
-      return !NOT_PERMISSION_FOOTER.some((re) => re.test(lines[i]));
+      const wrapped = `${(lines[i - 1] || "").trimEnd()} ${lines[i].trim()}`;
+      return !NOT_PERMISSION_FOOTER.some((re) => re.test(lines[i]) || re.test(wrapped));
     }
     return true;
   }
@@ -120,6 +123,25 @@ window.FwHubPrompt = (function () {
         return !!shown && !!label && (label.startsWith(shown) || shown.startsWith(label));
       });
     }) || null;
+  }
+
+  function unwrap(rows, width) {
+    const inner = rows.map((line) => (/^\s*│/.test(line) ? line.replace(/^\s*│ ?/, "") : line).trimEnd());
+    return inner.reduce((out, text, i) => {
+      const next = /^\s*│/.test(rows[i]) ? text : text.trim();
+      const before = rows[i - 1].trimEnd();
+      const token = /\S*$/.exec(before)[0].length + /^\S*/.exec(next)[0].length;
+      const joins = next.startsWith(" ") || (before.length + 1 >= width && token + 4 >= width);
+      return `${out}${joins ? "" : " "}${next}`;
+    }).trim();
+  }
+  function claudeAsks(lines, last, width) {
+    const gutter = /^\s*│/.test(lines[last]);
+    let first = last;
+    while (first > 0 && last - first < 11 && bare(lines[first - 1]) && /^\s*│/.test(lines[first - 1]) === gutter) first -= 1;
+    if (gutter) return unwrap(lines.slice(first, last + 1), width);
+    while (first < last && !/^\s*do you want to\b/i.test(lines[first])) first += 1;
+    return first < last ? unwrap(lines.slice(first, last + 1), width) : "";
   }
 
   const GEMINI_FOOTER = /↑\/↓|\besc\s+skip\b/i;
@@ -166,15 +188,15 @@ window.FwHubPrompt = (function () {
       };
     }
     if (!run) return null;
+    const width = Math.max(...lines.map((l) => l.trimEnd().length));
     let question = "";
     for (let i = run[0].index - 1; i >= Math.max(0, run[0].index - 4); i--) {
       const text = lines[i].replace(/[─-╿|]/g, "").trim();
       if (text) {
-        question = text;
+        question = claudeAsks(lines, i, width) || text;
         break;
       }
     }
-    const width = Math.max(...lines.map((l) => l.trimEnd().length));
     if (kind === "codex") for (const option of run) option.text = option.text.split(/\s{3,}/)[0];
     for (const option of run) option.first = option.text;
     run.forEach((option, i) => {
@@ -220,7 +242,7 @@ window.FwHubPrompt = (function () {
     };
   }
 
-  return { parse, asksPermission };
+  return { parse, asksPermission, unwrap };
 })();
 
 window.FwHubMobile = function (ctx) {
@@ -626,11 +648,11 @@ window.FwHubMobile = function (ctx) {
     });
     if (rules.length < 2) return "";
     const [a, b] = rules.slice(-2);
-    for (let i = a + 1; i < b; i++) {
-      const text = lines[i].trim();
-      if (text) return text.length > 120 ? `${text.slice(0, 119)}…` : text;
-    }
-    return "";
+    const rows = lines.slice(a + 1, b).filter((line) => line.trim());
+    const text = !rows.length ? "" : /^\s*│/.test(rows[0])
+      ? window.FwHubPrompt.unwrap(rows, lines[a].trim().length)
+      : rows[0].trim();
+    return text.length > 120 ? `${text.slice(0, 119)}…` : text;
   }
 
   let quickTimer = 0;

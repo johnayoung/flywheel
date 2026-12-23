@@ -1,0 +1,19 @@
+     hared-configuration/of-the-integration-
+     environment/connection_settings_for_the
+     _staging_cluster.toml
+
+────────────────────────────────────────────
+ Read file
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Read(/home/flywheelqa/.flywheel/hub/artifa
+ cts/0123456789abcdef0123456789abcdef/scrat
+ ch/cap/outside/a-rather-long-directory-nam
+ e-for-the-shared-configuration/of-the-inte
+ gration-environment/connection_settings_fo
+ r_the_staging_cluster.toml)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend

@@ -1,0 +1,28 @@
+  Read 1 file (ctrl+o to expand)
+
+● Update(packages/orchestration-…/transaction_coordinator_repository_adapter.py)
+
+────────────────────────────────────────────────────────────────────────────────
+ Edit file
+ │ packages/orchestration-service/src/integration/adapters/persistence/transact
+ │ ion_coordinator_repository_adapter.py
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 1  line 1
+ 2  line 2
+ 3 -line 3
+ 3 +The quick brown fox jumps over the lazy dog while a patient farmer watches f
+   +rom the wooden porch, counting clouds drifting slowly across the wide blue s
+   +ky above the quiet green valley until evening arrives.
+ 4  line 4
+ 5  line 5
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to make this edit to
+ transaction_coordinator_repository_adapter.py?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file edits and common file
+      commands) for this session (shift+tab)
+   3. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

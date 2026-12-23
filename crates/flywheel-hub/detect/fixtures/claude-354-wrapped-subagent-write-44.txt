@@ -1,0 +1,25 @@
+  what it did once it finishes.
+
+✻ Waiting for 1 background agent to finish
+
+────────────────────────────────────────────
+ Create     · from the general-purpose
+ file       agent
+ │ packages/orchestration-service/src/integ
+ │ ration/adapters/persistence/written_by_a
+ │ _subagent_with_a_long_file_name.py
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+  1 # written by a subagent
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to create written_by_a_subagen
+ t_with_a_long_file_name.py?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits
+      (auto-approve file edits and common
+      file commands) for this session
+      (shift+tab)
+   3. No
+
+ tab to amend · ctrl+x ctr… · esc to cancel

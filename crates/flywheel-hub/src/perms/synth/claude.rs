@@ -46,83 +46,353 @@ fn is_rule_line(line: &str, c: char) -> bool {
     t.chars().count() >= 20 && t.chars().all(|x| x == c)
 }
 
-pub fn from_screen(rows: &[String], cwd: &Path) -> Option<Request> {
-    let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
-    let last = rows.iter().rposition(|r| !r.trim().is_empty())?;
-    let footer = (last.saturating_sub(4)..=last)
-        .rev()
-        .find(|&i| rows[i].to_lowercase().contains("esc to cancel"))?;
-    let top = rows[..footer].iter().rposition(|r| is_rule_line(r, '─'))?;
-    let body: Vec<&str> = rows[top + 1..footer].to_vec();
-    let mut lines = body.iter().copied().filter(|l| !l.trim().is_empty());
-    let header = lines.next()?.trim();
-    match header {
-        "Bash command" => {
-            let dashes: Vec<usize> = body
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| is_rule_line(l, '╌'))
-                .map(|(i, _)| i)
-                .collect();
-            let (&a, &b) = (dashes.first()?, dashes.get(1)?);
-            let command: Vec<&str> = body[a + 1..b]
-                .iter()
-                .map(|l| l.strip_prefix(' ').unwrap_or(l))
-                .collect();
-            let command = command.join("\n").trim().to_owned();
-            (!command.is_empty()).then(|| {
-                Request::new(
-                    SessionKind::Claude,
-                    "Bash".into(),
-                    Target::Command { command },
-                    "screen",
-                )
-            })
+const WRAP_SLACK: usize = 2;
+
+const GUTTER: char = '│';
+
+const HEADERS: [&str; 5] = [
+    "Bash command",
+    "Create file",
+    "Edit file",
+    "Overwrite file",
+    "Read file",
+];
+
+fn header_of<'a>(rows: &[&'a str]) -> (&'a str, usize) {
+    let title = rows[0];
+    let Some(at) = title.find("· from ") else {
+        let title = title.trim();
+        return (title.split("   ").next().unwrap_or(title).trim(), 1);
+    };
+    let mut header = title[..at].trim();
+    let column = title[..at].chars().count();
+    let mut used = 1;
+    for row in &rows[1..] {
+        let left: String = row.chars().take(column).collect();
+        let whole = format!("{header} {}", left.trim());
+        if row.trim().is_empty() {
+            break;
+        } else if left.trim().is_empty() {
+            used += 1;
+        } else if let Some(known) = HEADERS.iter().find(|h| **h == whole) {
+            header = known;
+            used += 1;
+        } else {
+            break;
         }
-        "Create file" | "Edit file" | "Overwrite file" => {
-            let path = lines.next()?.trim();
-            Some(Request::new(
-                SessionKind::Claude,
-                if header == "Edit file" {
-                    "Edit"
+    }
+    (header, used)
+}
+
+struct Dialog<'a> {
+    header: &'a str,
+    body: Vec<&'a str>,
+    width: usize,
+}
+
+impl<'a> Dialog<'a> {
+    fn on(rows: &'a [String]) -> Option<Self> {
+        let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
+        let last = rows.iter().rposition(|r| !r.trim().is_empty())?;
+        let footer = (last.saturating_sub(4)..=last)
+            .rev()
+            .find(|&i| rows[i].to_lowercase().contains("esc to cancel"))?;
+        let top = rows[..footer].iter().rposition(|r| is_rule_line(r, '─'))?;
+        let width = rows[top].trim().chars().count();
+        let title = top
+            + 1
+            + rows[top + 1..footer]
+                .iter()
+                .position(|r| !r.trim().is_empty())?;
+        let (header, rest) = header_of(&rows[title..footer]);
+        Some(Self {
+            header,
+            body: rows[title + rest..footer].to_vec(),
+            width,
+        })
+    }
+
+    fn framed(&self) -> Option<Text<'a>> {
+        let edge = |l: &&str| is_rule_line(l, '╌');
+        let first = self.body.iter().position(&edge)?;
+        let last = self.body.iter().rposition(edge)?;
+        (first < last).then(|| Text::of(&self.body[first + 1..last], self.width))
+    }
+
+    fn named(&self) -> Text<'a> {
+        let from = self
+            .body
+            .iter()
+            .position(|l| !l.trim().is_empty())
+            .unwrap_or(self.body.len());
+        let rows: Vec<&str> = self.body[from..]
+            .iter()
+            .copied()
+            .take_while(|l| !l.trim().is_empty() && !is_rule_line(l, '╌'))
+            .collect();
+        let gutter: Vec<&str> = rows
+            .iter()
+            .copied()
+            .filter(|l| l.trim_start().starts_with(GUTTER))
+            .collect();
+        match (gutter.is_empty(), rows.first()) {
+            (false, _) => Text::of(&gutter, self.width),
+            (true, Some(first)) => Text::of(&[*first], self.width),
+            (true, None) => Text::of(&[], self.width),
+        }
+    }
+
+    fn asks_about(&self, name: &str) -> bool {
+        let Some(at) = self
+            .body
+            .iter()
+            .position(|l| l.trim_start().starts_with("Do you want to "))
+        else {
+            return false;
+        };
+        let asked: String = self.body[at..]
+            .iter()
+            .take_while(|l| !l.trim().is_empty() && !l.contains("1. Yes"))
+            .flat_map(|l| l.chars())
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let name: String = name.chars().filter(|c| !c.is_whitespace()).collect();
+        ["createfile", "create", "makethiseditto", "overwrite"]
+            .iter()
+            .any(|verb| asked == format!("Doyouwantto{verb}{name}?"))
+    }
+
+    fn url(&self) -> Option<Text<'a>> {
+        let starts = |l: &str| {
+            let l = l.trim_start().trim_start_matches(GUTTER).trim_start();
+            let l = l.strip_prefix("url:").map_or(l, str::trim_start);
+            l.starts_with("https://") || l.starts_with("http://")
+        };
+        let at = self.body.iter().position(|l| starts(l))?;
+        let gutter = self.body[at].trim_start().starts_with(GUTTER);
+        let mut rows = vec![self.body[at]];
+        for row in &self.body[at + 1..] {
+            let goes_on = if gutter {
+                row.trim_start().starts_with(GUTTER)
+            } else {
+                rows.last().is_some_and(|l| full(l, self.width))
+                    && !row.trim().is_empty()
+                    && !is_rule_line(row, '╌')
+                    && !row.trim_start().starts_with("prompt:")
+            };
+            if !goes_on {
+                break;
+            }
+            rows.push(row);
+        }
+        let mut text = Text::of(&rows, self.width);
+        if let Some(first) = text.rows.first_mut() {
+            first.0 = first
+                .0
+                .strip_prefix("url:")
+                .map_or(first.0, str::trim_start);
+        }
+        Some(text)
+    }
+}
+
+fn columns_of(row: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(row)
+}
+
+fn full(row: &str, width: usize) -> bool {
+    columns_of(row) + 1 >= width
+}
+
+struct Text<'a> {
+    rows: Vec<(&'a str, usize)>,
+    width: usize,
+}
+
+impl<'a> Text<'a> {
+    fn of(rows: &[&'a str], width: usize) -> Self {
+        let filled = || rows.iter().filter(|r| !r.trim().is_empty());
+        let gutter =
+            filled().next().is_some() && filled().all(|r| r.trim_start().starts_with(GUTTER));
+        let rows = rows
+            .iter()
+            .map(|row| {
+                let inner = if gutter {
+                    let inner = row.trim_start().strip_prefix(GUTTER).unwrap_or("");
+                    inner.strip_prefix(' ').unwrap_or(inner)
                 } else {
-                    "Write"
+                    row.strip_prefix(' ').unwrap_or(row)
+                };
+                (inner, columns_of(row))
+            })
+            .collect();
+        Self { rows, width }
+    }
+
+    fn joined(&self) -> String {
+        let mut text = String::new();
+        let mut before: Option<usize> = None;
+        for (row, columns) in &self.rows {
+            if let Some(used) = before {
+                let lead = row.chars().take_while(|c| c.is_whitespace()).count();
+                let word = row.split_whitespace().next().unwrap_or("");
+                let gap = lead.max(1);
+                let cut = columns_of(text.rsplit(char::is_whitespace).next().unwrap_or(""));
+                let filled = used + 1 >= self.width && cut + columns_of(word) + 4 >= self.width;
+                if row.is_empty() || used + gap + columns_of(word) < self.width {
+                    text.push('\n');
+                } else if lead == 0 && !filled {
+                    text.push(' ');
                 }
-                .into(),
-                Target::Edit {
-                    path: absolute(path, cwd),
-                },
-                "screen",
-            ))
+            }
+            text.push_str(row);
+            before = Some(*columns);
+        }
+        text.trim().to_owned()
+    }
+
+    fn says(&self, wanted: &str) -> bool {
+        let mut left = wanted.trim();
+        let mut before: Option<usize> = None;
+        for (row, columns) in &self.rows {
+            let row = row.trim_end();
+            if row.is_empty() {
+                continue;
+            }
+            let mut words = row.trim_start();
+            if let Some(used) = before {
+                let rest = left.trim_start();
+                let gap = &left[..left.len() - rest.len()];
+                let word = words.split_whitespace().next().unwrap_or("");
+                let same_row =
+                    used + gap.chars().count() + columns_of(word) + WRAP_SLACK < self.width;
+                let shown_apart = match gap {
+                    "" => words.len() == row.len() && used + 1 >= self.width,
+                    gap => gap.contains('\n') || !same_row,
+                };
+                if !shown_apart {
+                    return false;
+                }
+                left = rest;
+            }
+            loop {
+                let end = words.find(char::is_whitespace).unwrap_or(words.len());
+                let Some(rest) = left.strip_prefix(&words[..end]) else {
+                    return false;
+                };
+                left = rest;
+                words = words[end..].trim_start();
+                if words.is_empty() {
+                    break;
+                }
+                let rest = left.trim_start();
+                let gap = &left[..left.len() - rest.len()];
+                if gap.is_empty() || gap.contains('\n') {
+                    return false;
+                }
+                left = rest;
+            }
+            before = Some(*columns);
+        }
+        before.is_some() && left.is_empty()
+    }
+}
+
+fn read_path(framed: &Text<'_>) -> Option<String> {
+    let text = framed.joined();
+    let path = text.strip_prefix("Read(")?.strip_suffix(')')?;
+    (!path.is_empty()).then(|| path.to_owned())
+}
+
+pub fn from_screen(rows: &[String], cwd: &Path) -> Option<Request> {
+    let dialog = Dialog::on(rows)?;
+    let (tool, target) = match dialog.header {
+        "Bash command" => {
+            let command = dialog.framed()?.joined();
+            if command.is_empty() || command.starts_with(WITHHELD) {
+                return None;
+            }
+            ("Bash", Target::Command { command })
+        }
+        header @ ("Create file" | "Edit file" | "Overwrite file") => {
+            let path = dialog.named().joined();
+            if path.is_empty() || path.starts_with('…') {
+                return None;
+            }
+            let tool = if header == "Edit file" {
+                "Edit"
+            } else {
+                "Write"
+            };
+            let path = absolute(&path, cwd);
+            (tool, Target::Edit { path })
         }
         "Read file" => {
-            let path = lines
-                .find_map(|l| l.trim().strip_prefix("Read(")?.strip_suffix(')'))
-                .filter(|path| !path.is_empty())?;
-            Some(Request::new(
-                SessionKind::Claude,
-                "Read".into(),
-                Target::Read {
-                    path: absolute(path, cwd),
-                },
-                "screen",
-            ))
+            let path = absolute(&read_path(&dialog.framed()?)?, cwd);
+            ("Read", Target::Read { path })
         }
-        h if h.starts_with("Fetch") => {
-            let url = body
-                .iter()
-                .flat_map(|l| l.split_whitespace())
-                .find(|w| w.starts_with("https://") || w.starts_with("http://"))?;
-            Some(Request::new(
-                SessionKind::Claude,
-                "WebFetch".into(),
-                Target::Fetch {
-                    url: url.to_owned(),
-                },
-                "screen",
-            ))
+        header if header.starts_with("Fetch") => {
+            let url = dialog.url()?.joined();
+            let url = url.split_whitespace().next()?.to_owned();
+            ("WebFetch", Target::Fetch { url })
         }
-        _ => None,
+        _ => return None,
+    };
+    Some(Request::new(
+        SessionKind::Claude,
+        tool.into(),
+        target,
+        "screen",
+    ))
+}
+
+const WITHHELD: &str = "(value cannot be shown in full";
+
+pub fn cut_off(rows: &[String]) -> bool {
+    let Some(footer) = rows
+        .iter()
+        .rposition(|r| r.to_lowercase().contains("esc to cancel"))
+    else {
+        return false;
+    };
+    let hidden = |row: &String| {
+        row.trim()
+            .strip_prefix("↑ ")
+            .and_then(|r| r.split_once(" more line"))
+            .is_some_and(|(n, _)| n.chars().all(|c| c.is_ascii_digit()))
+    };
+    rows[footer.saturating_sub(4)..footer].iter().any(hidden) || Dialog::on(rows).is_none()
+}
+
+pub fn shows(rows: &[String], request: &Request, cwd: &Path) -> bool {
+    let Some(dialog) = Dialog::on(rows) else {
+        return false;
+    };
+    match (&request.target, dialog.header) {
+        (Target::Command { command }, "Bash command") => {
+            dialog.framed().is_some_and(|t| t.says(command))
+        }
+        (Target::Edit { path }, "Create file" | "Edit file" | "Overwrite file") => {
+            let shown = dialog.named().joined();
+            match shown.strip_prefix('…') {
+                Some(tail) => {
+                    !tail.is_empty()
+                        && path.to_string_lossy().ends_with(tail)
+                        && path
+                            .file_name()
+                            .is_some_and(|name| dialog.asks_about(&name.to_string_lossy()))
+                }
+                None => !shown.is_empty() && absolute(&shown, cwd) == *path,
+            }
+        }
+        (Target::Read { path }, "Read file") => dialog.framed().is_some_and(|text| {
+            read_path(&text).is_some_and(|shown| absolute(&shown, cwd) == *path)
+                || text.says(&format!("Read({})", path.display()))
+        }),
+        (Target::Fetch { url }, header) if header.starts_with("Fetch") => {
+            dialog.url().is_some_and(|text| text.says(url))
+        }
+        _ => false,
     }
 }
 

@@ -874,14 +874,7 @@ impl Hub {
         record: &SessionRecord,
         folder: &Folder,
         key: Option<&str>,
-    ) -> Result<
-        (
-            synth::Request,
-            std::sync::Arc<crate::pty::PtySession>,
-            Vec<String>,
-        ),
-        String,
-    > {
+    ) -> Result<(synth::Request, Dialog, Vec<String>), String> {
         let request = self
             .perms_request(record, folder)
             .ok_or("the agent is not blocked on a permission now: nothing to answer")?;
@@ -891,18 +884,28 @@ impl Hub {
         let pty = self
             .live_session(&record.id)
             .ok_or("the session has no terminal on this hub")?;
-        let rows = pty.screen_text(TextSource::Visible).lines;
-        let on_screen = synth::from_screen(record.kind, &rows, &folder.dir);
-        if !on_screen
-            .as_ref()
-            .is_some_and(|s| same_request(s, &request))
-        {
+        let mut dialog = Dialog { pty, grown: None };
+        let mut rows = dialog.rows();
+        let shown = match record.kind {
+            SessionKind::Claude => {
+                let shows = |rows: &[String]| synth::claude::shows(rows, &request, &folder.dir);
+                if !shows(&rows) && synth::claude::cut_off(&rows) {
+                    rows = dialog.whole(shows);
+                }
+                shows(&rows)
+            }
+            SessionKind::Codex | SessionKind::Gemini | SessionKind::Shell => {
+                synth::from_screen(record.kind, &rows, &folder.dir)
+                    .is_some_and(|s| same_request(&s, &request))
+            }
+        };
+        if !shown {
             return Err(
                 "the dialog on screen is not the request these rules were written for: answer it yourself"
                     .into(),
             );
         }
-        Ok((request, pty, rows))
+        Ok((request, dialog, rows))
     }
 
     pub(crate) fn perms_answer(
@@ -911,7 +914,7 @@ impl Hub {
         folder: &Folder,
         key: Option<&str>,
     ) -> (bool, String) {
-        let (request, pty, rows) = match self.perms_on_screen(record, folder, key) {
+        let (request, dialog, rows) = match self.perms_on_screen(record, folder, key) {
             Ok(found) => found,
             Err(why) => return (false, why),
         };
@@ -921,7 +924,7 @@ impl Hub {
                 "no plain \"Yes\" option on the screen: answer it yourself".into(),
             );
         };
-        match pty.write(keys.as_bytes().to_vec()) {
+        match dialog.pty.write(keys.as_bytes().to_vec()) {
             WriteOutcome::Queued => {
                 self.perms().clear_pending(&record.id);
                 self.record_decision(crate::hub::permission_decision(
@@ -944,7 +947,7 @@ impl Hub {
         folder: &Folder,
         key: &str,
     ) -> (bool, String) {
-        let (request, pty, rows) = match self.perms_on_screen(record, folder, Some(key)) {
+        let (request, dialog, rows) = match self.perms_on_screen(record, folder, Some(key)) {
             Ok(found) => found,
             Err(why) => return (false, why),
         };
@@ -954,7 +957,7 @@ impl Hub {
                 "no plain \"No\" option on the screen: answer it yourself".into(),
             );
         };
-        match pty.write(keys.into_bytes()) {
+        match dialog.pty.write(keys.into_bytes()) {
             WriteOutcome::Queued => {
                 self.perms().clear_pending(&record.id);
                 self.record_decision(crate::hub::permission_decision(record, &request, "no"));
@@ -1134,6 +1137,45 @@ pub fn no_key(kind: SessionKind, rows: &[String]) -> Option<String> {
 }
 
 pub fn yes_key(kind: SessionKind, rows: &[String]) -> Option<&'static str> {
+const WHOLE_ROWS: u16 = 240;
+const REDRAW_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+struct Dialog {
+    pty: std::sync::Arc<crate::pty::PtySession>,
+    grown: Option<(u16, u16)>,
+}
+
+impl Dialog {
+    fn rows(&self) -> Vec<String> {
+        self.pty.screen_text(TextSource::Visible).lines
+    }
+
+    fn whole(&mut self, shows: impl Fn(&[String]) -> bool) -> Vec<String> {
+        let (cols, rows) = self.pty.size();
+        if rows >= WHOLE_ROWS || self.pty.resize(cols, WHOLE_ROWS).is_err() {
+            return self.rows();
+        }
+        self.grown = Some((cols, rows));
+        let mut seen = Vec::new();
+        crate::daemon::wait_until(REDRAW_WAIT, || {
+            seen = self.rows();
+            shows(&seen)
+        });
+        seen
+    }
+}
+
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        if let Some((cols, rows)) = self.grown.take()
+            && self.pty.size() == (cols, WHOLE_ROWS)
+            && let Err(e) = self.pty.resize(cols, rows)
+        {
+            eprintln!("fw hub: a terminal kept {WHOLE_ROWS} rows after an answer: {e}");
+        }
+    }
+}
+
     let options = dialog_options(rows);
     match kind {
         SessionKind::Claude => synth::claude::yes_key(&options),

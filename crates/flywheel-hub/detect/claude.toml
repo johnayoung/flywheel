@@ -27,10 +27,10 @@ detail = "asks for permission"
 detail_line = '(?i)^\s*(do you want to .{1,120}\?)\s*$'
 [[rule.when]]
 lines = 1
-line = ['(?i)^\s*(?:(?:tab to amend|enter to confirm)\s*·\s*)?esc to cancel\b']
+line = ['(?i)^\s*(?:(?:tab to amend|enter to confirm)\s*·\s*(?:[^·]{1,60}·\s*)?)?esc to cancel\b']
 [[rule.when]]
-lines = 18
-line = ['(?i)^\s*do you want to .+\?\s*$', '(?i)^\s*(?:❯\s*)?1\.\s+yes\b']
+lines = 24
+line = ['(?i)^\s*do you want to \S', '(?i)^\s*(?:❯\s*)?1\.\s+yes\b']
 
 [[rule]]
 id = "question"
@@ -40,7 +40,21 @@ detail = "asks a question"
 lines = 1
 line = ['(?i)^\s*(?:enter to select|↑/↓ to navigate|space to toggle)\b.*\besc to cancel\s*$']
 [[rule.when]]
-lines = 30
+lines = 60
+line = ['^\s*(?:[☐☒✔✓]\s+\S|(?:❯\s*)?\d{1,2}\.\s+(?:\[.\]\s+)?Type something(?: else)?\.?\s*$|Ask(?:\s+·|\s{2})\s*\S)', '^\s*(?:❯\s*)?1\.\s+\S']
+
+[[rule]]
+id = "question_wrapped_footer"
+state = "blocked"
+detail = "asks a question"
+[[rule.when]]
+lines = 1
+line = ['(?i)^\s*cancel\s*$']
+[[rule.when]]
+lines = 2
+line = ['(?i)^\s*enter to select\b.*\besc to\s*$']
+[[rule.when]]
+lines = 60
 line = ['^\s*(?:[☐☒✔✓]\s+\S|(?:❯\s*)?\d{1,2}\.\s+(?:\[.\]\s+)?Type something(?: else)?\.?\s*$|Ask(?:\s+·|\s{2})\s*\S)', '^\s*(?:❯\s*)?1\.\s+\S']
 
 [[rule]]

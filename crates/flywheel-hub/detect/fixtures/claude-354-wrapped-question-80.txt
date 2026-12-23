@@ -1,0 +1,23 @@
+  snapshots', label 'PostgreSQL on the shared cluster with streaming
+  replication', label 'Plain files'. Give each a one-sentence description.
+  Nothing else.
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask · Storage
+
+  │ Which storage engine should the orchestration service use for its
+  │ transaction log, given that the staging cluster has slow disks and the
+  │ operator wants cheap backups?
+  ❯ 1. SQLite in WAL mode with hourly snapshots (Recommended)
+       A single-file embedded database with write-ahead logging, so it avoids
+       a separate server on slow disks, and hourly file snapshots keep backups
+       cheap.
+    2. PostgreSQL on the shared cluster with streaming replication
+       A full networked database with replication, which is robust but adds
+       shared-cluster load and heavier, costlier backup and replication setup.
+    3. Plain files
+       Append-only log files with no database engine, which is simplest but
+       leaves you to build your own durability, recovery and locking.
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

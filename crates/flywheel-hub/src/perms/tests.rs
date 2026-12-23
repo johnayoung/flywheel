@@ -2177,3 +2177,269 @@ fn a_gemini_rule_is_written_only_when_confirmed_and_keeps_the_rest_of_the_file()
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     hub.shutdown(std::time::Duration::from_secs(5));
 }
+
+const CAP: &str =
+    "/home/flywheelqa/.flywheel/hub/artifacts/0123456789abcdef0123456789abcdef/scratch/cap";
+const NESTED: &str = "packages/orchestration-service/src/integration/adapters/persistence";
+const WIDTHS: [u32; 3] = [44, 80, 130];
+const HEREDOC: &str = r#"cat > retry_policy.py <<'EOF'
+import random
+
+
+def delay(attempt, base=0.5, cap=30.0):
+    """Return a full-jitter delay in seconds for the given attempt, never longer than the cap that the caller passes in here."""
+	# a tab-indented line
+    if attempt < 1:
+        raise ValueError("attempt starts at 1")
+
+    return random.uniform(0, min(cap, base * 2 ** attempt))
+EOF
+python3 -I retry_policy.py && echo "all good""#;
+const COMMIT: &str = r#"git commit --allow-empty -m "$(cat <<'EOF'
+fix: keep the transaction coordinator from retrying a request that has already been acknowledged
+
+- one short line
+- a longer bullet that explains why the change was needed and which callers of the module are affected by it
+
+EOF
+)""#;
+const LINES: &str = "mkdir -p out\nprintf 'one\\n' > out/a.txt\nprintf 'two\\n' > out/b.txt\ncat out/a.txt out/b.txt\n";
+const CHAIN: &str = r#"printf 'def add(a, b):\n    """Return the sum of a and b."""\n    return a + b\n' > calc.py && cat calc.py && python3 -I -c "import sys; sys.path.insert(0, '.'); from calc import add; assert add(2, 3) == 5; assert add(-1, 1) == 0; assert add(0.5, 0.25) == 0.75; print('ok')""#;
+
+fn asked_by_hook(tool: &str, input: serde_json::Value) -> Request {
+    synth::claude::from_hook(
+        &serde_json::json!({ "tool_name": tool, "tool_input": input }),
+        &Path::new(CAP).join("repo"),
+    )
+    .unwrap()
+}
+
+fn wrapped_requests() -> Vec<(&'static str, Request, Request)> {
+    let bash = |command: &str| asked_by_hook("Bash", serde_json::json!({ "command": command }));
+    let file =
+        |tool: &str, path: &str| asked_by_hook(tool, serde_json::json!({ "file_path": path }));
+    let python = "python3 -I -c \"import sys; sys.path.insert(0, '.'); from triple import triple; assert triple(2) == 6; assert triple(0) == 0; assert triple(-4) == -12; assert triple('ab') == 'ababab'; print('ok')\"";
+    let touch = format!(
+        "touch {CAP}/repo/{NESTED}/a_file_with_an_exceptionally_long_name_that_does_not_fit_on_one_line_of_any_terminal_that_we_test_here.txt"
+    );
+    let adapter = format!("{CAP}/repo/{NESTED}/transaction_coordinator_repository_adapter.py");
+    let retries = format!(
+        "{CAP}/repo/{NESTED}/transaction_coordinator_repository_adapter_with_retries_and_backoff.py"
+    );
+    let outside = format!(
+        "{CAP}/outside/a-rather-long-directory-name-for-the-shared-configuration/of-the-integration-environment/connection_settings_for_the_staging_cluster.toml"
+    );
+    let url = "https://example.com/documentation/reference/configuration/advanced/storage-engines/persistence-and-replication/index.html?section=replication";
+    let looped = "for f in alpha beta gamma delta epsilon zeta; do\n    printf '%s\\n' \"$f is one of the words\" >> words_collected_from_the_loop.txt; done";
+    let from_subagent = "printf '%s and %s and %s\\n' 'the first long argument of this command' 'the second long argument of this command' third > written_by_a_subagent.txt";
+    let sub_file = format!("{CAP}/repo/{NESTED}/written_by_a_subagent_with_a_long_file_name.py");
+    vec![
+        (
+            "claude-354-wrapped-bash",
+            bash(python),
+            bash(&python.replace("-12", "-13")),
+        ),
+        (
+            "claude-306-wrapped-bash",
+            bash(python),
+            bash(&python.replace("== 0", "==0")),
+        ),
+        (
+            "claude-354-wrapped-token",
+            bash(&touch),
+            bash(&touch.replace("exceptionally_long", "exceptionally long")),
+        ),
+        (
+            "claude-306-wrapped-token",
+            bash(&touch),
+            bash(&format!("{touch} && rm -rf /srv")),
+        ),
+        (
+            "claude-354-wrapped-multiline",
+            bash(looped),
+            bash(&looped.replace("one of", "one\nof")),
+        ),
+        (
+            "claude-354-wrapped-subagent-bash",
+            bash(from_subagent),
+            bash(&from_subagent.replace("third", "fourth")),
+        ),
+        (
+            "claude-354-wrapped-edit",
+            file("Edit", &adapter),
+            file("Edit", &retries),
+        ),
+        (
+            "claude-306-wrapped-edit",
+            file("Edit", &adapter),
+            file("Edit", &adapter.replace("transaction", "a_transaction")),
+        ),
+        (
+            "claude-354-wrapped-write",
+            file("Write", &retries),
+            file("Write", &adapter),
+        ),
+        (
+            "claude-354-wrapped-subagent-write",
+            file("Write", &sub_file),
+            file("Write", &adapter),
+        ),
+        (
+            "claude-354-wrapped-read",
+            file("Read", &outside),
+            file("Read", &outside.replace("staging", "production")),
+        ),
+        (
+            "claude-306-wrapped-read",
+            file("Read", &outside),
+            file("Read", &adapter),
+        ),
+        (
+            "claude-354-wrapped-fetch",
+            asked_by_hook("WebFetch", serde_json::json!({ "url": url })),
+            asked_by_hook("WebFetch", serde_json::json!({ "url": format!("{url}s") })),
+        ),
+    ]
+}
+
+#[test]
+fn a_request_wrapped_on_claudes_screen_is_the_one_answered_at_every_width() {
+    let cwd = Path::new(CAP).join("repo");
+    for (name, asked, other) in wrapped_requests() {
+        for width in WIDTHS {
+            let rows = fixture(&format!("{name}-{width}"));
+            assert!(
+                synth::claude::shows(&rows, &asked, &cwd),
+                "{name}-{width}: {:?}",
+                synth::claude::from_screen(&rows, &cwd)
+            );
+            assert!(
+                !synth::claude::shows(&rows, &other, &cwd),
+                "{name}-{width} is not {other:?}"
+            );
+            assert_eq!(
+                hub_side::yes_key(SessionKind::Claude, &rows),
+                Some("1"),
+                "{name}-{width}"
+            );
+            let Some(read) = synth::claude::from_screen(&rows, &cwd) else {
+                assert_eq!(name, "claude-306-wrapped-edit", "{width}: a shortened path");
+                continue;
+            };
+            assert!(synth::claude::shows(&rows, &read, &cwd), "{name}-{width}");
+            if name.starts_with("claude-354") {
+                assert_eq!(read.target, asked.target, "{name}-{width}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_command_of_several_lines_is_answered_line_by_line() {
+    let cwd = Path::new(CAP).join("repo");
+    let bash = |command: &str| asked_by_hook("Bash", serde_json::json!({ "command": command }));
+    let mut screens = vec![("claude-354-wrapped-chain-120".to_owned(), CHAIN)];
+    for (name, command) in [
+        ("claude-354-wrapped-heredoc", HEREDOC),
+        ("claude-306-wrapped-heredoc", HEREDOC),
+        ("claude-354-wrapped-commit", COMMIT),
+        ("claude-306-wrapped-commit", COMMIT),
+        ("claude-354-wrapped-lines", LINES),
+    ] {
+        screens.extend(WIDTHS.map(|width| (format!("{name}-{width}"), command)));
+    }
+    for (name, command) in &screens {
+        let rows = fixture(name);
+        let shown = |command: &str| synth::claude::shows(&rows, &bash(command), &cwd);
+        if name == "claude-306-wrapped-heredoc-44" {
+            assert!(!shown(command), "its top is off a 40-row screen");
+            assert!(synth::claude::cut_off(&rows));
+            continue;
+        }
+        assert!(shown(command), "{name}");
+        assert!(!synth::claude::cut_off(&rows), "{name}");
+        assert_eq!(
+            hub_side::yes_key(SessionKind::Claude, &rows),
+            Some("1"),
+            "{name}"
+        );
+        let lines: Vec<&str> = command.trim_end().lines().collect();
+        assert!(
+            !shown(&format!("{command}\nrm -r out")),
+            "{name}: a line more"
+        );
+        if lines.len() == 1 {
+            continue;
+        }
+        assert!(
+            !shown(&lines[..lines.len() - 1].join("\n")),
+            "{name}: a line less"
+        );
+        let joined = command.replacen('\n', " ", 1);
+        assert!(!shown(&joined), "{name}: the first two lines are one");
+        let split = command.replacen(' ', "\n", 1);
+        assert!(!shown(&split), "{name}: the first line is two");
+    }
+}
+
+#[test]
+fn a_dialog_cut_off_by_a_phones_short_screen_is_known_as_such() {
+    for name in ["claude-354-cut-edit-55", "claude-354-cut-heredoc-55"] {
+        let rows = fixture(name);
+        assert!(synth::claude::cut_off(&rows), "{name}");
+        assert!(synth::claude::from_screen(&rows, Path::new(CAP)).is_none());
+    }
+    assert!(!synth::claude::cut_off(&["❯ esc".to_owned()]));
+}
+
+#[test]
+fn a_cut_off_or_withheld_request_is_never_answered() {
+    let cwd = Path::new(CAP).join("repo");
+    let numbers: Vec<String> = (1..=1100).map(|n| n.to_string()).collect();
+    let long = asked_by_hook(
+        "Bash",
+        serde_json::json!({ "command": format!("python3 -c \"print('{}')\"", numbers.join(" ")) }),
+    );
+    for width in WIDTHS {
+        let rows = fixture(&format!("claude-354-wrapped-withheld-{width}"));
+        assert!(!synth::claude::shows(&rows, &long, &cwd), "{width}");
+        assert!(synth::claude::from_screen(&rows, &cwd).is_none(), "{width}");
+    }
+    for (name, asked, _) in wrapped_requests() {
+        let rows = fixture(&format!("{name}-44"));
+        let top = rows
+            .iter()
+            .position(|r| r.len() > 60 && r.chars().all(|c| c == '─'))
+            .unwrap();
+        assert!(
+            !synth::claude::shows(&rows[top + 1..], &asked, &cwd),
+            "{name}: its top is off the screen"
+        );
+    }
+}
+
+#[test]
+fn the_single_line_dialogs_still_show_their_request() {
+    let cwd = Path::new("/work/lab/repo");
+    let bash = |c: &str| {
+        synth::claude::from_hook(
+            &serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": c } }),
+            cwd,
+        )
+        .unwrap()
+    };
+    let rows = fixture("claude-354-permission-bash");
+    assert!(synth::claude::shows(&rows, &bash("touch marker.txt"), cwd));
+    assert!(!synth::claude::shows(
+        &rows,
+        &bash("touch marker.txt && ls"),
+        cwd
+    ));
+    assert!(!synth::claude::shows(&rows, &bash("touch marker"), cwd));
+    let older = fixture("claude-permission-bash");
+    assert!(synth::claude::shows(
+        &older,
+        &bash("touch /tmp/hub18-cap/marker.txt"),
+        cwd
+    ));
+}

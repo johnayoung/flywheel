@@ -1,0 +1,39 @@
+ Tip: auto mode handles these prompts for
+ you — choose "switch to auto mode" below
+ Write retry_policy.py from heredoc and run
+ it
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ cat > retry_policy.py <<'EOF'
+ │ import random
+ │
+ │
+ │ def delay(attempt, base=0.5, cap=30.0):
+ │     """Return a full-jitter delay in
+ │ seconds for the given attempt, never
+ │ longer than the cap that the caller
+ │ passes in here."""
+ │         # a tab-indented line
+ │     if attempt < 1:
+ │         raise ValueError("attempt starts
+ │ at 1")
+ │
+ │     return random.uniform(0, min(cap,
+ │ base * 2 ** attempt))
+ │ EOF
+ │ python3 -I retry_policy.py && echo "all
+ │ good"
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ This command requires approval
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for cat and
+      python3 -I retry_policy.py commands in
+      /home/flywheelqa/.flywheel/hub/artifa
+      cts/0123456789abcdef0123456789abcdef/s
+      cratch/cap/repo
+   3. Yes, and switch to auto mode · auto
+      mode handles these prompts for you
+   4. No
+
+ Esc to cancel · Tab to amend

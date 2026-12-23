@@ -506,18 +506,19 @@ impl RunFlags {
             ));
         }
         if let Some(account) = &self.account {
-            if backend == "container" {
-                return invalid(
-                    "--account is not supported with --sandbox container (the container \
-                     backend authenticates on its own)"
-                        .to_owned(),
-                );
-            }
             let agent = self
                 .agent
                 .as_deref()
                 .filter(|a| !a.is_empty())
                 .unwrap_or_else(|| policy.agent());
+            if backend == "container" && agent == CLAUDE_CODE_AGENT {
+                return invalid(
+                    "--account is not supported with --sandbox container for Claude Code (its \
+                     container login comes from CLAUDE_CODE_OAUTH_TOKEN, `claude login`, or \
+                     ANTHROPIC_API_KEY)"
+                        .to_owned(),
+                );
+            }
             AccountStore::of_agent(agent).map_err(PolicyError::Invalid)?;
             crate::account::validate_name(account).map_err(PolicyError::Invalid)?;
         }
@@ -1023,6 +1024,15 @@ mod tests {
             ..RunFlags::default()
         });
         assert!(err.contains("--account"), "{err}");
+        let mut boxed = WorkPolicy::default();
+        flags("work", Some("container"), Some("codex"))
+            .apply(&mut boxed)
+            .unwrap();
+        assert_eq!(boxed.pause_account(), "codex:work");
+        for sandbox in [None, Some("container")] {
+            let err = refusal(flags("work", sandbox, Some("gemini")));
+            assert!(err.contains("gemini has no way to choose one"), "{err}");
+        }
         let err = refusal(flags("work", None, Some("gemini")));
         assert!(err.contains("gemini has no way to choose one"), "{err}");
         assert_eq!(policy.pause_account(), "work");

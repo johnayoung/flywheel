@@ -63,6 +63,8 @@ pub const SEND_NOW_SINCE: (u32, u32, u32) = (2, 1, 281);
 
 pub const AUTOCOMPACT_SINCE: (u32, u32, u32) = (2, 1, 330);
 
+pub const SAFE_AUTH_STATUS_SINCE: (u32, u32, u32) = (2, 1, 317);
+
 pub const AUTOCOMPACT_WINDOW: &str = "400k";
 
 const CAPTURE_TIMEOUT_SECS: u64 = 3;

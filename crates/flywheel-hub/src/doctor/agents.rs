@@ -90,6 +90,62 @@ pub(crate) fn agent_check(
     check
 }
 
+pub(crate) fn claude_check(ask: impl Fn(&[&str]) -> Option<runner::Output>) -> Check {
+    use agent::claude::{AUTOCOMPACT_SINCE, SAFE_AUTH_STATUS_SINCE};
+    use agent::codex::hooks::version_text;
+    let id = "claude setup";
+    let version = ask(&["--version"])
+        .filter(runner::Output::success)
+        .and_then(|out| agent::parse_version(&out.stdout_text()));
+    let Some(version) = version else {
+        return Check::new(id, Level::Warn, "cannot tell the version of Claude Code")
+            .fix("run `claude --version` by hand: a first run may wait on a prompt or an update");
+    };
+    let old = (version < AUTOCOMPACT_SINCE).then(|| {
+        format!(
+            "Claude Code {} is older than {}, the first to compact at the hub's {} token point",
+            version_text(version),
+            version_text(AUTOCOMPACT_SINCE),
+            agent::claude::AUTOCOMPACT_WINDOW
+        )
+    });
+    if version < SAFE_AUTH_STATUS_SINCE {
+        return Check::new(id, Level::Warn, old.unwrap_or_default())
+            .detail(format!(
+                "sign-in not checked: before {} asking for it could sign you out",
+                version_text(SAFE_AUTH_STATUS_SINCE)
+            ))
+            .fix("run `claude update`");
+    }
+    let signed_in = ask(&["auth", "status", "--json"])
+        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok())
+        .and_then(|said| said["loggedIn"].as_bool());
+    match (signed_in, old) {
+        (Some(false), old) => {
+            let check = Check::new(
+                id,
+                Level::Warn,
+                "Claude Code is not signed in: its sessions stop at a login screen",
+            )
+            .fix("run `claude auth login`");
+            match old {
+                Some(old) => check.detail(format!("{old}: run `claude update` too")),
+                None => check,
+            }
+        }
+        (_, Some(old)) => Check::new(id, Level::Warn, old).fix("run `claude update`"),
+        (None, None) => Check::new(
+            id,
+            Level::Warn,
+            "Claude Code did not say whether it is signed in",
+        )
+        .fix("run `claude auth status` by hand"),
+        (Some(true), None) => {
+            Check::new(id, Level::Ok, "Claude Code is recent enough and signed in")
+        }
+    }
+}
+
 pub(crate) fn hooks_check(claude: Option<&Path>, exe: Option<&Path>) -> Check {
     let id = "claude hooks";
     let Some(exe) = exe else {
@@ -368,6 +424,54 @@ mod tests {
             truncated: false,
             timed_out: false,
         }
+    }
+
+    fn claude(version: &str, auth: Option<runner::Output>) -> (Check, bool) {
+        let asked = std::cell::Cell::new(false);
+        let check = claude_check(|args| {
+            if args == ["--version"] {
+                return Some(said(0, &format!("{version} (Claude Code)\n"), ""));
+            }
+            assert_eq!(args, ["auth", "status", "--json"]);
+            asked.set(true);
+            auth.clone()
+        });
+        (check, asked.get())
+    }
+
+    #[test]
+    fn claude_is_checked_for_sign_in_and_version_without_repeating_who_is_signed_in() {
+        let signed_in = said(
+            0,
+            r#"{"loggedIn": true, "email": "someone@example.com"}"#,
+            "",
+        );
+        let signed_out = said(1, r#"{"loggedIn": false}"#, "");
+        let (ok, _) = claude("2.1.330", Some(signed_in.clone()));
+        assert_eq!(ok.level, Level::Ok);
+        assert!(!format!("{ok:?}").contains("someone"));
+        let (out, _) = claude("2.1.354", Some(signed_out.clone()));
+        assert_eq!(out.level, Level::Warn);
+        assert_eq!(out.fix.as_deref(), Some("run `claude auth login`"));
+        let (silent, _) = claude("2.1.354", None);
+        assert_eq!(silent.level, Level::Warn);
+        assert!(silent.summary.contains("did not say"));
+        let (old, asked) = claude("2.1.329", Some(signed_in));
+        assert!(asked);
+        assert!(old.summary.contains("2.1.330"));
+        assert_eq!(old.fix.as_deref(), Some("run `claude update`"));
+        let (both, _) = claude("2.1.317", Some(signed_out));
+        assert!(format!("{both:?}").contains("claude update"));
+        assert_eq!(both.fix.as_deref(), Some("run `claude auth login`"));
+    }
+
+    #[test]
+    fn an_old_claude_is_never_asked_for_its_sign_in() {
+        let (check, asked) = claude("2.1.316", None);
+        assert!(!asked);
+        assert_eq!(check.level, Level::Warn);
+        assert_eq!(check.fix.as_deref(), Some("run `claude update`"));
+        assert!(!claude_check(|_| None).summary.is_empty());
     }
 
     #[test]

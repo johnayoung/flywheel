@@ -17,7 +17,7 @@ pub(crate) mod running;
 #[cfg(test)]
 use crate::review::runner;
 pub use agents::hooks_shape;
-use agents::{agent_check, codex_checks, gemini_check, hooks_check};
+use agents::{agent_check, bounded, claude_check, codex_checks, gemini_check, hooks_check};
 pub use files::{config_checks, state_dir_checks};
 pub use machine::service_check;
 use machine::{browser_check, clock_check, systemd_checks};
@@ -202,6 +202,11 @@ fn run_checks(
         match kind {
             SessionKind::Claude => {
                 let program = agent::resolve_program(kind.as_str(), path);
+                checks.extend(
+                    program
+                        .as_deref()
+                        .map(|p| claude_check(|args| bounded(p, args))),
+                );
                 checks.push(hooks_check(program.as_deref(), exe));
             }
             SessionKind::Codex => {

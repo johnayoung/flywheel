@@ -3,6 +3,8 @@ pub mod codex;
 pub mod edit;
 pub mod gemini;
 pub mod journal;
+mod read_danger;
+mod read_git;
 pub mod read_only;
 mod read_options;
 pub mod rule;
@@ -10,6 +12,8 @@ pub mod shell;
 pub mod synth;
 
 mod hub_side;
+#[cfg(test)]
+mod read_attack;
 #[cfg(test)]
 mod tests;
 

@@ -1,3 +1,5 @@
+use super::read_danger::no_dangerous_word;
+use super::read_git::value_is_harmless;
 use super::shell::Word;
 use std::iter::Peekable;
 use std::str::Chars;
@@ -49,32 +51,36 @@ const GIT_DIFFS: &str = "anchored= base binary break-rewrites? cached cc check c
     ignore-all-space ignore-blank-lines ignore-cr-at-eol ignore-matching-lines= \
     ignore-space-at-eol ignore-space-change ignore-submodules? indent-heuristic \
     inter-hunk-context= irreversible-delete ita-invisible-in-index line-prefix= merge-base \
-    minimal name-only name-status no-ext-diff no-index no-textconv numstat ours patch \
+    minimal name-only name-status no-ext-diff no-index no-show-signature no-textconv numstat ours patch \
     patch-with-raw patch-with-stat patience pickaxe-all pickaxe-regex prefix quiet raw \
     relative? rename-empty renames shortstat skip-to= src-prefix= staged stat? stat-count= \
     stat-graph-width= stat-name-width= stat-width= submodule? summary text theirs unified= \
     word-diff? word-diff-regex= ws-error-highlight=";
 
 const GIT_LOG: Accepts = Accepts {
-    flags: "0123456789abcegimpqrstuvwzEFPRW",
-    attached: "BCDMX",
+    flags: "0123456789abcegimpqrstuvwzDEFPRW",
+    attached: "BCMX",
     valued: "nlSGILU",
     long: &[GIT_REVISIONS, GIT_DIFFS],
 };
 
 const GIT_DIFF: Accepts = Accepts {
-    flags: "0123abcpqrstuwzRW",
-    attached: "BCDMX",
+    flags: "0123abcpqrstuwzDRW",
+    attached: "BCMX",
     valued: "lSGIU",
     long: &[GIT_DIFFS],
 };
 
-const FIND: &str = "-H -L -P -a -and -o -or -not -true -false -print -print0 -printf -prune \
-    -quit -depth -daystart -follow -mount -xdev -empty -readable -writable -executable -nouser \
-    -nogroup -ls -name -iname -path -ipath -wholename -iwholename -regex -iregex -regextype \
-    -lname -ilname -type -xtype -maxdepth -mindepth -size -links -inum -samefile -perm -user \
-    -group -uid -gid -mtime -mmin -atime -amin -ctime -cmin -newer -anewer -cnewer -newermt \
-    -newerat -newerct -newermm";
+const FIND_TESTS: &str = "-H -L -P -a -and -o -or -not -true -false -print -print0 -prune -quit \
+    -depth -daystart -follow -mount -xdev -empty -readable -writable -executable -nouser -nogroup \
+    -ls";
+
+const FIND_TEXT: &str = "-printf -name -iname -path -ipath -wholename -iwholename -regex -iregex \
+    -regextype -lname -ilname -samefile -user -group -newer -anewer -cnewer -newermt -newerat \
+    -newerct -newermm";
+
+const FIND_NUMBERS: &str = "-maxdepth -mindepth -size -links -inum -uid -gid -mtime -mmin -atime \
+    -amin -ctime -cmin";
 
 const SED: &str = "only sed -n 'RANGEp' is known to only read";
 
@@ -137,7 +143,7 @@ fn plain(program: &str) -> Option<Accepts> {
             ],
             ..NOTHING
         },
-        "pwd" | "cd" => Accepts {
+        "pwd" => Accepts {
             flags: "LP",
             ..NOTHING
         },
@@ -246,11 +252,10 @@ fn plain(program: &str) -> Option<Accepts> {
         },
         "jq" => Accepts {
             flags: "nrscaSeCMRjhV",
-            valued: "f",
             long: &[
                 "null-input raw-output slurp compact-output ascii-output sort-keys exit-status \
                  color-output monochrome-output raw-input join-output seq stream tab indent= arg= \
-                 argjson= slurpfile= rawfile= args jsonargs from-file= help version",
+                 argjson= slurpfile= rawfile= args jsonargs help version",
             ],
             ..NOTHING
         },
@@ -274,10 +279,10 @@ fn git(verb: &str) -> Option<Accepts> {
         "log" | "show" | "rev-list" | "shortlog" => GIT_LOG,
         "diff" => GIT_DIFF,
         "status" => Accepts {
-            flags: "sbvz",
+            flags: "sbz",
             attached: "uM",
             long: &[
-                "short branch show-stash porcelain? long verbose null untracked-files? ignored? \
+                "short branch show-stash porcelain? long null untracked-files? ignored? \
                  ignore-submodules? column? ahead-behind renames find-renames?",
             ],
             ..NOTHING
@@ -325,7 +330,7 @@ fn git(verb: &str) -> Option<Accepts> {
             long: &[
                 "incremental root show-stats progress score-debug show-name show-number \
                  porcelain line-porcelain show-email ignore-rev= ignore-revs-file= color-lines \
-                 color-by-age minimal abbrev? date= first-parent reverse since=",
+                 color-by-age minimal abbrev? date= first-parent no-textconv reverse since=",
             ],
         },
         "merge-base" => Accepts {
@@ -452,49 +457,61 @@ fn adds_no_option(word: &Word) -> Result<(), String> {
     Ok(())
 }
 
-fn long_known(accepts: &Accepts, name: &str, negatable: bool) -> Option<char> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    Nothing,
+    Value,
+    Perhaps,
+}
+
+fn long_known(accepts: &Accepts, name: &str, negatable: bool) -> Option<Takes> {
     let find = |name: &str| {
         accepts
             .long
             .iter()
             .flat_map(|names| names.split_whitespace())
             .find_map(|known| match known.strip_prefix(name)? {
-                "" => Some(' '),
-                "=" => Some('='),
-                "?" => Some('?'),
+                "" => Some(Takes::Nothing),
+                "=" => Some(Takes::Value),
+                "?" => Some(Takes::Perhaps),
                 _ => None,
             })
     };
     find(name).or_else(|| {
         let positive = name.strip_prefix("no-").filter(|_| negatable)?;
-        find(positive).map(|_| ' ')
+        find(positive)
+            .filter(|_| !positive.starts_with("no-"))
+            .map(|_| Takes::Nothing)
     })
 }
 
 fn is_number(text: &str) -> bool {
     text.strip_prefix('-')
-        .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
 }
 
 fn unknown(word: &Word) -> Result<(), String> {
     Err(format!("the hub does not know {} to only read", word.text))
 }
 
-fn has_value(word: &Word, next: Option<&Word>) -> Result<(), String> {
-    match next {
+fn next_value<'a>(word: &Word, words: &mut std::slice::Iter<'a, Word>) -> Result<&'a Word, String> {
+    match words.next() {
+        None => Err(format!("{} has no value", word.text)),
         Some(next)
             if next.text.len() > 1 && next.text.starts_with('-') && !is_number(&next.text) =>
         {
             Err(format!("write the value of {} in the same word", word.text))
         }
-        _ => Ok(()),
+        Some(next) => Ok(next),
     }
 }
 
-fn known(args: &[Word], accepts: &Accepts, negatable: bool) -> Result<(), String> {
-    let mut words = args.iter().peekable();
+fn known(args: &[Word], accepts: &Accepts, verb: Option<&str>) -> Result<(), String> {
+    args.iter().try_for_each(adds_no_option)?;
+    let harmless =
+        |name: &str, value: &str| verb.is_none_or(|verb| value_is_harmless(verb, name, value));
+    let mut words = args.iter();
     while let Some(word) = words.next() {
-        adds_no_option(word)?;
         let text = word.text.as_str();
         if text == "--" {
             return Ok(());
@@ -504,12 +521,14 @@ fn known(args: &[Word], accepts: &Accepts, negatable: bool) -> Result<(), String
                 Some((name, value)) => (name, Some(value)),
                 None => (long, None),
             };
-            match (long_known(accepts, name, negatable), value) {
-                (Some('=' | '?'), Some(value))
-                    if !value.contains("%G") && !value.contains("%(signature") => {}
-                (Some('='), None) => has_value(word, words.peek().copied())?,
-                (Some(_), None) => {}
-                _ => return unknown(word),
+            let fine = match (long_known(accepts, name, verb.is_some()), value) {
+                (Some(Takes::Value | Takes::Perhaps), Some(value)) => harmless(name, value),
+                (Some(Takes::Value), None) => harmless(name, &next_value(word, &mut words)?.text),
+                (Some(Takes::Nothing | Takes::Perhaps), None) => true,
+                (Some(Takes::Nothing), Some(_)) | (None, _) => false,
+            };
+            if !fine {
+                return unknown(word);
             }
             continue;
         }
@@ -517,43 +536,106 @@ fn known(args: &[Word], accepts: &Accepts, negatable: bool) -> Result<(), String
             continue;
         };
         for (i, letter) in letters.char_indices() {
-            if accepts.attached.contains(letter) {
-                break;
+            let rest = &letters[i + letter.len_utf8()..];
+            if accepts.flags.contains(letter) {
+                continue;
             }
-            if accepts.valued.contains(letter) {
-                if i + letter.len_utf8() < letters.len() {
+            if accepts.attached.contains(letter) {
+                if rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ",.%".contains(c))
+                    && (rest.is_empty()
+                        || "uX".contains(letter)
+                        || rest.starts_with(|c: char| c.is_ascii_digit()))
+                {
                     break;
                 }
-                if letter == 'e' {
-                    words.next().map_or(Ok(()), adds_no_option)?;
-                } else {
-                    has_value(word, words.peek().copied())?;
-                }
-                break;
-            }
-            if !accepts.flags.contains(letter) {
                 return unknown(word);
             }
+            if !accepts.valued.contains(letter) {
+                return unknown(word);
+            }
+            if rest.is_empty() {
+                if letter == 'e' {
+                    words.next().ok_or("-e has no value")?;
+                } else {
+                    next_value(word, &mut words)?;
+                }
+            }
+            break;
         }
     }
     Ok(())
 }
 
+fn is_count(text: &str) -> bool {
+    let text = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let digits = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    digits.len() < text.len()
+        && (digits.is_empty() || (digits.len() == 1 && "bcwkMGTP".contains(digits)))
+}
+
+fn is_mode(text: &str) -> bool {
+    let mode = text.strip_prefix(['-', '/']).unwrap_or(text);
+    let octal = !mode.is_empty() && mode.bytes().all(|c| matches!(c, b'0'..=b'7'));
+    octal
+        || (mode.contains(['=', '+', '-'])
+            && mode.starts_with(|c| "ugoa+=".contains(c))
+            && mode.chars().all(|c| "ugoa+-=rwxXst,".contains(c)))
+}
+
+fn is_kind(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| "bcdpflsD,".contains(c))
+}
+
+fn is_plain_text(text: &str) -> bool {
+    !text.starts_with('-')
+}
+
 fn find_reads(args: &[Word]) -> Result<(), String> {
     args.iter().try_for_each(adds_no_option)?;
+    let lists = |names: &str, text: &str| names.split_whitespace().any(|name| name == text);
     let mut words = args.iter();
     while let Some(word) = words.next() {
         let text = word.text.as_str();
-        if text == "-perm" {
-            words.next();
-        } else if text.starts_with('-')
-            && !is_number(text)
-            && !FIND.split_whitespace().any(|known| known == text)
-        {
-            return unknown(word);
+        if !text.starts_with('-') || lists(FIND_TESTS, text) {
+            continue;
+        }
+        let fits: fn(&str) -> bool = match text {
+            "-perm" => is_mode,
+            "-type" | "-xtype" => is_kind,
+            _ if lists(FIND_NUMBERS, text) => is_count,
+            _ if lists(FIND_TEXT, text) => is_plain_text,
+            _ => return unknown(word),
+        };
+        let value = words.next().ok_or_else(|| format!("{text} has no value"))?;
+        if !fits(&value.text) {
+            return Err(format!("{} is no value for {text}", value.text));
         }
     }
     Ok(())
+}
+
+fn jq_reads(args: &[Word]) -> Result<(), String> {
+    let reaches_out = |word: &Word| {
+        word.text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|name| matches!(name, "env" | "ENV" | "import" | "include"))
+    };
+    match args.iter().find(|word| reaches_out(word)) {
+        Some(word) => unknown(word),
+        None => Ok(()),
+    }
+}
+
+fn cd_reads(args: &[Word]) -> Result<(), String> {
+    match args {
+        [] => Ok(()),
+        [to] if expansions(&to.raw).is_empty() && (to.text == "-" || is_plain_text(&to.text)) => {
+            Ok(())
+        }
+        _ => Err("cd to more than one plainly named folder".into()),
+    }
 }
 
 fn sed_reads(args: &[Word]) -> Result<(), String> {
@@ -572,50 +654,110 @@ fn sed_reads(args: &[Word]) -> Result<(), String> {
     args.iter().try_for_each(adds_no_option)
 }
 
-pub fn git_split(args: &[Word]) -> Option<(Vec<&Word>, &Word, &[Word])> {
+pub struct GitCall<'a> {
+    pub globals: Vec<&'a str>,
+    pub dirs: Vec<&'a Word>,
+    pub verb: &'a Word,
+    pub args: &'a [Word],
+}
+
+pub fn git_split(args: &[Word]) -> Option<GitCall<'_>> {
     let mut rest = args;
+    let mut globals = Vec::new();
     let mut dirs = Vec::new();
     loop {
         match rest {
-            [flag, tail @ ..] if flag.text == "--no-pager" => rest = tail,
+            [flag, tail @ ..] if ["--no-pager", "--no-optional-locks"].contains(&&*flag.text) => {
+                globals.push(flag.text.as_str());
+                rest = tail;
+            }
             [flag, dir, tail @ ..] if flag.text == "-C" => {
                 dirs.push(dir);
                 rest = tail;
             }
-            [verb, tail @ ..] => return Some((dirs, verb, tail)),
+            [verb, args @ ..] => {
+                return Some(GitCall {
+                    globals,
+                    dirs,
+                    verb,
+                    args,
+                });
+            }
             [] => return None,
         }
     }
 }
 
 fn git_reads(args: &[Word]) -> Result<(), String> {
-    let Some((dirs, verb, rest)) = git_split(args) else {
+    let Some(GitCall {
+        dirs, verb, args, ..
+    }) = git_split(args)
+    else {
         return Err("no git command".into());
     };
-    if dirs.iter().any(|dir| !expansions(&dir.raw).is_empty()) {
+    if dirs
+        .iter()
+        .any(|dir| !expansions(&dir.raw).is_empty() || !is_plain_text(&dir.text))
+    {
         return Err("a folder the hub cannot read".into());
     }
+    no_dangerous_word("git", Some(&verb.text), args)?;
     if verb.text == "branch" {
-        return match rest {
+        return match args {
             [only] if only.text == "--show-current" => Ok(()),
             _ => Err("git branch may change something".into()),
         };
     }
     match git(&verb.text) {
-        Some(accepts) => known(rest, &accepts, true),
+        Some(accepts) => known(args, &accepts, Some(&verb.text)),
         None => Err(format!("git {} may change something", verb.text)),
     }
 }
 
 pub fn program_reads(program: &str, args: &[Word]) -> Result<(), String> {
     match program {
-        "echo" | "true" | "false" => Ok(()),
+        "echo" | "true" | "false" => return Ok(()),
+        "git" => return git_reads(args),
+        _ => no_dangerous_word(program, None, args)?,
+    }
+    match program {
         "find" => find_reads(args),
         "sed" => sed_reads(args),
-        "git" => git_reads(args),
-        _ => match plain(program) {
-            Some(accepts) => known(args, &accepts, false),
-            None => Err(format!("{program} may change something")),
-        },
+        "cd" => cd_reads(args),
+        _ => {
+            if program == "jq" {
+                jq_reads(args)?;
+            }
+            match plain(program) {
+                Some(accepts) => known(args, &accepts, None),
+                None => Err(format!("{program} may change something")),
+            }
+        }
     }
+}
+
+#[cfg(test)]
+pub fn option_names(program: &str, verb: Option<&str>) -> Vec<String> {
+    if program == "find" {
+        return [FIND_TESTS, FIND_TEXT, FIND_NUMBERS, "-perm -type -xtype"]
+            .iter()
+            .flat_map(|names| names.split_whitespace())
+            .map(str::to_owned)
+            .collect();
+    }
+    let Some(accepts) = verb.map_or_else(|| plain(program), git) else {
+        return Vec::new();
+    };
+    let letters = [accepts.flags, accepts.attached, accepts.valued];
+    let short = letters
+        .iter()
+        .flat_map(|l| l.chars())
+        .map(|c| format!("-{c}"));
+    let long = accepts
+        .long
+        .iter()
+        .flat_map(|names| names.split_whitespace());
+    short
+        .chain(long.map(|name| format!("--{}", name.trim_end_matches(['=', '?']))))
+        .collect()
 }

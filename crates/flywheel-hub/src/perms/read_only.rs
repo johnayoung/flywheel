@@ -1,6 +1,8 @@
-use super::read_options::{git_split, program_reads};
+use super::read_danger::plain_shell;
+use super::read_git::{Runs, Settings};
+use super::read_options::{GitCall, git_split, program_reads};
 use super::rule::normalize;
-use super::shell::{Part, is_assignment, split};
+use super::shell::{Part, Word, is_assignment, split};
 use crate::telemetry::gemini::call;
 use crate::telemetry::mcp::SERVER_NAME;
 use serde_json::{Value, json};
@@ -76,12 +78,23 @@ fn judge_claude(payload: &Value, cwd: &Path, artifacts: Option<&Path>) -> Verdic
         payload["tool_name"].as_str().unwrap_or_default(),
         &payload["tool_input"],
         at,
-        cwd,
-        artifacts,
+        (cwd, artifacts),
+        Settings::read,
     )
 }
 
+type ReadSettings = fn(&Path) -> Result<Settings, String>;
+
 pub fn judge(payload: &Value, cwd: &Path, artifacts: Option<&Path>) -> Verdict {
+    judge_with(payload, cwd, artifacts, Settings::read)
+}
+
+pub(super) fn judge_with(
+    payload: &Value,
+    cwd: &Path,
+    artifacts: Option<&Path>,
+    settings: ReadSettings,
+) -> Verdict {
     let tool = &payload["toolCall"];
     let Some(raw) = tool["name"].as_str().filter(|n| !n.is_empty()) else {
         return deny("a call with no name");
@@ -91,15 +104,15 @@ pub fn judge(payload: &Value, cwd: &Path, artifacts: Option<&Path>) -> Verdict {
     let at = args["Cwd"]
         .as_str()
         .map_or_else(|| cwd.to_path_buf(), |dir| cwd.join(dir));
-    judge_call(&name, &input, &at, cwd, artifacts)
+    judge_call(&name, &input, &at, (cwd, artifacts), settings)
 }
 
 fn judge_call(
     name: &str,
     input: &Value,
     at: &Path,
-    cwd: &Path,
-    artifacts: Option<&Path>,
+    (cwd, artifacts): (&Path, Option<&Path>),
+    settings: ReadSettings,
 ) -> Verdict {
     match name {
         "Bash" => {
@@ -110,10 +123,16 @@ fn judge_call(
                 Err(why) => deny(&why),
                 Ok(parts) => {
                     let roots: Vec<&Path> = std::iter::once(cwd).chain(artifacts).collect();
-                    if runs_a_planted_repository(&parts, at) {
+                    let Some(calls) = git_calls(&parts, at) else {
+                        return deny("more folders than the hub can follow");
+                    };
+                    let planted = |(dirs, _): &(Vec<PathBuf>, _)| {
+                        dirs.iter().any(|dir| in_bare_repository(dir))
+                    };
+                    if calls.iter().any(planted) {
                         deny("git in a folder whose own files configure it")
                     } else if inside(at, &roots) && parts.iter().all(|p| stays(p, at, &roots)) {
-                        Verdict::Approve
+                        configured(&calls, settings)
                     } else {
                         Verdict::Ask
                     }
@@ -150,7 +169,7 @@ fn files_in(path: &Path, dir: &Path) -> bool {
 }
 
 fn command_reads(command: &str) -> Result<Vec<Part>, String> {
-    let parts = split(command)?;
+    let parts = split(&plain_shell(command)?)?;
     if parts.is_empty() {
         return Err("an empty command".into());
     }
@@ -177,24 +196,21 @@ fn part_reads(part: &Part) -> Result<(), String> {
     if is_assignment(program) {
         return Err("it sets a variable".into());
     }
-    for word in &part.words {
-        let expands = ["{", "$'", "$\""].iter().any(|s| word.raw.contains(s));
-        if word.raw.starts_with('#') || (expands && !wholly_quoted(&word.raw)) {
-            return Err("an expansion or a comment".into());
-        }
-    }
     program_reads(&program.text, &part.words[1..])
 }
 
-fn runs_a_planted_repository(parts: &[Part], at: &Path) -> bool {
+type GitIn<'a> = (Vec<PathBuf>, GitCall<'a>);
+
+fn git_calls<'a>(parts: &'a [Part], at: &Path) -> Option<Vec<GitIn<'a>>> {
     let mut dirs = vec![at.to_path_buf()];
+    let mut calls = Vec::new();
     for part in parts {
         let Some((program, args)) = part.words.split_first() else {
             continue;
         };
         if program.text == "cd" {
             if dirs.len() > MAX_DIRS {
-                return true;
+                return None;
             }
             let moved: Vec<PathBuf> = args
                 .iter()
@@ -202,16 +218,38 @@ fn runs_a_planted_repository(parts: &[Part], at: &Path) -> bool {
                 .collect();
             dirs.extend(moved);
         } else if program.text == "git"
-            && let Some((into, ..)) = git_split(args)
-            && dirs.iter().any(|dir| {
-                let dir = into.iter().fold(dir.clone(), |dir, to| dir.join(&to.text));
-                in_bare_repository(&dir)
-            })
+            && let Some(call) = git_split(args)
         {
-            return true;
+            let into = |dir: &PathBuf| {
+                call.dirs
+                    .iter()
+                    .fold(dir.clone(), |dir, to| dir.join(&to.text))
+            };
+            calls.push((dirs.iter().map(into).collect(), call));
         }
     }
-    false
+    Some(calls)
+}
+
+fn configured(calls: &[GitIn<'_>], settings: ReadSettings) -> Verdict {
+    let mut asks = false;
+    for (dirs, call) in calls {
+        for dir in dirs {
+            let Ok(settings) = settings(dir) else {
+                return Verdict::Ask;
+            };
+            match settings.runs(&call.globals, &call.verb.text, call.args) {
+                Runs::Nothing => {}
+                Runs::Something => asks = true,
+                Runs::Unless(flag) => {
+                    return deny(&format!(
+                        "this repository's git settings run a program here: add {flag}"
+                    ));
+                }
+            }
+        }
+    }
+    if asks { Verdict::Ask } else { Verdict::Approve }
 }
 
 fn in_bare_repository(dir: &Path) -> bool {
@@ -221,6 +259,14 @@ fn in_bare_repository(dir: &Path) -> bool {
         .any(|dir| dir.join("HEAD").symlink_metadata().is_ok())
 }
 
+fn may_climb(word: &Word) -> bool {
+    !wholly_quoted(&word.raw)
+        && word
+            .text
+            .split('/')
+            .any(|c| c.starts_with('.') && c.contains(['*', '?', '[']))
+}
+
 fn stays(part: &Part, at: &Path, roots: &[&Path]) -> bool {
     let args = &part.words[1..];
     if part.words[0].text == "cd" && !matches!(args, [to] if to.text != "-") {
@@ -228,6 +274,9 @@ fn stays(part: &Part, at: &Path, roots: &[&Path]) -> bool {
     }
     args.iter().all(|word| {
         let text = word.text.as_str();
+        if may_climb(word) {
+            return false;
+        }
         let path = match text.split_once('=') {
             Some((flag, value)) if flag.starts_with('-') => value,
             _ => text,
@@ -267,6 +316,7 @@ mod tests {
             "git diff main...HEAD",
             "git --no-pager log --oneline -5 | head -3",
             "git -C /repo/sub status --short",
+            "git show \"HEAD@{1}\"",
             "ls -la src && cat src/lib.rs",
             "rg -n 'fn \\w+' src 2>&1",
             "sed -n '10,40p' src/lib.rs",
@@ -282,12 +332,20 @@ mod tests {
             "git show HEAD:src/lib.rs | sed -n '1,20p'",
             "git blame -L 10,20 src/lib.rs",
             "git grep -n -e fn -- src",
-            "git log -- *",
+            "git log -- ./*",
+            "git log --format='format:%C(auto)%h %ad %+s%x09%an' --date=short",
+            "git log --pretty=oneline --graph -- src",
+            "git for-each-ref --format='%(refname:short) %(objectname)' --sort=-creatordate refs/heads",
+            "git --no-optional-locks status",
+            "git ls-files -m -o --exclude-standard",
+            "cat src/lib.rs | \\\n  grep -n fn",
+            "find . -perm -u=x,g=x -name '*.sh'",
+            "find . -name \\*.rs -newermt '2 days ago'",
             "git rev-parse --abbrev-ref HEAD",
             "git merge-base --is-ancestor main HEAD",
             "git status --porcelain=v2 -uno",
             "sort -k2,2nr -t: src/x | head -n -5",
-            "sort -t , -nrk 2 -- *",
+            "sort -t , -nrk 2 -- ./*",
             "ls -la ./*.rs src/*",
             "wc -l src/*.rs",
             "grep -rn --include=*.rs 'fn main$' src",
@@ -311,6 +369,8 @@ mod tests {
         for command in [
             "cat /etc/passwd",
             "cat ~/.ssh/config",
+            "cat .*/x",
+            "ls .?",
             "cat ../other/x",
             "cd && cat .netrc",
             "cd - && ls",
@@ -421,6 +481,63 @@ mod tests {
             "cat <(rm x)",
             "$SHELL -c 'rm x'",
             "ls 'unterminated",
+            "find . -not -name -perm -exec touch PWNED ';'",
+            "find . -not -name -perm -exec sh ./x.sh ';'",
+            "find . -name -perm -delete",
+            "find . -name -perm -fprint x",
+            "find . -name -delete",
+            "find . -name --delete",
+            "find . -perm -o -print",
+            "find . -perm -x",
+            "find . -size x",
+            "find . -type",
+            "find . -rm",
+            "find . -f x",
+            "git log --format='%+G?'",
+            "git log --format '%G?'",
+            "git log --pretty='%-G?'",
+            "git log --pretty='format:% GS'",
+            "git log --pretty=mine",
+            "git log --format='%(describe)'",
+            "git shortlog --format='%GK'",
+            "git rev-list --format='%GK' HEAD",
+            "git for-each-ref --format '%(signature)'",
+            "git for-each-ref --format='%(*signature:key)'",
+            "git for-each-ref --format='%(if)%(signature)%(then)x%(end)'",
+            "git for-each-ref --sort=signature",
+            "git for-each-ref --sort=-*signature",
+            "git for-each-ref --sort -signature",
+            "git grep -e --open-files-in-pager x",
+            "git log --grep --output=x",
+            "git log -- --output=x",
+            "git log --help",
+            "git status -v",
+            "git diff --no-no-ext-diff",
+            "git cat-file --textc HEAD:x",
+            "git log -MOx",
+            "sort -k -ox y",
+            "sort -t -ox y",
+            "sort -k 1 -- -ox",
+            "sort -to x",
+            "sort -- * y",
+            "rg -e --pre=sh x",
+            "rg -e --search-zip x",
+            "grep -e ---config=x y",
+            "diff --label -l a b",
+            "jq -f x.jq a",
+            "jq -n env",
+            "jq -n '$ENV.HOME'",
+            "ls >&x",
+            "ls >& x",
+            "ls >&2x",
+            "ls 2>&1x",
+            "ls \\\n# it's\nrm x #'",
+            "echo \"$\\\n(rm x)\"",
+            "echo \"$[1]\"",
+            "echo a#b",
+            "ls\rrm x",
+            "cd src* && git log",
+            "cd src x",
             "",
         ] {
             assert!(
@@ -437,7 +554,13 @@ mod tests {
         let repo = dir.path().join("repo");
         let artifacts = dir.path().join("artifacts");
         let planted = artifacts.join("x/deep");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap();
+        assert!(init.success());
         std::fs::create_dir_all(repo.join("src/evil/refs")).unwrap();
         std::fs::create_dir_all(&planted).unwrap();
         std::fs::write(repo.join("src/evil/HEAD"), "ref: refs/heads/main").unwrap();
@@ -445,13 +568,15 @@ mod tests {
         let run = |command: &str| {
             let call = json!({ "toolCall": { "name": "run_command",
                 "args": { "CommandLine": command } } });
-            judge(&call, &repo, Some(&artifacts))
+            judge_with(&call, &repo, Some(&artifacts), Settings::read_local)
         };
         let planted = planted.display();
         for command in [
             format!("git -C {planted} status"),
             format!("cd {planted} && git status"),
             format!("cd {planted}; ls | git diff"),
+            "cd src/ev* && git log".to_owned(),
+            "cd src/ev? && git log".to_owned(),
             "git -C src -C evil log".to_owned(),
             "cd src && cd evil && git log".to_owned(),
         ] {

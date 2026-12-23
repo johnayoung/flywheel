@@ -1449,6 +1449,15 @@ impl SessionState {
             .collect()
     }
 
+    pub fn shells_running(&self, tool: &str) -> Vec<String> {
+        self.work
+            .iter()
+            .filter(|item| item.source == WorkSource::Shell && item.status == WorkStatus::Active)
+            .filter(|item| item.kind.as_deref() == Some(tool))
+            .filter_map(|item| item.id.strip_prefix("b:").map(str::to_owned))
+            .collect()
+    }
+
     pub fn knows_command(&self, id: &str) -> bool {
         self.open.iter().any(|o| o.id == id)
             || self

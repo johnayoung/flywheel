@@ -1207,6 +1207,7 @@ pub fn spawn_watcher(hub: &Arc<Hub>) {
                     if view.record.runs_agent() && running {
                         hub.refresh_commands(&view.record);
                     }
+                    hub.end_lost_codex_commands(&view.record);
                 }
                 hub.search_index().sweep();
             }

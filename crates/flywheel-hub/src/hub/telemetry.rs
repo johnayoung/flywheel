@@ -17,6 +17,7 @@ pub(super) struct Capture {
     pub(super) token: Mutex<Option<String>>,
     pub(super) gemini: Mutex<std::collections::HashMap<String, crate::telemetry::gemini::Track>>,
     pub(super) codex_ends: Mutex<std::collections::HashMap<String, Draft>>,
+    pub(super) codex_missed: Mutex<std::collections::HashMap<String, HashSet<String>>>,
     pub(super) connecting: Mutex<HashSet<String>>,
 }
 

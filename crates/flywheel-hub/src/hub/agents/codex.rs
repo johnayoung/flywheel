@@ -5,17 +5,21 @@ use crate::agent::codex::{self as cli, commit_access, hooks};
 use crate::agent::{self, SessionKind};
 use crate::conversations::{self, Conversation};
 use crate::git::WorktreeRef;
+use crate::hub::endings::descendants;
 use crate::hub::loops::UNTRUSTED;
 use crate::report::{LOST_AFTER, Report};
 use crate::state::SessionRecord;
+use crate::telemetry::reduce::BACKGROUND_LOST;
 use crate::telemetry::{Draft, What, claude, codex, now_ms};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 const CODEX_HOOKS_FILE: &str = "codex-hooks.json";
+
+const CALL_ENV: &[u8] = b"CODEX_TOOL_CALL_ID=";
 
 const MAX_META_BYTES: u64 = 1024 * 1024;
 
@@ -223,9 +227,11 @@ impl Hub {
         if let Ok(record) = record {
             self.refresh_commands(&record);
         }
+        let running = self.codex_calls_running(session);
         self.telemetry
             .left_running(session, codex::COMMAND_TOOL)
             .into_iter()
+            .filter(|(task, _)| running.contains(task))
             .map(|(task, summary)| {
                 Draft::new(
                     now_ms(),
@@ -238,6 +244,64 @@ impl Hub {
                 )
             })
             .collect()
+    }
+
+    fn codex_calls_running(&self, session: &str) -> HashSet<String> {
+        let leader = self
+            .live_session(session)
+            .filter(|pty| pty.exit_info().is_none())
+            .and_then(|pty| pty.pid());
+        leader
+            .map(descendants)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(call_of)
+            .collect()
+    }
+
+    pub(crate) fn end_lost_codex_commands(&self, record: &SessionRecord) {
+        if record.kind != SessionKind::Codex {
+            return;
+        }
+        let shown = self
+            .telemetry
+            .shells_running(&record.id, codex::COMMAND_TOOL);
+        let running = if shown.is_empty() {
+            HashSet::new()
+        } else {
+            self.codex_calls_running(&record.id)
+        };
+        let mut missed = self
+            .capture
+            .codex_missed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let before = missed.remove(&record.id).unwrap_or_default();
+        let (lost, once): (HashSet<String>, HashSet<String>) = shown
+            .into_iter()
+            .filter(|task| !running.contains(task))
+            .partition(|task| before.contains(task));
+        if !once.is_empty() {
+            missed.insert(record.id.clone(), once);
+        }
+        drop(missed);
+        if lost.is_empty() {
+            return;
+        }
+        let ends = lost
+            .into_iter()
+            .map(|task| {
+                Draft::new(
+                    now_ms(),
+                    What::BackgroundFinished {
+                        task,
+                        status: BACKGROUND_LOST.to_owned(),
+                        queued: false,
+                    },
+                )
+            })
+            .collect();
+        self.telemetry.record(&record.id, ends);
     }
 
     pub(super) fn codex_lost_end(
@@ -344,6 +408,13 @@ pub(super) fn trust(home: Option<&Path>, folder: &Path) -> Result<(), String> {
         )),
         _ => Ok(()),
     }
+}
+
+fn call_of(pid: u32) -> Option<String> {
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    env.split(|b| *b == 0)
+        .find_map(|var| var.strip_prefix(CALL_ENV))
+        .map(|id| String::from_utf8_lossy(id).into_owned())
 }
 
 fn subagent_name(payload: &serde_json::Value) -> Option<String> {

@@ -272,6 +272,14 @@ impl Telemetry {
             .unwrap_or_default()
     }
 
+    pub(crate) fn shells_running(&self, session: &str, tool: &str) -> Vec<String> {
+        let key = (self.inner.host.clone(), session.to_owned());
+        lock(&self.inner.live)
+            .get(&key)
+            .map(|state| state.shells_running(tool))
+            .unwrap_or_default()
+    }
+
     pub(crate) fn knows_command(&self, session: &str, id: &str) -> bool {
         let key = (self.inner.host.clone(), session.to_owned());
         lock(&self.inner.live)

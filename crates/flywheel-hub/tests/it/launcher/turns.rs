@@ -67,6 +67,13 @@ impl Drawn {
              (while now=$(cat '{root}/screen' 2>/dev/null); do\n\
              [ \"$now\" = \"$last\" ] || printf '\\033[H\\033[2J%s' \"$now\"\n\
              last=$now\n\
+             for f in '{root}/run/'*; do\n\
+             [ -f \"$f\" ] || continue\n\
+             id=${{f##*/}}\n\
+             mv \"$f\" \"{root}/$id.taken\"\n\
+             CODEX_TOOL_CALL_ID=$id sleep 60 >/dev/null 2>&1 &\n\
+             echo $! > \"{root}/$id.pid\"\n\
+             done\n\
              sleep 0.05\n\
              done) &\n\
              exec cat >> '{root}/typed'\n",
@@ -462,6 +469,39 @@ async fn a_codex_prompt_within_the_settle_time_after_a_lost_stop_still_makes_two
 }
 
 impl Drawn {
+    async fn runs(&self, id: &str) -> String {
+        let root = self.hub.dir.path();
+        support::write(&root.join("run").join(id), "");
+        let named = format!("CODEX_TOOL_CALL_ID={id}");
+        support::eventually_async("the command's process", support::WAIT, async || {
+            let pid = support::typed(&root.join(format!("{id}.pid")));
+            let pid = pid.trim();
+            let args = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+            let named = env.split(|b| *b == 0).any(|v| v == named.as_bytes());
+            (named && args.starts_with(b"sleep")).then(|| pid.to_owned())
+        })
+        .await
+    }
+
+    async fn asks_for(&self, agent: &Agent, id: &str, command: &str) {
+        agent
+            .says(
+                "PreToolUse",
+                json!({"tool_name": "Bash", "tool_use_id": id, "tool_input": {"command": command}}),
+            )
+            .await;
+    }
+
+    async fn background_stays(&self, agent: &Agent, want: u64) {
+        let mut look = tokio::time::interval(LOOK_EVERY);
+        let until = tokio::time::Instant::now() + 3 * SEEN;
+        while look.tick().await < until {
+            let session = self.turns(agent).await["session"].clone();
+            assert_eq!(session["background"], want, "{session}");
+        }
+    }
+
     async fn background_is(&self, agent: &Agent, want: u64) {
         support::eventually_async("the background count", support::WAIT, async || {
             let session = self.turns(agent).await["session"].clone();
@@ -500,11 +540,13 @@ async fn a_codex_command_left_running_at_the_end_of_a_turn_shows_until_its_rollo
             merged(call("exec-3", "sleep 9"), &json!({"agent_id": "kid"})),
         )
         .await;
+    drawn.runs("exec-1").await;
     rollout(&drawn.hub, &[ran("exec-2", "completed")]);
     agent
         .says("Stop", json!({"last_assistant_message": "Serving."}))
         .await;
     drawn.background_is(&agent, 1).await;
+    drawn.background_stays(&agent, 1).await;
     let detail = drawn.turns(&agent).await;
     let shells: Vec<&Value> = detail["session"]["work"]
         .as_array()
@@ -711,5 +753,68 @@ async fn no_key_is_typed_when_the_screen_does_not_show_the_gemini_question_that_
     };
     let (done, ()) = tokio::join!(answered, shown);
     assert_eq!(done["results"][0]["ok"], true, "{done}");
+    drawn.hub.stop().await;
+}
+
+async fn codex_working() -> (Drawn, Agent) {
+    let drawn = Drawn::start(&fixture("codex-idle")).await;
+    rollout(&drawn.hub, &[]);
+    let agent = drawn.agent("codex").await;
+    agent
+        .says("SessionStart", json!({"source": "startup"}))
+        .await;
+    agent.prompted("tidy up").await;
+    (drawn, agent)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_command_that_never_started_is_not_left_running_and_the_turn_is_done() {
+    let (drawn, agent) = codex_working().await;
+    drawn.asks_for(&agent, "exec-1", "make clean").await;
+    agent
+        .says("Stop", json!({"last_assistant_message": "Refused."}))
+        .await;
+    drawn.status_is(&agent, "done").await;
+    drawn.background_stays(&agent, 0).await;
+
+    agent.prompted("again").await;
+    drawn.asks_for(&agent, "exec-2", "make clean").await;
+    agent.says("Interrupt", json!({})).await;
+    drawn.background_stays(&agent, 0).await;
+    drawn.hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_command_whose_process_is_gone_without_a_record_is_not_running() {
+    let (drawn, agent) = codex_working().await;
+    drawn.asks_for(&agent, "exec-1", "sleep 60").await;
+    let pid = drawn.runs("exec-1").await;
+    agent
+        .says("Stop", json!({"last_assistant_message": "Started."}))
+        .await;
+    drawn.background_is(&agent, 1).await;
+    let ended = std::process::Command::new("kill").arg(&pid).status();
+    assert!(ended.is_ok_and(|s| s.success()));
+    drawn.background_is(&agent, 0).await;
+    drawn.status_is(&agent, "done").await;
+    drawn.hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_command_does_not_outlive_its_session() {
+    let (drawn, agent) = codex_working().await;
+    drawn.asks_for(&agent, "exec-1", "sleep 60").await;
+    drawn.runs("exec-1").await;
+    agent
+        .says("Stop", json!({"last_assistant_message": "Started."}))
+        .await;
+    drawn.background_is(&agent, 1).await;
+    let ended = drawn.hub.hub.kill_session(&agent.id);
+    assert!(ended.is_ok());
+    drawn.hub.wait_exited(&agent.id).await;
+    drawn.background_is(&agent, 0).await;
+    let path = format!("/api/sessions/{}/relaunch", agent.id);
+    drawn.hub.ok(Method::POST, &path, Some(json!({}))).await;
+    drawn.background_stays(&agent, 0).await;
     drawn.hub.stop().await;
 }

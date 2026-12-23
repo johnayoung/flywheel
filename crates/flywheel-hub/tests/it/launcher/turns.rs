@@ -625,6 +625,54 @@ async fn a_gemini_question_is_answered_from_its_card_one_checked_key_at_a_time()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skipped_gemini_question_moves_on_and_the_last_one_closes_the_dialog() {
+    const NEXT: &str = "\x1b[C";
+    const ESC: &str = "\x1b";
+    let single = |at: usize, question: &str, first: &str, second: &str| {
+        let rows = [
+            format!("> 1. {first}"),
+            format!("  2. {second}"),
+            "  3. Write-in...".to_owned(),
+        ];
+        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        dialog(at, 3, question, &rows, MENU)
+    };
+    let drawn = Drawn::start(&fixture("gemini-idle")).await;
+    let agent = drawn.agent("gemini").await;
+    drawn.draw(&single(1, "Which drink?", "Tea", "Coffee"));
+    let ask = drawn
+        .asking(
+            &agent,
+            json!([
+                {"question": "Which drink?", "options": ["Tea", "Coffee"]},
+                {"question": "Which snack?", "options": ["Nuts", "Cake"]},
+                {"question": "Which fruit?", "options": ["Pear", "Plum"]},
+            ]),
+        )
+        .await;
+    let answer = json!({"since": ask["since"], "answers": [
+        {"index": 1}, {"skipped": true}, {"skipped": true}]});
+    let steps = async {
+        drawn.typed_is("2").await;
+        drawn.typed_stays("2", SEEN).await;
+        drawn.draw(&single(2, "Which snack?", "Nuts", "Cake"));
+        drawn.typed_is(&format!("2{NEXT}")).await;
+        drawn.typed_stays(&format!("2{NEXT}"), SEEN).await;
+        drawn.draw(&single(3, "Which fruit?", "Pear", "Plum"));
+        drawn.typed_is(&format!("2{NEXT}{ESC}")).await;
+        drawn.draw(&fixture("gemini-working"));
+    };
+    let ((status, done), ()) = tokio::join!(drawn.answered(&agent, answer), steps);
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(done["results"][0]["result"], "sent", "{done}");
+    assert_eq!(
+        done["text"],
+        "1. Which drink: Coffee\n2. Which snack: (skipped)\n3. Which fruit: (skipped)"
+    );
+    drawn.hub.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_key_is_typed_when_the_screen_does_not_show_the_gemini_question_that_was_asked() {
     let tea = ["> 1. Tea", "  2. Coffee", "  3. Write-in..."];
     let asked = json!([{"question": "tea or coffee?", "options": ["Tea", "Coffee"]}]);

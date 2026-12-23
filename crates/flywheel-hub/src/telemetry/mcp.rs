@@ -479,7 +479,7 @@ fn start_tool() -> Value {
                     "required": ["task"]
                 },
                 "agent": agent_arg("yours"),
-                "model": { "type": "string", "description": "Optional: its model, one its agent runs. Default: hub.toml sessions.worker_model for a Claude worker, else yours." },
+                "model": { "type": "string", "description": "Optional: its model, one its agent runs. Default: hub.toml's worker model for its agent, else yours if it is the same agent." },
                 "effort": { "type": "string", "description": "Optional: how hard its model thinks: Claude low, medium, high, xhigh, max; Codex also ultra; Gemini has it in the model's name. Default: yours if it runs your model, else its CLI's." },
                 "account": { "type": "string", "description": "Optional: one of this hub's accounts for its agent (default: the CLI's own login). Default: yours." },
                 "top_level": { "type": "boolean", "description": "Optional: it answers to the operator, not you (a standing lead): no parent, its report goes to the operator's board." },

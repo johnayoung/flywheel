@@ -483,12 +483,8 @@ fn agent_page_agrees_with_the_traits() {
     let page = read_doc("hub/agents.md");
     let rows = agent_rows(&page);
     type Declared = fn(&Traits) -> bool;
-    let declared: [(&str, Declared); 4] = [
+    let declared: [(&str, Declared); 3] = [
         ("Several logins", |t| t.takes_account),
-        (
-            "Default model per role (`sessions.worker_model`, `specs.models`)",
-            |t| t.takes_hub_models,
-        ),
         ("Refuse one, and the turn goes on", |t| !t.no_ends_turn),
         ("Cost", |t| !t.cost_from_prices),
     ];

@@ -1,7 +1,7 @@
 use super::starts::{Opened, running_agent};
 use super::{CreateSession, Hub, HubError, HubEvent, RemoveOptions, SessionView};
 use crate::agent::{AgentLaunch, SessionKind};
-use crate::config::SpecRole;
+use crate::config::ModelRole;
 use crate::flywheel::FlywheelProvider;
 use crate::holds::{Hold, HoldKind};
 use crate::specs::{self, Answer, Poster, SpecError, SpecRecord, SpecState};
@@ -201,7 +201,7 @@ impl Hub {
             spec: true,
         };
         let pending = PendingStart {
-            launch: self.role_launch(pending.kind, SpecRole::Spec),
+            launch: self.role_launch(pending.kind, ModelRole::Spec),
             ..pending
         };
         Ok(match self.decide_start(&from, policy, pending)? {
@@ -580,7 +580,7 @@ impl Hub {
             name: Some(self.unique_session_name(&name)),
             kind,
             prompt: Some(specs::build_prompt(&record.spec.name, &export)),
-            launch: self.role_launch(kind, SpecRole::Build).unwrap_or_default(),
+            launch: self.role_launch(kind, ModelRole::Build).unwrap_or_default(),
             account,
             top_level: true,
             ..CreateSession::default()
@@ -721,9 +721,10 @@ impl Hub {
         let _ = self.kill_session(session);
     }
 
-    pub(crate) fn role_launch(&self, kind: SessionKind, role: SpecRole) -> Option<AgentLaunch> {
-        kind.traits().takes_hub_models.then(|| AgentLaunch {
-            model: Some(self.tunables().spec_models.of(role).to_owned()),
+    pub(crate) fn role_launch(&self, kind: SessionKind, role: ModelRole) -> Option<AgentLaunch> {
+        let tunables = self.tunables();
+        tunables.role_model(kind, role).map(|model| AgentLaunch {
+            model: Some(model.to_owned()),
             ..AgentLaunch::default()
         })
     }
@@ -790,7 +791,7 @@ impl Hub {
             name: Some(name),
             kind,
             prompt: Some(prompt),
-            launch: self.role_launch(kind, SpecRole::Spec).unwrap_or_default(),
+            launch: self.role_launch(kind, ModelRole::Spec).unwrap_or_default(),
             account,
             spec: true,
             resumes_spec: resumes.map(str::to_owned),

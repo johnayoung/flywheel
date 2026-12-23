@@ -10,7 +10,6 @@ pub const TRAITS: Traits = Traits {
     conversation_keys: &["session_id", "thread-id"],
     preassigned_conversation: false,
     takes_account: true,
-    takes_hub_models: false,
     hooks_cover_turns: false,
     hooks_ask_permission: true,
     hooks_precede_dialogs: true,

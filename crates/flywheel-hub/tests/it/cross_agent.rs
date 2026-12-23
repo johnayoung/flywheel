@@ -122,7 +122,7 @@ async fn each_agent_starts_each_other_one_with_its_own_defaults_and_no_wider_per
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_model_or_an_account_of_another_agent_is_refused_and_the_worker_model_stays_claudes() {
+async fn a_model_or_an_account_of_another_agent_is_refused_and_each_worker_model_is_its_agents() {
     let mut hub = trio().await;
     let mut tunables = hub.hub.tunables();
     tunables.worker_model = Some("sonnet".into());
@@ -170,6 +170,24 @@ async fn a_model_or_an_account_of_another_agent_is_refused_and_the_worker_model_
     assert_eq!(model(&lead, "over", json!("codex")).await, Value::Null);
     lead.ok(START, start(json!({"model": "my-own-model"})))
         .await;
+
+    let mut tunables = hub.hub.tunables();
+    tunables.agent_defaults.codex.model = Some("gpt-6.2-sol".into());
+    hub.hub.set_tunables(tunables.clone());
+    assert_eq!(
+        model(&lead, "fallback", json!("codex")).await,
+        "gpt-6.2-sol"
+    );
+    tunables.agent_defaults.codex_roles.worker = Some("gpt-6-luna".into());
+    tunables.agent_defaults.gemini_roles.worker = Some("gemini-4-neon-low".into());
+    hub.hub.set_tunables(tunables);
+    assert_eq!(model(&codex, "own", Value::Null).await, "gpt-6-luna");
+    assert_eq!(model(&lead, "role", json!("codex")).await, "gpt-6-luna");
+    assert_eq!(
+        model(&lead, "g", json!("gemini")).await,
+        "gemini-4-neon-low"
+    );
+    assert_eq!(model(&lead, "still", Value::Null).await, "sonnet");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

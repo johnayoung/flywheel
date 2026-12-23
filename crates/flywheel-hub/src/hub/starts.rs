@@ -1,6 +1,6 @@
 use super::{CreateSession, Hub, HubError, HubEvent, NewWorktree, SessionRef, SessionView};
-use crate::agent::{self, AgentLaunch, SessionKind};
-use crate::config::AgentStarts;
+use crate::agent::{self, AgentLaunch};
+use crate::config::{AgentStarts, ModelRole};
 use crate::git::WorktreeRef;
 use crate::state::{
     PendingStart, SessionRecord, SessionState, StartPolicy, StateError, WorktreeRequest, new_id,
@@ -123,16 +123,11 @@ fn over_limit(
 }
 
 pub(super) fn start_model(
-    kind: SessionKind,
     given: Option<&str>,
     top_level: bool,
     worker_model: Option<&str>,
 ) -> Option<String> {
-    trimmed(given).or_else(|| {
-        (!top_level && kind.traits().takes_hub_models)
-            .then(|| trimmed(worker_model))
-            .flatten()
-    })
+    trimmed(given).or_else(|| (!top_level).then(|| trimmed(worker_model)).flatten())
 }
 
 pub(super) fn trimmed(value: Option<&str>) -> Option<String> {
@@ -207,10 +202,9 @@ impl Hub {
         mut request: CreateSession,
     ) -> Result<SessionView, HubError> {
         if let Some(model) = start_model(
-            request.kind,
             request.launch.model.as_deref(),
             request.top_level,
-            self.tunables().worker_model.as_deref(),
+            self.tunables().role_model(request.kind, ModelRole::Worker),
         ) {
             request.launch.model = Some(model);
         }
@@ -286,10 +280,9 @@ impl Hub {
     ) -> Result<AgentLaunch, HubError> {
         let mut launch = choice.launch.clone();
         if let Some(model) = start_model(
-            choice.kind,
             start.model.as_deref(),
             start.top_level,
-            self.tunables().worker_model.as_deref(),
+            self.tunables().role_model(choice.kind, ModelRole::Worker),
         ) {
             launch.set_model(model);
         }
@@ -1275,27 +1268,23 @@ mod tests {
     use crate::agent::SessionKind;
 
     #[test]
-    fn worker_model_fills_only_a_claude_worker_given_no_model() {
-        let claude = SessionKind::Claude;
+    fn worker_model_fills_only_a_worker_given_no_model() {
+        let model = |given, top_level, role| start_model(given, top_level, role);
         assert_eq!(
-            start_model(claude, None, false, Some("sonnet")).as_deref(),
+            model(None, false, Some("sonnet")).as_deref(),
             Some("sonnet")
         );
         assert_eq!(
-            start_model(claude, Some(" opus "), false, Some("sonnet")).as_deref(),
+            model(Some(" opus "), false, Some("sonnet")).as_deref(),
             Some("opus")
         );
-        assert_eq!(start_model(claude, None, true, Some("sonnet")), None);
+        assert_eq!(model(None, true, Some("sonnet")), None);
         assert_eq!(
-            start_model(claude, Some("haiku"), true, Some("sonnet")).as_deref(),
+            model(Some("haiku"), true, Some("sonnet")).as_deref(),
             Some("haiku")
         );
-        assert_eq!(start_model(claude, None, false, None), None);
-        assert_eq!(start_model(claude, None, false, Some(" ")), None);
-        assert_eq!(
-            start_model(SessionKind::Codex, None, false, Some("sonnet")),
-            None
-        );
+        assert_eq!(model(None, false, None), None);
+        assert_eq!(model(None, false, Some(" ")), None);
     }
 
     fn record(id: &str, opened_by: Option<&str>, running: bool) -> SessionRecord {

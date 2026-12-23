@@ -79,8 +79,38 @@ pub const KEY_DOCS: &[(&str, &str, &str)] = &[
     ("agents.codex.model", "", "none"),
     ("agents.codex.approval", "", "none"),
     ("agents.codex.sandbox", "", "none"),
+    (
+        "agents.codex.worker_model",
+        "",
+        "`agents.codex.model` (agent-started workers)",
+    ),
+    (
+        "agents.codex.spec_model",
+        "",
+        "`agents.codex.model` (spec authors)",
+    ),
+    (
+        "agents.codex.build_model",
+        "",
+        "`agents.codex.model` (spec builds)",
+    ),
     ("agents.gemini.model", "", "none"),
     ("agents.gemini.permission_mode", "", "none"),
+    (
+        "agents.gemini.worker_model",
+        "",
+        "`agents.gemini.model` (agent-started workers)",
+    ),
+    (
+        "agents.gemini.spec_model",
+        "",
+        "`agents.gemini.model` (spec authors)",
+    ),
+    (
+        "agents.gemini.build_model",
+        "",
+        "`agents.gemini.model` (spec builds)",
+    ),
     ("plugins.enabled", "", "`true`"),
     ("plugins.max_concurrent", "", "`4` (1-16)"),
     (

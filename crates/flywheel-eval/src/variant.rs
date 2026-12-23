@@ -300,7 +300,6 @@ pub fn resolve(
         let refused = [
             (file.setting_sources.is_some(), "setting_sources"),
             (file.settings.is_some(), "settings"),
-            (file.permission_mode.is_some(), "permission_mode"),
             (file.user.claude_md != Layer::None, "user.claude_md"),
             (
                 file.user.skills == SkillsSpec::Inherit,
@@ -312,7 +311,7 @@ pub fn resolve(
             return invalid(format!(
                 "a {agent} variant cannot set {key}: {program} always loads its own user-level \
                  instructions, skills, and MCP servers and reads no repo .mcp.json. It takes \
-                 model, effort, env, rules, named or DIR skills, and repo overlays"
+                 model, effort, permission_mode, env, rules, named or DIR skills, and repo overlays"
             ));
         }
     }
@@ -346,6 +345,12 @@ pub fn resolve(
     if !["bypassPermissions", "plan", "default"].contains(&permission_mode.as_str()) {
         return invalid(format!(
             "permission_mode {permission_mode:?}: bypassPermissions, plan, or default"
+        ));
+    }
+    if agent == "gemini" && permission_mode == "plan" {
+        return invalid(format!(
+            "a gemini variant cannot set permission_mode = \"plan\": {}",
+            flywheel_agents::gemini::PLAN_NOT_ENFORCED
         ));
     }
     for key in file.env.keys() {

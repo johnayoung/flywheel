@@ -136,6 +136,8 @@ pub struct SetTask {
     pub parallel_safe: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prior_cost_estimated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oracle_secs: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

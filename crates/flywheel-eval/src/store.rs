@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 
 use flywheel_core::store::SchemaUpgrade;
 
+use flywheel_core::lifecycle::COST_BASIS;
+
 use crate::db::{Db, PostgresDb, Row, SqliteDb, Value};
 
 fn upgraded(from: flywheel_core::store_sqlite::Recorded) -> SchemaUpgrade {
@@ -165,6 +167,15 @@ impl TrialStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostBasis {
+    #[default]
+    Reported,
+    Estimated,
+    Unknown,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct TrialRow {
     pub trial_id: String,
@@ -215,6 +226,30 @@ impl TrialRow {
             trace_json: "{}".to_owned(),
             ..Self::default()
         }
+    }
+
+    pub fn set_cost_basis(&mut self, basis: CostBasis) {
+        let mut trace: serde_json::Value = serde_json::from_str(&self.trace_json)
+            .ok()
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        trace[COST_BASIS] = serde_json::json!(basis);
+        self.trace_json = trace.to_string();
+    }
+
+    pub fn cost_basis(&self) -> CostBasis {
+        serde_json::from_str::<serde_json::Value>(&self.trace_json)
+            .ok()
+            .and_then(|trace| serde_json::from_value(trace.get(COST_BASIS)?.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn cost_estimated(&self) -> bool {
+        self.cost_basis() != CostBasis::Reported
+    }
+
+    pub fn cost_unknown(&self) -> bool {
+        self.cost_basis() == CostBasis::Unknown
     }
 
     pub fn status(&self) -> TrialStatus {

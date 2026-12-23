@@ -797,3 +797,104 @@ fn calibration_sets_each_tasks_tier_from_the_baseline() {
     let m: serde_json::Value = serde_json::from_str(&shown).unwrap();
     assert_eq!(m["tasks"][0]["tier"], "regression");
 }
+
+const FAKE_CODEX: &str = r#"#!/bin/sh
+[ "$1" = --version ] && { echo 'codex-cli 0.999.0'; exit 0; }
+emit() { printf '%s\n' "$1"; }
+ok() { emit '{"jsonrpc":"2.0","id":'"$ID"',"result":'"$1"'}'; }
+say() { emit '{"method":"item/completed","params":{"threadId":"talk-1","turnId":"tu-1","item":{"type":"agentMessage","id":"m-1","text":"'"$1"'"}}}'; }
+while IFS= read -r LINE; do
+  printf '%s\n' "$LINE" >> "$HOME/codex-received.jsonl"
+  ID=$(printf '%s' "$LINE" | sed -n 's/.*"id":\([0-9]*\)[,}].*/\1/p')
+  METHOD=$(printf '%s' "$LINE" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+  case "$METHOD" in
+  initialize) ok '{}' ;;
+  thread/start) ok '{"thread":{"id":"talk-1"},"model":"gpt-6-luna"}' ;;
+  turn/start)
+    ok '{"turn":{"id":"tu-1"}}'
+    case "$LINE" in
+    *readOnly*) say '<!-- EVAL_REVIEW -->{\"verdict\":\"clean\",\"confidence\":\"high\",\"notes\":\"fine\"}<!-- /EVAL_REVIEW -->' ;;
+    *)
+      echo 2 > a.txt
+      git add -A >/dev/null 2>&1 && git commit -qm "feat: two" >/dev/null 2>&1
+      U='{"totalTokens":1100000,"inputTokens":1000000,"cachedInputTokens":0,"outputTokens":100000,"reasoningOutputTokens":0}'
+      emit '{"method":"thread/tokenUsage/updated","params":{"threadId":"talk-1","turnId":"tu-1","tokenUsage":{"total":'"$U"',"last":'"$U"',"modelContextWindow":1000}}}'
+      say '<!-- LOOP_STATUS -->\n{\"intent\": \"verify\", \"reason\": \"done\"}\n<!-- /LOOP_STATUS -->' ;;
+    esac
+    emit '{"method":"turn/completed","params":{"threadId":"talk-1","turn":{"id":"tu-1","status":"completed","error":null}}}' ;;
+  *) [ -n "$ID" ] && ok '{}' ;;
+  esac
+done
+"#;
+
+#[test]
+fn a_codex_variant_runs_under_its_permission_mode_and_budget_on_estimated_cost() {
+    let w = world();
+    support::write_script(&w.home.join("bin/codex"), FAKE_CODEX);
+    let variants = w.project.join("evals/variants");
+    let off = std::fs::read_to_string(variants.join("rule-off.toml")).unwrap();
+    let path = off.lines().find(|l| l.starts_with("PATH = ")).unwrap();
+    for (name, model) in [("luna", "gpt-6-luna"), ("odd", "gpt-of-tomorrow")] {
+        std::fs::write(
+            variants.join(format!("{name}.toml")),
+            format!(
+                "agent = \"codex\"\nmodel = \"{model}\"\npermission_mode = \"default\"\n\
+                 [env]\n{path}\n"
+            ),
+        )
+        .unwrap();
+    }
+    let replay = |variant: &str| {
+        let args = ["eval", "replay", "core", "--variant", variant, "-k", "1"];
+        let more = ["--budget", "20", "--worker-timeout", "120s"];
+        fw_with_agent(&w, &[&args[..], &more[..]].concat())
+    };
+    let refused = replay("odd");
+    let why = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(!refused.status.success(), "{why}");
+    assert!(
+        why.contains("gpt-of-tomorrow, which has no known price"),
+        "{why}"
+    );
+    assert!(!w.home.join("codex-received.jsonl").exists());
+
+    let done = ok(&replay("luna"));
+    assert!(done.contains("estimates from list prices"), "{done}");
+    let run_id = done
+        .lines()
+        .find_map(|l| l.strip_prefix("run ")?.split(':').next())
+        .unwrap()
+        .to_owned();
+    let sent = std::fs::read_to_string(w.home.join("codex-received.jsonl")).unwrap();
+    assert!(sent.contains("workspaceWrite") && sent.contains("on-request"));
+
+    let runs = ok(&fw_with_agent(&w, &["eval", "runs", "--json"]));
+    let runs: serde_json::Value = serde_json::from_str(&runs).unwrap();
+    let run = &runs["runs"][0];
+    assert_eq!(run["cost_estimated"], true, "{run}");
+    assert!(run["spent_usd"].as_f64().unwrap() > 0.0, "{run}");
+    let report = ok(&fw_with_agent(&w, &["eval", "report", &run_id]));
+    assert!(report.contains("~$"), "{report}");
+
+    let read = ok(&fw_with_agent(
+        &w,
+        &[
+            "eval",
+            "review",
+            &run_id,
+            "--agent",
+            "codex",
+            "--no-coordinator",
+        ],
+    ));
+    assert!(
+        read.contains("with gpt-6-luna") && read.contains("clean"),
+        "{read}"
+    );
+    let refused = fw_with_agent(&w, &["eval", "review", &run_id, "--agent", "gemini"]);
+    let why = String::from_utf8_lossy(&refused.stderr).into_owned();
+    assert!(
+        !refused.status.success() && why.contains("agy has no read-only mode"),
+        "{why}"
+    );
+}

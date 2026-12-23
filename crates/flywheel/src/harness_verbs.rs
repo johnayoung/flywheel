@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use flywheel_core::harness::DEFAULT_AGENT_ID;
+use flywheel_core::lifecycle::estimate_mark;
 use flywheel_eval::promote::{self, Evidence, Scope};
 use flywheel_eval::report::{EvalReport, Filter};
 use flywheel_eval::set::{SetDir, SetManifest, Split};
@@ -529,11 +530,12 @@ fn stage(store: &EvalStore, evals: &Path, m: &RunMaterial, dir: &Path) -> Result
     let runs = evals.join("runs").join(&m.report.run_id).join("trials");
     for t in &dev {
         index.push_str(&format!(
-            "| {} | {} | {} | {} | ${:.2} | {} | {} |\n",
+            "| {} | {} | {} | {} | {}${:.2} | {} | {} |\n",
             t.trial_id,
             t.task_id,
             label_of.get(t.variant_hash.as_str()).unwrap_or(&"?"),
             t.oracle.as_deref().unwrap_or("-"),
+            estimate_mark(t.cost_estimated(), t.cost_usd),
             t.cost_usd,
             t.turns,
             t.attempts

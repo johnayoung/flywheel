@@ -1,6 +1,6 @@
 use super::*;
 use crate::set::{Provenance, SetTask, Source, Split, TaskKind, Tier};
-use crate::store::{RunRow, RunVariantRow};
+use crate::store::{CostBasis, RunRow, RunVariantRow};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn task(id: &str, safe: bool) -> SetTask {
@@ -15,6 +15,7 @@ fn task(id: &str, safe: bool) -> SetTask {
         files_digest: String::new(),
         parallel_safe: Some(safe),
         prior_cost_usd: Some(1.0),
+        prior_cost_estimated: false,
         oracle_secs: None,
         prerequisites: BTreeMap::new(),
         provenance: Provenance::default(),
@@ -40,6 +41,7 @@ struct Fake {
     infra_once: Mutex<Vec<String>>,
     alone: Vec<String>,
     pair: Option<Rendezvous>,
+    basis: CostBasis,
 }
 
 #[derive(Default)]
@@ -87,6 +89,7 @@ impl CellRunner for Fake {
             row.status = Some(TrialStatus::Done);
             row.oracle = Some("pass".into());
             row.cost_usd = 1.0;
+            row.set_cost_basis(self.basis);
         }
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         Ok(TrialOutcome {
@@ -149,6 +152,7 @@ fn fake(alone: &[&str], infra: &[String]) -> Arc<Fake> {
         infra_once: Mutex::new(infra.to_vec()),
         alone: alone.iter().map(|s| (*s).to_owned()).collect(),
         pair: None,
+        basis: CostBasis::Reported,
     })
 }
 
@@ -230,6 +234,7 @@ fn parallel_safe_cells_run_concurrently() {
         infra_once: Mutex::new(Vec::new()),
         alone: Vec::new(),
         pair: Some(Rendezvous::default()),
+        basis: CostBasis::Reported,
     });
     assert_eq!(
         go(&store, &m, &priors, 3, None, Arc::clone(&runner)),
@@ -312,4 +317,30 @@ fn an_infra_error_is_retried_once() {
         store.trial("r", &first).unwrap().status(),
         TrialStatus::InfraError
     );
+}
+
+#[test]
+fn a_budget_stops_at_a_trial_whose_cost_is_not_known() {
+    let m = manifest(vec![task("t1", true)]);
+    for (basis, budget, halted) in [
+        (CostBasis::Unknown, Some(100.0), true),
+        (CostBasis::Unknown, None, false),
+        (CostBasis::Estimated, Some(100.0), false),
+    ] {
+        let (store, priors) = setup(&m, 2);
+        let mut runner = Arc::into_inner(fake(&[], &[])).unwrap();
+        runner.basis = basis;
+        let stopped = go(&store, &m, &priors, 1, budget, Arc::new(runner));
+        if halted {
+            assert!(
+                matches!(&stopped, Stopped::Halted(why) if why.contains("no cost")),
+                "{stopped:?}"
+            );
+        } else {
+            assert_eq!(stopped, Stopped::Done);
+        }
+        let done = store.trials("r").unwrap();
+        let done = done.iter().filter(|t| t.status() == TrialStatus::Done);
+        assert_eq!(done.count(), if halted { 1 } else { 4 });
+    }
 }

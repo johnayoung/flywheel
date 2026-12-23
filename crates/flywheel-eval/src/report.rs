@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use flywheel_core::lifecycle::estimate_mark;
 use serde::Serialize;
 
 use crate::set::{SetManifest, TaskKind, Tier};
@@ -33,6 +34,8 @@ pub struct TrialMark {
     pub trial: String,
     pub mark: String,
     pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +49,8 @@ pub struct Overall {
     pub cost_per_success: Option<f64>,
     pub turns_per_success: Option<f64>,
     pub cost_total: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub abstain_accuracy: Option<f64>,
 }
 
@@ -55,6 +60,8 @@ pub struct VariantComparison {
     pub variant: String,
     pub comparisons: Vec<Comparison>,
     pub primary: Vec<Metric>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +78,8 @@ pub struct EvalReport {
     pub trials_infra: usize,
     pub trials_pending: usize,
     pub spent_usd: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_estimated: bool,
     pub budget_usd: Option<f64>,
     pub tasks: Vec<TaskRow>,
     pub overall: Vec<Overall>,
@@ -119,6 +128,11 @@ pub fn build(
         filter.tiers.as_ref().is_none_or(|ts| ts.contains(&tier))
     };
     let k = u64::from(run.k.max(1));
+    let estimated = |hashes: &[&str]| {
+        trials.iter().any(|t| {
+            keep_task(&t.task_id) && hashes.contains(&t.variant_hash.as_str()) && t.cost_estimated()
+        })
+    };
     let mut tasks = Vec::new();
     let mut by_variant_task: BTreeMap<String, BTreeMap<String, Vec<Obs>>> = BTreeMap::new();
     let mut task_ids: Vec<String> = trials
@@ -151,6 +165,7 @@ pub fn build(
                         trial: t.trial_id.clone(),
                         mark: mark(t),
                         cost_usd: t.cost_usd,
+                        cost_estimated: t.cost_estimated(),
                     })
                     .collect(),
             );
@@ -202,6 +217,7 @@ pub fn build(
             pass_hat_k: mean(cells.iter().filter_map(|c| c.pass_hat_k).collect()),
             cost_per_success: (passes > 0 && cost_total > 0.0).then(|| cost_total / passes as f64),
             turns_per_success: (passes > 0).then(|| turns_total / passes as f64),
+            cost_estimated: estimated(&[&v.variant_hash]),
             cost_total: cost_total + abstain.iter().map(|o| o.cost).sum::<f64>(),
             abstain_accuracy: (!abstain.is_empty())
                 .then(|| abstain.iter().filter(|o| o.passed).count() as f64 / abstain.len() as f64),
@@ -242,6 +258,11 @@ pub fn build(
             };
             paired.insert(id.clone(), (get(&baseline), get(&v.label)));
         }
+        let compared: Vec<&str> = variants
+            .iter()
+            .filter(|x| x.label == baseline || x.label == v.label)
+            .map(|x| x.variant_hash.as_str())
+            .collect();
         comparisons.push(VariantComparison {
             baseline: baseline.clone(),
             variant: v.label.clone(),
@@ -250,6 +271,7 @@ pub fn build(
                 .map(|m| stats::compare(*m, &paired, run.seed))
                 .collect(),
             primary: primary.clone(),
+            cost_estimated: estimated(&compared),
         });
     }
 
@@ -294,6 +316,7 @@ pub fn build(
         trials_infra: count(TrialStatus::InfraError),
         trials_pending: count(TrialStatus::Pending) + count(TrialStatus::Running),
         spent_usd: trials.iter().map(|t| t.cost_usd).sum(),
+        cost_estimated: trials.iter().any(TrialRow::cost_estimated),
         budget_usd: run.budget_usd,
         tasks,
         overall,
@@ -307,8 +330,11 @@ fn pct(x: Option<f64>) -> String {
     x.map_or_else(|| "n/a".into(), |v| format!("{:.0}%", v * 100.0))
 }
 
-fn usd(x: Option<f64>) -> String {
-    x.map_or_else(|| "n/a".into(), |v| format!("${v:.2}"))
+fn usd(x: Option<f64>, estimated: bool) -> String {
+    x.map_or_else(
+        || "n/a".into(),
+        |v| format!("{}${v:.2}", estimate_mark(estimated, v)),
+    )
 }
 
 pub fn render(r: &EvalReport, per_task: bool) -> String {
@@ -320,7 +346,7 @@ pub fn render(r: &EvalReport, per_task: bool) -> String {
     line(
         &mut out,
         format!(
-            "run {}  {}  k={}  {}  {}/{} graded ({} infra, {} pending)  ${:.2}{}",
+            "run {}  {}  k={}  {}  {}/{} graded ({} infra, {} pending)  {}{}",
             r.run_id,
             r.set,
             r.k,
@@ -329,7 +355,7 @@ pub fn render(r: &EvalReport, per_task: bool) -> String {
             r.trials_total,
             r.trials_infra,
             r.trials_pending,
-            r.spent_usd,
+            usd(Some(r.spent_usd), r.cost_estimated),
             r.budget_usd
                 .map(|b| format!(" of ${b:.2}"))
                 .unwrap_or_default()
@@ -360,7 +386,7 @@ pub fn render(r: &EvalReport, per_task: bool) -> String {
                 pct(Some(o.success)),
                 pct(o.pass_at_k),
                 pct(o.pass_hat_k),
-                usd(o.cost_per_success),
+                usd(o.cost_per_success, o.cost_estimated),
                 o.turns_per_success
                     .map_or_else(|| "n/a".into(), |t| format!("{t:.0}")),
                 pct(o.abstain_accuracy)
@@ -392,13 +418,18 @@ pub fn render(r: &EvalReport, per_task: bool) -> String {
                 )
             } else {
                 format!(
-                    "{star}{:<8} {:+.1}{unit} [{:+.1}, {:+.1}]  MDE {:.1}{unit}  {}",
+                    "{star}{:<8} {:+.1}{unit} [{:+.1}, {:+.1}]  MDE {:.1}{unit}  {}{}",
                     m.metric.as_str(),
                     m.delta,
                     m.ci_low,
                     m.ci_high,
                     m.mde,
-                    m.verdict.as_str()
+                    m.verdict.as_str(),
+                    if m.metric == Metric::Cost && c.cost_estimated {
+                        "  (estimated from list prices)"
+                    } else {
+                        ""
+                    }
                 )
             };
             line(&mut out, format!("  {text}"));
@@ -445,7 +476,7 @@ pub fn render(r: &EvalReport, per_task: bool) -> String {
                             .join(" "),
                         pct(Some(c.success)),
                         pct(c.pass_hat_k),
-                        usd(c.cost_per_success)
+                        usd(c.cost_per_success, marks.iter().any(|m| m.cost_estimated))
                     ),
                 );
             }

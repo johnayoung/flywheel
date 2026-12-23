@@ -13,7 +13,7 @@ use crate::mirror;
 use crate::oracle::{self, GradeTree, Oracle, RunOptions, SCRUBBED_ENV};
 use crate::proc::{self, Locking, Spec};
 use crate::set::{SetDir, SetError, SetManifest, SetTask, file_sha256, files_under, io, pin_ref};
-use crate::store::{ArtifactRow, CheckRow, TrialRow, TrialStatus};
+use crate::store::{ArtifactRow, CheckRow, CostBasis, TrialRow, TrialStatus};
 use crate::variant::{ResolvedVariant, apply_overlay};
 
 pub const TRIAL_BRANCH: &str = "eval/trial";
@@ -315,12 +315,14 @@ fn execute(
         argv.extend([
             "--setting-sources".into(),
             plan.variant.setting_sources.join(","),
-            "--permission-mode".into(),
-            plan.variant.permission_mode.clone(),
         ]);
     } else {
         argv.extend(["--agent".into(), plan.variant.agent.clone()]);
     }
+    argv.extend([
+        "--permission-mode".into(),
+        plan.variant.permission_mode.clone(),
+    ]);
     let mut env = vec![
         ("FLYWHEEL_HOME".to_owned(), home.display().to_string()),
         (
@@ -345,6 +347,7 @@ fn execute(
 
     let db = project_dir.join("flywheel.sqlite");
     let mut flywheel_status = None;
+    let mut basis = CostBasis::Reported;
     if db.is_file() {
         let store = SqliteStore::open_partition(&db, &pid).map_err(|e| e.to_string())?;
         let lifecycles = store
@@ -356,6 +359,11 @@ fn execute(
             for a in store.list_attempts(&lc.run_id).map_err(|e| e.to_string())? {
                 row.attempts += 1;
                 row.cost_usd += a.total_cost_usd;
+                if a.cost_estimated() && basis == CostBasis::Reported {
+                    basis = CostBasis::Estimated;
+                } else if !a.cost_estimated() && !plan.variant.is_claude() && a.total_tokens() > 0 {
+                    basis = CostBasis::Unknown;
+                }
                 row.turns += u32::try_from(a.turns).unwrap_or(u32::MAX);
                 row.input_tokens += a.input_tokens;
                 row.output_tokens += a.output_tokens;
@@ -392,6 +400,9 @@ fn execute(
     let trace =
         crate::trace::read_dir(&dir.join("transcripts"), &trace_bounds(plan)).unwrap_or_default();
     row.trace_json = serde_json::to_string(&trace).map_err(|e| e.to_string())?;
+    if basis != CostBasis::Reported {
+        row.set_cost_basis(basis);
+    }
     if trace.contaminated() {
         row.validity = Some("contaminated".into());
         row.validity_detail = Some(format!(

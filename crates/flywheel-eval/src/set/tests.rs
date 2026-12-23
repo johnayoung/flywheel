@@ -18,6 +18,7 @@ fn task(id: &str, base: &str, reference: &str) -> SetTask {
         files_digest: String::new(),
         parallel_safe: None,
         prior_cost_usd: Some(2.0),
+        prior_cost_estimated: false,
         oracle_secs: None,
         prerequisites: BTreeMap::new(),
         provenance: Provenance::default(),

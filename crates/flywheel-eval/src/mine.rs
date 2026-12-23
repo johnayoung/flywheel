@@ -147,6 +147,7 @@ struct RunFacts {
     attempts: u32,
     failed_attempts: u32,
     cost: f64,
+    cost_estimated: bool,
     base_commit: Option<String>,
 }
 
@@ -159,6 +160,7 @@ fn facts(store: &dyn HarnessStore, lifecycle: &Lifecycle) -> Result<RunFacts, Mi
     f.attempts = u32::try_from(attempts.len()).unwrap_or(u32::MAX);
     for a in &attempts {
         f.cost += a.total_cost_usd;
+        f.cost_estimated |= a.cost_estimated();
         if f.started.is_none_or(|s| a.started_at < s) {
             f.started = Some(a.started_at);
         }
@@ -244,8 +246,9 @@ pub fn mine(
             skip(&mut skipped, &task_id, "no task definition file".into());
             continue;
         };
-        let cost: Vec<f64> = runs.iter().map(|r| r.cost).filter(|c| *c > 0.0).collect();
-        let prior = cost.last().copied();
+        let costed = runs.iter().rfind(|r| r.cost > 0.0);
+        let prior = costed.map(|r| r.cost);
+        let prior_estimated = costed.is_some_and(|r| r.cost_estimated);
         let landed_index = runs
             .iter()
             .position(|r| r.landed_ref.as_deref().is_some_and(git::is_full_sha));
@@ -332,6 +335,7 @@ pub fn mine(
                     files_digest: String::new(),
                     parallel_safe: None,
                     prior_cost_usd: prior,
+                    prior_cost_estimated: prior_estimated,
                     oracle_secs: None,
                     prerequisites: prerequisites_of(&task_file, &landed_by_task),
                     provenance: provenance(run),
@@ -373,6 +377,7 @@ pub fn mine(
                     files_digest: String::new(),
                     parallel_safe: None,
                     prior_cost_usd: prior,
+                    prior_cost_estimated: prior_estimated,
                     oracle_secs: None,
                     prerequisites: prerequisites_of(&task_file, &landed_by_task),
                     provenance: provenance(run),

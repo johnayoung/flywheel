@@ -866,7 +866,11 @@ fn a_codex_variant_runs_under_its_permission_mode_and_budget_on_estimated_cost()
         .unwrap()
         .to_owned();
     let sent = std::fs::read_to_string(w.home.join("codex-received.jsonl")).unwrap();
-    assert!(sent.contains("workspaceWrite") && sent.contains("on-request"));
+    let turn = sent.lines().find(|l| l.contains("turn/start")).unwrap();
+    let turn: serde_json::Value = serde_json::from_str(turn).unwrap();
+    assert_eq!(turn["params"]["permissions"], "flywheel-worker", "{turn}");
+    assert_eq!(turn["params"]["approvalPolicy"], "on-request", "{turn}");
+    assert!(turn["params"].get("sandboxPolicy").is_none(), "{turn}");
 
     let runs = ok(&fw_with_agent(&w, &["eval", "runs", "--json"]));
     let runs: serde_json::Value = serde_json::from_str(&runs).unwrap();

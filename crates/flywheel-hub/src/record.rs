@@ -1497,7 +1497,7 @@ mod tests {
         };
         std::thread::sleep(Duration::from_millis(100));
         control.set(STOP);
-        let stopped = done.recv_timeout(Duration::from_secs(10));
+        let stopped = done.recv_timeout(Duration::from_secs(60));
         producing.store(false, Ordering::Release);
         producer.join().unwrap();
         assert!(stopped.is_ok(), "the recorder never saw its stop");

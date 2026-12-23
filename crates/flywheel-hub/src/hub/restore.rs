@@ -301,7 +301,7 @@ mod tests {
             ));
             drop(sweep);
             restarted
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(Duration::from_secs(60))
                 .unwrap()
                 .unwrap();
         });

@@ -9,6 +9,8 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 
+pub const FAILED_TURN: &str = "failed turn";
+
 pub const IDLE_NOTE: &str = "idle is not authorization: it only means the screen shows no running turn and no prompt the rules know. Nothing here approves anything; a prompt the rules do not know reads as idle or unknown, never blocked.";
 
 #[derive(Debug, Clone, Serialize)]
@@ -195,7 +197,11 @@ pub fn render(value: &Value, out: &mut dyn Write) {
         let _ = writeln!(
             out,
             "status   {}  since {}{}",
-            text(status, "/status"),
+            if text(value, "/source/event") == FAILED_TURN {
+                "failed"
+            } else {
+                text(status, "/status")
+            },
             text(status, "/since"),
             if detail.is_empty() {
                 String::new()

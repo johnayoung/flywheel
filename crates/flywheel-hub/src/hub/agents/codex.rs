@@ -9,11 +9,14 @@ use crate::report::{LOST_AFTER, Report};
 use crate::state::SessionRecord;
 use crate::telemetry::{Draft, What, claude, codex, now_ms};
 use std::collections::{BTreeMap, HashMap};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 const CODEX_HOOKS_FILE: &str = "codex-hooks.json";
+
+const MAX_META_BYTES: u64 = 1024 * 1024;
 
 const LOOKUP_RETRY: Duration = Duration::from_secs(300);
 
@@ -150,6 +153,13 @@ impl Hub {
             return;
         }
         let mut drafts = codex::hook(event, payload, now_ms());
+        for draft in &mut drafts {
+            if let What::SubagentStarted { kind, .. } = &mut draft.what
+                && let Some(name) = subagent_name(payload)
+            {
+                *kind = Some(name);
+            }
+        }
         if drafts.is_empty() {
             return;
         }
@@ -289,5 +299,61 @@ pub(super) fn trust(home: Option<&Path>, folder: &Path) -> Result<(), String> {
             folder.display()
         )),
         _ => Ok(()),
+    }
+}
+
+fn subagent_name(payload: &serde_json::Value) -> Option<String> {
+    let file = std::fs::File::open(cli::subagent_rollout(payload)?).ok()?;
+    let mut first = Vec::new();
+    BufReader::new(file.take(MAX_META_BYTES))
+        .read_until(b'\n', &mut first)
+        .ok()?;
+    let line: serde_json::Value = serde_json::from_slice(&first).ok()?;
+    let meta = line
+        .get("payload")
+        .filter(|_| line["type"] == "session_meta")?;
+    let path = meta["agent_path"].as_str().unwrap_or("");
+    let name = path.rsplit('/').next().unwrap_or("").trim();
+    let name = Some(name)
+        .filter(|n| !n.is_empty())
+        .or_else(|| meta["agent_nickname"].as_str())?;
+    Some(crate::telemetry::summary::text(name)).filter(|n| !n.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THREAD: &str = "01a29f6a-4b94-7c12-a556-9d5bd8264667";
+
+    fn started(dir: &Path, meta: &serde_json::Value) -> serde_json::Value {
+        let path = dir.join(format!("rollout-2026-12-22T15-21-13-{THREAD}.jsonl"));
+        let line = serde_json::json!({"type": "session_meta", "payload": meta});
+        std::fs::write(&path, format!("{line}\n{{\"type\":\"event_msg\"}}\n")).unwrap();
+        serde_json::json!({
+            "agent_id": THREAD, "agent_type": "default", "transcript_path": path
+        })
+    }
+
+    #[test]
+    fn a_subagent_is_named_as_codex_named_its_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = |meta: serde_json::Value| subagent_name(&started(dir.path(), &meta));
+        assert_eq!(
+            named(serde_json::json!({
+                "id": THREAD, "agent_path": "/root/read_readme", "agent_nickname": "Planck"
+            }))
+            .as_deref(),
+            Some("read_readme")
+        );
+        assert_eq!(
+            named(serde_json::json!({"id": THREAD, "agent_nickname": "Planck"})).as_deref(),
+            Some("Planck")
+        );
+        assert_eq!(named(serde_json::json!({"id": THREAD})), None);
+        let gone = serde_json::json!({
+            "agent_id": THREAD, "transcript_path": dir.path().join("rollout-none.jsonl")
+        });
+        assert_eq!(subagent_name(&gone), None);
     }
 }

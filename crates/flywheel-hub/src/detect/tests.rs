@@ -636,6 +636,8 @@ fn gemini_rules_read_captured_agy_screens() {
         ("gemini-redraw", Hold, "redraw"),
         ("gemini-working", Working, "turn_spinner"),
         ("gemini-trust", Blocked, "folder_trust"),
+        ("gemini-signed-out-44", Blocked, "sign_in"),
+        ("gemini-signed-out-130", Blocked, "sign_in"),
         ("gemini-approval-command", Blocked, "permission_prompt"),
         ("gemini-approval-edit", Blocked, "permission_prompt"),
         ("gemini-approval-mcp", Blocked, "permission_prompt"),
@@ -688,8 +690,6 @@ fn claude_2_1_354_dialogs_are_read_like_the_older_ones() {
 }
 
 #[test]
-fn codex_near_its_limit_waits_on_the_operator() {
-#[test]
 fn claude_dialogs_wrapped_at_any_width_wait_on_the_operator() {
     let claude = SessionKind::Claude;
     for width in [44, 80, 130] {
@@ -731,6 +731,8 @@ fn claude_dialogs_wrapped_at_any_width_wait_on_the_operator() {
     }
 }
 
+#[test]
+fn codex_near_its_limit_waits_on_the_operator() {
     let codex = SessionKind::Codex;
     assert_reads(
         codex,
@@ -749,4 +751,21 @@ fn claude_dialogs_wrapped_at_any_width_wait_on_the_operator() {
     let mut answered = fixture("codex-rate-limit-switch");
     answered.extend(fixture("codex-idle"));
     assert_eq!(manifest.evaluate(&answered).state, Some(Idle));
+}
+
+#[test]
+fn explain_says_failed_for_a_failed_turn_and_done_for_a_finished_one() {
+    let said = |event: &str| {
+        let view = serde_json::json!({
+            "session": { "id": "s1", "name": "x" }, "kind": "codex",
+            "status": { "status": "done", "since": "2026-12-23T03:23:48Z" },
+            "source": { "kind": "hook", "agent": "codex", "event": event },
+            "source_label": "hook",
+        });
+        let mut out = Vec::new();
+        explain::render(&view, &mut out);
+        String::from_utf8(out).unwrap()
+    };
+    assert!(said(explain::FAILED_TURN).contains("status   failed  since"));
+    assert!(said("Stop").contains("status   done  since"));
 }

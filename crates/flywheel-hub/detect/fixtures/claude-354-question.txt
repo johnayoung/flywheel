@@ -1,0 +1,32 @@
+● I created notes.txt in the repo at
+  /work/lab/repo/notes.txt, containing
+  only hello with no trailing newline.
+
+✻ Cooked for 3s · done 8:34 PM
+
+❯ Use the Edit tool to change hello to goodbye in notes.txt. Nothing else.
+
+● Update(notes.txt)
+  ⎿  Added 1 line, removed 1 line
+      1 -hello
+        \ No newline at end of file
+      1 +goodbye
+        \ No newline at end of file
+
+● I changed hello to goodbye in notes.txt.
+
+✻ Brewed for 1s · done 8:34 PM
+
+❯ Use the AskUserQuestion tool to ask me whether I prefer red or blue. Nothing else.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Color
+
+  Do you prefer red or blue?
+  ❯ 1. Blue (Recommended)
+       Neutral and calm; the most common default choice when no other signal exists.
+    2. Red
+       Stronger and more attention-grabbing; better suited when you want something to stand out.
+    3. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

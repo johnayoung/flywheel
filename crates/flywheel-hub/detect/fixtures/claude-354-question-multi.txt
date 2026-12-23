@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /work/lab/repo
+
+
+❯ Use the AskUserQuestion tool once with two questions: 1) Which fruits? multiSelect true, options apple, pear, plum.
+  2) Which size? options small, large. Nothing else.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Fruits   Size   Submit
+
+  Which fruits?
+  ❯ 1. [ ] apple
+           Recommended: widely available and versatile, a safe default pick.
+    2. [ ] pear
+           Softer texture; good for eating fresh or in desserts.
+    3. [ ] plum
+           Sweet-tart flavor; works well fresh, dried, or cooked.
+    4. [ ] Type something else
+       Next
+
+  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel

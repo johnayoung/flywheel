@@ -646,3 +646,34 @@ fn gemini_rules_read_captured_agy_screens() {
         assert_reads(SessionKind::Gemini, name, Some(state), Some(rule));
     }
 }
+
+#[test]
+fn claude_2_1_354_dialogs_are_read_like_the_older_ones() {
+    let claude = SessionKind::Claude;
+    for (name, rule) in [
+        ("claude-354-permission-bash", "permission_prompt"),
+        ("claude-354-permission-write", "permission_prompt"),
+        ("claude-354-permission-edit", "permission_prompt"),
+        ("claude-354-permission-fetch", "permission_prompt"),
+        ("claude-354-permission-read", "permission_prompt"),
+        ("claude-354-question", "question"),
+        ("claude-354-question-narrow", "question"),
+        ("claude-354-question-multi", "question"),
+        ("claude-354-question-submit", "question"),
+        ("claude-354-plan", "plan_approval"),
+        ("claude-354-plan-narrow", "plan_approval"),
+        ("claude-354-auto-mode-offer", "auto_mode_offer"),
+    ] {
+        assert_reads(claude, name, Some(Blocked), Some(rule));
+    }
+    assert_eq!(
+        read(claude, "claude-354-permission-edit").detail.as_deref(),
+        Some("Do you want to make this edit to notes.txt?")
+    );
+    let mut closed = fixture("claude-354-permission-bash");
+    closed.extend(fixture("claude-idle"));
+    assert_ne!(
+        Manifest::bundled(claude).evaluate(&closed).state,
+        Some(Blocked)
+    );
+}

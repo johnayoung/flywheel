@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /work/lab/repo
+
+
+❯ Use the AskUserQuestion tool to ask me
+  whether I prefer red or blue. Nothing else.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────
+  Ask · Color
+
+  Do you prefer red or blue?
+  ❯ 1. Blue (Recommended)
+       Blue is the most broadly preferred
+       color across surveys and reads as
+       neutral and calm, so it is the safest
+       default if you have no strong feeling.
+    2. Red
+       Red is bold and high-energy, a good
+       pick if you want something that stands
+       out or signals urgency.
+    3. Type something else
+
+  enter to select · esc to cancel

@@ -27,9 +27,9 @@ detail = "asks for permission"
 detail_line = '(?i)^\s*(do you want to .{1,120}\?)\s*$'
 [[rule.when]]
 lines = 1
-line = ['(?i)^\s*esc to cancel\b']
+line = ['(?i)^\s*(?:(?:tab to amend|enter to confirm)\s*·\s*)?esc to cancel\b']
 [[rule.when]]
-lines = 14
+lines = 18
 line = ['(?i)^\s*do you want to .+\?\s*$', '(?i)^\s*(?:❯\s*)?1\.\s+yes\b']
 
 [[rule]]
@@ -38,10 +38,32 @@ state = "blocked"
 detail = "asks a question"
 [[rule.when]]
 lines = 1
-line = ['(?i)^\s*enter to select\b.*\besc to cancel\s*$']
+line = ['(?i)^\s*(?:enter to select|↑/↓ to navigate|space to toggle)\b.*\besc to cancel\s*$']
 [[rule.when]]
-lines = 24
-line = ['^\s*(?:[☐☒✔✓]\s+\S|(?:❯\s*)?\d{1,2}\.\s+Type something\.?\s*$)', '^\s*(?:❯\s*)?1\.\s+\S']
+lines = 30
+line = ['^\s*(?:[☐☒✔✓]\s+\S|(?:❯\s*)?\d{1,2}\.\s+(?:\[.\]\s+)?Type something(?: else)?\.?\s*$|Ask(?:\s+·|\s{2})\s*\S)', '^\s*(?:❯\s*)?1\.\s+\S']
+
+[[rule]]
+id = "plan_approval"
+state = "blocked"
+detail = "asks to approve its plan"
+[[rule.when]]
+lines = 3
+line = ['(?i)^\s*ctrl[+-]g to edit\b']
+[[rule.when]]
+lines = 14
+line = ['(?i)^\s*would you like to proceed\?\s*$', '(?i)^\s*(?:❯\s*)?1\.\s+yes\b']
+
+[[rule]]
+id = "auto_mode_offer"
+state = "blocked"
+detail = "asks whether to make auto mode the default"
+[[rule.when]]
+lines = 1
+line = ['(?i)\besc to decline\s*$']
+[[rule.when]]
+lines = 14
+any = ["make auto mode your default permission mode?"]
 
 [[rule]]
 id = "turn_footer"
@@ -60,4 +82,4 @@ id = "prompt"
 state = "idle"
 lines = 8
 line = ['^❯(?:\s|$)']
-none = ["esc to interrupt", "esc to cancel", "enter to select"]
+none = ["esc to interrupt", "esc to cancel", "enter to select", "esc to decline"]

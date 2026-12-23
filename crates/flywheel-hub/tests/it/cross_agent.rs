@@ -490,7 +490,7 @@ async fn a_gemini_reviewer_asks_for_trust_unless_the_main_checkout_itself_is_lis
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_other_gemini_session_gains_trust_from_the_main_checkout() {
+async fn only_the_reviewer_of_a_gemini_session_gains_trust_from_the_main_checkout() {
     let mut at = Reviewed::new().await;
     at.agy_trusts(&json!([at.repo]));
     let read_only = json!({ "permission_mode": "read-only", "worktree": { "task": "own" } });
@@ -499,9 +499,14 @@ async fn no_other_gemini_session_gains_trust_from_the_main_checkout() {
     assert_eq!(at.session_trusts(&plain), Value::Null);
 
     let gemini = member(&mut at.hub, GEMINI, "gemini-lead", launch(GEMINI)).await;
-    let unheld = at.review(&gemini, "unheld").await;
-    assert_ne!(unheld["launch"]["permission_mode"], "read-only");
-    assert_eq!(at.session_trusts(&unheld), Value::Null);
+    let reviewer = at.review(&gemini, "same-agent").await;
+    assert_eq!(reviewer["launch"]["permission_mode"], "read-only");
+    assert_eq!(
+        at.session_trusts(&reviewer),
+        json!([at.repo, reviewer["cwd"]])
+    );
+    let lead = at.hub.named(&gemini.name).await.unwrap();
+    assert_eq!(at.session_trusts(&lead), Value::Null);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

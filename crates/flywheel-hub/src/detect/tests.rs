@@ -662,10 +662,19 @@ fn claude_2_1_354_dialogs_are_read_like_the_older_ones() {
         ("claude-354-question-submit", "question"),
         ("claude-354-plan", "plan_approval"),
         ("claude-354-plan-narrow", "plan_approval"),
+        ("claude-354-trust", "folder_trust"),
+        ("claude-354-trust-narrow", "folder_trust"),
+        ("claude-354-trust-repository", "folder_trust"),
         ("claude-354-auto-mode-offer", "auto_mode_offer"),
     ] {
         assert_reads(claude, name, Some(Blocked), Some(rule));
     }
+    assert_eq!(
+        read(claude, "claude-354-trust-repository")
+            .detail
+            .as_deref(),
+        Some("asks whether to trust this folder")
+    );
     assert_eq!(
         read(claude, "claude-354-permission-edit").detail.as_deref(),
         Some("Do you want to make this edit to notes.txt?")

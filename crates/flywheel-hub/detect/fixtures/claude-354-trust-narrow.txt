@@ -1,0 +1,14 @@
+
+────────────────────────────────────────────────
+ Trust this folder?
+
+ │ /work/lab/a-folder-whose-path-is-longer-than
+ │ -the-terminal-is-wide-so-it-wraps-in-it/repo
+
+ Files here can run code without asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel

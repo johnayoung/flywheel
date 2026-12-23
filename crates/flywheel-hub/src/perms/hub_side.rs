@@ -1147,9 +1147,10 @@ pub fn yes_key(kind: SessionKind, rows: &[String]) -> Option<&'static str> {
 
 const GEMINI_FOOTER: &str = "navigate · enter confirm";
 
-const TRUST_DIALOG: [&str; 6] = [
+const TRUST_DIALOG: [&str; 7] = [
     "trust the contents of this project",
     "trust this folder",
+    "trust this repository",
     "trust the files in this folder",
     "trust the contents of this directory",
     "accessing workspace",

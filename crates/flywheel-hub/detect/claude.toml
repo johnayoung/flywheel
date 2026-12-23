@@ -17,8 +17,8 @@ lines = 1
 line = ['(?i)^\s*enter to confirm\s*·\s*esc to cancel\s*$']
 [[rule.when]]
 lines = 20
-any = ["quick safety check"]
-line = ['(?i)^\s*(?:❯\s*)?(?:\d\.\s*)?yes, i trust this folder']
+any = ["quick safety check", "trust this folder?", "trust this repository?"]
+line = ['(?i)^\s*(?:❯\s*)?(?:\d\.\s*)?yes, i trust this (?:folder|repository)']
 
 [[rule]]
 id = "permission_prompt"

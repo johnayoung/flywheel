@@ -748,11 +748,24 @@ fn requests_are_read_off_claude_2_1_354_screens() {
         "claude-354-question-submit",
         "claude-354-plan",
         "claude-354-plan-narrow",
+        "claude-354-trust",
+        "claude-354-trust-repository",
         "claude-354-auto-mode-offer",
     ] {
         assert!(
             synth::claude::from_screen(&fixture(not_a_permission), cwd).is_none(),
             "{not_a_permission}"
+        );
+    }
+    for trust in [
+        "claude-354-trust",
+        "claude-354-trust-narrow",
+        "claude-354-trust-repository",
+    ] {
+        assert_eq!(
+            hub_side::trust_keys(&fixture(trust)).as_deref(),
+            Some("\x1b[B\r"),
+            "{trust}"
         );
     }
 }

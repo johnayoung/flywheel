@@ -39,6 +39,7 @@ const SWEEP_EVERY: Duration = Duration::from_secs(30);
 const EVICT_AFTER_MS: i64 = 6 * 60 * 60 * 1000;
 pub const BATCH_MAX_EVENTS: usize = 5000;
 pub const HUB_SCOPE: &str = "hub";
+pub const DIALOG_EVENT: &str = "dialog.waiting";
 
 type Key = (String, String);
 type Announce = dyn Fn(Snapshot) + Send + Sync;
@@ -474,6 +475,8 @@ fn apply_noting_moves(state: &mut SessionState, event: &mut Event) {
     let after = state.status().0;
     if state.observed() && (after != before || !observed) {
         event.moved = Some(after.to_owned());
+    } else if matches!(&event.what, What::Hub { event, .. } if event == DIALOG_EVENT) {
+        event.moved = Some("blocked".to_owned());
     }
 }
 

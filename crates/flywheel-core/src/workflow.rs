@@ -485,6 +485,7 @@ pub struct AgentOptions {
     pub append_system_prompt: Option<String>,
     pub effort: Option<String>,
     pub harness: Option<String>,
+    pub commit_branch: Option<String>,
 }
 
 impl Default for AgentOptions {
@@ -508,6 +509,7 @@ impl Default for AgentOptions {
             append_system_prompt: None,
             effort: None,
             harness: None,
+            commit_branch: None,
         }
     }
 }
@@ -520,6 +522,7 @@ pub fn build_agent_configuration(agent_id: &str, options: &AgentOptions) -> Agen
     configuration.permission_policy = permission_policy_for(&options.permission_mode);
     configuration.command_override = options.command_override.clone();
     configuration.environment = options.agent_env.clone();
+    configuration.commit_branch = options.commit_branch.clone();
     let adapter = &mut configuration.adapter_options;
     adapter.insert("skills".into(), options.skills.to_option());
     if !options.allowed_tools.is_empty() {
@@ -2557,8 +2560,10 @@ mod tests {
             credential: None,
             append_system_prompt: Some("Keep diffs small.".into()),
             harness: Some("v2:abc".into()),
+            commit_branch: Some("flywheel/p/t".into()),
         };
         let configuration = build_agent_configuration("claude-code", &options);
+        assert_eq!(configuration.commit_branch.as_deref(), Some("flywheel/p/t"));
         assert_eq!(configuration.model_id.as_deref(), Some("claude-sonnet-4-5"));
         assert_eq!(configuration.max_turns, Some(7));
         assert_eq!(

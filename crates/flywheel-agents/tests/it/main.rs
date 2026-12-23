@@ -6,6 +6,9 @@ mod claude_normalizer;
 mod claude_normalizer_edges;
 mod claude_plan;
 mod claude_plan_edges;
+#[cfg(unix)]
+#[cfg(test)]
+mod codex_commit_access;
 mod codex_normalizer;
 #[cfg(unix)]
 mod contract_claude;

@@ -57,6 +57,7 @@ pub struct AgentPrimitives {
     pub append_system_prompt: Option<String>,
     pub effort: Option<String>,
     pub harness: Option<String>,
+    pub commit_branch: Option<String>,
 }
 
 #[derive(Clone)]

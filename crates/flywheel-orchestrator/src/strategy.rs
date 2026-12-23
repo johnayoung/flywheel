@@ -142,6 +142,7 @@ pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 pub struct SandboxHandle {
     pub path: PathBuf,
     pub env_contribution: BTreeMap<String, String>,
+    pub commit_branch: Option<String>,
     pub invoke_wrapper: Option<InvokeWrapper>,
     pub teardown: Option<Teardown>,
 }
@@ -151,6 +152,7 @@ impl fmt::Debug for SandboxHandle {
         f.debug_struct("SandboxHandle")
             .field("path", &self.path)
             .field("env_contribution", &self.env_contribution)
+            .field("commit_branch", &self.commit_branch)
             .field("invoke_wrapper", &self.invoke_wrapper.is_some())
             .field("teardown", &self.teardown.is_some())
             .finish()
@@ -162,6 +164,7 @@ impl SandboxHandle {
         Self {
             path: path.into(),
             env_contribution: BTreeMap::new(),
+            commit_branch: None,
             invoke_wrapper: None,
             teardown: None,
         }
@@ -169,6 +172,11 @@ impl SandboxHandle {
 
     pub fn with_env(mut self, env: BTreeMap<String, String>) -> Self {
         self.env_contribution = env;
+        self
+    }
+
+    pub fn with_commit_branch(mut self, branch: impl Into<String>) -> Self {
+        self.commit_branch = Some(branch.into());
         self
     }
 

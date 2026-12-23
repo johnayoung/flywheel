@@ -5,6 +5,7 @@ use crate::adapter::{
 };
 use crate::approvals::{requested_event, resolve_approval, resolved_event};
 use crate::codex::approval::ApprovalKind;
+use crate::codex::commit_access::PROFILE;
 use crate::codex::options::{CodexOptions, Transport, command, denied_environment};
 use crate::codex::thread::{Outcome, Params, ThreadNormalizer};
 use crate::config::{AgentConfiguration, PermissionPolicy};
@@ -49,6 +50,7 @@ fn app_server_plan(request: &RunRequest, options: &CodexOptions) -> ProcessPlan 
     let cfg = &request.configuration;
     let mut argv = command(cfg);
     argv.push("app-server".to_string());
+    argv.extend(options.commit_profile_args());
     argv.extend(options.extra_cli_args.iter().cloned());
     ProcessPlan {
         argv,
@@ -154,8 +156,12 @@ pub fn start_turn_params(
         "input": [{"type": "text", "text": request.prompt}],
         "approvalPolicy": approval,
         "approvalsReviewer": "user",
-        "sandboxPolicy": sandbox,
     });
+    if options.commit_profile.is_some() {
+        params["permissions"] = json!(PROFILE);
+    } else {
+        params["sandboxPolicy"] = sandbox;
+    }
     if let Some(effort) = &options.effort {
         params["effort"] = json!(effort);
     }

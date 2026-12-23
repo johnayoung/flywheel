@@ -1,4 +1,5 @@
 use super::AGENT_ID;
+use super::commit_access::{self, PROFILE};
 use crate::config::{AgentConfiguration, AuthenticationPolicy, PermissionPolicy};
 use crate::errors::AgentError;
 use crate::events::AgentEvent;
@@ -43,6 +44,7 @@ pub struct CodexOptions {
     pub partial_messages: bool,
     pub skip_git_repo_check: bool,
     pub extra_cli_args: Vec<String>,
+    pub commit_profile: Option<Value>,
     pub warnings: Vec<String>,
 }
 
@@ -99,6 +101,12 @@ impl CodexOptions {
             return Err(refuse("fork_session", "it needs resume to name the thread"));
         }
         options.resolve_add_dirs(cfg.permission_policy, &request.working_directory)?;
+        if cfg.permission_policy == PermissionPolicy::Supervised
+            && let Some(branch) = &cfg.commit_branch
+        {
+            options.commit_profile =
+                commit_access::profile(&request.working_directory, branch, &options.add_dirs)?;
+        }
         if let Some(value) = cfg.option("mcp_servers") {
             options.load_mcp_servers(value, &request.working_directory)?;
         }
@@ -163,6 +171,19 @@ impl CodexOptions {
             self.mcp_servers.insert(name.clone(), server);
         }
         Ok(())
+    }
+
+    pub fn commit_profile_args(&self) -> Vec<String> {
+        let Some(profile) = &self.commit_profile else {
+            return Vec::new();
+        };
+        [
+            format!("permissions.{PROFILE}={}", toml_inline(profile)),
+            format!("default_permissions={}", json!(PROFILE)),
+        ]
+        .into_iter()
+        .flat_map(|setting| ["-c".to_string(), setting])
+        .collect()
     }
 
     pub fn warning_events(&self) -> Vec<AgentEvent> {

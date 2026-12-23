@@ -51,8 +51,10 @@ fn candidate(label: &str, passed: bool, head: &str) -> Candidate {
             tokens: 0,
             error: None,
             operator: false,
+            loose: Vec::new(),
         }),
         gradings: 1,
+        leftovers: Vec::new(),
         fixes: 0,
         cleaned: None,
     }

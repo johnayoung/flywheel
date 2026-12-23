@@ -104,7 +104,7 @@ fw hub fanout cleanup "$id" [--force] --yes
 - **Agent claims are untrusted**: a finished turn only queues grading; graders' exit codes decide.
 - **Graders are held out of the prompt only**: `--protect` a tracked grader's inputs (a change fails) or keep it outside the repo ([held-out gate](../held-out-gate.md)); absolute-path scripts are pinned by hash.
 - Grading: flywheel-core's runner (in order, `/bin/sh -c`, exit 0 passes, `--timeout` 900 s each, first failure stops); 2 at once. Rank: passing (smaller diff, then cost), failing, stale, grading, ungraded; a no-change pass: not pickable.
-- **Pick** needs a fresh pass on a clean tree at exactly the graded commit, then ff-merges it (plan + fingerprint); base moved: `--rebase` (grades again).
+- **Pick** needs a fresh pass on a clean tree (untracked files the graders made, unchanged since, do not count; nothing is deleted) at exactly the graded commit, then ff-merges it (plan + fingerprint); base moved: `--rebase` (grades again).
 - **Cleanup** removes losers' worktrees and sessions (unique work: `--force`; `--stop-only` keeps worktrees); `rm` forgets. 50 max.
 
 ## Fan-outs and flywheel tasks
@@ -134,7 +134,7 @@ Repos flywheel knows (project id) get the verified loop, read-only (`--no-flywhe
 
 ## Loops
 
-A goal the hub drives (`fw hub loop new`, rail **Loops**): each iteration a fresh `loop-NAME` worktree session; after its turn the hub commits and runs the oracle (shell checks it holds; `--held-out` ones never shown): kept if more deliverables pass, else reverted.
+A goal the hub drives (`fw hub loop new`, rail **Loops**): each iteration a fresh `loop-NAME` worktree session; after its turn the hub commits and runs the oracle (shell checks it holds; `--held-out` ones never shown): kept if more deliverables pass, else reverted. Files the oracle made are not committed as work.
 Stops: all deliverables pass, `--iterations`, `--quota` (weekly), `--stall`. Rows keep receipts (fetches, edits, commands); `note` steers the next. Claude's repo trust is copied to it; none: it stops.
 
 ## Prompt queue

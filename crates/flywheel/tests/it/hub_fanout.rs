@@ -216,6 +216,7 @@ case "$model" in
     mkfifo "$FANOUT_ROOT/fifo-$$" && ln -s "$FANOUT_ROOT/fifo-$$" pipe
     finished ;;
   noop) working; finished ;;
+  litter) working; answer 42; echo draft > notes.txt; finished ;;
   skiphide)
     working; answer 41
     git update-index --skip-worktree check.sh && echo 'exit 0' > check.sh
@@ -519,6 +520,98 @@ fn fan_out_grades_ranks_fixes_survives_restart_and_merges_the_winner() {
     let listed: Value = serde_json::from_str(&env.ok(&["fanout", "ls", "--json"])).unwrap();
     assert!(listed["fanouts"].as_array().unwrap().is_empty());
     assert_eq!(env.git(&env.repo, &["rev-parse", "main"]), graded_head);
+}
+
+#[test]
+fn files_a_grader_leaves_do_not_stand_in_the_way_of_the_pick() {
+    let env = Env::new();
+    fake_agents(&env);
+    env.ok(&["start", "--port", "0"]);
+    let repo = env.repo.to_str().unwrap().to_owned();
+    env.ok(&["new", "demo", "--create", "--folder", &repo, "--name", "sh"]);
+    let grader =
+        "mkdir -p __pycache__ && date +%N > __pycache__/check.pyc && grep -qx 42 answer.txt";
+    let id = env
+        .ok(&[
+            "fanout",
+            "new",
+            "demo",
+            "--name",
+            "cache",
+            "--prompt",
+            "Answer",
+            "--agent",
+            "claude:pass",
+            "--agent",
+            "claude:litter",
+            "--agent",
+            "claude:pass",
+            "--grader",
+            grader,
+            "--timeout",
+            "60",
+        ])
+        .trim()
+        .to_owned();
+    let all = ["c1", "c2", "c3"];
+    let board = env.board_until(&id, "three gradings", |b| {
+        all.iter().all(|l| graded(b, l, 1))
+    });
+    let c1 = candidate(&board, "c1");
+    assert_eq!(
+        (&c1["verdict"], &c1["pickable"]),
+        (&"pass".into(), &true.into()),
+        "{c1}"
+    );
+    for label in all {
+        env.ok(&["fanout", "grade", &id, label]);
+    }
+    let board = env.board_until(&id, "graded again", |b| all.iter().all(|l| graded(b, l, 2)));
+    let c1 = candidate(&board, "c1").clone();
+    assert_eq!(
+        (&c1["verdict"], &c1["pickable"]),
+        (&"pass".into(), &true.into()),
+        "{c1}"
+    );
+    assert_eq!(c1["grade"]["diff"]["untracked"], 0, "{c1}");
+
+    let refusal = |label: &str| {
+        let refused = env.fw(&["fanout", "pick", &id, label, "--yes"]);
+        assert!(!refused.status.success(), "{label}");
+        String::from_utf8_lossy(&refused.stderr).into_owned()
+    };
+    let said = refusal("c2");
+    assert!(said.contains("uncommitted changes (notes.txt)"), "{said}");
+
+    let path = |c: &Value| PathBuf::from(c["path"].as_str().unwrap());
+    let c3 = path(candidate(&board, "c3"));
+    std::fs::write(c3.join("__pycache__/check.pyc"), "rigged").unwrap();
+    let said = refusal("c3");
+    assert!(
+        said.contains("working tree changed since it was graded"),
+        "{said}"
+    );
+    env.ok(&["fanout", "grade", &id, "c3"]);
+    env.board_until(&id, "c3 graded with a rewritten file", |b| {
+        graded(b, "c3", 3)
+    });
+    let said = refusal("c3");
+    assert!(
+        said.contains("uncommitted changes (__pycache__/check.pyc)"),
+        "{said}"
+    );
+
+    let plan = env.fw(&["fanout", "pick", &id, "c1"]);
+    let plan =
+        String::from_utf8_lossy(&plan.stdout).into_owned() + &String::from_utf8_lossy(&plan.stderr);
+    assert!(plan.contains("Fast-forward main"), "{plan}");
+    assert!(!plan.contains("uncommitted"), "{plan}");
+    env.ok(&["fanout", "pick", &id, "c1", "--yes"]);
+    let main = env.git(&env.repo, &["rev-parse", "main"]);
+    assert_eq!(c1["grade"]["head"], main.as_str());
+    assert!(path(&c1).join("__pycache__/check.pyc").is_file());
+    assert!(!env.repo.join("__pycache__").exists());
+    assert!(c3.join("__pycache__/check.pyc").is_file());
 }
 
 #[test]

@@ -1,7 +1,9 @@
 use super::DiffStat;
+use crate::leftovers::{self, Leftover};
 use crate::review::Tools;
 use crate::review::runner::{self, Spec};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
@@ -55,6 +57,74 @@ pub struct TreeState {
     pub dirty: u32,
     pub untracked_paths: Vec<String>,
     pub fingerprint: String,
+    status: Vec<u8>,
+}
+
+impl TreeState {
+    fn new(head: Option<String>, status: Vec<u8>) -> Self {
+        let (dirty, untracked_paths) = parse_status(&status);
+        let mut hasher = Sha256::new();
+        hasher.update(head.as_deref().unwrap_or("-").as_bytes());
+        hasher.update([0]);
+        hasher.update(&status);
+        let digest = hasher.finalize();
+        let fingerprint = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        Self {
+            head,
+            dirty,
+            untracked_paths,
+            fingerprint,
+            status,
+        }
+    }
+
+    pub fn without(&self, left: &[Leftover]) -> Self {
+        if left.is_empty() {
+            return self.clone();
+        }
+        let left: HashSet<&str> = left.iter().map(|l| l.path.as_str()).collect();
+        let mut status = Vec::with_capacity(self.status.len());
+        let mut fields = self.status.split(|b| *b == 0).filter(|f| !f.is_empty());
+        while let Some(entry) = fields.next() {
+            if let Some(path) = entry.strip_prefix(b"?? ")
+                && left.contains(String::from_utf8_lossy(path).as_ref())
+            {
+                continue;
+            }
+            status.extend_from_slice(entry);
+            status.push(0);
+            if renames(entry)
+                && let Some(from) = fields.next()
+            {
+                status.extend_from_slice(from);
+                status.push(0);
+            }
+        }
+        Self::new(self.head.clone(), status)
+    }
+
+    pub fn loose(&self, max: usize) -> Vec<String> {
+        let mut fields = self.status.split(|b| *b == 0).filter(|f| f.len() > 3);
+        let mut named = Vec::new();
+        while let Some(entry) = fields.next() {
+            named.push(String::from_utf8_lossy(&entry[3..]).into_owned());
+            if named.len() == max {
+                break;
+            }
+            if renames(entry) {
+                fields.next();
+            }
+        }
+        named
+    }
+
+    pub fn setting_aside(&self, dir: &Path, known: &[Leftover]) -> Self {
+        self.without(&leftovers::unchanged(dir, known, &self.untracked_paths))
+    }
+}
+
+fn renames(entry: &[u8]) -> bool {
+    entry.iter().take(2).any(|b| matches!(b, b'R' | b'C'))
 }
 
 pub fn tree_state(tools: &Tools, dir: &Path) -> Result<TreeState, String> {
@@ -76,19 +146,7 @@ pub fn tree_state(tools: &Tools, dir: &Path) -> Result<TreeState, String> {
             "--ignore-submodules=none",
         ],
     )?;
-    let (dirty, untracked_paths) = parse_status(&status);
-    let mut hasher = Sha256::new();
-    hasher.update(head.as_deref().unwrap_or("-").as_bytes());
-    hasher.update([0]);
-    hasher.update(&status);
-    let digest = hasher.finalize();
-    let fingerprint = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-    Ok(TreeState {
-        head,
-        dirty,
-        untracked_paths,
-        fingerprint,
-    })
+    Ok(TreeState::new(head, status))
 }
 
 pub fn parse_status(raw: &[u8]) -> (u32, Vec<String>) {
@@ -109,7 +167,7 @@ pub fn parse_status(raw: &[u8]) -> (u32, Vec<String>) {
             continue;
         }
         dirty += 1;
-        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+        if renames(entry) {
             fields.next();
         }
     }

@@ -7,6 +7,7 @@ mod session;
 mod suspects;
 
 pub use actions::{abort, check_message, commit, merge, pr, push, rebase};
+pub(crate) use integrate::LEFT_BEHIND;
 pub use integrate::{PrRequest, gh_status, plan_abort, plan_merge, plan_pr, plan_rebase};
 pub use model::{
     BaseView, BranchDiff, Commit, DiffPage, FileChange, FileSet, Remote, Review, Scope, Untracked,

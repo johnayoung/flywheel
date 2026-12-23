@@ -7,6 +7,7 @@ use super::{
     ActionError, Git, MAX_MESSAGE_BYTES, MAX_TITLE_CHARS, RAN_OUTPUT_BYTES, READ_LIMIT, Target,
     Tools,
 };
+use crate::git::refuse_links;
 use crate::util::Canonical;
 use crate::util::plural;
 use std::path::{Path, PathBuf};
@@ -84,6 +85,7 @@ fn ran(command: &Planned, output: &Output) -> Ran {
 }
 
 fn exec(command: &Planned) -> Result<Output, RunError> {
+    refuse_links(&command.dir).map_err(RunError::Io)?;
     runner::run(&Spec {
         program: &command.program,
         dir: &command.dir,
@@ -180,6 +182,7 @@ pub(super) fn run_staged_as_planned(
     target: &Target,
     plan: &Plan,
 ) -> Result<Vec<(Ran, Output)>, ActionError> {
+    refuse_links(&target.dir).map_err(ActionError::Conflict)?;
     let git = Git::new(tools, &target.dir);
     let (commit, stage) = plan
         .commands

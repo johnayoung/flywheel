@@ -201,7 +201,66 @@ pub fn repository_key(url: &str) -> String {
     )
 }
 
+pub fn refuse_links(dir: &Path) -> Result<(), String> {
+    let read = |path: PathBuf| std::fs::read_to_string(path).ok();
+    let Some((top, text)) = dir
+        .ancestors()
+        .find(|d| d.join(".git").symlink_metadata().is_ok())
+        .and_then(|top| Some((top, read(top.join(".git"))?)))
+    else {
+        return Ok(());
+    };
+    let Some(own) = text.strip_prefix("gitdir:").map(|d| top.join(d.trim())) else {
+        return Ok(());
+    };
+    let Some(common) =
+        read(own.join("commondir")).and_then(|c| own.join(c.trim()).canonical().ok())
+    else {
+        return Ok(());
+    };
+    let refuse = |path: &Path| {
+        Err(format!(
+            "{} is a link, and git would write through it, so the git command was not run: \
+             remove the link first",
+            path.display()
+        ))
+    };
+    let mut folders = vec![own.clone()];
+    while let Some(folder) = folders.pop() {
+        let entries =
+            std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            if kind.is_symlink() {
+                return refuse(&entry.path());
+            }
+            if kind.is_dir() && entry.path() != own.join("modules") {
+                folders.push(entry.path());
+            }
+        }
+    }
+    for name in ["HEAD", "rebase-merge/head-name", "rebase-apply/head-name"] {
+        let Some(text) = read(own.join(name)) else {
+            continue;
+        };
+        let branch = text.trim().trim_start_matches("ref: ");
+        if !branch.starts_with("refs/") {
+            continue;
+        }
+        for path in [common.join(branch), common.join("logs").join(branch)] {
+            if path.is_symlink() {
+                return refuse(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn fetch_origin(dir: &Path) -> Result<(), String> {
+    refuse_links(dir)?;
     git(dir, &["fetch", "--quiet", "origin"]).map(|_| ())
 }
 
@@ -1331,6 +1390,58 @@ mod tests {
         std::fs::remove_dir_all(beside.join(".git")).unwrap();
         std::fs::rename(beside.join("pointer"), beside.join(".git")).unwrap();
         assert_eq!(main_checkout_of(&at(&beside)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_git_would_write_through_are_refused() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let made = create(&repo, &plan(&repo, "one", "", None).unwrap()).unwrap();
+        let (wt, branch) = (made.path, made.branch);
+        let own = PathBuf::from(
+            git(&wt, &["rev-parse", "--absolute-git-dir"])
+                .unwrap()
+                .trim(),
+        );
+        let common = repo.join(".git");
+        refuse_links(&wt).unwrap();
+        refuse_links(&repo).unwrap();
+        let outside = tmp.path().join("outside");
+        for link in [
+            own.join("COMMIT_EDITMSG"),
+            own.join("logs/HEAD"),
+            common.join("logs").join(format!("refs/heads/{branch}")),
+        ] {
+            fs::write(&outside, "keep me\n").unwrap();
+            let kept = fs::read(&link).ok();
+            if kept.is_some() {
+                fs::remove_file(&link).unwrap();
+            }
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let refused = refuse_links(&wt).unwrap_err();
+            assert!(
+                refused.contains(&format!("{} is a link", link.display())),
+                "{refused}"
+            );
+            assert!(fetch_origin(&wt).unwrap_err().contains("is a link"));
+            run(
+                &wt,
+                &["commit", "-q", "--allow-empty", "-m", "through the link"],
+            );
+            assert_ne!(
+                fs::read_to_string(&outside).unwrap(),
+                "keep me\n",
+                "{}",
+                link.display()
+            );
+            fs::remove_file(&link).unwrap();
+            if let Some(kept) = kept {
+                fs::write(&link, kept).unwrap();
+            }
+            refuse_links(&wt).unwrap();
+        }
     }
 
     #[test]

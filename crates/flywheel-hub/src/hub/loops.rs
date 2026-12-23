@@ -601,7 +601,8 @@ impl Hub {
         let _ = std::fs::create_dir_all(&out_dir);
         let mut changed = Vec::new();
         let mut known = Vec::new();
-        if git {
+        let linked = git.then(|| crate::git::refuse_links(&dir).err()).flatten();
+        if git && linked.is_none() {
             known = leftovers::unchanged(&dir, &load_leftovers(&out_dir), &untracked(&dir));
             commit_all(&dir, &format!("loop {}: iteration {n}", lp.name), &known);
             if let Some(base) = &cur.base {
@@ -651,13 +652,17 @@ impl Hub {
         let total = u32::try_from(lp.oracle.deliverables()).unwrap_or(u32::MAX);
         let delivered = crate::loops::delivered(&lp.oracle, &results);
         let touched = crate::loops::touched_oracle(&lp.oracle, &changed);
-        let (outcome, mut why) =
+        let (mut outcome, mut why) =
             crate::loops::judge(lp.best, delivered, total, touched.as_deref(), git);
         if let Some(cut) = &cur.cut {
             why = format!("{why}; its session's work was cut short: {cut}");
         }
+        if let Some(linked) = &linked {
+            outcome = Outcome::Failed;
+            why = format!("its work was not committed: {linked}");
+        }
         let mut commit = None;
-        if git {
+        if git && crate::git::refuse_links(&dir).is_ok() {
             match (outcome, &cur.base) {
                 (Outcome::Kept, _) => commit = head(&dir),
                 (_, Some(base)) => {

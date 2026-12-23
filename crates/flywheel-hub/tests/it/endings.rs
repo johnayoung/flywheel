@@ -6373,6 +6373,65 @@ async fn a_loop_runs_to_its_stop_with_receipts_and_no_prompt_in_between() {
 }
 
 #[tokio::test]
+async fn a_loop_never_commits_through_a_link_its_agent_planted() {
+    let mut hub = TestHub::start().await;
+    let repo = hub.root.join("repo");
+    std::fs::remove_dir_all(repo.join(".git")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    hub.claude("lead", None, json!({})).await;
+    let workspace = hub.workspace.clone().unwrap();
+    let created = hub
+        .post(
+            "/api/loops",
+            json!({"name": "planted", "goal": "Write found.md.", "workspace_id": workspace,
+                   "checks": [{"id": "D-1", "command": "test -f found.md"}],
+                   "stops": {"iterations": 1, "quota_pct": 50, "stall": 3, "minutes": 5}, "start": true}),
+        )
+        .await;
+    let path = format!("/api/loops/{}", created["id"].as_str().unwrap());
+    let current = support::eventually_async("the iteration", WAIT, async || {
+        let lp = hub.get(&path).await;
+        if lp["current"]["phase"] == "working" {
+            Ok(lp["current"].clone())
+        } else {
+            Err(lp)
+        }
+    })
+    .await;
+    let view = hub.session(current["session"].as_str().unwrap()).await;
+    let agent = hub.agent(&view);
+    agent.env(None).await;
+    let dir = PathBuf::from(view["worktree"]["path"].as_str().unwrap());
+    let outside = hub.root.join("outside");
+    std::fs::write(&outside, "keep me\n").unwrap();
+    let own = repo.join(".git/worktrees").join(dir.file_name().unwrap());
+    std::os::unix::fs::symlink(&outside, own.join("COMMIT_EDITMSG")).unwrap();
+    std::fs::write(dir.join("found.md"), "one\n").unwrap();
+    agent
+        .hook("UserPromptSubmit", json!({"prompt": "go"}))
+        .await;
+    agent.hook("Stop", json!({})).await;
+    let lp = support::eventually_async("the loop's end", WAIT, async || {
+        let lp = hub.get(&path).await;
+        if lp["state"] == "running" {
+            Err(lp)
+        } else {
+            Ok(lp)
+        }
+    })
+    .await;
+    let row = &lp["iterations"][0];
+    assert_eq!(row["outcome"], "failed", "{lp}");
+    assert!(row["commit"].is_null(), "{lp}");
+    assert!(lp.to_string().contains("COMMIT_EDITMSG is a link"), "{lp}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me\n");
+    assert!(dir.join("found.md").exists(), "the work is left as it was");
+}
+
+#[tokio::test]
 async fn a_loop_carries_claude_trust_to_its_worktree_and_stops_on_an_untrusted_repo() {
     let mut hub = TestHub::start().await;
     hub.claude("lead", None, json!({})).await;

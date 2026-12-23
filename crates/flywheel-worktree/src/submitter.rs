@@ -119,7 +119,96 @@ impl GitOutput {
     }
 }
 
+const WRITING_VERBS: [&str; 11] = [
+    "add",
+    "checkout",
+    "cherry-pick",
+    "commit",
+    "fetch",
+    "merge",
+    "rebase",
+    "reset",
+    "restore",
+    "stash",
+    "switch",
+];
+
+fn verb<'a>(args: &[&'a str]) -> Option<&'a str> {
+    let mut args = args.iter().copied();
+    loop {
+        match args.next()? {
+            "-c" => args.next()?,
+            word => return Some(word),
+        };
+    }
+}
+
+pub fn refuse_links(dir: &Path) -> Result<(), String> {
+    let read = |path: PathBuf| std::fs::read_to_string(path).ok();
+    let Some((top, text)) = dir
+        .ancestors()
+        .find(|d| d.join(".git").symlink_metadata().is_ok())
+        .and_then(|top| Some((top, read(top.join(".git"))?)))
+    else {
+        return Ok(());
+    };
+    let Some(own) = text.strip_prefix("gitdir:").map(|d| top.join(d.trim())) else {
+        return Ok(());
+    };
+    let Some(common) =
+        read(own.join("commondir")).and_then(|c| own.join(c.trim()).canonicalize().ok())
+    else {
+        return Ok(());
+    };
+    let refuse = |path: &Path| {
+        Err(format!(
+            "{} is a link, and git would write through it, so the git command was not run: \
+             remove the link first",
+            path.display()
+        ))
+    };
+    let mut folders = vec![own.clone()];
+    while let Some(folder) = folders.pop() {
+        let entries =
+            std::fs::read_dir(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            if kind.is_symlink() {
+                return refuse(&entry.path());
+            }
+            if kind.is_dir() && entry.path() != own.join("modules") {
+                folders.push(entry.path());
+            }
+        }
+    }
+    for name in ["HEAD", "rebase-merge/head-name", "rebase-apply/head-name"] {
+        let Some(text) = read(own.join(name)) else {
+            continue;
+        };
+        let branch = text.trim().trim_start_matches("ref: ");
+        if !branch.starts_with("refs/") {
+            continue;
+        }
+        for path in [common.join(branch), common.join("logs").join(branch)] {
+            if path.is_symlink() {
+                return refuse(&path);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn git(cwd: &Path, args: &[&str]) -> Result<GitOutput, GitError> {
+    if verb(args).is_some_and(|verb| WRITING_VERBS.contains(&verb)) {
+        refuse_links(cwd).map_err(|stderr| GitError::Failed {
+            cwd: cwd.to_path_buf(),
+            args: args.join(" "),
+            stderr,
+        })?;
+    }
     let output = Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -2608,6 +2697,55 @@ mod tests {
                 .trimmed(),
             rev(&repo, "main")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_git_would_write_through_are_refused() {
+        let (tmp, repo) = repo();
+        let wt = tmp.path().join("linked-wt");
+        let branch = "planted";
+        git_ok(
+            &repo,
+            &["worktree", "add", "-q", "-b", branch, wt.to_str().unwrap()],
+        );
+        let own = PathBuf::from(git_ok(&wt, &["rev-parse", "--absolute-git-dir"]));
+        let common = repo.join(".git");
+        refuse_links(&wt).unwrap();
+        refuse_links(&repo).unwrap();
+        let outside = tmp.path().join("outside");
+        for link in [
+            own.join("COMMIT_EDITMSG"),
+            own.join("logs/HEAD"),
+            common.join("logs").join(format!("refs/heads/{branch}")),
+        ] {
+            fs::write(&outside, "keep me\n").unwrap();
+            let kept = fs::read(&link).ok();
+            if kept.is_some() {
+                fs::remove_file(&link).unwrap();
+            }
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let refused = refuse_links(&wt).unwrap_err();
+            assert!(
+                refused.contains(&format!("{} is a link", link.display())),
+                "{refused}"
+            );
+            for args in [
+                &["-c", "a.b=c", "commit", "--allow-empty", "-m", "x"][..],
+                &["checkout", "--detach"],
+                &["rebase", "main"],
+            ] {
+                let err = git(&wt, args).unwrap_err();
+                assert!(err.to_string().contains("is a link"), "{err}");
+            }
+            assert!(git(&wt, &["rev-parse", "HEAD"]).unwrap().ok());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "keep me\n");
+            fs::remove_file(&link).unwrap();
+            if let Some(kept) = kept {
+                fs::write(&link, kept).unwrap();
+            }
+            refuse_links(&wt).unwrap();
+        }
     }
 
     #[test]

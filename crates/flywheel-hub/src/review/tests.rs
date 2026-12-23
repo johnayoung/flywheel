@@ -369,6 +369,36 @@ fn commit_all_runs_what_was_confirmed_and_refuses_a_moved_tree() {
 
 #[cfg(unix)]
 #[test]
+fn a_link_planted_in_the_worktrees_git_dir_stops_a_commit() {
+    let f = Fixture::new();
+    let t = f.target();
+    let outside = f.root.join("outside");
+    std::fs::write(&outside, "keep me\n").unwrap();
+    write(&f.wt.path, "added.txt", "a\n");
+    let plan = plan_commit(&tools(), &t, "feat: add", None).unwrap();
+    let own = PathBuf::from(run_git(&f.wt.path, &["rev-parse", "--absolute-git-dir"]));
+    let link = own.join("COMMIT_EDITMSG");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let refused = commit(&tools(), &t, "feat: add", None, &plan.fingerprint).unwrap_err();
+    assert!(
+        refused.to_string().contains("COMMIT_EDITMSG is a link"),
+        "{refused}"
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me\n");
+    assert_eq!(
+        run_git(&f.wt.path, &["rev-list", "--count", "main..HEAD"]),
+        "0"
+    );
+    std::fs::remove_file(&link).unwrap();
+    assert!(
+        commit(&tools(), &t, "feat: add", None, &plan.fingerprint)
+            .unwrap()
+            .ok
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn push_goes_to_the_bare_remote_with_upstream_and_is_never_forced() {
     let f = Fixture::new();
     let bare = f.remote();

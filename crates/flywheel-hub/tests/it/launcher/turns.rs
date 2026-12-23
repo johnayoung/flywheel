@@ -414,3 +414,49 @@ async fn the_hub_takes_back_its_command_when_a_prompt_was_taken_before_its_enter
     drawn.typed_stays("/mcp\x7f\x7f\x7f\x7f", SEEN).await;
     drawn.hub.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_prompt_within_the_settle_time_after_a_lost_stop_still_makes_two_turns() {
+    for started_first in [false, true] {
+        let mut drawn = Drawn::start(&fixture("codex-idle")).await;
+        rollout(&drawn.hub, &[]);
+        let agent = drawn.agent("codex").await;
+        agent
+            .says("SessionStart", json!({"source": "startup"}))
+            .await;
+        agent.prompted("fix it").await;
+        drawn.draw(&fixture("codex-working"));
+        drawn.status_is(&agent, "working").await;
+        drawn.status_stays(&agent, "working", SEEN).await;
+        let end = json!({"type": "task_complete", "last_agent_message": "Fixed it."});
+        rollout(&drawn.hub, &[end]);
+        drawn.draw(&fixture("codex-idle"));
+        drawn.status_stays(&agent, "working", SEEN).await;
+        let mut finished = 0;
+        let started = json!({"type": "task_started"});
+        if started_first {
+            rollout(&drawn.hub, std::slice::from_ref(&started));
+            support::eventually_async("the lost end", support::WAIT, async || {
+                finished += drawn.finished(&agent);
+                (finished > 0).then_some(())
+            })
+            .await;
+        }
+        agent.prompted("again").await;
+        if !started_first {
+            rollout(&drawn.hub, &[started]);
+        }
+        drawn.draw(&fixture("codex-working"));
+        drawn.status_is(&agent, "working").await;
+        let lost = flywheel_hub::report::LOST_AFTER + SEEN;
+        drawn.status_stays(&agent, "working", lost).await;
+        assert_eq!(finished + drawn.finished(&agent), 1, "{started_first}");
+        agent
+            .says("Stop", json!({"last_assistant_message": "Done again."}))
+            .await;
+        drawn.finished_once(&agent).await;
+        let turns = drawn.turns(&agent).await;
+        assert_eq!(turns["session"]["turns"], 2, "{turns}");
+        drawn.hub.stop().await;
+    }
+}

@@ -209,16 +209,9 @@ impl Hub {
         }
         let record = self.store().session(&report.session).cloned();
         if let Ok(record) = record {
-            self.recover_lost_end(&record, &[], self.settled_by_screen(&record.id));
+            self.refresh_commands(&record);
+            self.recover_lost_end(&record, &[], true);
         }
-    }
-
-    fn settled_by_screen(&self, id: &str) -> bool {
-        let board = self.board();
-        board
-            .generation(id)
-            .and_then(|generation| board.raw_status(id, generation))
-            .is_some_and(|(status, _, reported)| status == AgentStatus::Idle && !reported)
     }
 
     pub(super) fn recover_lost_end(&self, record: &SessionRecord, read: &[Draft], at_once: bool) {

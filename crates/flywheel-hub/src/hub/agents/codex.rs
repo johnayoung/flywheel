@@ -158,9 +158,20 @@ impl Hub {
             .codex_ends
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let turn = self
+            .telemetry
+            .snapshot(&record.id)
+            .and_then(|snap| snap.turn_started)
+            .filter(|_| open);
+        let ends_open_turn = |end: &Draft| turn.is_some_and(|started| started <= end.ts);
+        let mut at_once = at_once;
         for draft in read {
             if matches!(draft.what, What::TurnStarted { .. }) {
-                ends.remove(&record.id);
+                if ends.get(&record.id).is_some_and(ends_open_turn) {
+                    at_once = true;
+                } else {
+                    ends.remove(&record.id);
+                }
             } else if matches!(draft.what, What::TurnFinished { .. }) {
                 ends.insert(record.id.clone(), draft.clone());
             }
@@ -168,11 +179,7 @@ impl Hub {
         let Some(end) = ends.get(&record.id) else {
             return Vec::new();
         };
-        let turn = self
-            .telemetry
-            .snapshot(&record.id)
-            .and_then(|snap| snap.turn_started);
-        let still_open = open && turn.is_some_and(|started| started <= end.ts);
+        let still_open = ends_open_turn(end);
         if still_open && !at_once && now_ms() - end.ts < LOST_AFTER.as_millis() as i64 {
             return Vec::new();
         }

@@ -56,6 +56,9 @@ impl Hub {
         {
             argv.extend(cli::trust_args(&worktree.path));
         }
+        if wiring.spec_author {
+            argv.extend(cli::NO_SKILLS_ARGS.map(str::to_owned));
+        }
         argv.extend(options_of(record).args(record.kind));
         if let Some(thread) = record.agent_session_id.as_deref().filter(|_| wiring.resume) {
             argv.extend(cli::resume_args(thread));

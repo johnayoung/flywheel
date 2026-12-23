@@ -1871,21 +1871,42 @@ async fn a_codex_author_and_builder_run_their_own_role_models() {
         let body = json!({"request": "x", "folder": hub.repo, "kind": "codex"});
         model(&hub.post("/api/specs", body).await, "session")
     };
+    let args_file = hub.dir.path().join("claude.args");
+    let launched = async |with: &str| {
+        support::eventually_async(with, Duration::from_secs(30), async || {
+            std::fs::read_to_string(&args_file)
+                .ok()
+                .filter(|args| args.lines().any(|a| a.contains(with)))
+        })
+        .await
+    };
+    let no_skills = "skills.include_instructions=false";
+    let (id, _, _) = hub.ready_spec("codex-built").await;
+    launched("").await;
+    hub.fresh();
     assert_eq!(author().await, None);
+    launched(no_skills).await;
+    hub.fresh();
     let mut tunables = hub.hub.tunables();
     tunables.agent_defaults.codex.model = Some("gpt-6.2-sol".into());
     hub.hub.set_tunables(tunables.clone());
     assert_eq!(author().await.as_deref(), Some("gpt-6.2-sol"));
+    launched("gpt-6.2-sol").await;
     tunables.agent_defaults.codex_roles.spec = Some("gpt-6.3-astra".into());
     tunables.agent_defaults.codex_roles.build = Some("gpt-6-luna".into());
     hub.hub.set_tunables(tunables);
     assert_eq!(author().await.as_deref(), Some("gpt-6.3-astra"));
-    let (id, _, _) = hub.ready_spec("codex-built").await;
+    launched("gpt-6.3-astra").await;
+    hub.fresh();
     let view = hub
         .hub
         .spec_approve(&id, &Work::new(hub.dir.path()), Some(SessionKind::Codex))
         .unwrap();
     assert_eq!(model(&view["build"], "id").as_deref(), Some("gpt-6-luna"));
+    assert!(
+        !launched("gpt-6-luna").await.contains(no_skills),
+        "a builder keeps the operator's skills"
+    );
     hub.shutdown().await;
 }
 

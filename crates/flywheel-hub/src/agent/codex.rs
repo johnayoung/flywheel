@@ -34,6 +34,8 @@ pub const APPROVALS: &[&str] = &["untrusted", ON_FAILURE, "on-request", "never"]
 
 pub const SANDBOXES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
 
+pub const NO_SKILLS_ARGS: [&str; 2] = ["-c", "skills.include_instructions=false"];
+
 const CLAUDE_ALIASES: &[&str] = &["haiku", "sonnet", "opus", "fable", "opusplan", "best"];
 
 pub(super) fn is_o_series(model: &str) -> bool {

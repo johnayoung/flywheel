@@ -1,4 +1,4 @@
-use super::event::{Draft, What};
+use super::event::{AskKind, AskQuestion, Draft, QuestionType, What};
 use super::summary;
 use crate::report::LOST_AFTER;
 use serde_json::{Value, json};
@@ -14,6 +14,7 @@ const MCP_CALL: &str = "call_mcp_tool";
 const MCP_NAME: &str = "mcp_";
 const SPAWN: &str = "invoke_subagent";
 const QUESTION: &str = "ask_question";
+const MAX_CHOICES: usize = 8;
 const COMMAND: &str = "run_command";
 const EDITS: [&str; 3] = [
     "replace_file_content",
@@ -167,7 +168,12 @@ fn questions(args: &Value) -> Value {
                     }))
                 })
                 .collect();
-            Some(json!({ "question": str_of(q, "question")?, "options": options }))
+            let multi = q.get("is_multi_select").and_then(Value::as_bool);
+            Some(json!({
+                "question": str_of(q, "question")?,
+                "options": options,
+                "multiSelect": multi.unwrap_or(false),
+            }))
         })
         .collect();
     json!({ "questions": asked })
@@ -619,7 +625,59 @@ pub fn drafts(event: &str, payload: &Value, ts: i64) -> Vec<Draft> {
             },
         )];
     }
-    super::claude::hook_of("gemini", event, payload, ts)
+    let mut drafts = Vec::new();
+    if event == "PermissionRequest"
+        && payload["tool_name"] == "AskUserQuestion"
+        && payload.get("agent_id").is_none()
+    {
+        drafts.extend(asked(&payload["tool_input"]).map(|what| Draft::new(ts, what)));
+    }
+    drafts.extend(super::claude::hook_of("gemini", event, payload, ts));
+    drafts
+}
+
+fn asked(input: &Value) -> Option<What> {
+    let list = input.get("questions").and_then(Value::as_array)?;
+    if list.len() > super::ask::MAX_QUESTIONS {
+        return None;
+    }
+    let questions = list
+        .iter()
+        .map(|q| {
+            let options = q.get("options").and_then(Value::as_array)?;
+            let known: Vec<_> = options.iter().filter_map(super::ask::choice).collect();
+            let typable = known.len() == options.len() && (2..=MAX_CHOICES).contains(&known.len());
+            typable.then_some(AskQuestion {
+                text: summary::capped(str_of(q, "question")?, summary::QUESTION_CAP),
+                kind: if q["multiSelect"] == true {
+                    QuestionType::Multi
+                } else {
+                    QuestionType::Choice
+                },
+                options: known,
+                ..AskQuestion::default()
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let text = match questions.as_slice() {
+        [] => return None,
+        [only] => only.text.clone(),
+        many => format!("Gemini asks {} questions", many.len()),
+    };
+    Some(What::Asked {
+        kind: AskKind::Answer,
+        text,
+        command: None,
+        options: Vec::new(),
+        questions,
+        prompt: None,
+        hold: None,
+        cause: None,
+        recommendation: None,
+        context: None,
+        about: None,
+        dialog: true,
+    })
 }
 
 fn is_pending(payload: &Value) -> bool {

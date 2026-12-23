@@ -1,0 +1,21 @@
+? Which of these long release strategies
+should we follow for the hub?
+
+Question
+────────────────────────────────────────────
+
+Question 1/1: Which of these long release
+strategies should we follow for the hub?
+
+  1. Ship everything on Friday evening
+together with the docs
+  2. Wait until the new year
+> 3. Write-in...
+
+  Your answer:
+  Neither, wait for the second review to
+  finish and then decide
+
+
+  enter Submit · esc Back
+LAB

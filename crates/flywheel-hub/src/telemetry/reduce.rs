@@ -227,6 +227,8 @@ pub struct SessionState {
     #[serde(default)]
     held: Option<Ask>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    dialog: Option<Ask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     fyi_from: Option<String>,
     #[serde(default)]
     blocked_ms: u64,
@@ -786,10 +788,11 @@ impl SessionState {
                 recommendation,
                 context,
                 about,
+                dialog,
             } => {
                 event.work = self.turn.clone();
                 if agent.is_none() {
-                    self.ask = Some(Ask {
+                    let asked = Some(Ask {
                         kind: *kind,
                         text: text.clone(),
                         command: command.clone(),
@@ -801,9 +804,14 @@ impl SessionState {
                         recommendation: recommendation.clone(),
                         context: context.clone(),
                         about: about.clone(),
-                        source: "declared".to_owned(),
+                        source: if *dialog { ask::DIALOG } else { "declared" }.to_owned(),
                         since: ts,
                     });
+                    if *dialog {
+                        self.dialog = asked;
+                    } else {
+                        self.ask = asked;
+                    }
                 }
             }
             What::WaitStarted { reason, tool } => {
@@ -998,6 +1006,7 @@ impl SessionState {
     }
 
     fn close_wait(&mut self, at: i64) {
+        self.dialog = None;
         if let Some(wait) = self.wait.take() {
             self.blocked_ms += u64::try_from(at.max(wait.since) - wait.since).unwrap_or(0);
         }
@@ -1524,10 +1533,10 @@ impl SessionState {
             since,
             blocked_on: self.wait.as_ref().map(|w| w.reason),
             blocked_tool: self.wait.as_ref().and_then(|w| w.tool.clone()),
-            ask: if status == "asking" {
-                self.ask.clone()
-            } else {
-                self.held.clone()
+            ask: match status {
+                "asking" => self.ask.clone(),
+                "blocked" if self.dialog.is_some() => self.dialog.clone(),
+                _ => self.held.clone(),
             },
             unanswered: self.ask.clone().filter(|_| self.ended),
             started: self.started,

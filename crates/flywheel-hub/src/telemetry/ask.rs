@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use super::event::{AskChoice, AskKind, AskQuestion, HoldKind, QuestionType, TextFormat};
 
+pub const DIALOG: &str = "dialog";
 pub const MIN_CONTEXT_CHARS: usize = 40;
 pub const MAX_QUESTIONS: usize = 8;
 const MAX_CHOICES: usize = 6;

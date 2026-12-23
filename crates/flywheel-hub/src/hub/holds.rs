@@ -1,12 +1,15 @@
 use super::starts::running_agent;
 use super::{Hub, HubError};
+use crate::broadcast::{Counts, TargetResult};
 use crate::holds::{self, Decision, Hold, HoldKind, NewDecision};
+use crate::needs::{Answer, AskAnswer};
 use crate::perms::Folder;
 use crate::perms::rule::Target;
 use crate::perms::synth::Request;
 use crate::state::{PendingEnd, PendingStart, SessionRecord, StateError};
 use crate::status::AgentStatus;
-use crate::telemetry::event::AskKind;
+use crate::telemetry::ask::{Ask, DIALOG};
+use crate::telemetry::event::{AskChoice, AskKind, QuestionType};
 use std::sync::{Arc, PoisonError};
 
 pub(super) fn start_hold(from: &SessionRecord, pending: &PendingStart) -> Hold {
@@ -301,7 +304,7 @@ impl Hub {
 
     fn blocked_hold(&self, record: &SessionRecord) -> Option<Hold> {
         let status = self.agent_status(&record.id)?;
-        if status.status != AgentStatus::Blocked {
+        if status.status != AgentStatus::Blocked || self.dialog_ask(&record.id).is_some() {
             return None;
         }
         let since = status.since.timestamp_millis();
@@ -367,12 +370,67 @@ impl Hub {
         ))
     }
 
+    fn dialog_ask(&self, session: &str) -> Option<Ask> {
+        self.telemetry()
+            .snapshot(session)?
+            .ask
+            .filter(|ask| ask.source == DIALOG)
+    }
+
+    fn answer_dialog(
+        &self,
+        record: &SessionRecord,
+        hold: Hold,
+        ask: &Ask,
+        request: &AskAnswer,
+        text: &str,
+    ) -> Result<(), HubError> {
+        self.type_dialog_answer(record, &ask.questions, request)?;
+        self.record_decision(approval_decision(hold, text));
+        let note = request.note.as_deref().map_or("", str::trim);
+        if !note.is_empty() {
+            self.send_or_queue(&record.id, note).map_err(|e| {
+                StateError::Conflict(format!("answered, but the note was not sent: {e}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn answer_dialog_hold(
+        &self,
+        record: &SessionRecord,
+        hold: Hold,
+        ask: &Ask,
+        answer: &str,
+    ) -> Result<(), HubError> {
+        let [only] = ask.questions.as_slice() else {
+            return Err(StateError::Invalid(format!(
+                "{} asks {} questions: answer each one on its card",
+                record.name,
+                ask.questions.len()
+            ))
+            .into());
+        };
+        let label = |o: &AskChoice| o.label.eq_ignore_ascii_case(answer);
+        let reply = match (only.options.iter().position(label), only.kind) {
+            (Some(at), QuestionType::Multi) => Answer::picks(vec![at]),
+            (Some(at), _) => Answer::pick(at),
+            (None, _) => Answer::text(answer),
+        };
+        let request = AskAnswer {
+            answers: vec![reply],
+            ..AskAnswer::default()
+        };
+        self.answer_dialog(record, hold, ask, &request, answer)
+    }
+
     pub(super) fn ask_hold(&self, record: &SessionRecord) -> Option<Hold> {
         let snap = self.telemetry().snapshot(&record.id)?;
-        if snap.status != "asking" || snap.continued_by.is_some() {
+        let asking = snap.status == "asking";
+        if snap.continued_by.is_some() {
             return None;
         }
-        let ask = snap.ask?;
+        let ask = snap.ask.filter(|ask| asking || ask.source == DIALOG)?;
         if ask.kind == AskKind::Handoff {
             return None;
         }
@@ -409,7 +467,7 @@ impl Hub {
     pub fn answer_ask(
         &self,
         session: &str,
-        request: &crate::needs::AskAnswer,
+        request: &AskAnswer,
     ) -> Result<serde_json::Value, HubError> {
         let record = self.store().session(session)?.clone();
         let gone = || -> HubError {
@@ -440,6 +498,16 @@ impl Hub {
             .map_err(|p| HubError::from(StateError::Invalid(p.to_string())))?;
         if request.preview {
             return Ok(serde_json::json!({ "hold": hold.id, "text": text, "preview": true }));
+        }
+        if ask.source == DIALOG {
+            let id = hold.id.clone();
+            self.answer_dialog(&record, hold, &ask, request, &text)?;
+            return Ok(serde_json::json!({
+                "hold": id,
+                "text": text,
+                "counts": Counts { sent: 1, ..Counts::default() },
+                "results": [TargetResult::sent(&record)],
+            }));
         }
         let sent = self.broadcast(&crate::broadcast::BroadcastRequest {
             targets: vec![record.id.clone()],
@@ -584,12 +652,19 @@ impl Hub {
                     }
                 }
             }
-            "ask" => self
-                .send_or_queue(session, answer)
-                .map(|delivery| match delivery {
-                    crate::queue::Delivery::Pasted { .. } => "sent".to_owned(),
-                    crate::queue::Delivery::Queued { .. } => "queued".to_owned(),
-                }),
+            "ask" => match self.dialog_ask(session) {
+                Some(ask) => {
+                    let record = self.store().session(session)?.clone();
+                    self.answer_dialog_hold(&record, current.clone(), &ask, answer)
+                        .map(|()| "sent".to_owned())
+                }
+                None => self
+                    .send_or_queue(session, answer)
+                    .map(|delivery| match delivery {
+                        crate::queue::Delivery::Pasted { .. } => "sent".to_owned(),
+                        crate::queue::Delivery::Queued { .. } => "queued".to_owned(),
+                    }),
+            },
             _ => Err(StateError::Invalid(format!(
                 "{} shows a question dialog: answer it in the session",
                 current.session_name.as_deref().unwrap_or("the session")
@@ -629,7 +704,8 @@ impl Hub {
             };
             (record, by)
         };
-        let Some(ask) = self.telemetry().snapshot(session).and_then(|snap| snap.ask) else {
+        let ask = self.telemetry().snapshot(session).and_then(|snap| snap.ask);
+        let Some(ask) = ask.filter(|ask| ask.source != DIALOG) else {
             return true;
         };
         let hold = self.ask_hold(&record);

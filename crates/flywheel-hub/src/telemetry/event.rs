@@ -431,6 +431,8 @@ pub enum What {
         context: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         about: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dialog: bool,
     },
     #[serde(rename = "wait.started")]
     WaitStarted {

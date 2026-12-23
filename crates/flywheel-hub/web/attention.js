@@ -3,15 +3,19 @@
 window.FwHubAttention = function (ctx) {
   const { $, el, morph, icon, age, state, workspaceById, agentStatus, openSession, flywheel, fanout } = ctx;
 
+  const inDialog = (ask) => ask.source === "dialog";
+
   function askOf(session, agent) {
     const snap = ctx.telemetryOf(session.id);
-    return agent.state === "asking" && snap && snap.ask ? snap.ask : null;
+    const ask = snap && snap.ask;
+    if (!ask) return null;
+    return agent.state === "asking" || (agent.status === "blocked" && inDialog(ask)) ? ask : null;
   }
 
   function needLine(session, agent, ask) {
     const snap = ctx.telemetryOf(session.id);
     const said = (kind, rest) => [`${kind}: `, el("span", { className: "muted", textContent: rest || "" })];
-    if (agent.status === "blocked") {
+    if (agent.status === "blocked" && !ask) {
       if (snap && snap.blocked_tool) {
         const call = snap.tool && snap.tool.name === snap.blocked_tool ? snap.tool.summary : "";
         return said("permission", call ? `${snap.blocked_tool} ${call}` : snap.blocked_tool);
@@ -38,8 +42,8 @@ window.FwHubAttention = function (ctx) {
       if (agent.status === "done" && graded.has(session.id)) continue;
       const snap = agent.status === "done" && ctx.telemetryOf(session.id);
       if (snap && snap.continued_by) continue;
-      const ask = agent.status === "done" ? askOf(session, agent) : null;
-      out.push({ session, agent, ask, level: agent.status === "blocked" ? 0 : ask ? 1 : 2 });
+      const ask = askOf(session, agent);
+      out.push({ session, agent, ask, level: ask ? 1 : agent.status === "blocked" ? 0 : 2 });
     }
     const time = (e) => (e.ask ? e.ask.since : Date.parse(e.agent.since)) || 0;
     out.sort((a, b) => a.level - b.level || (a.level < 2 ? time(a) - time(b) : time(b) - time(a)));
@@ -1007,7 +1011,7 @@ window.FwHubAttention = function (ctx) {
     const id = `ask:${session.id}:${ask.since}`;
     const key = `${session.id}:${ask.since}`;
     const recommended = (ask.recommendation || "").trim();
-    const previous = previousByHold.get(id);
+    const previous = inDialog(ask) ? null : previousByHold.get(id);
     const about = ask.about && state.sessions.find((s) => s.id === ask.about || s.name === ask.about);
     const parts = {
       head: el("div", { className: "attn-question md" }, markdown(ask.text)),
@@ -1065,7 +1069,7 @@ window.FwHubAttention = function (ctx) {
       ask.command ? el("div", { className: "attn-cmd" }, el("pre", { textContent: ask.command })) : null,
       parts.handoff,
       asked ? plainQuestions(ask) : null,
-      asked && !flowFailed ? null : parts.form(),
+      asked && (inDialog(ask) || !flowFailed) ? null : parts.form(),
       el("div", { className: "attn-options" }, flowFailed ? parts.chips() : null, parts.later),
     );
   }

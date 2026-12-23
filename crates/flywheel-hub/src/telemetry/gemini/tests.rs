@@ -488,3 +488,45 @@ fn esc_before_the_first_working_line_is_an_interrupt_when_the_next_prompt_comes(
         "a line left from the turn before does not count once this one worked"
     );
 }
+
+#[test]
+fn agys_question_is_an_ask_the_hub_can_type_into_its_dialog() {
+    let asked = |id: &str, questions: Value| {
+        let mut track = Track::default();
+        prompted(&mut track, "go");
+        let call =
+            json!({ "id": "q1", "name": "ask_question", "args": { "questions": questions } });
+        feed(
+            &mut track,
+            &hook("PreToolUse", id, json!({ "toolCall": call })),
+        )
+        .iter()
+        .flat_map(|step| drafts(step.event, &step.payload, 1))
+        .map(|draft| draft.what)
+        .collect::<Vec<_>>()
+    };
+    let two = json!([
+        { "question": "Which drink?", "options": ["Tea", "Coffee"], "is_multi_select": false },
+        { "question": "Which snacks?", "options": ["Nuts", "Cake"], "is_multi_select": true },
+    ]);
+    let seen = asked(ROOT, two.clone());
+    let at = seen
+        .iter()
+        .position(|w| matches!(w, What::Asked { .. }))
+        .unwrap();
+    assert!(matches!(seen[at + 1], What::WaitStarted { .. }));
+    let What::Asked {
+        questions, dialog, ..
+    } = &seen[at]
+    else {
+        unreachable!()
+    };
+    assert!(dialog);
+    let kinds: Vec<_> = questions.iter().map(|q| q.kind).collect();
+    assert_eq!(kinds, [QuestionType::Choice, QuestionType::Multi]);
+    let untyped = |seen: Vec<What>| !seen.iter().any(|w| matches!(w, What::Asked { .. }));
+    assert!(untyped(asked(CHILD, two)), "a subagent's");
+    let many: Vec<String> = (0..9).map(|n| format!("option {n}")).collect();
+    let many = json!([{ "question": "Which?", "options": many }]);
+    assert!(untyped(asked(ROOT, many)), "more options than digits");
+}

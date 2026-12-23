@@ -165,6 +165,7 @@ fn asked(input: &Value) -> Option<What> {
         recommendation: None,
         context: None,
         about: None,
+        dialog: false,
     })
 }
 

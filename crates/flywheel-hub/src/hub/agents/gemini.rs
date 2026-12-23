@@ -1,3 +1,5 @@
+mod question;
+
 use super::super::telemetry::name_session;
 use super::{Hub, Wiring, options_of};
 use crate::agent::{self, SessionKind, gemini as cli};

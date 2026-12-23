@@ -1,0 +1,36 @@
+Thursday, given that the kitchen is closed?
+? Which snacks?
+
+Question
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Question 2/2: Which snacks?
+
+  1. [x] Nuts
+  2. [ ] Fruit
+> 3. [x] Cake
+  4. Write-in...
+
+  ↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip
+LAB
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

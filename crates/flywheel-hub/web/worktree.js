@@ -101,6 +101,8 @@ window.FwHubWorktree = function (ctx) {
     const base = baseInput.value.trim();
     if (toggle.checked && task) params.set("task", task);
     if (base) params.set("base", base);
+    const kind = $('#kind-picker input[name="kind"]:checked');
+    if (kind) params.set("kind", kind.value);
     let view;
     try {
       view = await api("GET", `/api/worktrees/plan?${params}`);
@@ -135,6 +137,7 @@ window.FwHubWorktree = function (ctx) {
     if (toggle.checked) taskInput.focus();
     schedule(0);
   });
+  $("#kind-picker").addEventListener("change", () => schedule(0));
   taskInput.addEventListener("input", () => {
     edited();
     schedule(180);

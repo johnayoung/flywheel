@@ -155,7 +155,7 @@ impl Hub {
             crate::git::plan(
                 &folder,
                 &format!("loop-{name}"),
-                &self.tunables().worktree_branch_prefix,
+                &self.branch_prefix(kind, &launch, &folder),
                 None,
             )
             .map_err(|e| conflict(format!("{e} (a loop's worktree is its name)")))?;
@@ -398,7 +398,7 @@ impl Hub {
                 let plan = crate::git::plan(
                     &lp.folder,
                     &format!("loop-{}", lp.name),
-                    &self.tunables().worktree_branch_prefix,
+                    &self.branch_prefix(lp.kind, &lp.launch, &lp.folder),
                     None,
                 )?;
                 worktree = Some(crate::git::create(&lp.folder, &plan)?);

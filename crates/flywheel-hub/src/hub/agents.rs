@@ -5,7 +5,9 @@ mod gemini;
 use super::telemetry::{mark_relayed, name_session};
 use super::{Hub, HubError};
 use crate::agent::{AgentLaunch, SessionKind};
+use crate::changes::Change;
 use crate::conversations::Conversation;
+use crate::git::WorktreeRef;
 use crate::pty::PtySession;
 use crate::report::Report;
 use crate::state::SessionRecord;
@@ -22,6 +24,7 @@ pub(super) struct Wiring<'a> {
     pub artifacts: Option<&'a Path>,
     pub lead: Option<&'a str>,
     pub review_checkout: Option<&'a Path>,
+    pub cut_worktree: Option<&'a WorktreeRef>,
     pub spec_author: bool,
     pub resume: bool,
 }
@@ -29,6 +32,15 @@ pub(super) struct Wiring<'a> {
 pub(super) struct Standing {
     pub top_level: bool,
     pub review_checkout: Option<PathBuf>,
+    pub cut_worktree: Option<WorktreeRef>,
+}
+
+pub(super) fn cut_worktree(record: &SessionRecord, changes: &[Change]) -> Option<WorktreeRef> {
+    record.worktree.clone().filter(|w| {
+        !changes
+            .iter()
+            .any(|adopted| adopted.worktree.path == w.path)
+    })
 }
 
 fn options_of(record: &SessionRecord) -> AgentLaunch {

@@ -45,6 +45,22 @@ fn fake_agent(dir: &Path) -> PathBuf {
     path
 }
 
+fn fake_codex(dir: &Path) -> std::io::Result<PathBuf> {
+    let home = dir.join("codex-cli");
+    std::fs::create_dir_all(&home)?;
+    std::fs::write(
+        home.join("package.json"),
+        r#"{"name":"@openai/codex","version":"0.179.0"}"#,
+    )?;
+    let path = home.join("codex");
+    support::write_script(
+        &path,
+        "#!/bin/sh\ncase \" $* \" in *\" app-server \"*) exit 1;; esac\n\
+         printf '%s\\0' \"$@\" > .codex-args.tmp && mv .codex-args.tmp .codex-args\nexec cat\n",
+    );
+    Ok(path)
+}
+
 impl TestHub {
     async fn start() -> Self {
         let dir = tempfile::tempdir().unwrap();
@@ -64,6 +80,10 @@ impl TestHub {
         let mut options = HubOptions::new(dir.path().join("state"));
         options.default_shell = vec!["/bin/sh".into()];
         options.agents.claude = fake_agent(dir.path()).to_string_lossy().into_owned();
+        options.agents.codex = fake_codex(dir.path())
+            .unwrap_or_else(|e| panic!("the fake codex: {e}"))
+            .to_string_lossy()
+            .into_owned();
         options.claude_config_dir = Some(dir.path().join("claude-config"));
         options.codex_home = Some(dir.path().join("codex-home"));
         let hub = support::open_hub(options);
@@ -719,5 +739,110 @@ async fn cli_create_with_a_refused_worktree_leaves_no_workspace() {
     }
     let workspaces = hub.get("/api/workspaces").await;
     assert_eq!(workspaces["workspaces"], json!([]), "{workspaces}");
+    hub.shutdown().await;
+}
+
+async fn codex_started(hub: &TestHub, body: Value) -> Option<(Value, Vec<String>)> {
+    let (status, session) = hub.post("/api/sessions", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{session}");
+    let args = PathBuf::from(session["cwd"].as_str()?).join(".codex-args");
+    let text = support::eventually_async("codex to launch", support::WAIT, async || {
+        std::fs::read_to_string(&args).ok()
+    })
+    .await;
+    std::fs::remove_file(&args).ok()?;
+    Some((session, text.split('\0').map(str::to_owned).collect()))
+}
+
+fn commit_profile(args: &[String]) -> Result<Option<toml::Table>, toml::de::Error> {
+    let set = |name: &str| args.iter().find_map(|a| a.strip_prefix(name));
+    let Some(profile) = set("permissions.flywheel-worker=") else {
+        return Ok(None);
+    };
+    assert_eq!(set("default_permissions="), Some("\"flywheel-worker\""));
+    assert!(!args.iter().any(|a| a == "-s"), "{args:?}");
+    format!("p = {profile}").parse().map(Some)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_in_a_worktree_the_hub_cut_may_commit_and_nowhere_else() {
+    let hub = TestHub::start().await;
+    let ws = hub.workspace().await;
+    let home = hub.dir.path().join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let git_dir = hub.repo().join(".git");
+    let start = |task: &str, sandbox: Option<&str>| {
+        let mut body = json!({ "workspace_id": ws, "kind": "codex", "worktree": { "task": task } });
+        if let Some(sandbox) = sandbox {
+            body["sandbox"] = json!(sandbox);
+        }
+        body
+    };
+
+    for (task, sandbox) in [("plain", None), ("asked", Some("workspace-write"))] {
+        let (session, args) = codex_started(&hub, start(task, sandbox)).await.unwrap();
+        assert_eq!(session["worktree"]["branch"], format!("codex/{task}"));
+        let profile = commit_profile(&args)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{args:?}"));
+        let files = profile["p"]["filesystem"].as_table().unwrap();
+        let access = |path: PathBuf| files.get(path.to_str().unwrap()).and_then(|v| v.as_str());
+        let own = git_dir.join("worktrees").join(task);
+        for path in [
+            own.clone(),
+            git_dir.join("objects"),
+            git_dir.join("refs/heads/codex"),
+            git_dir.join("logs/refs/heads/codex"),
+        ] {
+            assert_eq!(access(path.clone()), Some("write"), "{}", path.display());
+        }
+        for file in ["commondir", "gitdir", "config.worktree", "modules"] {
+            assert_eq!(access(own.join(file)), Some("read"), "{file}");
+        }
+        for shut in ["", "hooks", "config", "refs", "refs/heads"] {
+            assert_eq!(access(git_dir.join(shut)), None, "{shut}");
+        }
+    }
+
+    let (session, args) = codex_started(&hub, start("reads", Some("read-only")))
+        .await
+        .unwrap();
+    assert_eq!(session["worktree"]["branch"], "reads");
+    assert!(commit_profile(&args).unwrap().is_none(), "{args:?}");
+    assert!(
+        args.windows(2).any(|w| w == ["-s", "read-only"]),
+        "{args:?}"
+    );
+
+    let main = json!({ "workspace_id": ws, "kind": "codex" });
+    let (_, args) = codex_started(&hub, main).await.unwrap();
+    assert!(commit_profile(&args).unwrap().is_none(), "{args:?}");
+
+    std::fs::write(home.join("config.toml"), "sandbox_mode = \"read-only\"\n").unwrap();
+    let (_, args) = codex_started(&hub, start("theirs", None)).await.unwrap();
+    assert!(commit_profile(&args).unwrap().is_none(), "{args:?}");
+
+    std::fs::write(
+        home.join("config.toml"),
+        "[sandbox_workspace_write]\nwritable_roots = [\"/data\"]\nnetwork_access = true\n\
+         exclude_slash_tmp = true\n",
+    )
+    .unwrap();
+    let (_, args) = codex_started(&hub, start("kept", None)).await.unwrap();
+    let profile = commit_profile(&args).unwrap().unwrap();
+    assert_eq!(profile["p"]["filesystem"]["/data"].as_str(), Some("write"));
+    assert_eq!(
+        profile["p"]["filesystem"][":slash_tmp"].as_str(),
+        Some("read")
+    );
+    assert_eq!(profile["p"]["network"]["enabled"].as_bool(), Some(true));
+
+    let shown = hub
+        .get(&format!(
+            "/api/worktrees/plan?folder={}&task=next&kind=codex",
+            hub.repo().display()
+        ))
+        .await;
+    assert_eq!(shown["plan"]["branch"], "codex/next");
     hub.shutdown().await;
 }

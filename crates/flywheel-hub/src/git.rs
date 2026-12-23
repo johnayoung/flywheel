@@ -399,15 +399,7 @@ pub fn plan(
     if !git_ok(repo, &["check-ref-format", "--branch", &branch]) {
         return Err(format!("{branch:?} is not a valid branch name"));
     }
-    if git_ok(
-        repo,
-        &[
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
-    ) {
+    if branch_exists(repo, &branch) {
         return Err(format!(
             "branch {branch} already exists; pick another task name"
         ));
@@ -458,6 +450,18 @@ fn current_base(repo: &Path) -> Result<String, String> {
     }
     git(repo, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
         .map_err(|_| format!("{} has no commits yet", repo.display()))
+}
+
+pub fn branch_exists(repo: &Path, branch: &str) -> bool {
+    git_ok(
+        repo,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
 }
 
 pub fn create(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {

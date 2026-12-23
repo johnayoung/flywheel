@@ -1,6 +1,8 @@
 use super::{
     Hub, HubError, KILL_GRACE, RemoveOptions, RemoveOutcome, WorktreeInfo, WorktreePlanView,
 };
+use crate::agent::codex::commit_access;
+use crate::agent::{AgentLaunch, SessionKind};
 use crate::git;
 use crate::state::{SessionRecord, StateError};
 use std::path::Path;
@@ -146,9 +148,31 @@ impl Hub {
         })
     }
 
+    pub(super) fn branch_prefix(
+        &self,
+        kind: SessionKind,
+        launch: &AgentLaunch,
+        repo: &Path,
+    ) -> String {
+        let tunables = self.tunables();
+        let launch = tunables.agent_defaults.fill(kind, launch);
+        let prefix = tunables.worktree_branch_prefix.clone();
+        let folder = commit_access::BRANCH_FOLDER;
+        if kind == SessionKind::Codex
+            && commit_access::may_commit(&launch)
+            && !prefix.contains('/')
+            && !git::branch_exists(repo, folder)
+        {
+            format!("{folder}/{prefix}")
+        } else {
+            prefix
+        }
+    }
+
     pub fn worktree_plan(
         &self,
         folder: &Path,
+        kind: Option<SessionKind>,
         task: Option<&str>,
         base: Option<&str>,
     ) -> WorktreePlanView {
@@ -173,7 +197,9 @@ impl Hub {
         view.branches = git::branches(folder);
         view.default_base = git::status(folder, None).ok().and_then(|s| s.branch);
         if let Some(task) = task.filter(|t| !t.trim().is_empty()) {
-            match git::plan(folder, task, &self.tunables().worktree_branch_prefix, base) {
+            let kind = kind.unwrap_or(SessionKind::Shell);
+            let prefix = self.branch_prefix(kind, &AgentLaunch::default(), folder);
+            match git::plan(folder, task, &prefix, base) {
                 Ok(plan) => view.plan = Some(plan),
                 Err(e) => view.error = Some(e),
             }

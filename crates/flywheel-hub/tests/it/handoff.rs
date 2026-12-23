@@ -706,7 +706,7 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
         .await;
     assert_eq!(launched["reused"], false);
     assert_eq!(launched["base"], "main");
-    assert_eq!(launched["branch"], "fix");
+    assert_eq!(launched["branch"], "codex/fix");
     let reviewer = launched["reviewer"]["id"].as_str().unwrap().to_owned();
     let reviewer_name = launched["reviewer"]["name"].as_str().unwrap().to_owned();
     assert_eq!(reviewer_name, format!("{author_name} review"));
@@ -763,7 +763,7 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
     assert_eq!(findings["blocks"][0]["text"], "cargo test answer");
     assert_eq!(findings["blocks"][0]["shell"], true);
     let header = format!(
-        "From {reviewer_name} on fix: review findings (claude reviewed {author_name}'s work, read-only)"
+        "From {reviewer_name} on codex/fix: review findings (claude reviewed {author_name}'s work, read-only)"
     );
     let want = format!(
         "{header}\n\n````markdown\n{reply}\n````\n\nAddress these findings: fix what is right, and say briefly why for any you disagree with.\n"

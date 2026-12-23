@@ -80,6 +80,7 @@ impl Hub {
         let standing = Standing {
             top_level: super::endings::is_top_level(&record, store.sessions()),
             review_checkout,
+            cut_worktree: super::agents::cut_worktree(&record, store.changes()),
         };
         let session = self.spawn_pty(&record, cols, rows, resume, None, &standing)?;
         let record = match store.mark_running(id) {
@@ -206,6 +207,7 @@ impl Hub {
         let standing = Standing {
             top_level: super::endings::is_top_level(&relaunched, store.sessions()),
             review_checkout,
+            cut_worktree: super::agents::cut_worktree(&relaunched, store.changes()),
         };
         let session = self
             .spawn_pty(

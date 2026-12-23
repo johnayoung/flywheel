@@ -516,6 +516,13 @@ control)
   msg msg-2 " $METHOD:$SAID"
   ended completed
   ;;
+model_change)
+  one_response
+  msg msg-1 "working"
+  next; ok '{"status":"applied"}'
+  usage "$(counts 22 8 6)" "$(counts 11 4 3)"
+  ended completed
+  ;;
 steer_refused)
   msg msg-1 "working"
   next; refuse "no active turn to steer"

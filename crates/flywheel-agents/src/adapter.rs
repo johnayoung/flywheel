@@ -6,6 +6,7 @@ use crate::hosts::ExecutionHost;
 use crate::models::{
     AgentDescriptor, AgentExit, AgentFault, AgentProbeResult, FaultEvidence, RunRequest,
 };
+use crate::pricing::PriceFn;
 use crate::setup::SetupGuide;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -104,6 +105,7 @@ pub struct AdapterServices {
     pub host: Arc<dyn ExecutionHost>,
     pub recorder: Arc<RunRecorder>,
     pub approval_resolver: ApprovalResolver,
+    pub prices: Option<PriceFn>,
 }
 
 impl AdapterServices {
@@ -112,7 +114,13 @@ impl AdapterServices {
             host,
             recorder,
             approval_resolver: deny_all_resolver(),
+            prices: None,
         }
+    }
+
+    pub fn with_prices(mut self, prices: Option<PriceFn>) -> Self {
+        self.prices = prices;
+        self
     }
 
     pub fn with_approval_resolver(mut self, resolver: ApprovalResolver) -> Self {
@@ -142,6 +150,10 @@ pub trait RunningAgent: Send {
     fn cancel(&mut self) -> BoxFuture<'_, ()>;
 
     fn wait(&mut self) -> BoxFuture<'_, AgentExit>;
+
+    fn estimated_cost_usd(&self) -> Option<f64> {
+        None
+    }
 }
 
 pub trait AgentAdapter: Send + Sync {

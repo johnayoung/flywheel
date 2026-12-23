@@ -278,7 +278,8 @@ pub async fn start_acp_agent(
         phase: Phase::Initializing(initialize),
         unopened: None,
         settings: VecDeque::new(),
-        normalizer: SessionNormalizer::new(cfg.max_turns, options.partial_messages),
+        normalizer: SessionNormalizer::new(cfg.max_turns, options.partial_messages)
+            .with_prices(services.prices.clone()),
         queue: crate::options::warning_events(&options.warnings).into(),
         failure: None,
         approval_resolver: services.approval_resolver.clone(),
@@ -504,6 +505,7 @@ impl AcpAgent {
             ));
         }
         let model = self.options.model.clone().or(models.default.clone());
+        self.normalizer.set_model(model.as_deref());
         self.queue.push_back(AgentEvent::with_native(
             EventType::SessionStarted,
             "session/new",
@@ -728,5 +730,9 @@ impl RunningAgent for AcpAgent {
 
     fn wait(&mut self) -> BoxFuture<'_, AgentExit> {
         Box::pin(self.wire.wait())
+    }
+
+    fn estimated_cost_usd(&self) -> Option<f64> {
+        self.normalizer.estimated_cost_usd()
     }
 }

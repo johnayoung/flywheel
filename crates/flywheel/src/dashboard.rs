@@ -17,7 +17,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use flywheel_core::invoker_client::{
     CONTROL_COMMAND_APPROVE, CONTROL_COMMAND_INTERRUPT, CONTROL_COMMAND_REJECT,
 };
-use flywheel_core::lifecycle::Status;
+use flywheel_core::lifecycle::{Status, estimate_mark};
 use flywheel_core::store::JsonObject;
 use flywheel_orchestrator::autopilot_activity::{
     AutopilotActivity, PHASE_IDLE, PHASE_RUNNING, PHASE_STARTING,
@@ -833,8 +833,11 @@ impl DashboardApp {
             };
             let s = &snapshot.summary;
             return format!(
-                "/status: active={} tokens={} cost=${:.4}",
-                s.active_workers, s.tokens_total, s.cost_usd_total
+                "/status: active={} tokens={} cost={}${:.4}",
+                s.active_workers,
+                s.tokens_total,
+                estimate_mark(s.cost_estimated, s.cost_usd_total),
+                s.cost_usd_total
             );
         };
         let row = &memo.snapshot;
@@ -1341,7 +1344,11 @@ pub fn format_summary(summary: &SummaryData) -> Line<'static> {
         Span::raw("  "),
         Span::raw(format!("tokens={}", format_tokens(summary.tokens_total))),
         Span::raw("  "),
-        Span::raw(format!("cost={}", format_cost(summary.cost_usd_total))),
+        Span::raw(format!(
+            "cost={}{}",
+            estimate_mark(summary.cost_estimated, summary.cost_usd_total),
+            format_cost(summary.cost_usd_total)
+        )),
         Span::raw("  "),
         Span::raw(format!(
             "runtime={}",
@@ -1415,7 +1422,11 @@ pub fn row_to_cells(row: &RowSnapshot) -> [String; 7] {
         format!("{attempt}/{iteration}"),
         age,
         format_tokens(row.tokens),
-        format_cost(row.cost_usd),
+        format!(
+            "{}{}",
+            estimate_mark(row.cost_estimated, row.cost_usd),
+            format_cost(row.cost_usd)
+        ),
         action,
     ]
 }
@@ -1442,6 +1453,7 @@ mod tests {
             idle_seconds: Some(1),
             tokens: 42,
             cost_usd: 0.123,
+            cost_estimated: false,
             turns: 1,
             iterations_completed: 1,
             last_kind: "ASSISTANT".to_owned(),
@@ -1458,6 +1470,7 @@ mod tests {
                 task_counts: Vec::new(),
                 tokens_total: 0,
                 cost_usd_total: 0.0,
+                cost_estimated: false,
                 runtime_seconds: 0,
                 landing: 0,
             },
@@ -1694,6 +1707,7 @@ mod tests {
                 ],
                 tokens_total: 12345,
                 cost_usd_total: 1.2345,
+                cost_estimated: false,
                 runtime_seconds: 125,
                 landing: 0,
             },
@@ -2121,6 +2135,7 @@ mod tests {
                 attempts: 1,
                 tokens_total: 10,
                 cost_usd_total: 0.1,
+                cost_estimated: false,
                 turns_total: 1,
             },
             prior_runs: Vec::new(),

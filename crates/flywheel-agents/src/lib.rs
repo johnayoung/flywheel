@@ -21,6 +21,7 @@ pub mod mcp;
 pub mod models;
 mod options;
 mod patterns;
+pub mod pricing;
 pub mod probe;
 pub mod process_groups;
 pub mod registry;
@@ -48,6 +49,7 @@ pub use models::{
     AuthenticationKind, CompletedRun, FaultEvidence, PermissionDenial, RateLimitInfo, RunFailure,
     RunRequest, StopInfo, StopReason, ToolInteraction, ToolResult, Usage,
 };
+pub use pricing::{CostMeter, PriceFn, install_prices};
 pub use probe::{ProbeEnvironment, find_executable};
 pub use process_groups::GroupRegistration;
 pub use registry::{AdapterRegistry, default_registry};

@@ -232,6 +232,13 @@ pub fn default_run_id() -> String {
     format!("run-{}", uuid::Uuid::new_v4().simple())
 }
 
+pub const COST_BASIS: &str = "cost_basis";
+pub const COST_ESTIMATED: &str = "estimated";
+
+pub fn estimate_mark(estimated: bool, usd: f64) -> &'static str {
+    if estimated && usd > 0.0 { "~" } else { "" }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attempt {
     pub number: u32,
@@ -274,6 +281,18 @@ impl Attempt {
             total_cost_usd: 0.0,
             last_activity_at: None,
             stop_reason: None,
+        }
+    }
+
+    pub fn cost_estimated(&self) -> bool {
+        self.agent_context.get(COST_BASIS).map(String::as_str) == Some(COST_ESTIMATED)
+    }
+
+    pub fn add_cost(&mut self, usd: f64, estimated: bool) {
+        self.total_cost_usd += usd;
+        if estimated {
+            self.agent_context
+                .insert(COST_BASIS.to_owned(), COST_ESTIMATED.to_owned());
         }
     }
 

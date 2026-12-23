@@ -1264,7 +1264,8 @@ fn summarize_spend_rows<C: GenericClient>(
                         COALESCE(SUM(output_tokens), 0)::bigint,
                         COALESCE(SUM(cache_creation_input_tokens), 0)::bigint,
                         COALESCE(SUM(cache_read_input_tokens), 0)::bigint,
-                        COALESCE(SUM(total_cost_usd), 0.0)::double precision
+                        COALESCE(SUM(total_cost_usd), 0.0)::double precision,
+                        COALESCE(BOOL_OR(agent_context_json ->> 'cost_basis' = 'estimated'), FALSE)
                  FROM attempts {where_clause}"
             ),
             param_refs.as_slice(),
@@ -1279,6 +1280,7 @@ fn summarize_spend_rows<C: GenericClient>(
         )?,
         cache_read_tokens: unsigned(col::<i64>(&row, 3)?, "attempts.cache_read_input_tokens")?,
         total_cost_usd: col(&row, 4)?,
+        cost_estimated: col(&row, 5)?,
     })
 }
 

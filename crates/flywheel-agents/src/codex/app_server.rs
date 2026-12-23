@@ -184,6 +184,7 @@ struct LiveTurn {
     turn_id: Option<String>,
     model: Option<String>,
     context: Option<Value>,
+    changed_model: Option<String>,
 }
 
 #[derive(Debug)]
@@ -235,7 +236,10 @@ impl AgentControl for CodexControl {
                 )
                 .await?;
             match answer.get("status").and_then(Value::as_str) {
-                Some("applied") => Ok(()),
+                Some("applied") => {
+                    locked(&self.live).changed_model = Some(model);
+                    Ok(())
+                }
                 _ => Err(AgentError::ControlRequest(format!(
                     "codex did not apply the model change: {answer}"
                 ))),
@@ -353,7 +357,8 @@ pub async fn start_app_server_agent(
         phase: Phase::Initializing(initialize),
         rate_limits_id: None,
         unanswered: HashSet::new(),
-        normalizer: ThreadNormalizer::new(cfg.max_turns, options.partial_messages),
+        normalizer: ThreadNormalizer::new(cfg.max_turns, options.partial_messages)
+            .with_prices(services.prices.clone()),
         queue: options.warning_events().into(),
         held_lines: VecDeque::new(),
         failure: None,
@@ -456,6 +461,10 @@ impl AppServerAgent {
             Some(Incoming::Notification { method, params }) => {
                 if self.normalizer.needs_limit_reset(&method, &params) {
                     self.ask_for_limit_reset().await?;
+                }
+                let changed = locked(&self.live).changed_model.take();
+                if let Some(model) = changed {
+                    self.normalizer.model_changed(&model);
                 }
                 let outcome = self.normalizer.notification(&method, &params);
                 self.settle(outcome)?;
@@ -708,6 +717,10 @@ impl RunningAgent for AppServerAgent {
 
     fn wait(&mut self) -> BoxFuture<'_, AgentExit> {
         Box::pin(self.wire.wait())
+    }
+
+    fn estimated_cost_usd(&self) -> Option<f64> {
+        self.normalizer.estimated_cost_usd()
     }
 }
 

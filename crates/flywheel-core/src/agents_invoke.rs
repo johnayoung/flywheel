@@ -219,6 +219,7 @@ pub fn completed_run_to_iteration_result(
         stop_reason: completed.stop.native.clone(),
         num_turns: completed.num_turns.and_then(|n| u64::try_from(n).ok()),
         total_cost_usd: completed.total_cost_usd,
+        cost_estimated: completed.cost_estimated,
         result_is_error: finished.then_some(completed.stop.is_error),
         result_subtype: completed.stop.native_subtype.clone(),
         api_error_status: api_error_status(&messages),
@@ -1095,6 +1096,7 @@ mod tests {
                 ("output_tokens".to_string(), 5),
             ])),
             total_cost_usd: Some(0.25),
+            cost_estimated: false,
             num_turns: Some(3),
             native_session_id: Some("sess-42".into()),
             tool_interactions: vec![AgentToolInteraction {

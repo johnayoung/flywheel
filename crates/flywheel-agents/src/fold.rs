@@ -282,6 +282,7 @@ impl EventFolder {
             stop: self.stop(),
             usage: if usage.is_empty() { None } else { Some(usage) },
             total_cost_usd: finished.get("total_cost_usd").and_then(number_as_f64),
+            cost_estimated: finished.get("cost_estimated").and_then(Value::as_bool) == Some(true),
             num_turns: self.finished_turns,
             native_session_id: self.session_id.clone(),
             tool_interactions: interactions,

@@ -844,21 +844,25 @@ pub(super) async fn drive_iterations(
             "total_tokens".into(),
             json!(total_tokens_from_usage_map(&usage_breakdown)),
         );
+        let mut completed = object(json!({
+            "iteration": iteration_number,
+            "envelope": envelope_payload(&result.envelope),
+            "failure": result.failure.as_ref().map(|f| json!({
+                "error_type": f.error_type,
+                "message": f.message,
+            })),
+            "stop_reason": result.signals.stop_reason,
+            "rate_limited": !result.signals.rate_limit_events.is_empty(),
+            "usage": usage_payload,
+            "total_cost_usd": result.signals.total_cost_usd,
+            "num_turns": result.signals.num_turns,
+        }));
+        if result.signals.cost_estimated {
+            completed.insert("cost_estimated".into(), json!(true));
+        }
         run.telemetry.emit(
             "harness.iteration_completed",
-            object(json!({
-                "iteration": iteration_number,
-                "envelope": envelope_payload(&result.envelope),
-                "failure": result.failure.as_ref().map(|f| json!({
-                    "error_type": f.error_type,
-                    "message": f.message,
-                })),
-                "stop_reason": result.signals.stop_reason,
-                "rate_limited": !result.signals.rate_limit_events.is_empty(),
-                "usage": usage_payload,
-                "total_cost_usd": result.signals.total_cost_usd,
-                "num_turns": result.signals.num_turns,
-            })),
+            completed,
             Some(attempt_number),
             None,
         );
@@ -873,7 +877,7 @@ pub(super) async fn drive_iterations(
             attempt.turns += turns;
         }
         if let Some(cost) = result.signals.total_cost_usd {
-            attempt.total_cost_usd += cost;
+            attempt.add_cost(cost, result.signals.cost_estimated);
         }
         attempt.last_activity_at = Some(run.now());
         let version = run.with_lifecycle(|lc| lc.version);

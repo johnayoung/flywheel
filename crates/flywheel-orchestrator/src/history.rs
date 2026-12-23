@@ -3,7 +3,7 @@ use flywheel_core::event_serde::{event_kind, event_payload, format_timestamp};
 use flywheel_core::events::{
     DomainEvent, DomainEventKind, DomainEventPayload, HeldOutGateEvaluated,
 };
-use flywheel_core::lifecycle::{Attempt, Lifecycle, Status, StopReason};
+use flywheel_core::lifecycle::{Attempt, Lifecycle, Status, StopReason, estimate_mark};
 use flywheel_core::redaction::{Redactor, default_policy};
 use flywheel_core::store::{
     AuditRecord, DomainEventStore, EventRecord, GraderResultRecord, GraderResultStore,
@@ -31,6 +31,7 @@ pub struct HistoryRun {
     pub attempts: usize,
     pub tokens_total: u64,
     pub cost_usd_total: f64,
+    pub cost_estimated: bool,
     pub turns_total: u64,
 }
 
@@ -52,6 +53,7 @@ pub struct AttemptSummary {
     pub turns: u64,
     pub tokens: u64,
     pub cost_usd: f64,
+    pub cost_estimated: bool,
     pub error: String,
     pub stop_reason: Option<StopReason>,
     pub grader_results: Vec<GraderResultRecord>,
@@ -251,6 +253,7 @@ fn history_run_from_lifecycle(lifecycle: &Lifecycle) -> HistoryRun {
         attempts: attempts.len(),
         tokens_total: attempts.iter().map(Attempt::total_tokens).sum(),
         cost_usd_total: attempts.iter().fold(0.0, |acc, a| acc + a.total_cost_usd),
+        cost_estimated: attempts.iter().any(Attempt::cost_estimated),
         turns_total: attempts.iter().map(|a| a.turns).sum(),
     }
 }
@@ -721,6 +724,7 @@ where
             turns: a.turns,
             tokens: a.total_tokens(),
             cost_usd: a.total_cost_usd,
+            cost_estimated: a.cost_estimated(),
             error: a.error.clone(),
             stop_reason: a.stop_reason.clone(),
             grader_results: receipts,
@@ -776,8 +780,15 @@ fn iso(ts: Option<DateTime<Utc>>) -> Value {
     ts.map_or(Value::Null, |ts| Value::String(format_timestamp(&ts)))
 }
 
+fn mark_estimated(mut value: Value, estimated: bool) -> Value {
+    if estimated {
+        value["cost_estimated"] = Value::Bool(true);
+    }
+    value
+}
+
 pub fn history_run_to_json(run: &HistoryRun) -> Value {
-    json!({
+    let value = json!({
         "run_id": run.run_id,
         "task_id": run.task_id,
         "status": run.status.as_str(),
@@ -790,7 +801,8 @@ pub fn history_run_to_json(run: &HistoryRun) -> Value {
         "tokens_total": run.tokens_total,
         "cost_usd_total": run.cost_usd_total,
         "turns_total": run.turns_total,
-    })
+    });
+    mark_estimated(value, run.cost_estimated)
 }
 
 fn history_label(row: &HistoryRow) -> String {
@@ -809,11 +821,12 @@ fn format_history_line(row: &HistoryRow, width: usize) -> String {
         format!("  -- {}", run.error)
     };
     format!(
-        "  {:<width$}  {:<17} {}  runs={runs_total}  tokens={}  cost=${:.4}{suffix}",
+        "  {:<width$}  {:<17} {}  runs={runs_total}  tokens={}  cost={}${:.4}{suffix}",
         history_label(row),
         run.status.as_str(),
         format_history_ts(run.finished_at),
         run.tokens_total,
+        estimate_mark(run.cost_estimated, run.cost_usd_total),
         run.cost_usd_total,
     )
 }
@@ -1004,8 +1017,11 @@ pub fn render_run_detail_text(detail: &RunDetail) -> String {
     lines.push(format!("finished : {}", format_history_ts(run.finished_at)));
     lines.push(format!("retries  : {}", run.retries));
     lines.push(format!(
-        "totals   : tokens={} cost=${:.4} turns={}",
-        run.tokens_total, run.cost_usd_total, run.turns_total
+        "totals   : tokens={} cost={}${:.4} turns={}",
+        run.tokens_total,
+        estimate_mark(run.cost_estimated, run.cost_usd_total),
+        run.cost_usd_total,
+        run.turns_total
     ));
     if !run.error.is_empty() {
         lines.push(format!("error    : {}", run.error));
@@ -1017,8 +1033,14 @@ pub fn render_run_detail_text(detail: &RunDetail) -> String {
         lines.push("attempts :".to_owned());
         for a in &detail.attempts {
             let mut line = format!(
-                "  {}  {:<18} iter={} turns={} tokens={} cost=${:.4}",
-                a.number, a.outcome, a.iterations, a.turns, a.tokens, a.cost_usd
+                "  {}  {:<18} iter={} turns={} tokens={} cost={}${:.4}",
+                a.number,
+                a.outcome,
+                a.iterations,
+                a.turns,
+                a.tokens,
+                estimate_mark(a.cost_estimated, a.cost_usd),
+                a.cost_usd
             );
             if !a.error.is_empty() {
                 line.push_str(&format!("  -- {}", short(&a.error, 80)));
@@ -1069,7 +1091,7 @@ pub fn run_detail_to_json(detail: &RunDetail) -> Value {
         "phase": detail.phase,
         "goal": detail.task.as_ref().map(|t| t.goal.clone()),
         "agent_output": detail.agent_output,
-        "attempts": detail.attempts.iter().map(|a| json!({
+        "attempts": detail.attempts.iter().map(|a| mark_estimated(json!({
             "number": a.number,
             "outcome": a.outcome,
             "started_at": iso(a.started_at),
@@ -1082,7 +1104,7 @@ pub fn run_detail_to_json(detail: &RunDetail) -> Value {
             "stop_reason": a.stop_reason,
             "grader_results": a.grader_results.iter().map(grader_result_to_json).collect::<Vec<_>>(),
             "checks": a.checks.iter().map(check_to_json).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>(),
+        }), a.cost_estimated)).collect::<Vec<_>>(),
         "grader_results": detail.grader_results.iter().map(grader_result_to_json).collect::<Vec<_>>(),
         "related_runs": detail.related_runs.iter().map(history_run_to_json).collect::<Vec<_>>(),
         "decisions": detail.decisions.iter().map(decision_to_json).collect::<Vec<_>>(),

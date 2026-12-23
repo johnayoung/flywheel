@@ -1,5 +1,6 @@
 use crate::events::{AgentEvent, EventType};
 use crate::models::StopReason;
+use crate::pricing::{CostMeter, PriceFn};
 use crate::usage::TokenCounts;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -57,6 +58,8 @@ pub struct SessionNormalizer {
     responses: u32,
     over_limit: bool,
     context: Option<Value>,
+    model: Option<String>,
+    cost: CostMeter,
 }
 
 fn text<'a>(map: &'a Params, key: &str) -> Option<&'a str> {
@@ -174,6 +177,19 @@ impl SessionNormalizer {
             partial_messages,
             ..Self::default()
         }
+    }
+
+    pub fn with_prices(mut self, prices: Option<PriceFn>) -> Self {
+        self.cost = CostMeter::new(prices);
+        self
+    }
+
+    pub fn set_model(&mut self, model: Option<&str>) {
+        self.model = model.map(str::to_string);
+    }
+
+    pub fn estimated_cost_usd(&self) -> Option<f64> {
+        self.cost.estimate()
     }
 
     pub fn session_opened(&mut self, session_id: &str) {
@@ -417,6 +433,7 @@ impl SessionNormalizer {
         }
         let call = turn.minus(self.turn);
         self.turn = turn;
+        self.cost.observe(self.model.as_deref(), call);
         events.push(AgentEvent::with_native(
             EventType::ContextUsage,
             kind,
@@ -442,7 +459,10 @@ impl SessionNormalizer {
             .and_then(|answer| answer.get("usage"))
             .filter(|usage| usage.is_object())
             .map(turn_counts);
-        self.total = self.total.plus(reported.unwrap_or(self.turn));
+        let used = reported.unwrap_or(self.turn);
+        self.cost
+            .observe(self.model.as_deref(), used.minus(self.turn));
+        self.total = self.total.plus(used);
         self.turn = TokenCounts::default();
         self.flush().into_iter().collect()
     }

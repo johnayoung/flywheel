@@ -3,13 +3,15 @@ use crate::adapter::{
     RunningAgent,
 };
 use crate::errors::AgentError;
-use crate::events::{AgentEvent, EventSink, NullSink, RunRecorder};
+use crate::events::{AgentEvent, EventSink, EventType, NullSink, RunRecorder};
 use crate::fold::EventFolder;
 use crate::hosts::{ExecutionHost, LocalHost};
 use crate::models::{
     AgentProbeResult, CompletedRun, FaultEvidence, RunFailure, RunRequest, StopReason,
 };
+use crate::pricing::{PriceFn, installed_prices};
 use crate::registry::{AdapterRegistry, default_registry};
+use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -86,6 +88,7 @@ impl ActiveRun {
                 stop: Default::default(),
                 usage: None,
                 total_cost_usd: None,
+                cost_estimated: false,
                 num_turns: None,
                 native_session_id: None,
                 tool_interactions: Vec::new(),
@@ -116,6 +119,7 @@ impl Drop for ActiveRun {
 pub struct AgentRuntime {
     registry: Arc<AdapterRegistry>,
     host: Arc<dyn ExecutionHost>,
+    prices: Option<PriceFn>,
 }
 
 impl Default for AgentRuntime {
@@ -137,6 +141,7 @@ impl AgentRuntime {
         Self {
             registry: Arc::new(default_registry()),
             host: Arc::new(LocalHost),
+            prices: installed_prices(),
         }
     }
 
@@ -144,7 +149,13 @@ impl AgentRuntime {
         Self {
             registry: Arc::new(registry),
             host: Arc::new(LocalHost),
+            prices: installed_prices(),
         }
+    }
+
+    pub fn with_prices(mut self, prices: PriceFn) -> Self {
+        self.prices = Some(prices);
+        self
     }
 
     pub fn with_host(mut self, host: Arc<dyn ExecutionHost>) -> Self {
@@ -185,7 +196,7 @@ impl AgentRuntime {
         let sink: Arc<dyn EventSink> = options.sink.clone().unwrap_or_else(|| Arc::new(NullSink));
         let recorder = Arc::new(RunRecorder::new(sink, adapter.descriptor().id.clone()));
         let host = options.host.clone().unwrap_or_else(|| self.host.clone());
-        let mut services = AdapterServices::new(host, recorder);
+        let mut services = AdapterServices::new(host, recorder).with_prices(self.prices.clone());
         if let Some(resolver) = options.approval_resolver.clone() {
             services = services.with_approval_resolver(resolver);
         }
@@ -253,6 +264,21 @@ fn timeout_of(request: &RunRequest) -> Option<Duration> {
         .and_then(|s| Duration::try_from_secs_f64(s).ok())
 }
 
+fn fill_estimated_cost(event: &mut AgentEvent, agent: &dyn RunningAgent) {
+    if event.kind != EventType::SessionFinished
+        || event
+            .payload
+            .get("total_cost_usd")
+            .is_some_and(|c| !c.is_null())
+    {
+        return;
+    }
+    if let Some(usd) = agent.estimated_cost_usd() {
+        event.payload.insert("total_cost_usd".into(), json!(usd));
+        event.payload.insert("cost_estimated".into(), json!(true));
+    }
+}
+
 enum Halt {
     Eof,
     Cancelled,
@@ -282,7 +308,8 @@ async fn drive(
             _ = cancel.cancelled() => break Halt::Cancelled,
             _ = &mut deadline => break Halt::TimedOut,
             next = agent.next_event() => match next {
-                Ok(Some(event)) => {
+                Ok(Some(mut event)) => {
+                    fill_estimated_cost(&mut event, agent.as_ref());
                     let stamped = recorder.stamp(event);
                     folder.feed(&stamped);
                     forward(stamped);
@@ -340,6 +367,12 @@ async fn drive(
         },
     };
     let mut interim = folder.completed(exit, failure, None);
+    if interim.total_cost_usd.is_none()
+        && let Some(usd) = agent.estimated_cost_usd()
+    {
+        interim.total_cost_usd = Some(usd);
+        interim.cost_estimated = true;
+    }
     if interim
         .failure
         .as_ref()
@@ -371,9 +404,8 @@ mod tests {
     use crate::BoxFuture;
     use crate::capabilities::AgentCapabilities;
     use crate::config::AgentConfiguration;
-    use crate::events::{EventType, MemorySink};
+    use crate::events::MemorySink;
     use crate::models::{AdapterCompatibility, AgentDescriptor, AgentExit, AgentFault};
-    use serde_json::json;
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::Mutex;

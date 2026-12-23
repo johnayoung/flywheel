@@ -615,6 +615,31 @@ async fn rate_limit_event_surfaced_without_classification() {
 }
 
 #[tokio::test]
+async fn an_estimated_cost_is_stored_as_one_and_a_reported_cost_is_not() {
+    for estimated in [false, true] {
+        let h = Harness::new();
+        let mut lc = lifecycle("run-cost");
+        let mut result = verify_iteration();
+        result.signals.total_cost_usd = Some(0.5);
+        result.signals.cost_estimated = estimated;
+        let (invoke, _) = scripted_invoker(vec![result]);
+        let config = HarnessConfig::default();
+        let outcome = h
+            .run(&task(vec![ok_command()]), &mut lc, &config, invoke)
+            .await;
+        let attempt = &outcome.attempts[0];
+        assert_eq!(attempt.total_cost_usd, 0.5);
+        assert_eq!(attempt.cost_estimated(), estimated);
+        assert_eq!(attempt.agent_context.is_empty(), !estimated);
+        let completed = h.sink.of_kind("run-cost", "harness.iteration_completed");
+        assert_eq!(
+            completed[0].payload.get("cost_estimated"),
+            estimated.then_some(&json!(true))
+        );
+    }
+}
+
+#[tokio::test]
 async fn transient_rate_limit_retries_on_the_separate_budget() {
     let h = Harness::new();
     let task = task(vec![command("true", Some("ok"))]);

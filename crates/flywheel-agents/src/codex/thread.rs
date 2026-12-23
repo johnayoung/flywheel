@@ -2,6 +2,7 @@ use crate::codex::faults::{RateLimits, error_info_name, error_status, is_usage_l
 use crate::codex::items::{ItemNormalizer, ItemPhase, exec_shaped_item};
 use crate::events::{AgentEvent, EventType};
 use crate::models::StopReason;
+use crate::pricing::{CostMeter, PriceFn};
 use crate::usage::TokenCounts;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -30,6 +31,8 @@ pub struct ThreadNormalizer {
     partial_messages: bool,
     limit_reported: bool,
     reported_error: Option<String>,
+    models: BTreeMap<String, String>,
+    cost: CostMeter,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -72,9 +75,27 @@ impl ThreadNormalizer {
         }
     }
 
+    pub fn with_prices(mut self, prices: Option<PriceFn>) -> Self {
+        self.cost = CostMeter::new(prices);
+        self
+    }
+
+    pub fn estimated_cost_usd(&self) -> Option<f64> {
+        self.cost.estimate()
+    }
+
+    pub fn model_changed(&mut self, model: &str) {
+        if let Some(thread) = self.thread_id.clone() {
+            self.models.insert(thread, model.to_string());
+        }
+    }
+
     pub fn thread_opened(&mut self, thread_id: &str, model: Option<&str>) {
         self.limits.set_model(model);
         self.thread_id = Some(thread_id.to_string());
+        if let Some(model) = model {
+            self.model_changed(model);
+        }
     }
 
     pub fn turn_opened(&mut self, turn_id: &str) {
@@ -141,7 +162,14 @@ impl ThreadNormalizer {
             return raw(method, params);
         }
         match method {
-            "thread/started" => Outcome::default(),
+            "thread/started" => {
+                let started = params.get("thread").unwrap_or(&Value::Null);
+                let named = |key: &str| started.get(key).and_then(Value::as_str);
+                if let (Some(id), Some(model)) = (named("id"), named("model")) {
+                    self.models.insert(id.to_string(), model.to_string());
+                }
+                Outcome::default()
+            }
             "turn/started" => {
                 if let Some(id) = params
                     .get("turn")
@@ -185,18 +213,23 @@ impl ThreadNormalizer {
                 method,
                 json!({"message": params.get("summary"), "details": params.get("details")}),
             ),
-            "model/rerouted" => one(
-                EventType::Warning,
-                method,
-                json!({
-                    "message": format!(
-                        "codex rerouted the turn from {} to {}",
-                        text(params, "fromModel").unwrap_or_default(),
-                        text(params, "toModel").unwrap_or_default()
-                    ),
-                    "reason": params.get("reason"),
-                }),
-            ),
+            "model/rerouted" => {
+                if let Some(model) = text(params, "toModel") {
+                    self.model_changed(&model);
+                }
+                one(
+                    EventType::Warning,
+                    method,
+                    json!({
+                        "message": format!(
+                            "codex rerouted the turn from {} to {}",
+                            text(params, "fromModel").unwrap_or_default(),
+                            text(params, "toModel").unwrap_or_default()
+                        ),
+                        "reason": params.get("reason"),
+                    }),
+                )
+            }
             "mcpServer/startupStatus/updated"
                 if params.get("status").and_then(Value::as_str) == Some("failed") =>
             {
@@ -278,15 +311,24 @@ impl ThreadNormalizer {
         let (total, last) = (counts("total"), counts("last"));
         let own = self.thread_id.as_deref() == Some(thread.as_str());
         let replayed = self.turn_id.is_none() || (own && self.turn_id != text(params, "turnId"));
-        let entry = self.usage.entry(thread).or_insert_with(|| ThreadUsage {
-            baseline: total.minus(last),
-            total,
-        });
+        let entry = self
+            .usage
+            .entry(thread.clone())
+            .or_insert_with(|| ThreadUsage {
+                baseline: total.minus(last),
+                total: total.minus(last),
+            });
+        let spent = total.minus(entry.total);
         entry.total = total;
         if replayed {
             entry.baseline = total;
             return Outcome::default();
         }
+        let model = self
+            .models
+            .get(&thread)
+            .or_else(|| self.models.get(self.thread_id.as_ref()?));
+        self.cost.observe(model.map(String::as_str), spent);
         if !own {
             return raw(method, params);
         }

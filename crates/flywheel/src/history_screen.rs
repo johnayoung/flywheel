@@ -1,7 +1,7 @@
 use crate::dashboard::{TableHit, format_tokens, table_widths};
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
-use flywheel_core::lifecycle::Status;
+use flywheel_core::lifecycle::{Status, estimate_mark};
 use flywheel_orchestrator::history::HistoryRow;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -59,7 +59,11 @@ pub fn row_to_cells(row: &HistoryRow) -> [String; 7] {
         format_finished(run.finished_at),
         (1 + row.prior_runs.len()).to_string(),
         format_tokens(run.tokens_total),
-        format!("${:.4}", run.cost_usd_total),
+        format!(
+            "{}${:.4}",
+            estimate_mark(run.cost_estimated, run.cost_usd_total),
+            run.cost_usd_total
+        ),
     ]
 }
 
@@ -282,6 +286,7 @@ mod tests {
             attempts: 1,
             tokens_total: 1234,
             cost_usd_total: 0.5,
+            cost_estimated: false,
             turns_total: 9,
         }
     }

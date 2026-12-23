@@ -2443,3 +2443,48 @@ fn the_single_line_dialogs_still_show_their_request() {
         cwd
     ));
 }
+
+#[test]
+fn a_rule_claude_would_skip_is_refused_with_the_reason() {
+    for (raw, why) in [
+        ("command(cargo test)", "Bash(cargo test)"),
+        ("command", "the command tool is Bash"),
+        ("bash(ls *)", "Bash(ls *)"),
+        ("foo(x)", "capital letter"),
+        ("Bash(:*)", "needs a command"),
+        ("Edit(src:*)", "Edit(src/**)"),
+        ("Read(:*)", "Read(src/**)"),
+        ("WebSearch(foo*)", "exact words"),
+    ] {
+        let refused = Rule::parse(raw).and_then(|rule| claude::accepts(&rule));
+        let said = refused.expect_err(raw);
+        assert!(said.contains(why), "{raw}: {said}");
+    }
+    for raw in [
+        "Bash()",
+        "Bash(ls",
+        "mcp__srv__tool(x)",
+        "mcp__*",
+        "Bash*",
+        "*",
+        "WebFetch(x.com)",
+    ] {
+        assert!(Rule::parse(raw).is_err(), "{raw}");
+    }
+    for raw in [
+        "Bash",
+        "Bash(ls *)",
+        "Bash(npm run:*)",
+        "Bash(git * push)",
+        "Edit(src/**)",
+        "Read(*.ts)",
+        "WebFetch(domain:*.x.com)",
+        "WebSearch(foo)",
+        "mcp__srv",
+        "mcp__srv__*",
+        "Task(Explore)",
+    ] {
+        let rule = Rule::parse(raw).unwrap();
+        assert_eq!(claude::accepts(&rule), Ok(()), "{raw}");
+    }
+}

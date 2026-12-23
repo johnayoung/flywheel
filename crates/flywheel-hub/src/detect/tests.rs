@@ -689,6 +689,48 @@ fn claude_2_1_354_dialogs_are_read_like_the_older_ones() {
 
 #[test]
 fn codex_near_its_limit_waits_on_the_operator() {
+#[test]
+fn claude_dialogs_wrapped_at_any_width_wait_on_the_operator() {
+    let claude = SessionKind::Claude;
+    for width in [44, 80, 130] {
+        for (name, rule) in [
+            ("claude-354-wrapped-bash", "permission_prompt"),
+            ("claude-354-wrapped-token", "permission_prompt"),
+            ("claude-354-wrapped-multiline", "permission_prompt"),
+            ("claude-354-wrapped-withheld", "permission_prompt"),
+            ("claude-354-wrapped-edit", "permission_prompt"),
+            ("claude-354-wrapped-write", "permission_prompt"),
+            ("claude-354-wrapped-read", "permission_prompt"),
+            ("claude-354-wrapped-fetch", "permission_prompt"),
+            ("claude-354-wrapped-subagent-bash", "permission_prompt"),
+            ("claude-354-wrapped-subagent-write", "permission_prompt"),
+            ("claude-354-wrapped-question", "question"),
+            ("claude-354-wrapped-questions", "question"),
+            ("claude-306-wrapped-bash", "permission_prompt"),
+            ("claude-306-wrapped-token", "permission_prompt"),
+            ("claude-306-wrapped-edit", "permission_prompt"),
+            ("claude-306-wrapped-read", "permission_prompt"),
+            ("claude-354-settings-warning", "settings_warning"),
+            ("claude-354-settings-error", "settings_warning"),
+        ] {
+            assert_reads(
+                claude,
+                &format!("{name}-{width}"),
+                Some(Blocked),
+                Some(rule),
+            );
+        }
+    }
+    for (width, rule) in [
+        (44, "question_wrapped_footer"),
+        (80, "question"),
+        (130, "question"),
+    ] {
+        let name = format!("claude-306-wrapped-question-{width}");
+        assert_reads(claude, &name, Some(Blocked), Some(rule));
+    }
+}
+
     let codex = SessionKind::Codex;
     assert_reads(
         codex,

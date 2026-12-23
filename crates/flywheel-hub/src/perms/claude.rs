@@ -473,6 +473,43 @@ pub fn read_for_edit(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
+pub fn accepts(rule: &super::rule::Rule) -> Result<(), String> {
+    let tool = rule.tool.as_str();
+    let spec = rule.spec.as_deref().map(str::trim);
+    if !tool.starts_with("mcp__") && !tool.starts_with(|c: char| c.is_ascii_uppercase()) {
+        let hint = if matches!(tool, "command" | "cmd" | "exec" | "shell" | "sh" | "bash") {
+            match spec {
+                Some(spec) => format!("a command rule is Bash({spec})"),
+                None => "the command tool is Bash".to_owned(),
+            }
+        } else {
+            "write a rule like Bash(ls *) or Edit(src/**)".to_owned()
+        };
+        return Err(format!(
+            "{:?}: Claude Code's tool names start with a capital letter, so it would skip this rule: {hint}",
+            rule.to_string()
+        ));
+    }
+    let Some(spec) = spec else {
+        return Ok(());
+    };
+    match tool {
+        "Bash" if spec == ":*" => Err(format!(
+            "{:?}: `:*` needs a command before it, e.g. Bash(git status:*)",
+            rule.to_string()
+        )),
+        "Read" | "Edit" if spec.ends_with(":*") => Err(format!(
+            "{:?}: `:*` is for Bash rules only; a file rule takes a glob, e.g. {tool}(src/**)",
+            rule.to_string()
+        )),
+        "WebSearch" if spec.contains(['*', '?']) => Err(format!(
+            "{:?}: a WebSearch rule takes exact words, no * or ?",
+            rule.to_string()
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub fn plan(
     path: &Path,
     rules: &[String],

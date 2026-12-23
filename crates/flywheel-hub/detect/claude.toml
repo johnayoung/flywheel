@@ -21,6 +21,17 @@ any = ["quick safety check", "trust this folder?", "trust this repository?"]
 line = ['(?i)^\s*(?:❯\s*)?(?:\d\.\s*)?yes, i trust this (?:folder|repository)']
 
 [[rule]]
+id = "settings_warning"
+state = "blocked"
+detail = "asks what to do about invalid settings"
+[[rule.when]]
+lines = 1
+line = ['(?i)^\s*enter to confirm\s*·\s*esc to cancel\s*$']
+[[rule.when]]
+lines = 8
+line = ['(?i)^\s*(?:❯\s*)?\d\.\s+fix with claude\s*$', '(?i)^\s*(?:❯\s*)?\d\.\s+exit and fix manually\s*$']
+
+[[rule]]
 id = "permission_prompt"
 state = "blocked"
 detail = "asks for permission"

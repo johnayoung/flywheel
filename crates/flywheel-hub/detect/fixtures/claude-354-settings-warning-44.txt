@@ -1,0 +1,21 @@
+
+────────────────────────────────────────────
+  Settings Warning
+
+  /home/flywheelqa/.flywheel/hub/artifacts
+  /0123456789abcdef0123456789abcdef/scratc
+  h/cap/rules3/.claude/settings.local.json
+  └ permissions.allow: Invalid permission
+    rule "command(cargo test)" was
+    skipped: Tool names must start with
+    uppercase. Use a rule like Bash(ls *)
+    or Edit(src/**)
+
+  The values listed above were skipped;
+  the rest of the file is in effect.
+
+  ❯ 1. Continue
+    2. Fix with Claude
+    3. Exit and fix manually
+
+  enter to confirm · esc to cancel

@@ -86,7 +86,7 @@ window.FwHubPrompt = (function () {
     return "";
   }
 
-  const NOT_PERMISSION_DETAIL = /^(?:asks whether to trust this folder|asks whether to switch models near the rate limit|asks to approve its plan|asks whether to make auto mode the default|asks a question|an MCP server asks for input|Claude is asking a question|Claude needs your input|Claude is waiting for your input)$/i;
+  const NOT_PERMISSION_DETAIL = /^(?:asks whether to trust this folder|asks whether to switch models near the rate limit|asks to approve its plan|asks what to do about invalid settings|is not signed in: .*|asks whether to make auto mode the default|asks a question|an MCP server asks for input|Claude is asking a question|Claude needs your input|Claude is waiting for your input)$/i;
   const NOT_PERMISSION_FOOTER = [
     /^\s*enter to confirm\s*·\s*esc to cancel\s*$/i,
     /^\s*(?:enter continue\b|press enter to continue\b)/i,

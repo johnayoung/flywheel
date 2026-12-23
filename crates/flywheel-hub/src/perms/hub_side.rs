@@ -347,6 +347,7 @@ impl Hub {
         let mut tools = Vec::new();
         for raw in &body.rules {
             let parsed = rule::Rule::parse(raw).map_err(invalid)?;
+            claude::accepts(&parsed).map_err(invalid)?;
             let text = parsed.to_string();
             views.push(RuleView {
                 risk: rule::risk(&parsed, &anchors, folder.repo()),
@@ -1136,7 +1137,6 @@ pub fn no_key(kind: SessionKind, rows: &[String]) -> Option<String> {
     }
 }
 
-pub fn yes_key(kind: SessionKind, rows: &[String]) -> Option<&'static str> {
 const WHOLE_ROWS: u16 = 240;
 const REDRAW_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -1176,6 +1176,7 @@ impl Drop for Dialog {
     }
 }
 
+pub fn yes_key(kind: SessionKind, rows: &[String]) -> Option<&'static str> {
     let options = dialog_options(rows);
     match kind {
         SessionKind::Claude => synth::claude::yes_key(&options),

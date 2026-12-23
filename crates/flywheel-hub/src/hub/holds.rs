@@ -14,6 +14,11 @@ use crate::telemetry::ask::{Ask, DIALOG};
 use crate::telemetry::event::{AskChoice, AskKind, QuestionType};
 use std::sync::{Arc, PoisonError};
 
+const ONLY_IN_SESSION: [&str; 2] = [
+    "asks what to do about invalid settings",
+    "is not signed in: run `agy login` in a terminal, then relaunch this session",
+];
+
 pub(super) fn start_hold(from: &SessionRecord, pending: &PendingStart) -> Hold {
     let first = pending
         .prompt
@@ -352,6 +357,19 @@ impl Hub {
             );
             hold.question = menu.question;
             return Some(hold);
+        }
+        if let Some(detail) = status
+            .detail
+            .clone()
+            .filter(|d| ONLY_IN_SESSION.contains(&d.as_str()))
+        {
+            return Some(base(
+                format!("dialog:{}:{since}", record.id),
+                HoldKind::NeedsInput,
+                holds::cause_of(&detail),
+                detail,
+                Vec::new(),
+            ));
         }
         let snap = self.telemetry().snapshot(&record.id);
         let tool = snap.as_ref().and_then(|s| s.blocked_tool.clone());

@@ -346,8 +346,8 @@ fn the_status_line_gives_context_and_only_the_quota_the_model_spends() {
     assert!(seen.iter().any(|w| matches!(
         w,
         What::ContextUsage {
-            used: 53_639,
-            window: 1_048_576,
+            used: 26_191,
+            window: 512_000,
             exact: true
         }
     )));

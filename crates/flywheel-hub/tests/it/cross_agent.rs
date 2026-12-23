@@ -111,6 +111,11 @@ async fn each_agent_starts_each_other_one_with_its_own_defaults_and_no_wider_per
                 assert_eq!(has, expected(from, to), "{name}");
                 assert!(said.contains("It runs on"), "{said}");
             }
+            let env = as_agent(&hub, &view).env(None).await;
+            assert_eq!(
+                env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE").map(String::as_str),
+                (to == GEMINI).then_some("400K")
+            );
             let prompt = first_prompt(&hub, &view).await;
             assert!(prompt.contains("Goal: x"), "{prompt}");
             let preamble = &prompt[prompt.find("started this agent session").unwrap()..];

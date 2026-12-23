@@ -302,8 +302,9 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
         "{}",
         args[3]
     );
+    assert_eq!(args[4..6], ["-c", "model_auto_compact_token_limit=400000"]);
     assert_eq!(
-        args[4..],
+        args[6..],
         [
             "-m",
             "gpt-5-codex",
@@ -328,10 +329,11 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
     assert_eq!(args[..3], ["--session-id", id, "--settings"]);
     assert_eq!(args.len(), 4, "nothing chosen adds no flag: {args:?}");
 
-    for (kind, level, flags) in [
-        ("claude", "xhigh", vec!["--effort", "xhigh"]),
+    for (kind, from, level, flags) in [
+        ("claude", 4, "xhigh", vec!["--effort", "xhigh"]),
         (
             "codex",
+            6,
             "ultra",
             vec!["-c", "model_reasoning_effort=\"ultra\""],
         ),
@@ -343,7 +345,7 @@ async fn agents_launch_with_their_first_prompt_model_and_permission_mode() {
         )
         .await;
         let args = hub.launched(kind).await;
-        assert_eq!(args[4..], flags, "{kind}");
+        assert_eq!(args[from..], flags, "{kind}");
     }
 
     for (body, needle) in [

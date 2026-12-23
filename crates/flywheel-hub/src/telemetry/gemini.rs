@@ -671,11 +671,15 @@ pub fn status_line(payload: &Value, ts: i64) -> Vec<Draft> {
         num(window, "used_percentage").filter(|p| *p > 0.0),
         num(window, "context_window_size").filter(|s| *s > 0.0),
     ) {
+        let share = pct.clamp(0.0, 100.0) / 100.0;
+        let (used, window) = num(window, "total_input_tokens")
+            .filter(|used| *used > 0.0 && *used <= size)
+            .map_or((share * size, size), |used| (used, used / share));
         drafts.push(Draft::new(
             ts,
             What::ContextUsage {
-                used: (pct.clamp(0.0, 100.0) / 100.0 * size).round() as u64,
-                window: size as u64,
+                used: used.round() as u64,
+                window: window.round() as u64,
                 exact: true,
             },
         ));

@@ -34,6 +34,10 @@ pub const APPROVALS: &[&str] = &["untrusted", ON_FAILURE, "on-request", "never"]
 
 pub const SANDBOXES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
 
+const COMPACT_LIMIT_KEY: &str = "model_auto_compact_token_limit";
+
+pub const COMPACT_LIMIT: u64 = 400_000;
+
 pub const NO_SKILLS_ARGS: [&str; 2] = ["-c", "skills.include_instructions=false"];
 
 const CLAUDE_ALIASES: &[&str] = &["haiku", "sonnet", "opus", "fable", "opusplan", "best"];
@@ -123,6 +127,29 @@ pub fn user_instructions(codex_home: Option<&Path>) -> Option<String> {
     doc.get("developer_instructions")?
         .as_str()
         .map(str::to_owned)
+}
+
+pub fn user_compact_limit(codex_home: Option<&Path>) -> Option<u64> {
+    let text = std::fs::read_to_string(codex_home?.join("config.toml")).ok()?;
+    let doc: toml::Table = text.parse().ok()?;
+    let profile = doc
+        .get("profile")
+        .and_then(toml::Value::as_str)
+        .and_then(|name| doc.get("profiles")?.get(name)?.get(COMPACT_LIMIT_KEY));
+    profile
+        .or_else(|| doc.get(COMPACT_LIMIT_KEY))?
+        .as_integer()
+        .and_then(|limit| u64::try_from(limit).ok())
+}
+
+pub fn compact_args(codex_home: Option<&Path>) -> Vec<String> {
+    if user_compact_limit(codex_home).is_some() {
+        return Vec::new();
+    }
+    vec![
+        "-c".to_owned(),
+        format!("{COMPACT_LIMIT_KEY}={COMPACT_LIMIT}"),
+    ]
 }
 
 pub fn writable_root_args(codex_home: Option<&Path>, dir: &Path) -> Vec<String> {
@@ -376,6 +403,22 @@ mod tests {
         );
         assert_eq!(read_report("notify", &done).signal, Some(Signal::Done));
         assert_eq!(read_report("other", &done), Reading::default());
+    }
+
+    #[test]
+    fn the_hub_sets_the_compaction_point_unless_the_operator_did() {
+        let home = tempfile::tempdir().unwrap();
+        let ours = ["-c", "model_auto_compact_token_limit=400000"];
+        assert_eq!(compact_args(None), ours);
+        assert_eq!(compact_args(Some(home.path())), ours);
+        let config = |text: &str| std::fs::write(home.path().join("config.toml"), text).unwrap();
+        config("model = \"gpt-6-luna\"\n[profiles.x]\nmodel_auto_compact_token_limit = 9\n");
+        assert_eq!(compact_args(Some(home.path())), ours);
+        config("model_auto_compact_token_limit = 200000\n");
+        assert!(compact_args(Some(home.path())).is_empty());
+        assert_eq!(user_compact_limit(Some(home.path())), Some(200_000));
+        config("profile = \"x\"\n[profiles.x]\nmodel_auto_compact_token_limit = 9\n");
+        assert_eq!(user_compact_limit(Some(home.path())), Some(9));
     }
 
     #[test]

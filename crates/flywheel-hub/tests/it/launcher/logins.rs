@@ -706,9 +706,9 @@ async fn an_auto_handoff_keeps_the_login() {
     )
     .await;
     let count = json!({"type": "token_count", "info": {
-        "total_token_usage": {"input_tokens": 90_000, "output_tokens": 10},
-        "last_token_usage": {"input_tokens": 90_000, "total_tokens": 90_010},
-        "model_context_window": 100_000}});
+        "total_token_usage": {"input_tokens": 320_000, "output_tokens": 10},
+        "last_token_usage": {"input_tokens": 320_000, "total_tokens": 320_010},
+        "model_context_window": 475_000}});
     add_to_rollout(&hub, &count);
     hook(
         &launch,

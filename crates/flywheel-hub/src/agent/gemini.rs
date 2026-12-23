@@ -45,6 +45,10 @@ pub const PERMISSION_MODES: &[&str] = &[
 
 pub const NO_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 
+pub const COMPACT_ENV: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
+
+pub const COMPACT_LIMIT: &str = "400K";
+
 pub const TESTED_SINCE: (u32, u32, u32) = (1, 6, 2);
 
 pub const TOOLS_SCREEN: &str = "MCP Servers";

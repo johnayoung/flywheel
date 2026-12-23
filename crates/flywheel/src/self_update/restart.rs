@@ -97,38 +97,12 @@ pub fn restart(
             .or_else(|| process.cwd.clone())
             .unwrap_or_default();
         let scope = WorkerScope::choices_of(&session.command).unwrap_or_default();
-        let (path, verb, mut body) = if process.kind == Kind::HubWorker {
-            (
-                "/api/flywheel/worker",
-                "worker",
-                json!({
-                    "folder": folder,
-                    "workspace_id": session.workspace_id,
-                    "tasks": scope.tasks,
-                    "with_prereqs": scope.with_prereqs,
-                    "another": true,
-                }),
-            )
-        } else {
-            (
-                "/api/flywheel/autopilot/start",
-                "autopilot",
-                json!({
-                    "folder": folder,
-                    "workspace_id": session.workspace_id,
-                    "confirm": true,
-                }),
-            )
-        };
-        for (key, value) in [
-            ("agent", scope.agent.map(|kind| kind.as_str().to_owned())),
-            ("model", scope.model),
-            ("account", scope.account),
-        ] {
-            if let Some(value) = value {
-                body[key] = json!(value);
-            }
-        }
+        let (path, verb, body) = start_request(
+            process.kind,
+            &folder,
+            session.workspace_id.as_deref(),
+            scope,
+        );
         match start(client, path, &body, verb) {
             Ok((session_id, pid)) => out.restarted.push(json!({
                 "kind": process.kind.name(),
@@ -153,6 +127,48 @@ pub fn restart(
         }
     }
     out
+}
+
+fn start_request(
+    kind: Kind,
+    folder: &Path,
+    workspace_id: Option<&str>,
+    scope: WorkerScope,
+) -> (&'static str, &'static str, Value) {
+    let (path, verb, mut body) = if kind == Kind::HubWorker {
+        (
+            "/api/flywheel/worker",
+            "worker",
+            json!({
+                "folder": folder,
+                "workspace_id": workspace_id,
+                "tasks": scope.tasks,
+                "with_prereqs": scope.with_prereqs,
+                "another": true,
+            }),
+        )
+    } else {
+        (
+            "/api/flywheel/autopilot/start",
+            "autopilot",
+            json!({
+                "folder": folder,
+                "workspace_id": workspace_id,
+                "confirm": true,
+            }),
+        )
+    };
+    for (key, value) in [
+        ("agent", scope.agent.map(|kind| kind.as_str().to_owned())),
+        ("model", scope.model),
+        ("effort", scope.effort),
+        ("account", scope.account),
+    ] {
+        if let Some(value) = value {
+            body[key] = json!(value);
+        }
+    }
+    (path, verb, body)
 }
 
 fn start(client: &Client, path: &str, body: &Value, verb: &str) -> Result<(String, u32), String> {
@@ -247,6 +263,7 @@ pub fn shell_quote(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flywheel_hub::flywheel::{AUTOPILOT_MARKER, WORKER_MARKER};
     use std::path::PathBuf;
 
     fn terminal(argv: &[&str], cwd: &str, secret_env: Vec<&'static str>) -> Drainable {
@@ -272,6 +289,42 @@ mod tests {
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
         assert_eq!(shell_quote("$HOME;rm"), "'$HOME;rm'");
+    }
+
+    #[test]
+    fn a_restarted_worker_keeps_the_agent_model_effort_and_account_it_was_started_with() {
+        let choices = "--agent codex --model gpt-6-luna --effort high --account work";
+        for (kind, marker, path) in [
+            (Kind::HubWorker, WORKER_MARKER, "/api/flywheel/worker"),
+            (
+                Kind::HubAutopilot,
+                AUTOPILOT_MARKER,
+                "/api/flywheel/autopilot/start",
+            ),
+        ] {
+            let command: Vec<String> = std::iter::once(marker)
+                .chain(choices.split(' '))
+                .map(str::to_owned)
+                .collect();
+            let scope = WorkerScope::choices_of(&command).unwrap();
+            let (to, _, body) = start_request(kind, Path::new("/repo"), Some("w1"), scope);
+            assert_eq!(to, path);
+            for (key, value) in [
+                ("agent", "codex"),
+                ("model", "gpt-6-luna"),
+                ("effort", "high"),
+                ("account", "work"),
+            ] {
+                assert_eq!(body[key], value, "{key} in {body}");
+            }
+        }
+        let (_, _, plain) = start_request(
+            Kind::HubWorker,
+            Path::new("/repo"),
+            None,
+            WorkerScope::default(),
+        );
+        assert!(plain.get("effort").is_none(), "{plain}");
     }
 
     #[test]

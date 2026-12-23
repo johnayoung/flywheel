@@ -1,5 +1,8 @@
 use crate::state::EndMode;
 use serde_json::{Value, json};
+use std::sync::OnceLock;
+
+mod args;
 
 pub const SERVER_NAME: &str = "flywheel";
 pub const TOOL: &str = "report_progress";
@@ -1239,6 +1242,39 @@ fn text_result(text: impl Into<String>, error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text.into() }], "isError": error })
 }
 
+fn tools() -> &'static [Value] {
+    static TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+    TOOLS.get_or_init(|| {
+        vec![
+            tool(),
+            ask_tool(),
+            handoff_tool(),
+            list_tool(),
+            message_tool(),
+            start_tool(),
+            status_tool(),
+            end_tool(),
+            replace_tool(),
+            queued_tool(),
+            cancel_tool(),
+            give_tool(),
+            label_tool(),
+            ruling_tool(),
+            state_tool(),
+            watch_tool(),
+            unwatch_tool(),
+            lease_tool(),
+            record_review_tool(),
+            request_review_tool(),
+            check_reviewed_tool(),
+            adopt_tool(),
+            spec_start_tool(),
+            spec_ask_tool(),
+            spec_draft_tool(),
+        ]
+    })
+}
+
 pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
     let id = message.get("id").filter(|id| !id.is_null())?.clone();
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
@@ -1253,39 +1289,15 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
             "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": [
-                tool(),
-                ask_tool(),
-                handoff_tool(),
-                list_tool(),
-                message_tool(),
-                start_tool(),
-                status_tool(),
-                end_tool(),
-                replace_tool(),
-                queued_tool(),
-                cancel_tool(),
-                give_tool(),
-                label_tool(),
-                ruling_tool(),
-                state_tool(),
-                watch_tool(),
-                unwatch_tool(),
-                lease_tool(),
-                record_review_tool(),
-                request_review_tool(),
-                check_reviewed_tool(),
-                adopt_tool(),
-                spec_start_tool(),
-                spec_ask_tool(),
-                spec_draft_tool(),
-            ] })),
+        "tools/list" => Ok(json!({ "tools": tools() })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str);
             let args = params.get("arguments").unwrap_or(&Value::Null);
             let arg = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
             if let Some(why) = name.and_then(|n| host.fenced(n, args)) {
                 Ok(text_result(format!("Refused: {why}"), true))
+            } else if let Some(why) = name.and_then(|n| args::problem(tools(), n, args)) {
+                Ok(text_result(why, true))
             } else if name == Some(HANDOFF_TOOL) {
                 let given = |key: &str| Some(arg(key)).filter(|v| !v.trim().is_empty());
                 let chars = arg("prompt").trim().chars().count();
@@ -1941,6 +1953,96 @@ mod tests {
         assert_eq!(
             failed["content"][0]["text"],
             "Not handed off: the prompt holds a NUL byte"
+        );
+    }
+
+    fn called(tool: &str, args: &Value) -> (String, bool) {
+        let done = answer(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                  "params": {"name": tool, "arguments": args}}))
+        .unwrap();
+        let result = &done["result"];
+        (
+            result["content"][0]["text"].as_str().unwrap().to_owned(),
+            result["isError"].as_bool().unwrap(),
+        )
+    }
+
+    #[test]
+    fn every_tool_names_its_arguments_when_a_call_gets_them_wrong() {
+        for tool in tools() {
+            let name = tool["name"].as_str().unwrap();
+            let (said, error) = called(name, &json!({"no_such_argument": "x"}));
+            assert!(error, "{name}: {said}");
+            assert!(said.contains("\"no_such_argument\""), "{name}: {said}");
+            for known in tool["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+            {
+                assert!(said.contains(known.as_str()), "{name}: {said}");
+            }
+            for needed in tool["inputSchema"]["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let (said, error) = called(name, &json!({}));
+                assert!(error, "{name}: {said}");
+                if !["ask_operator", "spec_start", "spec_ask", "spec_draft"].contains(&name) {
+                    assert!(said.contains(needed.as_str().unwrap()), "{name}: {said}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_names_types_and_nested_names_are_refused_and_documented_forms_are_not() {
+        let refused = |tool: &str, args: Value, says: &str| {
+            let (said, error) = called(tool, &args);
+            assert!(error && said.contains(says), "{tool} {args}: {said}");
+        };
+        refused(
+            STATE_TOOL,
+            json!({"state": "next: merge"}),
+            "save_state does not take \"state\". It takes: ",
+        );
+        refused(TOOL, json!({"steps": []}), "needs \"items\"");
+        refused(
+            TOOL,
+            json!({"items": [{"step": "read", "status": "pending"}]}),
+            "report_progress items[0] does not take \"step\" and needs \"title\"",
+        );
+        refused(TOOL, json!({"items": "[]"}), "items must be a list");
+        refused(STATE_TOOL, json!({"text": 3}), "text must be text");
+        refused(STATE_TOOL, json!("next"), "takes an object");
+        refused(
+            START_TOOL,
+            json!({"name": "a", "prompt": "b", "worktree": {"name": "c"}}),
+            "worktree does not take \"name\"",
+        );
+        let ask = json!({"kind": "answer", "text": "Which?", "questions": [
+            {"theme": "Hub", "text": "Which?", "recommended": 0,
+             "options": [{"label": "a", "description": "x"}, "b"]}]});
+        refused(
+            ASK_TOOL,
+            ask,
+            "questions[0].options[0] does not take \"description\"",
+        );
+        let taken = |tool: &str, args: Value| {
+            assert_eq!(args::problem(tools(), tool, &args), None, "{tool} {args}");
+        };
+        taken(STATE_TOOL, Value::Null);
+        taken(STATE_TOOL, json!({}));
+        taken(STATE_TOOL, json!({"history": 3}));
+        taken(STATE_TOOL, json!({"text": null}));
+        taken(QUEUED_TOOL, json!({}));
+        taken(LABEL_TOOL, json!({"set": {"any": "x", "gone": null}}));
+        taken(ASK_TOOL, json!({"question": "Which one?"}));
+        taken(
+            ASK_TOOL,
+            json!({"kind": "answer", "text": "Which?", "questions": [
+                {"theme": "Hub", "text": "Which?", "recommended": [0],
+                 "options": [{"label": "a", "detail": "x"}, "b"]}]}),
         );
     }
 

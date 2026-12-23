@@ -1,0 +1,19 @@
+❯ Use the AskUserQuestion tool once with two questions. First: 'Which of these packages should be migrated in the first batch,
+  before the orchestration service itself is touched?' multiSelect true, options 'orchestration-service persistence adapters',
+  'integration test support library', 'command line'. Second: 'Which size?' options small, large. Nothing else.
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  First batch   Size   Submit
+
+  │ Which of these packages should be migrated in the first batch, before the orchestration service itself is touched?
+  ❯ 1. [ ] orchestration-service persistence adapters
+           Persistence adapters used by the orchestration service; migrating them first isolates storage changes before the
+           service changes.
+    2. [ ] integration test support library
+           Shared test helpers; migrating them first lets the rest of the batch be verified against the new tooling.
+    3. [ ] command line
+           The CLI package; it has no dependency on the orchestration service, so it can move early with low risk.
+    4. [ ] Type something else
+       Next
+
+  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel

@@ -14,6 +14,11 @@ use crate::telemetry::ask::{Ask, DIALOG};
 use crate::telemetry::event::{AskChoice, AskKind, QuestionType};
 use std::sync::{Arc, PoisonError};
 
+const ONLY_IN_SESSION: [&str; 2] = [
+    "asks what to do about invalid settings",
+    "is not signed in: run `agy login` in a terminal, then relaunch this session",
+];
+
 pub(super) fn start_hold(from: &SessionRecord, pending: &PendingStart) -> Hold {
     let first = pending
         .prompt
@@ -353,6 +358,19 @@ impl Hub {
             hold.question = menu.question;
             return Some(hold);
         }
+        if let Some(detail) = status
+            .detail
+            .clone()
+            .filter(|d| ONLY_IN_SESSION.contains(&d.as_str()))
+        {
+            return Some(base(
+                format!("dialog:{}:{since}", record.id),
+                HoldKind::NeedsInput,
+                holds::cause_of(&detail),
+                detail,
+                Vec::new(),
+            ));
+        }
         let snap = self.telemetry().snapshot(&record.id);
         let tool = snap.as_ref().and_then(|s| s.blocked_tool.clone());
         let summary = snap
@@ -449,7 +467,10 @@ impl Hub {
         if snap.continued_by.is_some() {
             return None;
         }
-        let ask = snap.ask.filter(|ask| asking || ask.source == DIALOG)?;
+        let working = snap.status == "working";
+        let ask = snap
+            .ask
+            .filter(|ask| asking || ask.source == DIALOG || (working && ask.live))?;
         if ask.kind == AskKind::Handoff {
             return None;
         }
@@ -531,6 +552,7 @@ impl Hub {
         let sent = self.broadcast(&crate::broadcast::BroadcastRequest {
             targets: vec![record.id.clone()],
             text: text.clone(),
+            into_turn: ask.live,
             ..crate::broadcast::BroadcastRequest::default()
         })?;
         let mut body = serde_json::to_value(&sent).unwrap_or_default();
@@ -684,12 +706,18 @@ impl Hub {
                     self.answer_dialog_hold(&record, current.clone(), &ask, answer)
                         .map(|()| "sent".to_owned())
                 }
-                None => self
-                    .send_or_queue(session, answer)
-                    .map(|delivery| match delivery {
-                        crate::queue::Delivery::Pasted { .. } => "sent".to_owned(),
-                        crate::queue::Delivery::Queued { .. } => "queued".to_owned(),
-                    }),
+                None => {
+                    let live = self
+                        .telemetry()
+                        .snapshot(session)
+                        .and_then(|snap| snap.ask)
+                        .is_some_and(|ask| ask.live);
+                    self.send_or_queue_from(session, answer, None, live)
+                        .map(|delivery| match delivery {
+                            crate::queue::Delivery::Pasted { .. } => "sent".to_owned(),
+                            crate::queue::Delivery::Queued { .. } => "queued".to_owned(),
+                        })
+                }
             },
             _ => Err(StateError::Invalid(format!(
                 "{} shows a question dialog: answer it in the session",

@@ -9,7 +9,7 @@ window.FwHubAttention = function (ctx) {
     const snap = ctx.telemetryOf(session.id);
     const ask = snap && snap.ask;
     if (!ask) return null;
-    return agent.state === "asking" || (agent.status === "blocked" && inDialog(ask)) ? ask : null;
+    return agent.state === "asking" || (agent.status === "blocked" && inDialog(ask)) || (agent.status === "working" && ask.live) ? ask : null;
   }
 
   function needLine(session, agent, ask) {
@@ -38,7 +38,7 @@ window.FwHubAttention = function (ctx) {
     const graded = fanout.candidateSessions();
     for (const session of state.sessions) {
       const agent = agentStatus(session);
-      if (!agent || (agent.status !== "blocked" && agent.status !== "done")) continue;
+      if (!agent || (agent.status !== "blocked" && agent.status !== "done" && !(agent.status === "working" && askOf(session, agent)))) continue;
       if (agent.status === "done" && graded.has(session.id)) continue;
       const snap = agent.status === "done" && ctx.telemetryOf(session.id);
       if (snap && snap.continued_by) continue;

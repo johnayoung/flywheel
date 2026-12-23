@@ -13,6 +13,17 @@ lines = 40
 line = ['^\s*MCP Servers\s*$']
 
 [[rule]]
+id = "sign_in"
+state = "blocked"
+detail = "is not signed in: run `agy login` in a terminal, then relaunch this session"
+[[rule.when]]
+lines = 3
+any = ["↑/↓ navigate"]
+[[rule.when]]
+lines = 14
+line = ['(?i)^\s*select login method:\s*$', '^\s*(?:>\s*)?1\.\s+\S']
+
+[[rule]]
 id = "folder_trust"
 state = "blocked"
 detail = "asks whether to trust this folder"

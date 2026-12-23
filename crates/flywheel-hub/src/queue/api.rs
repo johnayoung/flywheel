@@ -241,7 +241,7 @@ impl Hub {
         let working = status
             .as_ref()
             .is_some_and(|s| s.status == AgentStatus::Working);
-        let from_agent = queue.head().is_some_and(|h| h.from.is_some());
+        let may_steer = queue.head().is_some_and(|h| h.from.is_some() || h.priority);
         let snap = (status.is_some() && (queue.last_delivered_at.is_some() || working))
             .then(|| self.telemetry().snapshot(&record.id))
             .flatten();
@@ -251,7 +251,7 @@ impl Hub {
             .and_then(chrono::DateTime::from_timestamp_millis);
         let steering = snap
             .as_ref()
-            .filter(|_| working && from_agent)
+            .filter(|_| working && may_steer)
             .and_then(|s| self.steering(record, s.model.as_deref()));
         Facts {
             now: Utc::now(),

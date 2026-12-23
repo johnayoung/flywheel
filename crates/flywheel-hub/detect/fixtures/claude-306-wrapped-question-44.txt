@@ -1,0 +1,36 @@
+  shared cluster with streaming
+  replication', label 'Plain files'. Give
+  each a one-sentence description. Nothing
+  else.
+────────────────────────────────────────────
+ ☐ Storage
+
+│ Which storage engine should the
+│ orchestration service use for its
+│ transaction log, given that the staging
+│ cluster has slow disks and the operator
+│ wants cheap backups?
+
+❯ 1. SQLite in write-ahead logging mode with
+     hourly snapshots (Recommended)
+     A single-file embedded database with
+     WAL for durable, fast appends, and
+     hourly file snapshots give cheap
+     backups with no extra cluster load.
+  2. PostgreSQL on the shared cluster with
+     streaming replication
+     A full server database with strong
+     replication, but it adds load to slow
+     shared disks and makes backups more
+     expensive to run and store.
+  3. Plain files
+     Append-only log files are simplest to
+     operate, but they lack transactional
+     guarantees and crash-safe recovery that
+     a transaction log needs.
+  4. Type something.
+────────────────────────────────────────────
+  5. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to
+cancel

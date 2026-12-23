@@ -1,0 +1,23 @@
+ │ packages/orchestration-service/src/integration/adap
+ │ ters/persistence/transaction_coordinator_repository
+ │ _adapter.py
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 2  line 2
+ 3  line 3
+ 4  line 4
+ 5 -line 5
+ 5 +A second quick brown fox jumps over the same lazy d
+   +og while the farmer sleeps through all of the noise
+   + and the river keeps on running past the village.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to make this edit to
+ transaction_coordinator_repository_adapter.py?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve
+      file edits and common file commands) for this
+      session (shift+tab)
+   3. No
+ ↑ 2 more lines
+ tab to amend · esc to cancel

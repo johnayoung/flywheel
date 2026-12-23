@@ -1003,6 +1003,17 @@ try {
       }
     }
   }
+  for (const version of ["306", "354"]) {
+    for (const columns of [44, 80, 130]) {
+      const read = (name) => mp.evaluate((l) => window.FwHubPrompt.parse(l, [], "claude"), fixture(`claude-${version}-wrapped-${name}-${columns}`));
+      const question = await read("question");
+      check(question && question.question === "Which storage engine should the orchestration service use for its transaction log, given that the staging cluster has slow disks and the operator wants cheap backups?" && question.options.length >= 3,
+        `phone: Claude ${version}'s question is whole at ${columns} columns (${JSON.stringify(question && [question.question, question.options.length])})`);
+      const edit = await read("edit");
+      check(edit && /^Do you want to make this edit to \S*transaction_coordinator_repository_adapter\.py\?$/.test(edit.question) && edit.options[0].seq === "1",
+        `phone: Claude ${version}'s edit names its file at ${columns} columns (${JSON.stringify(edit && [edit.question, edit.options[0]])})`);
+    }
+  }
   const quoted = ["Run this command?", "> 1. Yes, run command", "  2. Yes, and always allow for commands that start with 'echo in this conversation'", "  3. No, cancel"];
   const quotedShown = await options(quoted, "gemini");
   check(quotedShown.length === 2, `phone: a command that says "in this conversation" vouches for nothing (${JSON.stringify(quotedShown)})`);
@@ -1015,6 +1026,14 @@ try {
     ["codex-approval-network", "Do you want to approve network access to example.com?", true],
     ["claude-permission-write", "Do you want to create notes.txt?", true],
     ["claude-permission-bash", "permission to use Bash", true],
+    ["claude-354-wrapped-bash-44", "asks for permission", true],
+    ["claude-354-wrapped-edit-44", "asks for permission", true],
+    ["claude-306-wrapped-bash-44", "asks for permission", true],
+    ["claude-354-wrapped-question-44", "", false],
+    ["claude-306-wrapped-question-44", "", false],
+    ["claude-354-settings-warning-44", "asks what to do about invalid settings", false],
+    ["claude-354-settings-error-130", "asks what to do about invalid settings", false],
+    ["gemini-signed-out-44", "is not signed in: run `agy login` in a terminal, then relaunch this session", false],
     ["claude-trust-narrow", "asks whether to trust this folder", false],
     ["claude-ask-question", "Do you prefer red or blue?", false],
     ["codex-question", "asks a question", false],

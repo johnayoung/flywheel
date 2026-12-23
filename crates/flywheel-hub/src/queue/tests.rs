@@ -678,13 +678,21 @@ fn its_leads_message_and_a_priority_one_go_into_a_running_turn() {
         Decision::Deliver("b2".into())
     );
     assert_eq!(mid_turn_key(&urgent, &f), Some(Submit::SendNow));
+    let answered = sent_by("e5", None, true);
+    assert_eq!(
+        decide(&queue(vec![answered]), &f),
+        Decision::Deliver("e5".into())
+    );
+    waits(
+        &decide(&queue(vec![sent_by("g7", None, false)]), &f),
+        "working",
+    );
     let watch = QueueItem {
         watch: Some("w1".into()),
         ..sent_by("d4", Some("lead"), false)
     };
     for other in [
         sent_by("c3", Some("peer"), false),
-        sent_by("e5", None, true),
         watch,
         QueueItem {
             when: When::Idle,

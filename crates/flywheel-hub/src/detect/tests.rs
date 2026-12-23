@@ -636,6 +636,8 @@ fn gemini_rules_read_captured_agy_screens() {
         ("gemini-redraw", Hold, "redraw"),
         ("gemini-working", Working, "turn_spinner"),
         ("gemini-trust", Blocked, "folder_trust"),
+        ("gemini-signed-out-44", Blocked, "sign_in"),
+        ("gemini-signed-out-130", Blocked, "sign_in"),
         ("gemini-approval-command", Blocked, "permission_prompt"),
         ("gemini-approval-edit", Blocked, "permission_prompt"),
         ("gemini-approval-mcp", Blocked, "permission_prompt"),
@@ -688,6 +690,48 @@ fn claude_2_1_354_dialogs_are_read_like_the_older_ones() {
 }
 
 #[test]
+fn claude_dialogs_wrapped_at_any_width_wait_on_the_operator() {
+    let claude = SessionKind::Claude;
+    for width in [44, 80, 130] {
+        for (name, rule) in [
+            ("claude-354-wrapped-bash", "permission_prompt"),
+            ("claude-354-wrapped-token", "permission_prompt"),
+            ("claude-354-wrapped-multiline", "permission_prompt"),
+            ("claude-354-wrapped-withheld", "permission_prompt"),
+            ("claude-354-wrapped-edit", "permission_prompt"),
+            ("claude-354-wrapped-write", "permission_prompt"),
+            ("claude-354-wrapped-read", "permission_prompt"),
+            ("claude-354-wrapped-fetch", "permission_prompt"),
+            ("claude-354-wrapped-subagent-bash", "permission_prompt"),
+            ("claude-354-wrapped-subagent-write", "permission_prompt"),
+            ("claude-354-wrapped-question", "question"),
+            ("claude-354-wrapped-questions", "question"),
+            ("claude-306-wrapped-bash", "permission_prompt"),
+            ("claude-306-wrapped-token", "permission_prompt"),
+            ("claude-306-wrapped-edit", "permission_prompt"),
+            ("claude-306-wrapped-read", "permission_prompt"),
+            ("claude-354-settings-warning", "settings_warning"),
+            ("claude-354-settings-error", "settings_warning"),
+        ] {
+            assert_reads(
+                claude,
+                &format!("{name}-{width}"),
+                Some(Blocked),
+                Some(rule),
+            );
+        }
+    }
+    for (width, rule) in [
+        (44, "question_wrapped_footer"),
+        (80, "question"),
+        (130, "question"),
+    ] {
+        let name = format!("claude-306-wrapped-question-{width}");
+        assert_reads(claude, &name, Some(Blocked), Some(rule));
+    }
+}
+
+#[test]
 fn codex_near_its_limit_waits_on_the_operator() {
     let codex = SessionKind::Codex;
     assert_reads(
@@ -707,4 +751,21 @@ fn codex_near_its_limit_waits_on_the_operator() {
     let mut answered = fixture("codex-rate-limit-switch");
     answered.extend(fixture("codex-idle"));
     assert_eq!(manifest.evaluate(&answered).state, Some(Idle));
+}
+
+#[test]
+fn explain_says_failed_for_a_failed_turn_and_done_for_a_finished_one() {
+    let said = |event: &str| {
+        let view = serde_json::json!({
+            "session": { "id": "s1", "name": "x" }, "kind": "codex",
+            "status": { "status": "done", "since": "2026-12-23T03:23:48Z" },
+            "source": { "kind": "hook", "agent": "codex", "event": event },
+            "source_label": "hook",
+        });
+        let mut out = Vec::new();
+        explain::render(&view, &mut out);
+        String::from_utf8(out).unwrap()
+    };
+    assert!(said(explain::FAILED_TURN).contains("status   failed  since"));
+    assert!(said("Stop").contains("status   done  since"));
 }

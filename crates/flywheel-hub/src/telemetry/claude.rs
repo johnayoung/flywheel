@@ -382,6 +382,7 @@ fn declared(tool: &str, input: &Value) -> Option<What> {
                 .map(summary::text)
                 .filter(|a| !a.is_empty()),
             dialog: false,
+            live: false,
         }),
         "TodoWrite" => Some(What::PlanSet {
             source: "todo".to_owned(),

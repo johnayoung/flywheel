@@ -1,0 +1,17 @@
+  ⎿  ~/.flywheel/hub/artifacts/0123456789abcdef0123456789abcdef/scratch/cap/outs
+     ide/a-rather-long-directory-name-for-the-shared-configuration/of-the-integr
+     ation-environment/connection_settings_for_the_staging_cluster.toml
+
+────────────────────────────────────────────────────────────────────────────────
+ Read file
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Read(/home/flywheelqa/.flywheel/hub/artifacts/0123456789abcdef0123456789abcdef
+ /scratch/cap/outside/a-rather-long-directory-name-for-the-shared-configuration
+ /of-the-integration-environment/connection_settings_for_the_staging_cluster.to
+ ml)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

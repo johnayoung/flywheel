@@ -1,0 +1,21 @@
+● Bash(touch /home/flywheelqa/.flywheel/hub/artifacts/0123456789abcdef0123456789abcdef/scratch/cap/repo/packages/orchestration-ser
+      vice/src/integration/adapters/persist…)
+  ⎿  Waiting…
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Tip: auto mode handles these prompts for you — choose "switch to auto mode" below
+ Create empty file at the specified persistence adapter path
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ touch /home/flywheelqa/.flywheel/hub/artifacts/0123456789abcdef0123456789abcdef/scratch/cap/repo/packages/orchestration-servic
+ │ e/src/integration/adapters/persistence/a_file_with_an_exceptionally_long_name_that_does_not_fit_on_one_line_of_any_terminal_th
+ │ at_we_test_here.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to /home/flywheelqa/.flywheel/hub/artifacts/0123456789abcdef0123456789abcdef/scratch/cap/repo/p
+      ackages/orchestration-service/src/integration/adapters/persistence from this project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ Esc to cancel · Tab to amend

@@ -715,3 +715,125 @@ async fn a_compacted_lead_gets_its_children_watches_and_ask_back() {
         .unwrap();
     assert!(!alone.contains("answers to you"), "{alone}");
 }
+
+async fn lead_with_children(t: &TestHub, names: &[&str]) -> (Agent, Vec<Agent>) {
+    let ws = t.workspace("w").await;
+    let lead = t.claude(&ws, "lead").await;
+    lead.fire("SessionStart", None).await;
+    lead.fire("UserPromptSubmit", None).await;
+    support::status_is(t, &lead.id, "working").await;
+    let (status, _) = t
+        .call(
+            reqwest::Method::PUT,
+            &format!("/api/sessions/{}/start-policy", lead.id),
+            Some(json!({ "policy": "allowed" })),
+        )
+        .await;
+    assert!(status.is_success());
+    let mut children = Vec::new();
+    for name in names {
+        let made = t
+            .post(
+                "/api/sessions",
+                json!({ "workspace_id": ws, "kind": "claude", "name": name,
+                        "opened_by": lead.id, "cols": 100, "rows": 30 }),
+            )
+            .await;
+        let child = Agent {
+            id: made["id"].as_str().unwrap_or_default().to_owned(),
+            log: t.root.join("log"),
+        };
+        child.fire("SessionStart", None).await;
+        child.fire("UserPromptSubmit", None).await;
+        support::status_is(t, &child.id, "working").await;
+        children.push(child);
+    }
+    (lead, children)
+}
+
+async fn finishes(t: &TestHub, child: &Agent, said: &str) {
+    child
+        .fire_with("Stop", json!({ "last_assistant_message": said }))
+        .await;
+    support::eventually_async("the log to hold the finished turn", WAIT, async || {
+        let log = t.get("/api/log?limit=1000").await;
+        let logged = log["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["session"] == child.id.as_str() && e["kind"] == "turn.finished");
+        if logged { Ok(()) } else { Err(log.to_string()) }
+    })
+    .await;
+}
+
+async fn queued_text(t: &TestHub, sid: &str) -> String {
+    queue_of(t, sid).await["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["watch"].is_string())
+        .filter_map(|i| i["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn queued_has(t: &TestHub, sid: &str, wanted: &[&str]) -> String {
+    support::eventually_async(&format!("{sid} to be sent {wanted:?}"), WAIT, async || {
+        let text = queued_text(t, sid).await;
+        if wanted.iter().all(|w| text.contains(w)) {
+            Ok(text)
+        } else {
+            Err(text)
+        }
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leads_own_children_watch_takes_over_what_the_automatic_one_had_not_delivered() {
+    let t = TestHub::start().await;
+    let (lead, children) = lead_with_children(&t, &["c1", "c2", "c3"]).await;
+    finishes(&t, &children[0], "REPORT: one is in.").await;
+    finishes(&t, &children[1], "REPORT: two is in.").await;
+    let armed = t
+        .post(
+            "/api/watches",
+            json!({ "owner": lead.id, "filter": "children state=done|failed",
+                    "prompt": "Mine.", "window_secs": 1, "pace_secs": 0 }),
+        )
+        .await;
+    queued_has(
+        &t,
+        &lead.id,
+        &["Mine.", "REPORT: one is in.", "REPORT: two is in."],
+    )
+    .await;
+    finishes(&t, &children[2], "REPORT: three is in.").await;
+    let text = queued_has(&t, &lead.id, &["REPORT: three is in."]).await;
+    for said in ["one is in", "two is in", "three is in"] {
+        assert_eq!(text.matches(said).count(), 1, "{said}: {text}");
+    }
+    let listed = t.get(&format!("/api/watches?session={}", lead.id)).await;
+    let watches = listed["watches"].as_array().unwrap();
+    assert_eq!(watches.len(), 1, "{listed}");
+    assert_eq!(watches[0]["id"], armed["id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_children_watch_armed_after_a_wake_up_does_not_repeat_it() {
+    let t = TestHub::start().await;
+    let (lead, children) = lead_with_children(&t, &["c1", "c2"]).await;
+    finishes(&t, &children[0], "REPORT: one is in.").await;
+    queued_has(&t, &lead.id, &["REPORT: one is in."]).await;
+    t.post(
+        "/api/watches",
+        json!({ "owner": lead.id, "filter": "children state=done|failed",
+                "prompt": "Mine.", "window_secs": 1, "pace_secs": 0 }),
+    )
+    .await;
+    finishes(&t, &children[1], "REPORT: two is in.").await;
+    let text = queued_has(&t, &lead.id, &["Mine.", "REPORT: two is in."]).await;
+    assert_eq!(text.matches("one is in").count(), 1, "{text}");
+    assert_eq!(text.matches("two is in").count(), 1, "{text}");
+}

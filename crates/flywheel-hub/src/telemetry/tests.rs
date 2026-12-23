@@ -831,6 +831,7 @@ fn every_kind_is_listed_and_round_trips_through_the_store() {
             context: None,
             about: None,
             dialog: false,
+            live: false,
         },
         What::WaitStarted {
             reason: WaitReason::Permission,

@@ -677,6 +677,7 @@ fn asked(input: &Value) -> Option<What> {
         context: None,
         about: None,
         dialog: true,
+        live: false,
     })
 }
 

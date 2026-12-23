@@ -433,6 +433,8 @@ pub enum What {
         about: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dialog: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        live: bool,
     },
     #[serde(rename = "wait.started")]
     WaitStarted {

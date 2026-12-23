@@ -357,7 +357,7 @@ impl Hub {
             None,
             StatusSource::Hook {
                 agent: agent.as_str().to_owned(),
-                event: "failed turn".to_owned(),
+                event: crate::detect::explain::FAILED_TURN.to_owned(),
             },
         );
     }

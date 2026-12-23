@@ -558,6 +558,7 @@ impl Hub {
                 StateError::Invalid(format!("pace is at most {MAX_WINDOW_SECS} seconds")).into(),
             );
         }
+        let mut gone: Vec<String> = Vec::new();
         if time.is_none() {
             let mine = self.watches(Some(&owner.id));
             if let Some(same) = mine.iter().find(|w| w.time.is_none() && w.filter == filter) {
@@ -568,12 +569,15 @@ impl Hub {
                 return Ok(watch);
             }
             if filter.children.is_some() {
-                for default in mine
+                gone = mine
                     .iter()
-                    .filter(|w| w.time.is_none() && w.prompt == DEFAULT_CHILDREN_PROMPT)
-                {
-                    self.watch_remove(&default.id)?;
-                }
+                    .filter(|w| {
+                        w.time.is_none()
+                            && w.filter.children.is_some()
+                            && w.prompt == DEFAULT_CHILDREN_PROMPT
+                    })
+                    .map(|w| w.id.clone())
+                    .collect();
             }
         }
         let cursor = match self.log_cursor(new.after.as_deref())? {
@@ -598,8 +602,10 @@ impl Hub {
             check,
             inherited_from: None,
         };
-        self.store()
-            .add_watch(watch.clone(), MAX_PER_OWNER, MAX_PER_HUB)?;
+        let watch = self
+            .store()
+            .replace_watches(watch, &gone, MAX_PER_OWNER, MAX_PER_HUB)?;
+        self.forget_scan(&gone);
         self.queue_changed();
         Ok(watch)
     }
@@ -868,6 +874,13 @@ impl Hub {
                 Err(e) => eprintln!("fw hub: watches of {owner}: not passed on: {e}"),
             }
         }
+        let children = |w: &&Watch| w.time.is_none() && w.filter.children.is_some();
+        if let Some(to) = &successor
+            && self.watches(Some(owner)).iter().any(|w| children(&w))
+        {
+            self.ensure_children_watch(to);
+        }
+        let mut scan = self.engine();
         let removed = match self.store().remove_watches_of(owner) {
             Ok(removed) => removed,
             Err(e) => {
@@ -875,15 +888,69 @@ impl Hub {
                 return;
             }
         };
+        let mut undelivered = Vec::new();
         if let Some(to) = &successor
-            && removed.iter().any(|w| w.filter.children.is_some())
+            && let Some(heir) = self.watches(Some(to)).iter().find(children)
         {
-            self.ensure_children_watch(to);
+            for gone in removed.iter().filter(children) {
+                undelivered.extend(self.join_scans(&mut scan, gone, &heir.id));
+            }
         }
+        drop(scan);
+        self.rewind_to(&undelivered);
         if !removed.is_empty() {
             let ids: Vec<String> = removed.iter().map(|w| w.id.clone()).collect();
             eprintln!("fw hub: {} watch(es) of {owner} ended with it", ids.len());
             self.forget_scan(&ids);
+        }
+    }
+
+    pub(crate) fn pass_watches(&self, from: &str, to: &str) -> Result<Vec<Watch>, HubError> {
+        let mut scan = self.engine();
+        let moved = self.store().move_watches(from, to, MAX_PER_OWNER)?;
+        let mut undelivered = Vec::new();
+        for (gone, heir) in &moved.joined {
+            undelivered.extend(self.join_scans(&mut scan, gone, heir));
+        }
+        drop(scan);
+        self.rewind_to(&undelivered);
+        Ok(moved.watches)
+    }
+
+    fn join_scans(&self, scan: &mut Scan, gone: &Watch, heir: &str) -> Option<(String, i64)> {
+        let heir = self
+            .store()
+            .watches()
+            .iter()
+            .find(|w| w.id == heir)
+            .cloned()?;
+        let gone_looked = scan.looked.remove(&gone.id).unwrap_or(gone.cursor);
+        let looked = scan.looked.entry(heir.id.clone()).or_insert(heir.cursor);
+        *looked = (*looked).min(gone_looked);
+        let looked = *looked;
+        if let Some((rows, since)) = scan.gathered.remove(&gone.id) {
+            let into = scan
+                .gathered
+                .entry(heir.id.clone())
+                .or_insert_with(|| (Vec::new(), since));
+            into.1 = into.1.min(since);
+            into.0.extend(rows);
+            into.0.sort_by_key(|row| row.at);
+            into.0.dedup_by_key(|row| row.at);
+        }
+        let first = scan
+            .gathered
+            .get(&heir.id)
+            .and_then(|(rows, _)| rows.first())
+            .map_or(looked, |row| looked.min(row.at - 1));
+        Some((heir.id, first))
+    }
+
+    fn rewind_to(&self, undelivered: &[(String, i64)]) {
+        for (id, cursor) in undelivered {
+            if let Err(e) = self.store().rewind_watch(id, *cursor) {
+                eprintln!("fw hub: watch {id}: its cursor is not saved: {e}");
+            }
         }
     }
 
@@ -1015,7 +1082,10 @@ impl Hub {
                 .gathered
                 .entry(watches[at].id.clone())
                 .or_insert_with(|| (Vec::new(), Instant::now()));
-            gathered.0.push(row);
+            let newest = gathered.0.last().is_none_or(|last| last.at < row.at);
+            if newest || gathered.0.iter().all(|seen| seen.at != row.at) {
+                gathered.0.push(row);
+            }
         }
         for watch in watches {
             let looked = scan.looked.entry(watch.id.clone()).or_insert(watch.cursor);

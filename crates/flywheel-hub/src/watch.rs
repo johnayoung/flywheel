@@ -232,6 +232,13 @@ impl Watch {
         self.pace_secs.unwrap_or(0)
     }
 
+    fn has_seen(&self, row: &LogRow, joining: &Filter, seen_to: i64) -> bool {
+        self.filter == *joining
+            && self.filter.children.is_none()
+            && row.at <= seen_to
+            && row.ts >= self.created_at.timestamp_millis()
+    }
+
     pub fn short(&self) -> String {
         format!("w{}", &self.id[..7.min(self.id.len())])
     }
@@ -926,9 +933,11 @@ impl Hub {
             .cloned()?;
         let gone_looked = scan.looked.remove(&gone.id).unwrap_or(gone.cursor);
         let looked = scan.looked.entry(heir.id.clone()).or_insert(heir.cursor);
+        let seen_to = *looked;
         *looked = (*looked).min(gone_looked);
         let looked = *looked;
-        if let Some((rows, since)) = scan.gathered.remove(&gone.id) {
+        if let Some((mut rows, since)) = scan.gathered.remove(&gone.id) {
+            rows.retain(|row| !heir.has_seen(row, &gone.filter, seen_to));
             let into = scan
                 .gathered
                 .entry(heir.id.clone())
@@ -1682,6 +1691,22 @@ mod pace_tests {
             check: None,
             inherited_from: None,
         }
+    }
+
+    #[test]
+    fn an_heir_is_not_told_again_what_it_has_already_seen() {
+        let heir = watch(false, None);
+        let row = |at: i64, late: i64| LogRow {
+            at,
+            ts: heir.created_at.timestamp_millis() + late,
+            ..moved("done")
+        };
+        let seen = |row: &LogRow, joining: &Watch| heir.has_seen(row, &joining.filter, 7);
+        let same = watch(false, None);
+        assert!(seen(&row(6, 1), &same) && seen(&row(7, 1), &same));
+        assert!(!seen(&row(8, 1), &same), "past the heir's position");
+        assert!(!seen(&row(6, -1), &same), "from before the heir was there");
+        assert!(!seen(&row(6, 1), &watch(true, None)), "another filter");
     }
 
     fn moved(state: &str) -> LogRow {

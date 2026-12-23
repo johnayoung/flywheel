@@ -1,5 +1,6 @@
 use super::*;
 
+pub mod commit_access;
 pub mod hooks;
 
 pub const TRAITS: Traits = Traits {

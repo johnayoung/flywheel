@@ -78,6 +78,8 @@ pub struct AgentConfiguration {
     pub environment: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denied_environment: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_branch: Option<String>,
     #[serde(default)]
     pub adapter_options: AdapterOptions,
 }
@@ -95,6 +97,7 @@ impl AgentConfiguration {
             command_override: None,
             environment: BTreeMap::new(),
             denied_environment: Vec::new(),
+            commit_branch: None,
             adapter_options: AdapterOptions::new(),
         }
     }

@@ -45,6 +45,7 @@ pub fn sandbox_agent_primitives(
         append_system_prompt: harness.and_then(|h| h.setup.rules.clone()),
         effort: policy.and_then(|p| p.effort.clone()),
         harness: harness.map(crate::harness::Version::label),
+        commit_branch: None,
     }
 }
 

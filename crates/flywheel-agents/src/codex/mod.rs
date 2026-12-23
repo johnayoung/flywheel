@@ -1,6 +1,7 @@
 pub mod app_server;
 pub mod approval;
 pub mod cli;
+pub mod commit_access;
 pub mod faults;
 pub mod items;
 pub mod options;

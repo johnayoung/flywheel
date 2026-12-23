@@ -235,7 +235,7 @@ fn report_agent_setup(
     adapter: &dyn AgentAdapter,
     environ: &Environ,
     out: &mut dyn Write,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let descriptor = adapter.descriptor();
     let guide = adapter.setup_guide();
     let name = &descriptor.display_name;
@@ -267,7 +267,8 @@ fn report_agent_setup(
         .get("ANTHROPIC_API_KEY")
         .is_some_and(|v| !v.is_empty());
     if descriptor.id == DEFAULT_AGENT_ID && (keyed || setup.signed_in.is_none()) {
-        return report_agent_auth(environ, out);
+        report_agent_auth(environ, out)?;
+        return Ok(keyed);
     }
     match setup.signed_in {
         Some(true) => writeln!(out, "agent auth: {name} is signed in"),
@@ -282,7 +283,8 @@ fn report_agent_setup(
             guide.sign_in
         ),
         None => Ok(()),
-    }
+    }?;
+    Ok(setup.signed_in == Some(true))
 }
 
 fn install_user_skills(dest: &Path, out: &mut dyn Write) -> Result<(), WorkflowError> {
@@ -333,6 +335,7 @@ pub fn report_agent_auth(environ: &Environ, out: &mut dyn Write) -> std::io::Res
 pub fn print_init_next_steps(
     out: &mut dyn Write,
     skills_installed: bool,
+    signed_in: bool,
     agent: &dyn AgentAdapter,
 ) -> std::io::Result<()> {
     let name = &agent.descriptor().display_name;
@@ -355,22 +358,26 @@ pub fn print_init_next_steps(
             "     Or ask {name} to use the fw-spec skill to spec a feature, fw-plan to queue tasks."
         )?;
     }
-    if claude {
+    let run = if signed_in { 2 } else { 3 };
+    if !signed_in && claude {
         writeln!(
             out,
             "  2. Authenticate the agent: set ANTHROPIC_API_KEY (or run `claude login`) before \
              the first worker run."
         )?;
-        writeln!(out, "  3. Run: fw worker")?;
-    } else {
+    } else if !signed_in {
         writeln!(
             out,
             "  2. Sign {name} in before the first worker run: {}",
             agent.setup_guide().sign_in
         )?;
-        writeln!(out, "  3. Run: fw worker --agent {id}")?;
     }
-    writeln!(out, "  4. Watch: fw status / fw live")?;
+    if claude {
+        writeln!(out, "  {run}. Run: fw worker")?;
+    } else {
+        writeln!(out, "  {run}. Run: fw worker --agent {id}")?;
+    }
+    writeln!(out, "  {}. Watch: fw status / fw live", run + 1)?;
     writeln!(out)?;
     writeln!(
         out,
@@ -502,7 +509,7 @@ pub fn cmd_init(
             }
         }
     };
-    report_agent_setup(agent.as_ref(), &environ, out)?;
+    let signed_in = report_agent_setup(agent.as_ref(), &environ, out)?;
 
     writeln!(out)?;
     match read_repo_file(&repo_root) {
@@ -541,7 +548,7 @@ pub fn cmd_init(
         Err(failure) => writeln!(err, "warning: {failure}")?,
     }
     writeln!(out)?;
-    print_init_next_steps(out, skills_installed, agent.as_ref())?;
+    print_init_next_steps(out, skills_installed, signed_in, agent.as_ref())?;
     Ok(0)
 }
 
@@ -762,6 +769,7 @@ mod tests {
         let out = init_for("codex", &bin, &mut host);
         assert!(out.contains("Codex is not signed in"), "{out}");
         assert!(out.contains("Run: fw worker --agent codex"), "{out}");
+        assert!(out.contains("2. Sign Codex in"), "{out}");
 
         script(&bin, "codex", &codex("exit 0"));
         let out = init_for("codex", &bin, &mut host);
@@ -770,6 +778,9 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("agent auth: Codex is signed in"), "{out}");
+        assert!(!out.contains("Sign Codex in"), "{out}");
+        assert!(out.contains("2. Run: fw worker --agent codex"), "{out}");
+        assert!(out.contains("3. Watch:"), "{out}");
         assert!(!out.contains("warning:"), "{out}");
     }
 
@@ -794,6 +805,8 @@ mod tests {
             !out.contains("warning:") && !out.contains("someone@"),
             "{out}"
         );
+        assert!(!out.contains("Authenticate"), "{out}");
+        assert!(out.contains("2. Run: fw worker\n"), "{out}");
 
         script(&bin, "claude", &claude("2.1.354", "exit 1"));
         let out = init_for(DEFAULT_AGENT_ID, &bin, &mut host);
@@ -801,9 +814,11 @@ mod tests {
             out.contains("warning: Claude Code is not signed in"),
             "{out}"
         );
+        assert!(out.contains("2. Authenticate the agent"), "{out}");
         host.environ.insert("ANTHROPIC_API_KEY".into(), "k".into());
         let out = init_for(DEFAULT_AGENT_ID, &bin, &mut host);
         assert!(out.contains("ANTHROPIC_API_KEY is set"), "{out}");
+        assert!(!out.contains("Authenticate"), "{out}");
         host.environ.remove("ANTHROPIC_API_KEY");
 
         std::fs::remove_file(&asked).unwrap();
@@ -811,6 +826,7 @@ mod tests {
             script(&bin, "claude", &claude(version, "exit 0"));
             let out = init_for(DEFAULT_AGENT_ID, &bin, &mut host);
             assert!(out.contains("no agent credentials detected"), "{out}");
+            assert!(out.contains("2. Authenticate the agent"), "{out}");
             let needs = "flywheel needs Claude Code 2.1.101 or later; update it: claude update";
             assert_eq!(out.contains(needs), old, "{out}");
         }

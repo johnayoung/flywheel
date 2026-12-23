@@ -2292,7 +2292,9 @@ impl LandingCandidate for GitWorktreeSubmitter {
 
 impl SubmitStrategy for GitWorktreeSubmitter {
     fn prepare_sandbox(&self, request: &SandboxRequest) -> Result<SandboxHandle, PrepareError> {
-        Ok(SandboxHandle::new(self.prepare_worktree(request)?))
+        let phase = self.phase_of(request.task_file.as_deref());
+        let branch = self.branch(&request.task_id, &phase);
+        Ok(SandboxHandle::new(self.prepare_worktree(request)?).with_commit_branch(branch))
     }
 
     fn submit(&self, request: &SubmitRequest) -> SubmitOutcome {
@@ -2785,6 +2787,7 @@ mod tests {
             .unwrap();
         assert_eq!(handle.path, repo.join(".flywheel/worktrees/t2"));
         assert!(!handle.has_contributions());
+        assert_eq!(handle.commit_branch.as_deref(), Some("flywheel/_root/t2"));
         assert!(branch_exists(&repo, "flywheel/_root/t2"));
     }
 

@@ -271,7 +271,7 @@ impl Hub {
                 let mut plan = git::plan(
                     &cwd,
                     &new.task,
-                    &tunables.worktree_branch_prefix,
+                    &self.branch_prefix(request.kind, &options, &cwd),
                     new.base.as_deref(),
                 )
                 .map_err(StateError::Invalid)?;
@@ -411,6 +411,7 @@ impl Hub {
         let standing = Standing {
             top_level: super::endings::is_top_level(&record, store.sessions()),
             review_checkout,
+            cut_worktree: super::agents::cut_worktree(&record, store.changes()),
         };
         let session = match self.spawn_pty(&record, cols, rows, resume, prompt, &standing) {
             Ok(session) => session,
@@ -800,6 +801,7 @@ impl Hub {
                     artifacts: artifacts.as_deref(),
                     lead: lead.as_deref(),
                     review_checkout: standing.review_checkout.as_deref(),
+                    cut_worktree: standing.cut_worktree.as_ref(),
                     spec_author,
                     resume,
                 },

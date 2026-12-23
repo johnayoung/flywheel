@@ -2177,3 +2177,152 @@ fn a_gemini_rule_is_written_only_when_confirmed_and_keeps_the_rest_of_the_file()
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     hub.shutdown(std::time::Duration::from_secs(5));
 }
+
+#[test]
+fn every_form_that_opens_a_file_is_a_redirect_and_no_other() {
+    let lexed = |line: &str| {
+        let parts = shell::split(line).unwrap();
+        assert_eq!(parts.len(), 1, "{line}");
+        parts.into_iter().next().unwrap()
+    };
+    let words = |part: &shell::Part| {
+        part.words
+            .iter()
+            .map(|w| w.text.clone())
+            .collect::<Vec<_>>()
+    };
+    for form in [
+        ">f",
+        "> f",
+        ">>f",
+        ">|f",
+        ">&f",
+        ">& f",
+        "&>f",
+        "&> f",
+        "&>>f",
+        "2>f",
+        "2>>f",
+        "2>|f",
+        "12>f",
+        "<>f",
+        "3<>f",
+        "<f",
+        "2>&f",
+        ">&2f",
+        ">&-f",
+        ">&$F",
+        ">&'2'",
+        ">&\"$F\"",
+        ">/dev/null.txt",
+        ">/dev/null >f",
+        ">f >/dev/null",
+        ">&",
+        ">",
+    ] {
+        let part = lexed(&format!("echo hi {form}"));
+        assert_eq!(words(&part), ["echo", "hi"], "{form}");
+        assert!(part.redirect && part.opens_file, "{form}");
+    }
+    for form in ["2>&1", ">&2", ">&-", "2>&-", "<&3", "<&-", "3>&1-"] {
+        let part = lexed(&format!("echo hi {form}"));
+        assert_eq!(words(&part), ["echo", "hi"], "{form}");
+        assert!(!part.redirect && !part.opens_file, "{form}");
+    }
+    for form in [
+        ">/dev/null",
+        "2>/dev/null",
+        "&>/dev/null",
+        ">/dev/null 2>&1",
+    ] {
+        let part = lexed(&format!("echo hi {form}"));
+        assert!(part.redirect && !part.opens_file, "{form}");
+    }
+    let both = lexed("cat <<EOF >&f");
+    assert!(both.heredoc && both.opens_file);
+    let heredoc = lexed("cat <<EOF");
+    assert!(heredoc.heredoc && !heredoc.opens_file && !heredoc.redirect);
+}
+
+#[test]
+fn an_allow_rule_covers_the_command_and_never_the_file_it_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let env = env_in(&root);
+    std::fs::create_dir_all(&env.claude_dir).unwrap();
+    std::fs::write(env.claude_dir.join("settings.json"), "{}").unwrap();
+    let folder = Folder::resolve(&repo(&root.join("app"))).unwrap();
+    let (sources, _) = claude::sources(&folder, &env, false, None);
+    let mut source = sources.into_iter().find(|s| s.scope == "user").unwrap();
+    let t = |c: &str| Target::Command { command: c.into() };
+    let outcome = |source: &claude::Source, command: &str| {
+        decide(
+            std::slice::from_ref(source),
+            &t(command),
+            &folder,
+            &env,
+            false,
+        )
+        .outcome
+    };
+    let anchors = folder.anchors(&env, claude::File::Local);
+    let files = [
+        "echo hi > f",
+        "echo hi >> f",
+        "echo hi >| f",
+        "echo hi >& f",
+        "echo hi >&f",
+        "echo hi &> f",
+        "echo hi &>> f",
+        "echo hi <> f",
+        "echo hi 2> f",
+        "echo ok && echo hi >&f",
+    ];
+    for rules in [["Bash(echo *)", "command(echo)"], ["Bash", "command(*)"]] {
+        source.allow = vec![rules[0].into()];
+        source.deny = Vec::new();
+        let agy = [rules[1].to_owned()];
+        for command in files {
+            assert_eq!(outcome(&source, command), "none", "{rules:?} {command}");
+            assert!(!gemini::allows(&agy[0], &t(command), &anchors), "{command}");
+        }
+        for command in [
+            "echo hi",
+            "echo hi >&2",
+            "echo hi 2>&1",
+            "echo hi >/dev/null",
+        ] {
+            assert_eq!(outcome(&source, command), "allow", "{rules:?} {command}");
+            assert!(gemini::allows(&agy[0], &t(command), &anchors), "{command}");
+        }
+        source.deny = std::mem::take(&mut source.allow);
+        for command in files {
+            assert_eq!(outcome(&source, command), "deny", "{rules:?} {command}");
+        }
+    }
+}
+
+#[test]
+fn the_read_only_judge_approves_no_redirect_that_opens_a_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    for form in [
+        ">&f",
+        ">& f",
+        "&>f",
+        "&>>f",
+        ">|f",
+        "<>f",
+        "2>f",
+        "2>&1f",
+        "2>&1$F",
+        "2>&f",
+        "2>/dev/nullx",
+        "2>/dev/null>f",
+    ] {
+        let payload = serde_json::json!({
+            "toolCall": { "name": "run_command", "args": { "CommandLine": format!("cat a {form}") } }
+        });
+        let verdict = read_only::judge(&payload, tmp.path(), None);
+        assert!(verdict.refusal().is_some(), "{form}: {verdict:?}");
+    }
+}

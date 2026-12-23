@@ -578,6 +578,7 @@ pub fn run_task_options_for(
             append_system_prompt: agent.append_system_prompt.clone(),
             effort: agent.effort.clone(),
             harness: agent.harness.clone(),
+            commit_branch: agent.commit_branch.clone(),
         },
         max_retries: Some(config.max_retries),
         grader_env: config.grader_env.clone(),
@@ -2685,6 +2686,7 @@ mod tests {
                 credential: None,
                 append_system_prompt: None,
                 harness: None,
+                commit_branch: Some("flywheel/p/t1".into()),
             },
             invoke: None,
             config,
@@ -2704,6 +2706,10 @@ mod tests {
         assert_eq!(options.agent.model.as_deref(), Some("claude-x"));
         assert_eq!(options.agent.max_turns, 11);
         assert_eq!(options.agent.permission_mode, "default");
+        assert_eq!(
+            options.agent.commit_branch.as_deref(),
+            Some("flywheel/p/t1")
+        );
         assert_eq!(
             options.agent.skills,
             CoreSkills::Named(vec!["fw-spec".into()])

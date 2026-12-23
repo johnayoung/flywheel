@@ -10,6 +10,7 @@ mod support;
 mod account_pauses_in_loop;
 mod audit_record;
 mod closed_stdout;
+mod codex_commit_paths;
 mod config_trust;
 mod eval_cli;
 mod eval_trial;

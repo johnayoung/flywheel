@@ -224,6 +224,7 @@ pub(super) async fn drive_under_lease(
 
     let agent = AgentPrimitives {
         agent_env: handle.apply_env(&ctx.agent.agent_env),
+        commit_branch: handle.commit_branch.clone(),
         ..ctx.agent.clone()
     };
     let invoke = handle.wrap_invoke(ctx.invoke.clone());

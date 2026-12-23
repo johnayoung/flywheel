@@ -1,6 +1,7 @@
 use super::ApiQuery;
 use super::query_flag;
 use super::{ApiJson, ApiResult, AppState, blocking, error_response};
+use crate::agent::SessionKind;
 use crate::hub::RemoveOptions;
 use crate::state::expand_home;
 use axum::Json;
@@ -125,6 +126,7 @@ pub(super) struct PlanQuery {
     folder: Option<String>,
     task: Option<String>,
     base: Option<String>,
+    kind: Option<String>,
 }
 
 pub(super) async fn plan(
@@ -141,7 +143,8 @@ pub(super) async fn plan(
     let folder = expand_home(&PathBuf::from(folder.trim()), home.as_deref());
     let hub = Arc::clone(&app.hub);
     let view = blocking(move || {
-        Ok(hub.worktree_plan(&folder, query.task.as_deref(), query.base.as_deref()))
+        let kind = query.kind.as_deref().and_then(SessionKind::parse);
+        Ok(hub.worktree_plan(&folder, kind, query.task.as_deref(), query.base.as_deref()))
     })
     .await?;
     Ok(Json(view).into_response())

@@ -32,6 +32,9 @@ fn build_exec_plan(
         PermissionPolicy::Auto => {
             argv.push("--dangerously-bypass-approvals-and-sandbox".to_string())
         }
+        PermissionPolicy::Supervised if options.commit_profile.is_some() => {
+            argv.extend(options.commit_profile_args())
+        }
         PermissionPolicy::Supervised => {
             argv.extend(["--sandbox", "workspace-write"].map(String::from))
         }
@@ -55,7 +58,8 @@ fn build_exec_plan(
     for (key, value) in overrides {
         argv.extend(["-c".to_string(), format!("{key}={}", toml_inline(&value))]);
     }
-    for dir in &options.add_dirs {
+    let profiled = options.commit_profile.is_some();
+    for dir in options.add_dirs.iter().filter(|_| !profiled) {
         argv.extend(["--add-dir".to_string(), dir.clone()]);
     }
     argv.extend(options.extra_cli_args.iter().cloned());

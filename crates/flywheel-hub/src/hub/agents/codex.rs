@@ -1,9 +1,10 @@
 pub(in crate::hub) mod menu;
 
 use super::{Hub, Wiring, options_of};
-use crate::agent::codex::{self as cli, hooks};
+use crate::agent::codex::{self as cli, commit_access, hooks};
 use crate::agent::{self, SessionKind};
 use crate::conversations::{self, Conversation};
+use crate::git::WorktreeRef;
 use crate::hub::loops::UNTRUSTED;
 use crate::report::{LOST_AFTER, Report};
 use crate::state::SessionRecord;
@@ -39,7 +40,24 @@ impl Hub {
             }
             _ => Err(None),
         };
-        self.note_limits(&record.id, hooks.as_ref().err().cloned().flatten());
+        let commits = self.codex_commits(
+            record,
+            wiring.cut_worktree,
+            argv.first().map(String::as_str),
+        );
+        let no_commits = commits
+            .as_ref()
+            .err()
+            .map(|why| format!("Codex's sandbox lets this session edit but not commit: {why}"));
+        let limits: Vec<String> = hooks
+            .as_ref()
+            .err()
+            .cloned()
+            .flatten()
+            .into_iter()
+            .chain(no_commits)
+            .collect();
+        self.note_limits(&record.id, (!limits.is_empty()).then(|| limits.join("\n")));
         argv.extend(cli::launch_args(&cli::Wiring {
             report: wiring.report,
             hub_url: wiring.hub_url,
@@ -49,7 +67,11 @@ impl Hub {
             artifacts: wiring.artifacts,
             lead: wiring.lead,
         }));
-        if let Some(dir) = wiring.artifacts {
+        let mut options = options_of(record);
+        if let Ok(Some(files)) = commits {
+            argv.extend(commit_access::args(files, home, wiring.artifacts));
+            options.sandbox = None;
+        } else if let Some(dir) = wiring.artifacts {
             argv.extend(cli::writable_root_args(home, dir));
         }
         if record.labels.contains_key("loop")
@@ -62,11 +84,33 @@ impl Hub {
         if wiring.spec_author {
             argv.extend(cli::NO_SKILLS_ARGS.map(str::to_owned));
         }
-        argv.extend(options_of(record).args(record.kind));
+        argv.extend(options.args(record.kind));
         if let Some(thread) = record.agent_session_id.as_deref().filter(|_| wiring.resume) {
             argv.extend(cli::resume_args(thread));
         }
         wiring.resume
+    }
+
+    fn codex_commits(
+        &self,
+        record: &SessionRecord,
+        cut: Option<&WorktreeRef>,
+        program: Option<&str>,
+    ) -> Result<Option<commit_access::Access>, String> {
+        let home = self.options.codex_home.as_deref();
+        let Some(worktree) = cut.filter(|w| {
+            record.cwd.starts_with(&w.path)
+                && commit_access::writes_workspace(&options_of(record), home, &w.path)
+        }) else {
+            return Ok(None);
+        };
+        let version = program
+            .and_then(agent::which_agent)
+            .and_then(|path| hooks::installed_version(&path));
+        if !commit_access::supported(version) {
+            return Ok(None);
+        }
+        commit_access::access(&worktree.path, &worktree.branch).map(Some)
     }
 
     pub(in crate::hub) fn codex_compact_limit(&self) -> u64 {

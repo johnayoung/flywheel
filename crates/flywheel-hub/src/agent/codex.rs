@@ -319,6 +319,12 @@ pub fn named_rollout(payload: &serde_json::Value) -> Option<PathBuf> {
     is_rollout_of(&path, &conversation).then_some(path)
 }
 
+pub fn subagent_rollout(payload: &serde_json::Value) -> Option<PathBuf> {
+    let agent = payload.get("agent_id")?.as_str()?;
+    let path = claude::named_transcript(payload)?;
+    is_rollout_of(&path, agent).then_some(path)
+}
+
 pub fn is_rollout_of(path: &Path, conversation: &str) -> bool {
     path.file_name().and_then(OsStr::to_str).is_some_and(|n| {
         n.starts_with("rollout-") && n.ends_with(&format!("-{conversation}.jsonl"))

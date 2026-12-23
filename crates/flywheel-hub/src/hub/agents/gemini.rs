@@ -326,29 +326,6 @@ impl Hub {
         self.telemetry.record(session, drafts);
     }
 
-    pub(super) fn gemini_usage(&self, record: &SessionRecord) {
-        let Some(view) = self
-            .commands
-            .usage(record, chrono::Local::now().date_naive())
-        else {
-            return;
-        };
-        let tokens = &view.total.tokens;
-        self.telemetry.record(
-            &record.id,
-            vec![Draft::new(
-                now_ms(),
-                What::Usage {
-                    input: tokens.input,
-                    output: tokens.output,
-                    cache_read: tokens.cache_read,
-                    cache_write: 0,
-                    cost_usd: view.total.priced.then_some(view.total.cost_usd),
-                },
-            )],
-        );
-    }
-
     pub(in crate::hub) fn gemini_compacted(&self, report: &Report) -> bool {
         let payload = report.payload.as_ref().unwrap_or(&Value::Null);
         let Some(root) = payload["rootConversationId"].as_str() else {

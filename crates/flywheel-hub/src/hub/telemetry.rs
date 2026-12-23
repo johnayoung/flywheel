@@ -133,14 +133,12 @@ impl Hub {
         }
         self.note_answer_turn_end(&record.id, &drafts);
         if drafts.iter().any(|d| matches!(d.what, What::Usage { .. })) {
-            let priced = self
-                .commands
-                .usage(record, chrono::Local::now().date_naive())
-                .filter(|view| view.total.priced)
-                .map(|view| view.total.cost_usd);
+            let counted = self.counted_usage(record);
             for draft in &mut drafts {
-                if let What::Usage { cost_usd, .. } = &mut draft.what {
-                    *cost_usd = priced;
+                if let Some(counted) = &counted
+                    && matches!(draft.what, What::Usage { .. })
+                {
+                    draft.what = counted.clone();
                 }
             }
         }

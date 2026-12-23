@@ -79,7 +79,35 @@ pub struct CodexCursor {
 
 pub const CODEX_UNKNOWN_MODEL: &str = "codex (model not recorded)";
 
+pub fn own_history_from(first: &serde_json::Value) -> Option<u64> {
+    first
+        .pointer("/payload/subagent_history_start_ordinal")
+        .and_then(serde_json::Value::as_u64)
+}
+
 impl CodexCursor {
+    pub fn feed_subagent(
+        &mut self,
+        line: CodexLine,
+        ordinal: Option<u64>,
+        own_from: Option<u64>,
+    ) -> Option<Turn> {
+        if ordinal.zip(own_from).is_some_and(|(at, own)| at < own) {
+            self.feed(line);
+            return None;
+        }
+        if let CodexLine::Count {
+            total: Some(total),
+            last: Some(last),
+            ..
+        } = &line
+            && self.total.is_none()
+        {
+            self.total = total.since(last);
+        }
+        self.feed(line)
+    }
+
     pub fn feed(&mut self, line: CodexLine) -> Option<Turn> {
         match line {
             CodexLine::Model(model) => {

@@ -235,7 +235,7 @@ Off until `hub.toml` `[digest] times` is set ([hub-reference](reference.md#hubto
 
 Palette **Permissions: FOLDER**, `fw hub perms show`.
 
-- **View**: Claude Code sources highest first (managed `/etc/claude-code` + `managed-settings.d`, the hub's `--settings` + `--permission-mode`, local, project, user) with each rule; Codex trust, `approval_policy`, `sandbox_mode`, `rules/*.rules`, sources.
+- **View**: Claude Code sources highest first (managed `/etc/claude-code` + `managed-settings.d`, the hub's `--settings` + `--permission-mode`, local, project, user) with each rule; Codex trust, `approval_policy`, `sandbox_mode`, `rules/*.rules`, sources; agy's `settings.json`.
 - **Always allow** (why?, quick answers' `always`, the sheet): the request from the `PermissionRequest` hook, else the dialog on screen, as the narrowest rule (`Bash(cargo test -p app *)`: program, subcommand, scoping flags; else the exact command; one per command of a line).
 - Written to `.claude/settings.local.json` (warned when tracked; `--gitignore`) or, opt-in, user. Preview: file, diff, sentence, an overriding deny/ask. Atomic; Yes is typed only if the dialog on screen is that request; the rule is typed back to confirm.
 - **Never proposed**: every command, `rm`, `sudo`, `curl`/`wget`, interpreters, `git push` (also `git -C dir push`), `git *`, `cp`/`mv`/`tee`/`sed`/`awk *`, `gh pr merge`, `fw`/`flywheel`, `find *`, exec subcommands (`npm exec`, `git rebase`), `timeout 5 *`, whole MCP servers, pipes into a shell,
@@ -243,3 +243,4 @@ Palette **Permissions: FOLDER**, `fw hub perms show`.
 - **Suggestions**: `permission-requests.jsonl` (0600, 30 days; rules only) per repo.
 - **Codex**: prefix rules to `.codex/rules/default.rules` (loaded once trusted) or `~/.codex`; `trust_level` in `$CODEX_HOME/config.toml`, `approval_policy` / `sandbox_mode` in `.codex/config.toml`.
   Typed back: `never`, `danger-full-access`, trusting a project whose `.codex/` holds those, a dangerous rule, `notify`/`mcp_servers`/hooks; a symlinked `.codex` is refused. Writes log and emit `perms.allowed`.
+- **Gemini**: `command(cargo test)`, `write_file(/path)`, `read_file`, `read_url(host)`, `mcp(server/tool)` to agy's one `settings.json` (every project; sessions started after); other forms are left to you.

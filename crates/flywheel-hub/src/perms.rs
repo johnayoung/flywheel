@@ -1,6 +1,7 @@
 pub mod claude;
 pub mod codex;
 pub mod edit;
+pub mod gemini;
 pub mod journal;
 pub mod read_only;
 pub mod rule;
@@ -28,10 +29,12 @@ pub struct Env {
     pub home: PathBuf,
     pub claude_dir: PathBuf,
     pub codex_home: PathBuf,
+    pub gemini_home: PathBuf,
     pub managed_dir: PathBuf,
     pub state_dir: Option<PathBuf>,
     pub no_claude_user: bool,
     pub no_codex_user: bool,
+    pub no_gemini_user: bool,
 }
 
 pub fn managed_dir() -> PathBuf {
@@ -47,16 +50,20 @@ impl Env {
         home: Option<PathBuf>,
         claude_dir: Option<PathBuf>,
         codex_home: Option<PathBuf>,
+        gemini_home: Option<PathBuf>,
     ) -> Self {
         let (no_claude_user, no_codex_user) = (claude_dir.is_none(), codex_home.is_none());
+        let no_gemini_user = gemini_home.is_none();
         let home = home.unwrap_or_else(|| PathBuf::from("/nonexistent"));
         Self {
             claude_dir: claude_dir.unwrap_or_else(|| home.join(".claude")),
             codex_home: codex_home.unwrap_or_else(|| home.join(".codex")),
+            gemini_home: gemini_home.unwrap_or_else(|| home.join(".gemini/antigravity-cli")),
             managed_dir: managed_dir(),
             state_dir: None,
             no_claude_user,
             no_codex_user,
+            no_gemini_user,
             home,
         }
     }
@@ -65,7 +72,16 @@ impl Env {
         let (missing, var) = match kind {
             SessionKind::Claude => (self.no_claude_user, "CLAUDE_CONFIG_DIR"),
             SessionKind::Codex => (self.no_codex_user, "CODEX_HOME"),
-            SessionKind::Gemini | SessionKind::Shell => return Ok(()),
+            SessionKind::Gemini => {
+                return match self.no_gemini_user {
+                    true => Err(
+                        "the hub runs with no HOME set: there is no agy settings file to write"
+                            .into(),
+                    ),
+                    false => Ok(()),
+                };
+            }
+            SessionKind::Shell => return Ok(()),
         };
         if missing {
             return Err(format!(
@@ -316,7 +332,16 @@ impl Runtime {
             .into_iter()
             .map(serde_json::Value::String)
             .collect(),
-            SessionKind::Gemini | SessionKind::Shell => Vec::new(),
+            SessionKind::Gemini => synth::gemini::propose(
+                request,
+                &folder.anchors(&self.env, claude::File::Local),
+                folder.repo(),
+            )
+            .rules
+            .into_iter()
+            .map(|c| serde_json::Value::String(c.text))
+            .collect(),
+            SessionKind::Shell => Vec::new(),
         };
         self.journal.append(&journal::Entry {
             at: chrono::Utc::now().timestamp(),
@@ -423,6 +448,8 @@ pub struct Pending {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub codex: Option<synth::codex::Proposal>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub gemini: Option<synth::gemini::Proposal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub decision: Option<Decision>,
 }
 
@@ -443,6 +470,8 @@ pub struct View {
     pub claude: ClaudeView,
     pub codex: codex::View,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub gemini: Option<claude::Source>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<Pending>,
 }
 
@@ -456,9 +485,22 @@ pub fn pending_view(
     let anchors = folder.anchors(env, claude::File::Local);
     let summary = request.summary();
     match request.agent {
-        SessionKind::Gemini | SessionKind::Shell => Pending {
+        SessionKind::Gemini => Pending {
+            gemini: Some(synth::gemini::propose(&request, &anchors, folder.repo())),
+            decision: Some(gemini::decide(
+                &gemini::source(env, &anchors),
+                &request.target,
+                &anchors,
+            )),
             codex: None,
             claude: None,
+            summary,
+            request,
+        },
+        SessionKind::Shell => Pending {
+            codex: None,
+            claude: None,
+            gemini: None,
             decision: None,
             summary,
             request,
@@ -466,6 +508,7 @@ pub fn pending_view(
         SessionKind::Codex => Pending {
             codex: Some(synth::codex::propose(&request, &anchors, folder.repo())),
             claude: None,
+            gemini: None,
             decision: None,
             summary,
             request,
@@ -481,6 +524,7 @@ pub fn pending_view(
             Pending {
                 claude: Some(proposal),
                 codex: None,
+                gemini: None,
                 decision: Some(decision),
                 summary,
                 request,

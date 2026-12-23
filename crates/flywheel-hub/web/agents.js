@@ -194,12 +194,19 @@ window.FwHubAgents = (() => {
         : ""),
     },
     replies: { bullet: /^ {2}(?=\S)/, tool: null, matchedOnly: true },
-    rules: null,
+    rules: {
+      field: "Rule",
+      placeholder: "command(cargo test)",
+      empty: "Write a rule: command(words), write_file(/path), read_url(host) or mcp(server/tool).",
+      confirmUser: true,
+      files: [["user", "user: agy's settings.json (every project)"]],
+      text: (candidate) => candidate.text,
+      body: (rules) => ({ agent: "gemini", rules }),
+    },
     sessionName: "gemini",
     blankRedraw: true,
     estimatesCost: true,
     noEndsTurn: true,
-    noRules: "The hub writes no permission rules for Gemini: agy keeps them in your own settings.json. Allow once, or pick an always option in agy's own dialog.",
   };
 
   const list = [claude, codex, gemini];

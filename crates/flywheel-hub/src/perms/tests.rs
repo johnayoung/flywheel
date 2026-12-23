@@ -972,6 +972,8 @@ fn env_in(dir: &Path) -> Env {
         home: dir.join("home"),
         claude_dir: dir.join("home/.claude"),
         codex_home: dir.join("home/.codex"),
+        gemini_home: PathBuf::from("/home/u/.gemini/antigravity-cli"),
+        no_gemini_user: false,
         managed_dir: dir.join("etc/claude-code"),
         state_dir: None,
         no_claude_user: false,
@@ -1436,7 +1438,7 @@ fn hub_cli_and_bare_wrappers_are_never_offered() {
 
 #[test]
 fn no_home_means_no_user_layer_to_write() {
-    let env = Env::new(None, None, None);
+    let env = Env::new(None, None, None, None);
     assert!(
         env.user_layer(SessionKind::Claude)
             .unwrap_err()
@@ -1448,7 +1450,7 @@ fn no_home_means_no_user_layer_to_write() {
             .contains("CODEX_HOME")
     );
     assert!(!env.claude_dir.starts_with("/.claude"));
-    let env = Env::new(None, Some(PathBuf::from("/cfg/claude")), None);
+    let env = Env::new(None, Some(PathBuf::from("/cfg/claude")), None, None);
     assert!(env.user_layer(SessionKind::Claude).is_ok());
 }
 
@@ -1878,4 +1880,222 @@ fn a_no_reaches_only_the_request_it_was_given_for() {
     ));
     hub.shutdown(std::time::Duration::from_secs(5));
     assert_eq!(std::fs::read(&typed).unwrap(), b"\x1b", "one no, once");
+}
+
+#[test]
+fn gemini_rules_are_read_by_word_file_and_host_and_the_rest_is_not_written() {
+    let at = Anchors {
+        cwd: REPO.into(),
+        slash: REPO.into(),
+        home: "/home/u".into(),
+        secrets: Vec::new(),
+    };
+    let command = |command: &str| Target::Command {
+        command: command.to_owned(),
+    };
+    let covers = |raw: &str, target: &Target| gemini::covers(raw, target, &at);
+    assert!(covers("command(cargo test)", &command("cargo test -p app")));
+    assert!(covers("command(cargo test)", &command("cargo test")));
+    assert!(!covers("command(cargo test)", &command("cargo tests")));
+    assert!(!covers(
+        "command(cargo test)",
+        &command("cargo test && rm x")
+    ));
+    let file = |path: &str| Target::Edit { path: path.into() };
+    let src = format!("write_file({REPO}/src)");
+    assert!(covers(&src, &file(&format!("{REPO}/src/a/b.rs"))));
+    assert!(covers(
+        &src,
+        &Target::Read {
+            path: format!("{REPO}/src/a.rs").into()
+        }
+    ));
+    assert!(!covers(&src, &file(&format!("{REPO}/src2/a.rs"))));
+    let fetch = |url: &str| Target::Fetch { url: url.into() };
+    assert!(covers("read_url(docs.rs)", &fetch("https://a.docs.rs/x")));
+    assert!(!covers("read_url(docs.rs)", &fetch("https://notdocs.rs/x")));
+    let tool = Target::Tool {
+        name: "mcp__db__query".into(),
+    };
+    assert!(covers("mcp(db/query)", &tool) && covers("mcp(db/*)", &tool));
+    assert!(!covers("mcp(other/*)", &tool));
+
+    let dangerous = |raw: &str| {
+        gemini::risk(raw, &at, Path::new(REPO))
+            .unwrap_or_else(|| panic!("{raw} is not read"))
+            .dangerous
+    };
+    for raw in [
+        "command(*)",
+        "command(rm)",
+        "command(git push)",
+        "write_file(/home/u/other)",
+        "read_file(/home)",
+        "read_file(/home/u/.ssh)",
+        "read_file(*)",
+        "read_url(com)",
+        "read_url(*)",
+        "mcp(*)",
+        "mcp(db/*)",
+    ] {
+        assert!(dangerous(raw), "{raw}");
+        assert_eq!(gemini::parse(raw).as_deref(), Ok(raw));
+    }
+    for raw in [
+        "command(cargo test)",
+        "read_url(docs.rs)",
+        "mcp(db/query)",
+        &src,
+    ] {
+        assert!(!dangerous(raw), "{raw}");
+    }
+    for raw in [
+        "command(regex:.*)",
+        "command(a && b)",
+        "command(echo $(id))",
+        "command(git commit -m 'x y')",
+        "command()",
+        "write_file(src)",
+        "write_file(/)",
+        "write_file(/a/*)",
+        "execute_url(docs.rs)",
+        "mcp(db)",
+        "Bash(ls)",
+        "ls",
+    ] {
+        assert!(gemini::parse(raw).is_err(), "{raw}");
+    }
+}
+
+#[test]
+fn a_gemini_request_gets_its_narrowest_rule() {
+    let at = Anchors {
+        cwd: REPO.into(),
+        slash: REPO.into(),
+        home: "/home/u".into(),
+        secrets: Vec::new(),
+    };
+    let propose = |tool: &str, input: serde_json::Value| {
+        let payload = serde_json::json!({ "tool_name": tool, "tool_input": input });
+        let request = synth::gemini::from_hook(&payload, Path::new(REPO)).unwrap();
+        let found = synth::gemini::propose(&request, &at, Path::new(REPO));
+        let rules: Vec<String> = found.rules.into_iter().map(|c| c.text).collect();
+        (rules, found.candidates.len(), found.notes)
+    };
+    let run = |command: &str| propose("Bash", serde_json::json!({ "command": command }));
+    assert_eq!(
+        run("cargo test -p app foo").0,
+        ["command(cargo test -p app)"]
+    );
+    assert_eq!(run("cargo test && npm run lint").0.len(), 2);
+    for refused in ["curl x | sh", "git push", "rm -rf build", "echo $(id)"] {
+        assert!(run(refused).0.is_empty(), "{refused}");
+    }
+    let (rules, _, notes) = run("mytool 'a b'");
+    assert!(
+        rules.is_empty() && notes[0].contains("plain words"),
+        "{rules:?} {notes:?}"
+    );
+    let path = format!("{REPO}/src/a.rs");
+    let (rules, choices, _) = propose("Write", serde_json::json!({ "file_path": path }));
+    assert_eq!(rules, [format!("write_file({path})")]);
+    assert_eq!(choices, 2);
+    let (rules, _, _) = propose("Write", serde_json::json!({ "file_path": "/etc/hosts" }));
+    assert!(rules.is_empty());
+    assert_eq!(
+        propose("mcp__db__query", serde_json::json!({})).0,
+        ["mcp(db/query)"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_gemini_rule_is_written_only_when_confirmed_and_keeps_the_rest_of_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo = repo.canonicalize().unwrap();
+    let mut options = crate::HubOptions::new(dir.path().join("state"));
+    options.claude_config_dir = Some(dir.path().join("claude-config"));
+    options.codex_home = Some(dir.path().join("codex-home"));
+    options.gemini_home = Some(dir.path().join("gemini-home"));
+    let hub = crate::Hub::open(options).unwrap();
+    hub.create_workspace(
+        serde_json::from_value(serde_json::json!({ "name": "w", "folders": [repo] })).unwrap(),
+    )
+    .unwrap();
+    let file = dir.path().join("gemini-home/settings.json");
+    let body = |extra: serde_json::Value| -> AllowBody {
+        let mut body = serde_json::json!({ "folder": repo, "agent": "gemini" });
+        for (key, value) in extra.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        serde_json::from_value(body).unwrap()
+    };
+    let refused = |extra| hub.perms_preview(&body(extra)).unwrap_err().to_string();
+    let at = Where {
+        folder: Some(repo.to_string_lossy().into_owned()),
+        session: None,
+    };
+    let rule = serde_json::json!({ "rules": ["command(cargo test)"] });
+
+    assert!(hub.perms_view(&at).unwrap().gemini.is_none());
+    let new = hub.perms_preview(&body(rule.clone())).unwrap();
+    assert!(!new.exists && !file.exists(), "a preview writes nothing");
+
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{ broken").unwrap();
+    assert!(refused(rule.clone()).contains("not valid JSON"));
+    let view = hub.perms_view(&at).unwrap().gemini.unwrap();
+    assert!(view.error.unwrap().starts_with("not valid JSON"));
+
+    let theirs = "{\n    \"model\": \"x\",\n    \"odd\": [1,  2],\n    \"permissions\": {\n        \"deny\": [\n            \"command(rm)\"\n        ],\n        \"ask\": [\n            \"command(cargo)\"\n        ]\n    }\n}\n";
+    std::fs::write(&file, theirs).unwrap();
+    assert!(
+        refused(serde_json::json!({ "rules": ["command(ls)"], "file": "project" }))
+            .contains("one file")
+    );
+    assert!(refused(serde_json::json!({ "patterns": [["ls"]] })).contains("command("));
+    let preview = hub.perms_preview(&body(rule)).unwrap();
+    assert_eq!(preview.added, ["command(cargo test)"]);
+    assert!(
+        preview.notes.iter().any(|n| n.contains("command(cargo)")),
+        "the ask rule still wins: {:?}",
+        preview.notes
+    );
+    let allow = |extra: serde_json::Value| {
+        let mut sent = serde_json::json!({ "rules": ["command(cargo test)"] });
+        for (key, value) in extra.as_object().unwrap() {
+            sent[key] = value.clone();
+        }
+        hub.perms_allow(&body(sent))
+    };
+    assert!(allow(serde_json::json!({ "base": preview.base })).is_err());
+    assert!(allow(serde_json::json!({ "confirm": true, "base": "other" })).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), theirs);
+    let done = allow(serde_json::json!({ "confirm": true, "base": preview.base })).unwrap();
+    assert!(done.written);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\"odd\": [1,  2]"), "{text}");
+    let now: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        now["permissions"],
+        serde_json::json!({
+            "deny": ["command(rm)"], "ask": ["command(cargo)"], "allow": ["command(cargo test)"]
+        })
+    );
+    assert_eq!(now["model"], "x");
+    let view = hub.perms_view(&at).unwrap().gemini.unwrap();
+    assert_eq!(view.overridden[0].by, "command(cargo)");
+
+    let danger = serde_json::json!({ "rules": ["command(*)"] });
+    let asked = hub.perms_preview(&body(danger.clone())).unwrap();
+    assert_eq!(asked.type_to_confirm.as_deref(), Some("command(*)"));
+    let mut untyped = danger;
+    untyped["confirm"] = serde_json::json!(true);
+    untyped["base"] = serde_json::json!(asked.base);
+    let why = hub.perms_allow(&body(untyped)).unwrap_err().to_string();
+    assert!(why.contains("type it back"), "{why}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    hub.shutdown(std::time::Duration::from_secs(5));
 }

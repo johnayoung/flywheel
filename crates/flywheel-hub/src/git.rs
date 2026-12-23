@@ -1156,6 +1156,22 @@ pub fn linked_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>, String> {
     Ok(all.into_iter().skip(1).collect())
 }
 
+pub fn main_checkout_of(worktree: &WorktreeRef) -> Option<PathBuf> {
+    let main = |dir: &Path| match main_worktree(dir) {
+        Ok((main, false)) => Some(main),
+        Ok((_, true)) | Err(_) => None,
+    };
+    if worktree.path.canonical().ok()? != worktree.path {
+        return None;
+    }
+    let checkout = main(&worktree.repo)?;
+    let linked = linked_worktrees(&checkout)
+        .ok()?
+        .iter()
+        .any(|w| w.path.canonical().is_ok_and(|path| path == worktree.path));
+    (linked && main(&worktree.path).as_deref() == Some(checkout.as_path())).then_some(checkout)
+}
+
 pub fn linked_worktree_of(dir: &Path) -> Result<(PathBuf, String), String> {
     let git_dir = git(dir, &["rev-parse", "--path-format=absolute", "--git-dir"])
         .map_err(|_| format!("{} is not in a git repo", dir.display()))?;
@@ -1274,6 +1290,43 @@ mod tests {
         run(&repo, &["add", "README"]);
         run(&repo, &["commit", "-q", "-m", "init"]);
         repo.canonical().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_main_checkout_of_a_worktree_is_git_s_word_and_not_the_path_s() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = repo(tmp.path());
+        let made = |task: &str| {
+            let plan = plan(&repo, task, "", None).unwrap();
+            create(&repo, &plan).unwrap()
+        };
+        let one = made("one");
+        assert_eq!(main_checkout_of(&one), Some(repo.clone()));
+        let nested = WorktreeRef {
+            repo: one.path.clone(),
+            ..made("two")
+        };
+        assert_eq!(main_checkout_of(&nested), Some(repo.clone()));
+
+        let beside = one.path.with_file_name("beside");
+        std::fs::create_dir(&beside).unwrap();
+        run(&beside, &["init", "-q", "-b", "main"]);
+        let at = |path: &Path| WorktreeRef {
+            path: path.to_path_buf(),
+            ..one.clone()
+        };
+        assert_eq!(main_checkout_of(&at(&beside)), None);
+        assert_eq!(main_checkout_of(&at(&repo)), None);
+        assert_eq!(main_checkout_of(&at(&one.path.join("sub"))), None);
+
+        let link = one.path.with_file_name("link");
+        std::os::unix::fs::symlink(&one.path, &link).unwrap();
+        assert_eq!(main_checkout_of(&at(&link)), None);
+        std::fs::copy(one.path.join(".git"), beside.join("pointer")).unwrap();
+        std::fs::remove_dir_all(beside.join(".git")).unwrap();
+        std::fs::rename(beside.join("pointer"), beside.join(".git")).unwrap();
+        assert_eq!(main_checkout_of(&at(&beside)), None);
     }
 
     #[test]

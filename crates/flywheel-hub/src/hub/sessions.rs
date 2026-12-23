@@ -1,4 +1,4 @@
-use super::agents::Wiring;
+use super::agents::{Standing, Wiring};
 use super::{
     BADGE_AFTER_RUN, CompanionPaste, ConversationView, CreateSession, DEFAULT_COLS, DEFAULT_ROWS,
     Hub, HubError, HubEvent, KILL_GRACE, KindAvailability, LiveView, READY_TIMEOUT, RESUME_LATEST,
@@ -406,9 +406,13 @@ impl Hub {
     ) -> Result<SessionView, HubError> {
         let id = record.id.clone();
         super::labels::seed(&mut record);
+        let review_checkout = self.review_checkout(&record);
         let mut store = self.store();
-        let top_level = super::endings::is_top_level(&record, store.sessions());
-        let session = match self.spawn_pty(&record, cols, rows, resume, prompt, top_level) {
+        let standing = Standing {
+            top_level: super::endings::is_top_level(&record, store.sessions()),
+            review_checkout,
+        };
+        let session = match self.spawn_pty(&record, cols, rows, resume, prompt, &standing) {
             Ok(session) => session,
             Err(e) => {
                 self.board().untrack(&id);
@@ -705,7 +709,7 @@ impl Hub {
         rows: Option<u16>,
         resume: bool,
         prompt: Option<&str>,
-        top_level: bool,
+        standing: &Standing,
     ) -> Result<Arc<PtySession>, HubError> {
         if !record.cwd.is_dir() {
             return Err(StateError::Invalid(format!(
@@ -783,7 +787,7 @@ impl Hub {
             let hub_url = self.agent_url();
             let spec_author = record.labels.get(crate::labels::SPEC).map(String::as_str)
                 == Some(crate::labels::SPEC_AUTHOR);
-            let lead = (top_level && !spec_author)
+            let lead = (standing.top_level && !spec_author)
                 .then(|| self.tunables().lead_instructions)
                 .flatten();
             let resuming = self.wire_agent(
@@ -795,6 +799,7 @@ impl Hub {
                     secret: key.secret.expose(),
                     artifacts: artifacts.as_deref(),
                     lead: lead.as_deref(),
+                    review_checkout: standing.review_checkout.as_deref(),
                     spec_author,
                     resume,
                 },

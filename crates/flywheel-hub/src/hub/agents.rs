@@ -11,7 +11,7 @@ use crate::report::Report;
 use crate::state::SessionRecord;
 use crate::status::AgentStatus;
 use crate::telemetry::{Draft, What};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(super) struct Wiring<'a> {
@@ -21,8 +21,14 @@ pub(super) struct Wiring<'a> {
     pub secret: &'a str,
     pub artifacts: Option<&'a Path>,
     pub lead: Option<&'a str>,
+    pub review_checkout: Option<&'a Path>,
     pub spec_author: bool,
     pub resume: bool,
+}
+
+pub(super) struct Standing {
+    pub top_level: bool,
+    pub review_checkout: Option<PathBuf>,
 }
 
 fn options_of(record: &SessionRecord) -> AgentLaunch {
@@ -42,6 +48,13 @@ impl Hub {
             SessionKind::Codex => Ok(self.wire_codex(record, wiring, argv)),
             SessionKind::Gemini => self.wire_gemini(record, wiring, argv, env),
             SessionKind::Shell => Ok(wiring.resume),
+        }
+    }
+
+    pub(super) fn review_checkout(&self, record: &SessionRecord) -> Option<PathBuf> {
+        match record.kind {
+            SessionKind::Gemini => self.gemini_review_checkout(record),
+            SessionKind::Claude | SessionKind::Codex | SessionKind::Shell => None,
         }
     }
 

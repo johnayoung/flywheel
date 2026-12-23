@@ -1,3 +1,4 @@
+use super::agents::Standing;
 use super::{Hub, HubError, HubEvent, RestoreOutcome, SessionView, badge_key, forget};
 use crate::agent::SessionKind;
 use crate::restore::RestoreHow;
@@ -39,6 +40,8 @@ impl Hub {
         resume: bool,
     ) -> Result<SessionView, HubError> {
         let _sweep = crate::sweep::hold_artifacts(id);
+        let known = self.store().session(id)?.clone();
+        let review_checkout = self.review_checkout(&known);
         let mut store = self.store();
         let record = store.session(id)?.clone();
         if record.state.is_running() {
@@ -72,8 +75,11 @@ impl Hub {
             store.set_agent_session_id(id, &conversation)?;
             record.agent_session_id = Some(conversation);
         }
-        let top_level = super::endings::is_top_level(&record, store.sessions());
-        let session = self.spawn_pty(&record, cols, rows, resume, None, top_level)?;
+        let standing = Standing {
+            top_level: super::endings::is_top_level(&record, store.sessions()),
+            review_checkout,
+        };
+        let session = self.spawn_pty(&record, cols, rows, resume, None, &standing)?;
         let record = match store.mark_running(id) {
             Ok(record) => record,
             Err(e) => {
@@ -179,6 +185,11 @@ impl Hub {
         } else {
             (cwd, note)
         };
+        let fallback = (plan.how == RestoreHow::Shell).then_some(plan.command);
+        let mut relaunched = record.clone();
+        relaunched.fallback_command = fallback.clone();
+        relaunched.cwd = cwd.clone();
+        let review_checkout = self.review_checkout(&relaunched);
         let mut store = self.store();
         let workspace = store
             .workspace(&record.workspace_id)
@@ -190,11 +201,10 @@ impl Hub {
                 workspace.name
             ));
         }
-        let fallback = (plan.how == RestoreHow::Shell).then_some(plan.command);
-        let mut relaunched = record.clone();
-        relaunched.fallback_command = fallback.clone();
-        relaunched.cwd = cwd.clone();
-        let top_level = super::endings::is_top_level(&relaunched, store.sessions());
+        let standing = Standing {
+            top_level: super::endings::is_top_level(&relaunched, store.sessions()),
+            review_checkout,
+        };
         let session = self
             .spawn_pty(
                 &relaunched,
@@ -202,7 +212,7 @@ impl Hub {
                 None,
                 plan.how == RestoreHow::Resume,
                 None,
-                top_level,
+                &standing,
             )
             .map_err(|e| e.to_string())?;
         if let Err(e) = store.mark_restored(&record.id, fallback) {

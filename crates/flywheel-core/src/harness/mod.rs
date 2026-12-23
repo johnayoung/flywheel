@@ -2,6 +2,7 @@ mod attempt;
 mod iterate;
 mod ops;
 mod requires;
+mod spend;
 mod state;
 mod telemetry;
 #[cfg(test)]

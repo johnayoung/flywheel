@@ -88,7 +88,7 @@ Each execution attempt is recorded as an `Attempt` with:
 - `started_at` / `ended_at` — wall clock duration
 - `outcome` — one of: `succeeded`, `validation_failed`, `agent_error`, `cancelled`, `internal_error`, `recovered`
 - `agent_output`, `error` — context for debugging
-- `agent_context` — model id, model version, agent version, prompt-template hash; lets later analysis distinguish model swaps from regressions
+- `agent_context` — model id, model version, agent version, prompt-template hash; lets later analysis distinguish model swaps from regressions. While it runs, the harness adds `context_tokens` / `context_window` (latest context use the agent reported) and `cost_basis=estimated`
 - `run_id` — groups attempts within the same run
 
 Per-grader pass/fail detail lives in `grader_results`, keyed by `(run_id, attempt_number)`. Each row snapshots the grader's spec at run time and records its result, so the audit trail survives later task edits.

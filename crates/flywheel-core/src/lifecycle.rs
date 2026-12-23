@@ -239,6 +239,32 @@ pub fn estimate_mark(estimated: bool, usd: f64) -> &'static str {
     if estimated && usd > 0.0 { "~" } else { "" }
 }
 
+pub const CONTEXT_TOKENS: &str = "context_tokens";
+pub const CONTEXT_WINDOW: &str = "context_window";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextUse {
+    pub tokens: u64,
+    pub window: Option<u64>,
+}
+
+impl ContextUse {
+    pub fn percent(&self) -> Option<u64> {
+        let window = self.window.filter(|window| *window > 0)?;
+        Some((self.tokens as f64 / window as f64 * 100.0).round() as u64)
+    }
+}
+
+impl fmt::Display for ContextUse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.tokens)?;
+        match (self.window, self.percent()) {
+            (Some(window), Some(percent)) => write!(f, "/{window} ({percent}%)"),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attempt {
     pub number: u32,
@@ -294,6 +320,25 @@ impl Attempt {
             self.agent_context
                 .insert(COST_BASIS.to_owned(), COST_ESTIMATED.to_owned());
         }
+    }
+
+    pub fn context_use(&self) -> Option<ContextUse> {
+        let count = |key: &str| self.agent_context.get(key)?.parse::<u64>().ok();
+        Some(ContextUse {
+            tokens: count(CONTEXT_TOKENS)?,
+            window: count(CONTEXT_WINDOW),
+        })
+    }
+
+    pub fn set_context_use(&mut self, context: ContextUse) {
+        self.agent_context
+            .insert(CONTEXT_TOKENS.to_owned(), context.tokens.to_string());
+        match context.window {
+            Some(window) => self
+                .agent_context
+                .insert(CONTEXT_WINDOW.to_owned(), window.to_string()),
+            None => self.agent_context.remove(CONTEXT_WINDOW),
+        };
     }
 
     pub fn total_tokens(&self) -> u64 {

@@ -1,3 +1,4 @@
+use super::spend::Spend;
 use super::state::{AttemptError, Run, object, wait_shutdown};
 use super::telemetry::RunTelemetry;
 use super::{HarnessConfig, InvokeFn, RecoveryState};
@@ -261,9 +262,24 @@ struct ThresholdChecker {
     signal: RecoverySignal,
     attempt_number: u32,
     iteration_number: u32,
+    spend: Mutex<Spend>,
+    attempt: Attempt,
+    run: Arc<SteeringRun>,
 }
 
 impl ThresholdChecker {
+    fn spend(&self) -> std::sync::MutexGuard<'_, Spend> {
+        self.spend
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn save_spend(&self) {
+        let mut attempt = self.attempt.clone();
+        self.spend().record(&mut attempt);
+        self.run.save_running(&attempt);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, IterationWatch> {
         self.watch
             .lock()
@@ -331,6 +347,10 @@ impl ThresholdChecker {
     fn on_message(&self, msg: &Value) {
         self.telemetry
             .sdk_message(msg, self.attempt_number, self.iteration_number);
+        let spent = self.spend().observe(msg);
+        if spent {
+            self.save_spend();
+        }
         let kind = message_kind(msg);
         let mut touched = false;
         {
@@ -354,6 +374,10 @@ impl ThresholdChecker {
 
     fn on_context_reading(&self, reading: &Value) {
         self.lock().latest_sdk_reading = Some(reading.clone());
+        let moved = self.spend().read_context(reading);
+        if moved {
+            self.save_spend();
+        }
         self.check();
     }
 }
@@ -602,6 +626,9 @@ pub(super) async fn drive_iterations(
             signal: recovery_signal.clone(),
             attempt_number,
             iteration_number,
+            spend: Mutex::default(),
+            attempt: attempt.clone(),
+            run: steering_run.clone(),
         });
         let conversation_opened = Arc::new(AtomicBool::new(false));
         let on_message = {
@@ -667,6 +694,7 @@ pub(super) async fn drive_iterations(
         let mut transient_retries: u32 = 0;
         let iteration_result: Option<IterationResult> = loop {
             conversation_opened.store(false, Ordering::SeqCst);
+            checker.spend().begin_invocation();
             let result = run_invocation(
                 run,
                 invoker,
@@ -679,6 +707,17 @@ pub(super) async fn drive_iterations(
             .await;
             if conversation_opened.load(Ordering::SeqCst) {
                 recovery_state.resume_session = None;
+            }
+            let cut_short = match &result {
+                Err(_) => true,
+                Ok(result) => result.failure.as_ref().is_some_and(|failure| {
+                    [FAILURE_HARNESS_RECOVERY, FAILURE_OPERATOR_INTERRUPT]
+                        .contains(&failure.error_type.as_str())
+                }),
+            };
+            if cut_short {
+                checker.spend().record(attempt);
+                steering_run.save_running(attempt);
             }
             let result = result?;
             if let Some(failure) = &result.failure {
@@ -879,6 +918,7 @@ pub(super) async fn drive_iterations(
         if let Some(cost) = result.signals.total_cost_usd {
             attempt.add_cost(cost, result.signals.cost_estimated);
         }
+        checker.spend().record_context(attempt);
         attempt.last_activity_at = Some(run.now());
         let version = run.with_lifecycle(|lc| lc.version);
         run.store
@@ -961,6 +1001,25 @@ impl SteeringRun {
                 self.run_id,
                 super::store_error_type(&err)
             ),
+        }
+    }
+
+    fn save_running(&self, attempt: &Attempt) {
+        let version = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .version;
+        if let Err(err) = self
+            .store
+            .save_attempt(&self.run_id, attempt, Some(version))
+        {
+            eprintln!(
+                "flywheel: usage of run {} attempt {} not recorded: {}: {err}",
+                self.run_id,
+                attempt.number,
+                super::store_error_type(&err)
+            );
         }
     }
 

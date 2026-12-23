@@ -265,11 +265,13 @@ fn timeout_of(request: &RunRequest) -> Option<Duration> {
 }
 
 fn fill_estimated_cost(event: &mut AgentEvent, agent: &dyn RunningAgent) {
-    if event.kind != EventType::SessionFinished
-        || event
-            .payload
-            .get("total_cost_usd")
-            .is_some_and(|c| !c.is_null())
+    if !matches!(
+        event.kind,
+        EventType::SessionFinished | EventType::ContextUsage
+    ) || event
+        .payload
+        .get("total_cost_usd")
+        .is_some_and(|c| !c.is_null())
     {
         return;
     }

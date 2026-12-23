@@ -13,12 +13,12 @@ Desktop and phone alike, unless a cell says otherwise. Codex below 0.156.0 is re
 | Start | Claude Code | Codex | Gemini |
 |---|---|---|---|
 | Agent, model, first prompt | yes | yes | yes |
-| Effort at launch | no: Flywheel does not offer it | no: Flywheel does not offer it | yes (in the model's name) |
+| Effort at launch | yes | yes | yes (in the model's name) |
 | Permissions at launch | yes | yes | partial: agy's `plan` is not enforced; `read-only` is the hub's hook |
-| Default model per role (`sessions.worker_model`, `specs.models`) | yes | partial: Flywheel has one default for all roles (`agents.codex.model`) | partial: Flywheel has one default for all roles (`agents.gemini.model`) |
+| Default model per role (`sessions.worker_model`, `specs.models`; `agents.<agent>.worker_model`) | yes | yes | yes |
 | Several logins | yes | yes | no: agy has no supported way to choose a login |
 | Resume under another login | yes | no: Codex encrypts parts of a conversation for its login (never tried with two) | no: agy has one login |
-| Setup check (`fw hub doctor`) | partial: Flywheel checks neither sign-in nor a minimum version | yes | yes |
+| Setup check (`fw hub doctor`) | yes | yes | yes |
 | Update from the hub | yes | yes | yes |
 
 | Status | Claude Code | Codex | Gemini |
@@ -34,7 +34,7 @@ Desktop and phone alike, unless a cell says otherwise. Codex below 0.156.0 is re
 | Refuse one, and the turn goes on | partial: Flywheel's card takes only yes; refuse in the session or by the phone's buttons | partial: Codex's No ends the turn | partial: agy's No ends the turn |
 | Agent's own question | partial: Flywheel's card opens the session; the phone has buttons there | yes | yes |
 | `ask_operator` cards | yes | yes | yes |
-| Permission rules: view, always allow, suggestions | yes | partial: Codex has no per-file rule, only command prefixes | no: Flywheel writes none; agy's own dialog can |
+| Permission rules: view, always allow, suggestions | yes | partial: Codex has no per-file rule, only command prefixes | yes (agy keeps one file for every project) |
 
 | Context and cost | Claude Code | Codex | Gemini |
 |---|---|---|---|
@@ -50,7 +50,7 @@ Desktop and phone alike, unless a cell says otherwise. Codex below 0.156.0 is re
 | Hub tools: progress, ask, start, message, watch, hand off | yes | yes | yes |
 | Auto-handoff | yes | yes | yes |
 | Saved state and rulings after compaction | yes | yes | yes |
-| Compaction point set by the hub | yes | no: Flywheel leaves Codex's default | no: Flywheel sets none; whether agy can is unchecked |
+| Compaction point set by the hub | yes | yes | yes |
 | Resume, hub restart, upgrade | yes | yes | yes |
 | Queue, steer mid-turn, interrupt | yes | yes | yes |
 | Replies, commands, search | yes | yes | yes |
@@ -62,7 +62,7 @@ Desktop and phone alike, unless a cell says otherwise. Codex below 0.156.0 is re
 | Read-only reviewer | yes | yes | yes (the hub's hook: agy has no such mode) |
 | Loops, fan-out, templates | yes | yes | yes |
 | Specs: write, build | yes | yes | yes |
-| Spec author runs without your skills | yes | no: Flywheel does not use Codex's setting for it | no: agy can switch skills off in print mode only |
+| Spec author runs without your skills | yes | yes | no: agy can switch skills off in print mode only |
 | Flywheel's skills (`fw init`) | yes | yes | yes |
 
 ## Unattended runs

@@ -12,7 +12,6 @@ pub const TRAITS: Traits = Traits {
     conversation_keys: &["session_id"],
     preassigned_conversation: false,
     takes_account: false,
-    takes_hub_models: false,
     hooks_cover_turns: true,
     hooks_ask_permission: true,
     hooks_precede_dialogs: false,
@@ -47,6 +46,10 @@ pub const PERMISSION_MODES: &[&str] = &[
 ];
 
 pub const NO_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
+
+pub const COMPACT_ENV: &str = "AGY_CLI_AUTO_COMPACT_OVERRIDE";
+
+pub const COMPACT_LIMIT: &str = "400K";
 
 pub const TESTED_SINCE: (u32, u32, u32) = (1, 6, 2);
 
@@ -423,6 +426,12 @@ pub fn tools_screen(rows: &[String]) -> bool {
 }
 
 pub(super) fn check_launch(launch: &AgentLaunch) -> Result<(), String> {
+    if launch.effort.is_some() {
+        return Err(
+            "Gemini's effort is the end of its model's name (gemini-4-hydrogen-high): pick that model"
+                .into(),
+        );
+    }
     if launch.approval.is_some() || launch.sandbox.is_some() {
         return Err(
             "an approval policy and a sandbox are Codex's; Gemini takes a permission mode".into(),

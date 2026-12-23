@@ -1,6 +1,6 @@
 use super::{CreateSession, Hub, HubError, HubEvent, NewWorktree, SessionRef, SessionView};
-use crate::agent::{self, AgentLaunch, SessionKind};
-use crate::config::AgentStarts;
+use crate::agent::{self, AgentLaunch};
+use crate::config::{AgentStarts, ModelRole};
 use crate::git::WorktreeRef;
 use crate::state::{
     PendingStart, SessionRecord, SessionState, StartPolicy, StateError, WorktreeRequest, new_id,
@@ -21,6 +21,7 @@ pub struct AgentStart {
     pub worktree: Option<WorktreeRequest>,
     pub agent: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
     pub account: Option<String>,
     pub read_only: bool,
     pub top_level: bool,
@@ -122,16 +123,11 @@ fn over_limit(
 }
 
 pub(super) fn start_model(
-    kind: SessionKind,
     given: Option<&str>,
     top_level: bool,
     worker_model: Option<&str>,
 ) -> Option<String> {
-    trimmed(given).or_else(|| {
-        (!top_level && kind.traits().takes_hub_models)
-            .then(|| trimmed(worker_model))
-            .flatten()
-    })
+    trimmed(given).or_else(|| (!top_level).then(|| trimmed(worker_model)).flatten())
 }
 
 pub(super) fn trimmed(value: Option<&str>) -> Option<String> {
@@ -206,10 +202,9 @@ impl Hub {
         mut request: CreateSession,
     ) -> Result<SessionView, HubError> {
         if let Some(model) = start_model(
-            request.kind,
             request.launch.model.as_deref(),
             request.top_level,
-            self.tunables().worker_model.as_deref(),
+            self.tunables().role_model(request.kind, ModelRole::Worker),
         ) {
             request.launch.model = Some(model);
         }
@@ -271,10 +266,31 @@ impl Hub {
         if start.read_only {
             choice.launch = AgentLaunch {
                 model: choice.launch.model.take(),
+                effort: choice.launch.effort.take(),
                 ..AgentLaunch::reviewer(choice.kind)
             };
         }
         Ok(choice)
+    }
+
+    fn start_launch(
+        &self,
+        choice: &super::choice::Choice,
+        start: &AgentStart,
+    ) -> Result<AgentLaunch, HubError> {
+        let mut launch = choice.launch.clone();
+        if let Some(model) = start_model(
+            start.model.as_deref(),
+            start.top_level,
+            self.tunables().role_model(choice.kind, ModelRole::Worker),
+        ) {
+            launch.set_model(model);
+        }
+        if let Some(effort) = trimmed(start.effort.as_deref()) {
+            launch.effort = Some(effort);
+            launch = launch.validated(choice.kind).map_err(refused)?;
+        }
+        Ok(launch)
     }
 
     pub fn agent_start(
@@ -299,6 +315,7 @@ impl Hub {
         }
         let choice = self.choice_for(&from, &start)?;
         self.quota_gate(choice.kind, choice.account.as_deref())?;
+        let launch = self.start_launch(&choice, &start)?;
         let name = trimmed(Some(&start.name))
             .ok_or_else(|| refused("give the new session a short name"))?;
         let name = validate_name(&name)?;
@@ -336,15 +353,6 @@ impl Hub {
             }),
             None => None,
         };
-        let mut launch = choice.launch;
-        if let Some(model) = start_model(
-            choice.kind,
-            start.model.as_deref(),
-            start.top_level,
-            self.tunables().worker_model.as_deref(),
-        ) {
-            launch.model = Some(model);
-        }
         let pending = PendingStart {
             id: new_id(),
             workspace_id: workspace.id.clone(),
@@ -1087,15 +1095,7 @@ impl Hub {
             .as_ref()
             .and_then(|w| trimmed(Some(&w.task)))
             .unwrap_or_else(|| name.clone());
-        let mut launch = choice.launch;
-        if let Some(model) = start_model(
-            choice.kind,
-            start.model.as_deref(),
-            start.top_level,
-            self.tunables().worker_model.as_deref(),
-        ) {
-            launch.model = Some(model);
-        }
+        let launch = self.start_launch(&choice, start)?;
         let mut body = serde_json::json!({
             "origin": origin,
             "kind": choice.kind.as_str(),
@@ -1268,27 +1268,23 @@ mod tests {
     use crate::agent::SessionKind;
 
     #[test]
-    fn worker_model_fills_only_a_claude_worker_given_no_model() {
-        let claude = SessionKind::Claude;
+    fn worker_model_fills_only_a_worker_given_no_model() {
+        let model = |given, top_level, role| start_model(given, top_level, role);
         assert_eq!(
-            start_model(claude, None, false, Some("sonnet")).as_deref(),
+            model(None, false, Some("sonnet")).as_deref(),
             Some("sonnet")
         );
         assert_eq!(
-            start_model(claude, Some(" opus "), false, Some("sonnet")).as_deref(),
+            model(Some(" opus "), false, Some("sonnet")).as_deref(),
             Some("opus")
         );
-        assert_eq!(start_model(claude, None, true, Some("sonnet")), None);
+        assert_eq!(model(None, true, Some("sonnet")), None);
         assert_eq!(
-            start_model(claude, Some("haiku"), true, Some("sonnet")).as_deref(),
+            model(Some("haiku"), true, Some("sonnet")).as_deref(),
             Some("haiku")
         );
-        assert_eq!(start_model(claude, None, false, None), None);
-        assert_eq!(start_model(claude, None, false, Some(" ")), None);
-        assert_eq!(
-            start_model(SessionKind::Codex, None, false, Some("sonnet")),
-            None
-        );
+        assert_eq!(model(None, false, None), None);
+        assert_eq!(model(None, false, Some(" ")), None);
     }
 
     fn record(id: &str, opened_by: Option<&str>, running: bool) -> SessionRecord {

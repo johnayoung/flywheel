@@ -147,5 +147,5 @@ ntfy-compatible POST when an agent becomes **blocked** or **done**. Config: [hub
 
 `fw hub doctor`: `ok | info | warn | FAIL` per finding, each with a `fix:`; read-only.
 
-Checks: `fw` / `flywheel` on PATH (a script or other program: FAIL; another build: warn), the running `hub`'s version, `claude` / `codex` / `agy` and `claude hooks` / `codex hooks` (missing, no `--version`, too old, hooks refused), `codex login`, each per login, `gemini setup` (version, sign-in, first run),
+Checks: `fw` / `flywheel` on PATH (a script or other program: FAIL; another build: warn), the running `hub`'s version, `claude` / `codex` / `agy` and `claude hooks` / `codex hooks` (missing, no `--version`, too old, hooks refused), `codex login`, each per login, `claude setup` (version, sign-in), `gemini setup` (also first run),
 state dir and secrets (owner, 0700 / 0600), config files (`fw hub config check`), `recordings` (90%: info, past `dir_cap`: warn), `port`, `tailscale`, `browser`, `systemd` (linger, WSL, unit `Type`), `clock`, `disk` (< 2 GiB warn, < 512 MiB FAIL).

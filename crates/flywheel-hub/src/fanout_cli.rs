@@ -97,6 +97,10 @@ struct NewArgs {
     /// candidates must not change: changing it fails them.
     #[arg(long, value_name = "PATH")]
     protect: Vec<String>,
+    /// Claude and Codex agents: how hard the model thinks (low, medium,
+    /// high, xhigh, max; Codex also ultra). Gemini's is in its model's name.
+    #[arg(long, value_name = "LEVEL")]
+    effort: Option<String>,
     /// Claude agents: --permission-mode.
     #[arg(long, value_name = "MODE")]
     permission_mode: Option<String>,
@@ -379,6 +383,7 @@ fn agent_spec(raw: &str, args: &NewArgs) -> Result<Value, String> {
     };
     let options = AgentLaunch {
         model: None,
+        effort: args.effort.clone(),
         permission_mode: match agent {
             SessionKind::Gemini => args.gemini_mode.clone(),
             SessionKind::Claude | SessionKind::Codex | SessionKind::Shell => {

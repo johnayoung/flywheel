@@ -1,4 +1,6 @@
 use super::*;
+use crate::perms::gemini as rules;
+use crate::util::shell_quote;
 
 pub fn from_hook(payload: &serde_json::Value, cwd: &Path) -> Option<Request> {
     let claude = claude::from_hook(payload, cwd)?;
@@ -100,6 +102,117 @@ pub fn from_screen(rows: &[String], cwd: &Path) -> Option<Request> {
             )
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Candidate {
+    pub text: String,
+    pub kind: &'static str,
+    pub risk: Risk,
+    pub sentence: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Proposal {
+    pub rules: Vec<Candidate>,
+    pub candidates: Vec<Candidate>,
+    pub notes: Vec<String>,
+}
+
+pub fn candidate(
+    raw: &str,
+    kind: &'static str,
+    anchors: &Anchors,
+    repo: &Path,
+) -> Result<Candidate, String> {
+    let text = rules::parse(raw)?;
+    let (Some(risk), Some(sentence)) = (
+        rules::risk(&text, anchors, repo),
+        rules::describe(&text, anchors),
+    ) else {
+        return Err(format!("{text:?}: the hub cannot tell what this covers"));
+    };
+    Ok(Candidate {
+        text,
+        kind,
+        risk,
+        sentence,
+    })
+}
+
+fn propose_command(request: &Request, anchors: &Anchors, repo: &Path) -> Proposal {
+    let found = super::codex::propose(request, anchors, repo);
+    let as_rules = |list: Vec<super::codex::Candidate>| -> Vec<Candidate> {
+        list.into_iter()
+            .filter_map(|c| {
+                let words: Vec<String> = c.pattern.iter().map(|w| shell_quote(w)).collect();
+                let text = format!("command({})", words.join(" "));
+                candidate(&text, c.kind, anchors, repo).ok()
+            })
+            .collect()
+    };
+    let wanted = found.rules.len();
+    let mut proposal = Proposal {
+        rules: as_rules(found.rules),
+        candidates: as_rules(found.candidates),
+        notes: found.notes,
+    };
+    if proposal.rules.len() < wanted {
+        proposal.rules.clear();
+        proposal
+            .notes
+            .push("agy's rules hold plain words only, not these quotes: approve it once".into());
+    }
+    proposal
+}
+
+pub fn propose(request: &Request, anchors: &Anchors, repo: &Path) -> Proposal {
+    let mut proposal = Proposal::default();
+    let mut texts: Vec<(String, &'static str)> = Vec::new();
+    match &request.target {
+        Target::Command { .. } => return propose_command(request, anchors, repo),
+        Target::Edit { path } | Target::Read { path } => {
+            let action = if matches!(request.target, Target::Edit { .. }) {
+                "write_file"
+            } else {
+                "read_file"
+            };
+            texts.push((format!("{action}({})", path.display()), "file"));
+            if let Some(dir) = path.parent().filter(|dir| *dir != Path::new("/")) {
+                texts.push((format!("{action}({})", dir.display()), "dir"));
+            }
+        }
+        Target::Fetch { url } => match rule::url_host(url) {
+            Some(host) => texts.push((format!("read_url({host})"), "domain")),
+            None => proposal.notes.push("the URL has no host".into()),
+        },
+        Target::Tool { name } => {
+            match name
+                .strip_prefix("mcp__")
+                .and_then(|rest| rest.split_once("__"))
+            {
+                Some((server, tool)) => {
+                    texts.push((format!("mcp({server}/{tool})"), "tool"));
+                    texts.push((format!("mcp({server}/*)"), "server"));
+                }
+                None => proposal
+                    .notes
+                    .push(format!("agy has no allow rule for {name}: approve it once")),
+            }
+        }
+    }
+    proposal.candidates = texts
+        .iter()
+        .filter_map(|(text, kind)| candidate(text, kind, anchors, repo).ok())
+        .collect();
+    match proposal.candidates.first() {
+        Some(first) if !first.risk.dangerous => proposal.rules.push(first.clone()),
+        Some(_) => proposal
+            .notes
+            .push("no rule narrow enough to offer: only a typed confirmation writes one".into()),
+        None => {}
+    }
+    proposal
 }
 
 pub(crate) fn yes_key(options: &[String]) -> Option<&'static str> {

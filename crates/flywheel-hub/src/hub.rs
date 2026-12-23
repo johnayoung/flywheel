@@ -611,6 +611,7 @@ impl Hub {
                 .map(PathBuf::from),
             options.claude_config_dir.clone(),
             options.codex_home.clone(),
+            options.gemini_home.clone(),
         );
         let telemetry = Arc::new(crate::telemetry::Telemetry::open(
             &options.state_dir,

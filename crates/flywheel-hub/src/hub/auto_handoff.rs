@@ -1,6 +1,7 @@
 use super::endings::{DEFAULT_WAIT_MINUTES, controller, effective_owner};
 use super::starts::running_agent;
 use super::{Hub, HubError};
+use crate::agent::SessionKind;
 use crate::queue::ItemState;
 use crate::state::{AutoHandoff, EndMode, SessionRecord, SessionState, Successor};
 use crate::telemetry::event::ItemStatus;
@@ -229,8 +230,12 @@ impl Hub {
             else {
                 continue;
             };
-            let soft = effective_limit(config.soft_tokens, config.soft_pct, context.window);
-            let hard = effective_limit(config.hard_tokens, config.hard_pct, context.window);
+            let window = match record.kind {
+                SessionKind::Codex => context.window.min(self.codex_compact_limit()),
+                SessionKind::Claude | SessionKind::Gemini | SessionKind::Shell => context.window,
+            };
+            let soft = effective_limit(config.soft_tokens, config.soft_pct, window);
+            let hard = effective_limit(config.hard_tokens, config.hard_pct, window);
             if context.used < soft {
                 self.auto_handoffs().under(&record.id);
                 continue;

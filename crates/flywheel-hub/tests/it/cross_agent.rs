@@ -111,6 +111,11 @@ async fn each_agent_starts_each_other_one_with_its_own_defaults_and_no_wider_per
                 assert_eq!(has, expected(from, to), "{name}");
                 assert!(said.contains("It runs on"), "{said}");
             }
+            let env = as_agent(&hub, &view).env(None).await;
+            assert_eq!(
+                env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE").map(String::as_str),
+                (to == GEMINI).then_some("400K")
+            );
             let prompt = first_prompt(&hub, &view).await;
             assert!(prompt.contains("Goal: x"), "{prompt}");
             let preamble = &prompt[prompt.find("started this agent session").unwrap()..];
@@ -122,7 +127,7 @@ async fn each_agent_starts_each_other_one_with_its_own_defaults_and_no_wider_per
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_model_or_an_account_of_another_agent_is_refused_and_the_worker_model_stays_claudes() {
+async fn a_model_or_an_account_of_another_agent_is_refused_and_each_worker_model_is_its_agents() {
     let mut hub = trio().await;
     let mut tunables = hub.hub.tunables();
     tunables.worker_model = Some("sonnet".into());
@@ -170,6 +175,68 @@ async fn a_model_or_an_account_of_another_agent_is_refused_and_the_worker_model_
     assert_eq!(model(&lead, "over", json!("codex")).await, Value::Null);
     lead.ok(START, start(json!({"model": "my-own-model"})))
         .await;
+
+    let mut tunables = hub.hub.tunables();
+    tunables.agent_defaults.codex.model = Some("gpt-6.2-sol".into());
+    hub.hub.set_tunables(tunables.clone());
+    assert_eq!(
+        model(&lead, "fallback", json!("codex")).await,
+        "gpt-6.2-sol"
+    );
+    tunables.agent_defaults.codex_roles.worker = Some("gpt-6-luna".into());
+    tunables.agent_defaults.gemini_roles.worker = Some("gemini-4-neon-low".into());
+    hub.hub.set_tunables(tunables);
+    assert_eq!(model(&codex, "own", Value::Null).await, "gpt-6-luna");
+    assert_eq!(model(&lead, "role", json!("codex")).await, "gpt-6-luna");
+    assert_eq!(
+        model(&lead, "g", json!("gemini")).await,
+        "gemini-4-neon-low"
+    );
+    assert_eq!(model(&lead, "still", Value::Null).await, "sonnet");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_effort_goes_with_its_model_and_is_checked_for_its_agent() {
+    let mut hub = trio().await;
+    let own = json!({ "model": "opus", "effort": "xhigh" });
+    let lead = member(&mut hub, CLAUDE, "lead", own.clone()).await;
+    for (name, extra, has) in [
+        ("same", json!({}), own),
+        (
+            "less",
+            json!({"effort": "low"}),
+            json!({"model": "opus", "effort": "low"}),
+        ),
+        (
+            "other",
+            json!({"model": "haiku"}),
+            json!({"model": "haiku"}),
+        ),
+        (
+            "crossed",
+            json!({"agent": "codex", "effort": "ultra"}),
+            json!({"effort": "ultra", "approval": "on-request", "sandbox": "read-only"}),
+        ),
+    ] {
+        let mut args = json!({ "name": name, "prompt": "Goal: x" });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        lead.ok(START, args).await;
+        let view = hub.named(name).await.expect("it started");
+        assert_eq!(view["launch"], has, "{name}");
+    }
+    for (args, names) in [
+        (json!({"effort": "ultra"}), "xhigh"),
+        (json!({"agent": "gemini", "effort": "high"}), "model's name"),
+    ] {
+        let mut start = json!({ "name": "w", "prompt": "Goal: x" });
+        for (key, value) in args.as_object().unwrap() {
+            start[key] = value.clone();
+        }
+        let (error, said) = lead.tool(START, start).await;
+        assert!(error && said.contains(names), "{said}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

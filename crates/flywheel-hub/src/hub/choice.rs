@@ -40,7 +40,7 @@ impl Hub {
             if named.is_some() || kind != claude || asker != claude {
                 crossing::check_model(kind, model).map_err(refused)?;
             }
-            launch.model = Some(model.clone());
+            launch.set_model(model.clone());
         }
         let account = match wanted.account.map(str::trim).filter(|a| !a.is_empty()) {
             Some(asked) => self.login_named(kind, asked)?,

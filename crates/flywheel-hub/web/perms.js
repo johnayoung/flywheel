@@ -186,7 +186,16 @@ window.FwHubPerms = function (ctx) {
     );
   }
 
-  const SECTIONS = { claude: claudeSection, codex: codexSection };
+  function geminiSection(source) {
+    return el(
+      "section",
+      { className: "pm-sec" },
+      el("h3", { className: "field-label", textContent: "Gemini · one file for every project · deny > ask > allow" }),
+      el("ol", { className: "pm-sources" }, sourceRow(source)),
+    );
+  }
+
+  const SECTIONS = { claude: claudeSection, codex: codexSection, gemini: geminiSection };
 
   function pendingCard(pending, where) {
     const proposal = pending[pending.request.agent] || {};
@@ -244,8 +253,6 @@ window.FwHubPerms = function (ctx) {
     const view = await load(where);
     if (!view) return;
     const title = view.session ? view.session.name : basename(view.folder);
-    const agent = Agents.of(view.session && view.session.kind);
-    const ruled = !agent || !!agent.rules;
     const suggest = el("section", { className: "pm-sec" }, el("p", { className: "pm-note", textContent: "Reading the request journal…" }));
     sheet(
       "permissions",
@@ -254,15 +261,14 @@ window.FwHubPerms = function (ctx) {
       el(
         "div",
         { className: "pm-body" },
-        ruled ? null : el("p", { className: "pm-note", textContent: agent.noRules }),
         view.pending ? pendingCard(view.pending, where) : null,
         Agents.list.map(({ kind }) => (SECTIONS[kind] && view[kind] ? SECTIONS[kind](view[kind], where) : null)),
         suggest,
       ),
       [
-        ruled ? el("button", { type: "button", className: "slab ghost", textContent: "Add a rule…", onclick: () => openAllow(where, null, null) }) : null,
+        el("button", { type: "button", className: "slab ghost", textContent: "Add a rule…", onclick: () => openAllow(where, null, null) }),
         closeButton(),
-      ].filter(Boolean),
+      ],
     );
     suggestions(where, suggest);
   }
@@ -285,7 +291,7 @@ window.FwHubPerms = function (ctx) {
     const rules = agent.rules;
     const textOf = rules.text;
     let candidates = (proposal.candidates || []).map((c) => ({ text: textOf(c), kind: c.kind, risk: c.risk, sentence: c.sentence }));
-    const defaults = (proposal.rules || []).map((r) => (typeof r === "string" ? r : r.pattern.join(" ")));
+    const defaults = (proposal.rules || []).map((r) => (typeof r === "string" ? r : textOf(r)));
     if (suggestion) candidates = suggestion.rules.map((r) => ({ text: textOf(r), kind: "suggested", risk: r.risk, sentence: r.sentence }));
     const multi = defaults.length > 1;
     const pick = { rules: multi ? defaults : defaults.slice(0, 1) };
@@ -460,7 +466,7 @@ window.FwHubPerms = function (ctx) {
       ),
       [back, offWhy, ok],
     );
-    userOk.closest("label").hidden = true;
+    userOk.closest("label").hidden = fileSelect.value !== "user";
     run();
   }
 

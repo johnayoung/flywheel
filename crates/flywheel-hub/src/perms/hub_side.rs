@@ -1,6 +1,6 @@
 use super::{
-    Decision, Folder, Preview, RuleView, SessionInfo, View, claude, codex, edit, pending_view,
-    rule, sentence, synth,
+    Decision, Folder, Preview, RuleView, SessionInfo, View, claude, codex, edit, gemini,
+    pending_view, rule, sentence, synth,
 };
 use crate::agent::SessionKind;
 use crate::hub::{Hub, HubError};
@@ -54,9 +54,6 @@ pub struct AllowBody {
     #[serde(default)]
     pub request_key: Option<String>,
 }
-
-const NO_GEMINI_RULES: &str = "the hub writes no permission rules for Gemini: agy keeps them in \
-     your own settings.json. Allow once here, or choose an always option in agy's dialog";
 
 const MAX_RULES: usize = 8;
 pub const MAX_SUGGEST_DAYS: i64 = super::journal::KEEP_DAYS;
@@ -226,6 +223,10 @@ impl Hub {
             .as_ref()
             .and_then(|r| self.perms_request(r, &folder))
             .map(|request| pending_view(request, &folder, &env, &sources, managed_only));
+        let gemini = gemini::source(&env, &folder.anchors(&env, claude::File::Local));
+        let is_gemini = record
+            .as_ref()
+            .is_some_and(|r| r.kind == SessionKind::Gemini);
         let targets = [
             claude::File::Local,
             claude::File::Project,
@@ -250,6 +251,7 @@ impl Hub {
                 targets,
             },
             codex,
+            gemini: (is_gemini || gemini.exists).then_some(gemini),
             pending,
         })
     }
@@ -296,7 +298,7 @@ impl Hub {
         .count();
         if given != 1 {
             return Err(invalid(
-                "give exactly one of rules (Claude), patterns (Codex rules), or setting + value (Codex)",
+                "give exactly one of rules (Claude, Gemini), patterns (Codex rules), or setting + value (Codex)",
             ));
         }
         let plan = match agent {
@@ -305,7 +307,7 @@ impl Hub {
             }
             SessionKind::Codex if !body.rules.is_empty() => {
                 return Err(invalid(
-                    "rules are Claude Code rules; Codex takes patterns or a setting",
+                    "rules are Claude Code's and Gemini's; Codex takes patterns or a setting",
                 ));
             }
             SessionKind::Claude | SessionKind::Codex if !body.patterns.is_empty() => {
@@ -314,7 +316,12 @@ impl Hub {
             SessionKind::Claude | SessionKind::Codex => {
                 Self::plan_codex_setting(body, &folder, &env)?
             }
-            SessionKind::Gemini => return Err(invalid(NO_GEMINI_RULES)),
+            SessionKind::Gemini if !body.rules.is_empty() => {
+                self.plan_gemini(body, &folder, &env, record.as_ref())?
+            }
+            SessionKind::Gemini => {
+                return Err(invalid("Gemini takes rules, e.g. command(cargo test)"));
+            }
             SessionKind::Shell => return Err(invalid("a shell has no permission rules")),
         };
         Ok((plan, folder, record))
@@ -432,6 +439,111 @@ impl Hub {
             preview,
             new_text,
             tools,
+        })
+    }
+
+    fn plan_gemini(
+        &self,
+        body: &AllowBody,
+        folder: &Folder,
+        env: &super::Env,
+        record: Option<&SessionRecord>,
+    ) -> Result<Plan, HubError> {
+        if body.rules.len() > MAX_RULES {
+            return Err(invalid(format!("at most {MAX_RULES} rules at once")));
+        }
+        if let Some(other) = body.file.as_deref().filter(|f| *f != gemini::USER_FILE) {
+            return Err(invalid(format!(
+                "agy has no {other} settings file: its rules are in one file, user"
+            )));
+        }
+        env.user_layer(SessionKind::Gemini).map_err(invalid)?;
+        let anchors = folder.anchors(env, claude::File::Local);
+        let mut views = Vec::new();
+        for raw in &body.rules {
+            let c = synth::gemini::candidate(raw, "custom", &anchors, folder.repo())
+                .map_err(invalid)?;
+            views.push(RuleView {
+                rule: c.text,
+                risk: c.risk,
+                sentence: c.sentence,
+            });
+        }
+        let dangerous: Vec<&RuleView> = views.iter().filter(|v| v.risk.dangerous).collect();
+        if dangerous.len() > 1 {
+            return Err(invalid(
+                "write dangerous rules one at a time (each is typed to confirm)",
+            ));
+        }
+        let rules: Vec<String> = views.iter().map(|v| v.rule.clone()).collect();
+        let (old, new_text, added) = gemini::plan(env, &rules).map_err(invalid)?;
+        let source = gemini::source(env, &anchors);
+        let mut notes = Vec::new();
+        if added.is_empty() {
+            notes.push("every rule is already in this file".to_owned());
+        }
+        notes.extend(
+            added
+                .iter()
+                .filter_map(|raw| gemini::overriding(&source, raw, &anchors))
+                .map(|o| o.text()),
+        );
+        if let Some(request) = record.and_then(|r| self.perms_request(r, folder)) {
+            if !rules
+                .iter()
+                .any(|r| gemini::covers(r, &request.target, &anchors))
+            {
+                notes.push(
+                    "these rules do not cover the request the agent is blocked on".to_owned(),
+                );
+            }
+            let decision = gemini::decide(&source, &request.target, &anchors);
+            if matches!(decision.outcome, "deny" | "ask") {
+                notes.push(format!(
+                    "{}: the allow rule will not stop the prompt",
+                    decision.text
+                ));
+            }
+        }
+        notes.push(
+            "agy reads its settings when it starts: a running session goes on asking".to_owned(),
+        );
+        let shown: Vec<String> = views
+            .iter()
+            .filter(|v| added.contains(&v.rule))
+            .map(|v| v.sentence.clone())
+            .collect();
+        let path = env.gemini_home.join("settings.json");
+        let preview = Preview {
+            agent: SessionKind::Gemini,
+            file: gemini::USER_FILE.to_owned(),
+            diff: edit::unified_diff(
+                &path.display().to_string(),
+                old.as_deref().unwrap_or(""),
+                &new_text,
+            ),
+            base: claude::digest(old.as_deref()),
+            exists: old.is_some(),
+            path,
+            warning: Some(
+                "agy has one settings file: the rule applies in every project on this machine"
+                    .to_owned(),
+            ),
+            type_to_confirm: dangerous.first().map(|v| v.rule.clone()),
+            sentence: sentence(&shown, "in every project on this machine"),
+            rules: views,
+            added,
+            notes,
+            ..Preview::default()
+        };
+        Ok(Plan {
+            preview,
+            new_text,
+            tools: rules
+                .iter()
+                .filter_map(|r| r.split_once('('))
+                .map(|(action, _)| action.to_owned())
+                .collect(),
         })
     }
 
@@ -898,6 +1010,15 @@ impl Hub {
                 .flat_map(|f| f.rules.iter())
                 .any(|r| pattern.starts_with(&r.pattern))
         };
+        let gemini = gemini::source(&env, &anchors);
+        let allowed_gemini = |wanted: &str| {
+            gemini
+                .allow
+                .iter()
+                .chain(&gemini.ask)
+                .chain(&gemini.deny)
+                .any(|have| gemini::subsumes(have, wanted, &anchors))
+        };
         let mut skipped = 0usize;
         let suggestions = self
             .perms()
@@ -911,7 +1032,10 @@ impl Hub {
                     Some(SessionKind::Codex) => {
                         words_of(r).is_some_and(|words| !allowed_codex(&words))
                     }
-                    Some(SessionKind::Gemini | SessionKind::Shell) | None => false,
+                    Some(SessionKind::Gemini) => {
+                        r.as_str().is_some_and(|rule| !allowed_gemini(rule))
+                    }
+                    Some(SessionKind::Shell) | None => false,
                 })
             });
         let mut out = Vec::new();
@@ -934,7 +1058,11 @@ impl Hub {
                         let c = synth::codex::candidate(words, "suggested", &anchors, folder.repo()).ok()?;
                         Some(json!({"pattern": c.pattern, "rule": c.text, "risk": c.risk, "sentence": c.sentence}))
                     }
-                    SessionKind::Gemini | SessionKind::Shell => None,
+                    SessionKind::Gemini => {
+                        let c = synth::gemini::candidate(r.as_str()?, "suggested", &anchors, folder.repo()).ok()?;
+                        Some(json!({"rule": c.text, "text": c.text, "risk": c.risk, "sentence": c.sentence}))
+                    }
+                    SessionKind::Shell => None,
                 })
                 .collect();
             if views.iter().any(|v| v["risk"]["dangerous"] == true) || views.is_empty() {

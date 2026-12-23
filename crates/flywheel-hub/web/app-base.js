@@ -581,6 +581,7 @@ const launcher = window.FwHubLauncher({
   agentDefaults: (kind) => ({
     model: settings.get(`agents.${kind}.model`, "") || "",
     ...Object.fromEntries(((window.FwHubAgents.of(kind) || {}).options || [])
+      .filter((o) => !o.row)
       .map((o) => [o.key, settings.get(`agents.${kind}.${o.key}`, "") || ""])),
   }),
   hubDefault: (id) => settings.hubDefault(id),

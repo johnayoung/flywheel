@@ -30,7 +30,6 @@ pub struct Traits {
     pub conversation_keys: &'static [&'static str],
     pub preassigned_conversation: bool,
     pub takes_account: bool,
-    pub takes_hub_models: bool,
     pub hooks_cover_turns: bool,
     pub hooks_ask_permission: bool,
     pub hooks_precede_dialogs: bool,
@@ -55,7 +54,6 @@ const SHELL: Traits = Traits {
     conversation_keys: &[],
     preassigned_conversation: false,
     takes_account: false,
-    takes_hub_models: false,
     hooks_cover_turns: false,
     hooks_ask_permission: false,
     hooks_precede_dialogs: false,
@@ -288,6 +286,8 @@ pub struct AgentLaunch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
@@ -309,6 +309,7 @@ impl AgentLaunch {
         };
         let launch = Self {
             model: clean(&self.model),
+            effort: clean(&self.effort),
             permission_mode: clean(&self.permission_mode),
             approval: clean(&self.approval),
             sandbox: clean(&self.sandbox),
@@ -324,10 +325,17 @@ impl AgentLaunch {
             SessionKind::Codex => codex::check_launch(&launch)?,
             SessionKind::Gemini => gemini::check_launch(&launch)?,
             SessionKind::Shell => {
-                return Err("a shell session takes no model or permission mode".into());
+                return Err("a shell session takes no model, effort or permission mode".into());
             }
         }
         Ok(launch)
+    }
+
+    pub fn set_model(&mut self, model: String) {
+        if self.model.as_ref() != Some(&model) {
+            self.effort = None;
+        }
+        self.model = Some(model);
     }
 
     pub fn args(&self, kind: SessionKind) -> Vec<String> {
@@ -655,6 +663,31 @@ mod tests {
                 .bypasses_permissions()
         );
         let refused = |launch: AgentLaunch, kind: SessionKind| launch.validated(kind).unwrap_err();
+        let effort = |level: &str| AgentLaunch {
+            effort: Some(level.into()),
+            ..AgentLaunch::default()
+        };
+        assert_eq!(
+            effort("xhigh").args(SessionKind::Claude),
+            ["--effort", "xhigh"]
+        );
+        assert_eq!(
+            effort("ultra").args(SessionKind::Codex),
+            ["-c", "model_reasoning_effort=\"ultra\""]
+        );
+        assert!(effort("xhigh").validated(SessionKind::Claude).is_ok());
+        assert!(refused(effort("ultra"), SessionKind::Claude).contains("xhigh"));
+        assert!(refused(effort("none\""), SessionKind::Codex).contains("ultra"));
+        assert!(refused(effort("high"), SessionKind::Gemini).contains("model"));
+        assert!(refused(effort("high"), SessionKind::Shell).contains("shell"));
+        let mut own = AgentLaunch {
+            model: Some("opus".into()),
+            ..effort("max")
+        };
+        own.set_model("opus".into());
+        assert_eq!(own.effort.as_deref(), Some("max"));
+        own.set_model("haiku".into());
+        assert_eq!(own.effort, None, "an effort goes with its model");
         let model = |m: &str| AgentLaunch {
             model: Some(m.into()),
             ..AgentLaunch::default()

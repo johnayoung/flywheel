@@ -97,16 +97,25 @@ impl Default for SpecModels {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpecRole {
+pub enum ModelRole {
+    Worker,
     Spec,
     Build,
 }
 
-impl SpecModels {
-    pub fn of(&self, role: SpecRole) -> &str {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RoleModels {
+    pub worker: Option<String>,
+    pub spec: Option<String>,
+    pub build: Option<String>,
+}
+
+impl RoleModels {
+    fn of(&self, role: ModelRole) -> Option<&str> {
         match role {
-            SpecRole::Spec => &self.spec,
-            SpecRole::Build => &self.build,
+            ModelRole::Worker => self.worker.as_deref(),
+            ModelRole::Spec => self.spec.as_deref(),
+            ModelRole::Build => self.build.as_deref(),
         }
     }
 }
@@ -201,6 +210,9 @@ pub struct CodexDefaults {
     pub model: Option<String>,
     pub approval: Option<String>,
     pub sandbox: Option<String>,
+    pub worker_model: Option<String>,
+    pub spec_model: Option<String>,
+    pub build_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -208,6 +220,9 @@ pub struct CodexDefaults {
 pub struct GeminiDefaults {
     pub model: Option<String>,
     pub permission_mode: Option<String>,
+    pub worker_model: Option<String>,
+    pub spec_model: Option<String>,
+    pub build_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -448,6 +463,8 @@ pub struct AgentDefaults {
     pub claude: AgentLaunch,
     pub codex: AgentLaunch,
     pub gemini: AgentLaunch,
+    pub codex_roles: RoleModels,
+    pub gemini_roles: RoleModels,
 }
 
 impl AgentDefaults {
@@ -468,6 +485,7 @@ impl AgentDefaults {
         };
         AgentLaunch {
             model: pick(&launch.model, &defaults.model),
+            effort: pick(&launch.effort, &defaults.effort),
             permission_mode: pick(&launch.permission_mode, &defaults.permission_mode),
             approval: pick(&launch.approval, &defaults.approval),
             sandbox: pick(&launch.sandbox, &defaults.sandbox),
@@ -491,6 +509,21 @@ pub struct Tunables {
     pub spec_models: SpecModels,
     pub lead_instructions: Option<String>,
     pub worker_model: Option<String>,
+}
+
+impl Tunables {
+    pub fn role_model(&self, kind: SessionKind, role: ModelRole) -> Option<&str> {
+        match kind {
+            SessionKind::Claude => match role {
+                ModelRole::Worker => self.worker_model.as_deref(),
+                ModelRole::Spec => Some(&self.spec_models.spec),
+                ModelRole::Build => Some(&self.spec_models.build),
+            },
+            SessionKind::Codex => self.agent_defaults.codex_roles.of(role),
+            SessionKind::Gemini => self.agent_defaults.gemini_roles.of(role),
+            SessionKind::Shell => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -564,8 +597,14 @@ pub const KEYS: &[(&str, Apply)] = &[
     ("agents.codex.model", Apply::Live),
     ("agents.codex.approval", Apply::Live),
     ("agents.codex.sandbox", Apply::Live),
+    ("agents.codex.worker_model", Apply::Live),
+    ("agents.codex.spec_model", Apply::Live),
+    ("agents.codex.build_model", Apply::Live),
     ("agents.gemini.model", Apply::Live),
     ("agents.gemini.permission_mode", Apply::Live),
+    ("agents.gemini.worker_model", Apply::Live),
+    ("agents.gemini.spec_model", Apply::Live),
+    ("agents.gemini.build_model", Apply::Live),
     ("plugins.enabled", Apply::Live),
     ("plugins.max_concurrent", Apply::Restart),
     ("recordings.part_cap", Apply::Live),
@@ -680,8 +719,14 @@ impl Effective {
             "agents.codex.model" => opt(&self.agent_defaults.codex.model),
             "agents.codex.approval" => opt(&self.agent_defaults.codex.approval),
             "agents.codex.sandbox" => opt(&self.agent_defaults.codex.sandbox),
+            "agents.codex.worker_model" => opt(&self.agent_defaults.codex_roles.worker),
+            "agents.codex.spec_model" => opt(&self.agent_defaults.codex_roles.spec),
+            "agents.codex.build_model" => opt(&self.agent_defaults.codex_roles.build),
             "agents.gemini.model" => opt(&self.agent_defaults.gemini.model),
             "agents.gemini.permission_mode" => opt(&self.agent_defaults.gemini.permission_mode),
+            "agents.gemini.worker_model" => opt(&self.agent_defaults.gemini_roles.worker),
+            "agents.gemini.spec_model" => opt(&self.agent_defaults.gemini_roles.spec),
+            "agents.gemini.build_model" => opt(&self.agent_defaults.gemini_roles.build),
             "plugins.enabled" => json!(self.plugins_enabled),
             "plugins.max_concurrent" => json!(self.plugins_max_concurrent),
             "recordings.part_cap" => {
@@ -1182,8 +1227,7 @@ pub fn resolve(
         AgentLaunch {
             model: claude_file.model,
             permission_mode: claude_file.permission_mode,
-            approval: None,
-            sandbox: None,
+            ..AgentLaunch::default()
         },
         &mut errors,
     );
@@ -1192,9 +1236,9 @@ pub fn resolve(
         SessionKind::Codex,
         AgentLaunch {
             model: codex_file.model,
-            permission_mode: None,
             approval: codex_file.approval,
             sandbox: codex_file.sandbox,
+            ..AgentLaunch::default()
         },
         &mut errors,
     );
@@ -1204,9 +1248,28 @@ pub fn resolve(
         AgentLaunch {
             model: gemini_file.model,
             permission_mode: gemini_file.permission_mode,
-            approval: None,
-            sandbox: None,
+            ..AgentLaunch::default()
         },
+        &mut errors,
+    );
+    let codex_roles = role_models(
+        SessionKind::Codex,
+        [
+            ("agents.codex.worker_model", codex_file.worker_model),
+            ("agents.codex.spec_model", codex_file.spec_model),
+            ("agents.codex.build_model", codex_file.build_model),
+        ],
+        &mut sources,
+        &mut errors,
+    );
+    let gemini_roles = role_models(
+        SessionKind::Gemini,
+        [
+            ("agents.gemini.worker_model", gemini_file.worker_model),
+            ("agents.gemini.spec_model", gemini_file.spec_model),
+            ("agents.gemini.build_model", gemini_file.build_model),
+        ],
+        &mut sources,
         &mut errors,
     );
     let field_source = |set: bool| if set { Source::File } else { Source::Default };
@@ -1458,6 +1521,8 @@ pub fn resolve(
             claude,
             codex,
             gemini,
+            codex_roles,
+            gemini_roles,
         },
         plugins_enabled,
         plugins_max_concurrent,
@@ -1473,6 +1538,34 @@ pub fn resolve(
         digest,
         sources,
     })
+}
+
+fn role_models(
+    kind: SessionKind,
+    given: [(&'static str, Option<String>); 3],
+    sources: &mut Vec<(&'static str, Source)>,
+    errors: &mut Vec<String>,
+) -> RoleModels {
+    let [worker, spec, build] = given.map(|(key, raw)| {
+        let model = raw.map(|m| m.trim().to_owned()).filter(|m| !m.is_empty());
+        if let Some(Err(message)) = model
+            .as_deref()
+            .map(|m| crate::agent::crossing::check_model(kind, m))
+        {
+            errors.push(format!("{key}: {message}"));
+        }
+        let source = match &model {
+            Some(_) => Source::File,
+            None => Source::Default,
+        };
+        sources.push((key, source));
+        model
+    });
+    RoleModels {
+        worker,
+        spec,
+        build,
+    }
 }
 
 fn resolve_spec_models(
@@ -2097,7 +2190,7 @@ restore = true
 agent_resume = true
 relaunch_on_upgrade = "safe-points"
 lead_instructions = ""
-worker_model = ""          # e.g. "sonnet"
+worker_model = ""          # Claude's, e.g. "sonnet"
 
 [worktrees]
 branch_prefix = "agent/"
@@ -2115,6 +2208,11 @@ permission_mode = "acceptEdits"
 model = "gpt-5-codex"
 approval = "on-request"
 sandbox = "workspace-write"
+worker_model = ""          # per role, else model: agent-started workers,
+spec_model = ""            # spec authors,
+build_model = ""           # and spec builds
+[agents.gemini]            # takes the three roles too
+model = "gemini-4-carbon-high"
 
 [plugins]
 enabled = true
@@ -2153,7 +2251,7 @@ hard_pct = 95              # context %: hand off at any rest
 # soft_tokens = 200000     # optional cap: this many tokens if lower than the %
 # hard_tokens = 350000
 
-[specs.models]             # model per role
+[specs.models]             # Claude's model per role
 spec = "opus"
 build = "opus"
 
@@ -2262,6 +2360,44 @@ mod tests {
         let t = e.tunables();
         assert_eq!(t.lead_instructions.as_deref(), Some("Run the gate."));
         assert_eq!(t.worker_model, None);
+    }
+
+    #[test]
+    fn role_models_are_each_agents_own_and_unset_by_default() {
+        let roles = [ModelRole::Worker, ModelRole::Spec, ModelRole::Build];
+        let all = |t: &Tunables, kind| roles.map(|r| t.role_model(kind, r).map(str::to_owned));
+        let t = resolve(&FileConfig::default(), &Flags::default(), home())
+            .unwrap()
+            .tunables();
+        let opus = Some("opus".to_owned());
+        assert_eq!(all(&t, SessionKind::Claude), [None, opus.clone(), opus]);
+        for kind in [SessionKind::Codex, SessionKind::Gemini, SessionKind::Shell] {
+            assert_eq!(all(&t, kind), [None, None, None]);
+        }
+        let file = parse(
+            "[agents.codex]\nmodel = \"gpt-6-luna\"\nworker_model = \" gpt-6.1-terra \"\nspec_model = \"\"\n\
+             [agents.gemini]\nbuild_model = \"gemini-4-carbon-high\"\n",
+        )
+        .unwrap();
+        let e = resolve(&file, &Flags::default(), home()).unwrap();
+        assert_eq!(e.value("agents.codex.worker_model"), json!("gpt-6.1-terra"));
+        assert_eq!(e.source("agents.codex.worker_model"), Source::File);
+        assert_eq!(e.source("agents.codex.spec_model"), Source::Default);
+        let t = e.tunables();
+        assert_eq!(
+            all(&t, SessionKind::Codex),
+            [Some("gpt-6.1-terra".into()), None, None]
+        );
+        assert_eq!(
+            all(&t, SessionKind::Gemini),
+            [None, None, Some("gemini-4-carbon-high".into())]
+        );
+        let file = parse("[agents.gemini]\nworker_model = \"sonnet\"\n").unwrap();
+        let errors = resolve(&file, &Flags::default(), home()).unwrap_err();
+        assert!(
+            errors[0].starts_with("agents.gemini.worker_model: "),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -2496,8 +2632,7 @@ max_hub = 5000
                 permission_mode: Some("plan".into()),
                 ..AgentLaunch::default()
             },
-            codex: AgentLaunch::default(),
-            gemini: AgentLaunch::default(),
+            ..AgentDefaults::default()
         };
         let given = AgentLaunch {
             model: Some("sonnet".into()),

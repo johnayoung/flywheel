@@ -5,6 +5,8 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+const NOT_JSON: &str = "not valid JSON";
+
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -166,6 +168,14 @@ fn strings(value: Option<&serde_json::Value>) -> Vec<String> {
 }
 
 fn read_into(source: &mut Source, path: &Path) -> Option<serde_json::Value> {
+    let value = read_settings(source, path);
+    if let Some(error) = source.error.as_mut().filter(|e| e.starts_with(NOT_JSON)) {
+        error.push_str(" (Claude Code skips this file)");
+    }
+    value
+}
+
+pub(super) fn read_settings(source: &mut Source, path: &Path) -> Option<serde_json::Value> {
     source.path = Some(path.to_path_buf());
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
@@ -194,7 +204,7 @@ fn read_into(source: &mut Source, path: &Path) -> Option<serde_json::Value> {
     let value: serde_json::Value = match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(e) => {
-            source.error = Some(format!("not valid JSON: {e} (Claude Code skips this file)"));
+            source.error = Some(format!("{NOT_JSON}: {e}"));
             return None;
         }
     };

@@ -34,6 +34,8 @@ pub(super) struct TemplateBody {
     #[serde(default)]
     model: Option<String>,
     #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
     permission_mode: Option<String>,
     #[serde(default)]
     approval: Option<String>,
@@ -57,6 +59,7 @@ pub(super) async fn save(
         prompt: body.prompt,
         launch: AgentLaunch {
             model: body.model,
+            effort: body.effort,
             permission_mode: body.permission_mode,
             approval: body.approval,
             sandbox: body.sandbox,

@@ -54,6 +54,9 @@ impl Hub {
         env: &mut Vec<(String, String)>,
     ) -> Result<bool, HubError> {
         env.push((cli::NO_AUTO_UPDATE_ENV.to_owned(), "true".to_owned()));
+        if std::env::var_os(cli::COMPACT_ENV).is_none_or(|own| own.is_empty()) {
+            env.push((cli::COMPACT_ENV.to_owned(), cli::COMPACT_LIMIT.to_owned()));
+        }
         let resume = record.agent_session_id.as_deref().filter(|_| wiring.resume);
         let track = match resume {
             Some(conversation) => {

@@ -56,11 +56,19 @@ impl Hub {
         {
             argv.extend(cli::trust_args(&worktree.path));
         }
+        argv.extend(cli::compact_args(home));
+        if wiring.spec_author {
+            argv.extend(cli::NO_SKILLS_ARGS.map(str::to_owned));
+        }
         argv.extend(options_of(record).args(record.kind));
         if let Some(thread) = record.agent_session_id.as_deref().filter(|_| wiring.resume) {
             argv.extend(cli::resume_args(thread));
         }
         wiring.resume
+    }
+
+    pub(in crate::hub) fn codex_compact_limit(&self) -> u64 {
+        cli::user_compact_limit(self.options.codex_home.as_deref()).unwrap_or(cli::COMPACT_LIMIT)
     }
 
     fn codex_hooks(

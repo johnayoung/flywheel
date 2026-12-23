@@ -2574,7 +2574,7 @@ pub(super) fn successor_start(record: &SessionRecord, successor: &Successor) -> 
         own
     };
     if let Some(model) = &successor.model {
-        launch.model = Some(model.clone());
+        launch.set_model(model.clone());
     }
     PendingStart {
         id: new_id(),

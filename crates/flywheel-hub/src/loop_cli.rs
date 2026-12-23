@@ -139,6 +139,10 @@ struct NewArgs {
     /// The agent's model (`claude --model`, `codex -m`, `agy --model`).
     #[arg(long, value_name = "MODEL")]
     model: Option<String>,
+    /// How hard the model thinks: Claude or Codex (low, medium, high,
+    /// xhigh, max; Codex also ultra). Gemini's is in its model's name.
+    #[arg(long, value_name = "LEVEL")]
+    effort: Option<String>,
     /// Claude Code's --permission-mode or agy's mode for its iterations (no
     /// one answers a prompt mid-iteration; Codex's policy: `[agents.codex]`).
     #[arg(long, value_name = "MODE")]
@@ -258,6 +262,7 @@ fn run(args: &LoopArgs, out: &mut dyn Write) -> Result<(), String> {
                 "folder": folder,
                 "kind": new.kind,
                 "model": new.model,
+                "effort": new.effort,
                 "permission_mode": new.permission_mode,
                 "account": new.account,
                 "checks": checks,

@@ -19,8 +19,8 @@ enum PermsCommand {
     /// Every permission source for a folder or session, highest precedence
     /// first: Claude Code's managed, command-line, local, project, and user
     /// settings with each rule and its file; Codex's approval policy,
-    /// sandbox, trust, and prefix rules; a blocked session's pending
-    /// request with the narrowest rule for it.
+    /// sandbox, trust, and prefix rules; agy's own settings file (Gemini);
+    /// a blocked session's pending request with the narrowest rule for it.
     Show(ShowArgs),
     /// Add allow rules (Claude Code `Tool(spec)` rules, or with --agent
     /// codex a command prefix): previews the file, the diff, and what the
@@ -55,15 +55,18 @@ struct AllowArgs {
     target: String,
     /// The rules: `Bash(cargo test -p app *)`, `Edit(/src/**)`,
     /// `WebFetch(domain:docs.rs)`; with --agent codex, a command prefix
-    /// (`cargo test -p app`, split like a shell line).
+    /// (`cargo test -p app`, split like a shell line); with --agent gemini,
+    /// `command(cargo test)`, `write_file(/repo/src)`, `read_url(docs.rs)`,
+    /// `mcp(server/tool)`.
     #[arg(required = true)]
     rules: Vec<String>,
     /// Claude Code: local (.claude/settings.local.json, the default),
     /// project (.claude/settings.json), or user (~/.claude/settings.json).
-    /// Codex rules: project (.codex/rules/default.rules) or user.
+    /// Codex rules: project (.codex/rules/default.rules) or user. Gemini:
+    /// user, agy's only one.
     #[arg(long, value_parser = ["local", "project", "user"])]
     file: Option<String>,
-    /// claude (default; a Codex session: codex).
+    /// claude (default; a Codex or Gemini session: its own agent).
     #[arg(long, value_parser = crate::agent::agent_parser())]
     agent: Option<String>,
     /// Write without asking (dangerous rules still need typing on a
@@ -189,6 +192,54 @@ fn list(value: &Value) -> Vec<&Value> {
         .unwrap_or_default()
 }
 
+fn print_source(out: &mut dyn Write, source: &Value) {
+    let place = source
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| str_field(source, "label").to_owned());
+    let state = if source.get("error").is_some() {
+        format!("  ERROR {}", str_field(source, "error"))
+    } else if source["exists"] == true {
+        String::new()
+    } else {
+        "  (none)".to_owned()
+    };
+    let _ = writeln!(out, "  {:<12} {place}{state}", str_field(source, "scope"));
+    for kind in ["deny", "ask", "allow"] {
+        for rule in list(&source[kind]) {
+            let rule = rule.as_str().unwrap_or("");
+            let over = (kind == "allow")
+                .then(|| {
+                    list(&source["overridden"])
+                        .into_iter()
+                        .find(|o| str_field(o, "rule") == rule)
+                })
+                .flatten()
+                .map(|o| {
+                    format!(
+                        "  (overridden by {} {} in {})",
+                        str_field(o, "decision"),
+                        str_field(o, "by"),
+                        str_field(o, "scope")
+                    )
+                })
+                .unwrap_or_default();
+            let _ = writeln!(out, "      {kind:<5} {rule}{over}");
+        }
+    }
+    let mode = source.get("default_mode").and_then(Value::as_str);
+    let notes = list(&source["notes"]);
+    let lines = mode.map(|m| format!("mode  {m}")).into_iter().chain(
+        notes
+            .iter()
+            .map(|n| format!("note: {}", n.as_str().unwrap_or(""))),
+    );
+    for line in lines {
+        let _ = writeln!(out, "      {line}");
+    }
+}
+
 fn print_view(out: &mut dyn Write, view: &Value) {
     let _ = writeln!(out, "folder {}", str_field(view, "folder"));
     if let Some(session) = view.get("session").filter(|s| s.is_object()) {
@@ -209,47 +260,7 @@ fn print_view(out: &mut dyn Write, view: &Value) {
         "\nClaude Code, highest precedence first (deny > ask > allow across all):"
     );
     for source in list(&view["claude"]["sources"]) {
-        let place = source
-            .get("path")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| str_field(source, "label").to_owned());
-        let state = if source.get("error").is_some() {
-            format!("  ERROR {}", str_field(source, "error"))
-        } else if source["exists"] == true {
-            String::new()
-        } else {
-            "  (none)".to_owned()
-        };
-        let _ = writeln!(out, "  {:<12} {place}{state}", str_field(source, "scope"));
-        for kind in ["deny", "ask", "allow"] {
-            for rule in list(&source[kind]) {
-                let rule = rule.as_str().unwrap_or("");
-                let over = (kind == "allow")
-                    .then(|| {
-                        list(&source["overridden"])
-                            .into_iter()
-                            .find(|o| str_field(o, "rule") == rule)
-                    })
-                    .flatten()
-                    .map(|o| {
-                        format!(
-                            "  (overridden by {} {} in {})",
-                            str_field(o, "decision"),
-                            str_field(o, "by"),
-                            str_field(o, "scope")
-                        )
-                    })
-                    .unwrap_or_default();
-                let _ = writeln!(out, "      {kind:<5} {rule}{over}");
-            }
-        }
-        if let Some(mode) = source.get("default_mode").and_then(Value::as_str) {
-            let _ = writeln!(out, "      mode  {mode}");
-        }
-        for note in list(&source["notes"]) {
-            let _ = writeln!(out, "      note: {}", note.as_str().unwrap_or(""));
-        }
+        print_source(out, source);
     }
     for t in list(&view["claude"]["targets"]) {
         if let Some(w) = t.get("warning").and_then(Value::as_str)
@@ -333,6 +344,13 @@ fn print_view(out: &mut dyn Write, view: &Value) {
     }
     for note in list(&codex["notes"]) {
         let _ = writeln!(out, "  note: {}", note.as_str().unwrap_or(""));
+    }
+    if let Some(source) = view.get("gemini").filter(|s| s.is_object()) {
+        let _ = writeln!(
+            out,
+            "\nGemini (deny > ask > allow, one file for every project):"
+        );
+        print_source(out, source);
     }
     if let Some(pending) = view.get("pending").filter(|p| p.is_object()) {
         let _ = writeln!(

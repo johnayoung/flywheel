@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use flywheel_agents::PermissionPolicy;
 use flywheel_core::deadline_config::DeadlineConfig;
 use flywheel_core::task::Grader;
+use flywheel_core::workflow::permission_policy_for;
 use serde::{Deserialize, Serialize};
 
 pub const LEGACY_POLICY_FILENAME: &str = "flywheel.toml";
@@ -569,6 +571,14 @@ impl RunFlags {
             }
             policy.sandbox.permission_mode.clone_from(mode);
         }
+        if policy.agent() == flywheel_agents::gemini::AGENT_ID
+            && permission_policy_for(&policy.sandbox.permission_mode) == PermissionPolicy::Plan
+        {
+            return invalid(format!(
+                "--permission-mode plan does not work with --agent gemini: {}",
+                flywheel_agents::gemini::PLAN_NOT_ENFORCED
+            ));
+        }
         Ok(())
     }
 
@@ -789,6 +799,36 @@ mod tests {
     fn no_flags_keep_the_directory_source_and_worktree_backend() {
         let policy = applied(RunFlags::default()).unwrap();
         assert_eq!(policy, WorkPolicy::default());
+    }
+
+    #[test]
+    fn a_plan_worker_is_refused_for_the_agent_that_cannot_enforce_it() {
+        let flags = |agent: Option<&str>, mode: &str| RunFlags {
+            agent: agent.map(str::to_owned),
+            permission_mode: Some(mode.into()),
+            ..RunFlags::default()
+        };
+        let err = applied(flags(Some("gemini"), "plan")).unwrap_err();
+        assert!(err.contains("--permission-mode plan"), "{err}");
+        assert!(
+            err.contains(flywheel_agents::gemini::PLAN_NOT_ENFORCED),
+            "{err}"
+        );
+        for (agent, mode) in [
+            (None, "plan"),
+            (Some("claude-code"), "plan"),
+            (Some("codex"), "plan"),
+            (Some("gemini"), "default"),
+            (Some("gemini"), "bypassPermissions"),
+        ] {
+            applied(flags(agent, mode)).unwrap();
+        }
+        let mut set_before = WorkPolicy {
+            agent_id: Some("gemini".into()),
+            ..WorkPolicy::default()
+        };
+        set_before.sandbox.permission_mode = "plan".into();
+        RunFlags::default().apply(&mut set_before).unwrap_err();
     }
 
     #[test]

@@ -65,7 +65,7 @@ Distinct features that a config key would not fit are flags on the verb that use
 | `--sandbox worktree\|container` | `fw worker` | the execution backend; [container-backend.md](container-backend.md) |
 | `--image IMAGE` | `fw worker --sandbox container` | the container image (required there) |
 | `--agent claude-code\|codex\|gemini` | `fw worker`, `fw autopilot` | the agent adapter; [agent-harness.md](agent-harness.md) |
-| `--account NAME` | `fw worker` (worktree backend), `fw autopilot` | an account of the chosen agent: a Claude token (`$FLYWHEEL_HOME/hub/claude-accounts/NAME.token`, read at each agent spawn) or a Codex login's home (`.../hub/codex-accounts/NAME`); gemini has none; no config key or env var selects it; [cli.md](cli.md) |
+| `--account NAME` | `fw worker` (in a container: Codex only), `fw autopilot` | an account of the chosen agent: a Claude token (`$FLYWHEEL_HOME/hub/claude-accounts/NAME.token`, read at each agent spawn) or a Codex login's home (`.../hub/codex-accounts/NAME`); gemini has none; no config key or env var selects it; [cli.md](cli.md) |
 
 | `--base BRANCH` | `fw worker` | the local branch tasks are cut from and land onto (default: the checked-out branch); [cli.md](cli.md) |
 | `--setting-sources LIST`, `--permission-mode MODE` | `fw worker` | the task agent's Claude settings layers and permission mode (`fw eval` uses them); [cli.md](cli.md) |

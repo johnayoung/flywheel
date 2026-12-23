@@ -62,6 +62,7 @@ Your own `~/.codex` and agy's Google login are never mounted or copied. Set one 
 
 | Agent | Set | Billing |
 | --- | --- | --- |
+| Codex | `--account NAME`: that login's own directory (`fw hub account add NAME --agent codex`) | ChatGPT plan |
 | Codex | `FLYWHEEL_CONTAINER_CODEX_HOME=DIR`, a login made for containers | ChatGPT plan |
 | Codex | `OPENAI_API_KEY`, else `CODEX_API_KEY` | API |
 | Gemini | `GEMINI_API_KEY` | API |
@@ -74,6 +75,7 @@ fw worker --agent codex --sandbox container --image flywheel-agent:latest
 ```
 
 - The Codex directory is mounted read-write at `/home/agent/.codex`, so the agent can read that login. Use a separate login, not a copy of `~/.codex`: two copies invalidate each other's refresh token.
+- `--account` stays refused for Claude Code in a container, and gemini has no accounts.
 - With an API key, Codex is started with a model provider that reads the key from the environment, because `codex app-server` ignores the variable by itself. agy ignores `GEMINI_API_KEY` until its settings say `"modelProvider": "gemini"`, so that file is written in the container when the image has none.
 - A run parked on a usage limit continues its conversation only if the conversation outlives the container: with the mounted Codex directory. Otherwise it starts fresh from the worktree as it was left.
 

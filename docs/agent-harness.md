@@ -300,7 +300,7 @@ agy answers `end_turn` to turns that failed. The gemini adapter reports `end_tur
 | `empty_response` | the turn produced no text |
 | `turn_failed` | the turn closed on agy's own warning line (network, quota, internal error), or the prompt was refused; subtype `usage_limit` for a limit, `rate_limited` for a 429 with quota left |
 
-`total_cost_usd` is `None` for codex and gemini: neither reports a cost. A subagent's tokens are missing from gemini usage: agy reports only the parent's.
+Neither codex nor gemini reports a cost. The runtime fills `total_cost_usd` from the price function given to `install_prices` (the `flywheel` binary passes the hub's table), sets `cost_estimated`, and leaves both unset for a model with no price or for `codex exec`. A subagent's tokens are missing from gemini usage: agy reports only the parent's, so its estimate can be low.
 
 ## 7. Execution hosts
 
@@ -417,7 +417,7 @@ pub struct AgentProbeResult {
 }
 ```
 
-Never claim subscription billing is guaranteed when it cannot be verified. Shipped probes: claude-code, codex, and gemini (which checks only that agy's login file exists; a login kept in the system keyring shows as `installation-only`). `fw init --agent` uses `check_setup` instead: each adapter's `SetupGuide` names its install, update and sign-in commands and its sign-in check, and `minimum_version` is codex 0.151.0 (mid-turn model change) and agy 1.5.28 (`login --status`, isolated resume).
+Never claim subscription billing is guaranteed when it cannot be verified. Shipped probes: claude-code, codex, and gemini (which checks only that agy's login file exists; a login kept in the system keyring shows as `installation-only`). `fw init --agent` uses `check_setup` instead: each adapter's `SetupGuide` names its install, update and sign-in commands and its sign-in check, and `minimum_version` is claude 2.1.101 (before it, `--setting-sources` without `user` could delete old conversations), codex 0.151.0 (mid-turn model change) and agy 1.5.28 (`login --status`, isolated resume). `claude auth status` is asked only from 2.1.317: earlier versions could sign out by exiting during a token refresh.
 
 ### 13.2 Auth material propagation
 
@@ -426,7 +426,7 @@ Never claim subscription billing is guaranteed when it cannot be verified. Shipp
 | Mode | Mechanism | Claude | Codex | Gemini |
 | --- | --- | --- | --- | --- |
 | `token-env` | vendor token env var injected | `CLAUDE_CODE_OAUTH_TOKEN` | - | - |
-| `session-mount` | vendor config/credential dir mounted or inherited | `~/.claude` bind-mount | the directory in `FLYWHEEL_CONTAINER_CODEX_HOME` | the ADC file in `GOOGLE_APPLICATION_CREDENTIALS` |
+| `session-mount` | vendor config/credential dir mounted or inherited | `~/.claude` bind-mount | the `--account` login's directory, or the one in `FLYWHEEL_CONTAINER_CODEX_HOME` | the ADC file in `GOOGLE_APPLICATION_CREDENTIALS` |
 | `api-key` | raw API key env var | `ANTHROPIC_API_KEY` | `OPENAI_API_KEY`, `CODEX_API_KEY` | `GEMINI_API_KEY` |
 | `none` | environment pre-authenticated | pre-baked image | - | - |
 

@@ -92,9 +92,15 @@ impl Hub {
     }
 
     pub(crate) fn record_rollout(&self, record: &SessionRecord, drafts: Vec<Draft>) {
-        let (ends, mut drafts): (Vec<Draft>, Vec<Draft>) = drafts
+        let (mut ends, mut drafts): (Vec<Draft>, Vec<Draft>) = drafts
             .into_iter()
             .partition(|d| matches!(d.what, What::BackgroundFinished { .. }));
+        if record.kind == SessionKind::Codex {
+            ends.retain(|end| {
+                matches!(&end.what, What::BackgroundFinished { task, .. }
+                    if self.telemetry.knows_command(&record.id, task))
+            });
+        }
         self.telemetry.record(&record.id, ends);
         let hooked = self.telemetry.hooked(&record.id);
         if hooked {

@@ -1428,6 +1428,22 @@ impl SessionState {
         }
     }
 
+    pub fn left_running(&self, tool: &str) -> Vec<(String, Option<String>)> {
+        self.open
+            .iter()
+            .filter(|o| o.agent.is_none() && o.name == tool)
+            .filter(|o| !self.ended_tasks.contains(&o.id))
+            .map(|o| (o.id.clone(), o.summary.clone()))
+            .collect()
+    }
+
+    pub fn knows_command(&self, id: &str) -> bool {
+        self.open.iter().any(|o| o.id == id)
+            || self
+                .item(&format!("b:{id}"))
+                .is_some_and(|item| item.status == WorkStatus::Active)
+    }
+
     fn background(&self) -> u32 {
         self.work
             .iter()

@@ -263,6 +263,21 @@ impl Telemetry {
         lock(&self.inner.live).get(&key).is_some_and(|s| s.hooked)
     }
 
+    pub(crate) fn left_running(&self, session: &str, tool: &str) -> Vec<(String, Option<String>)> {
+        let key = (self.inner.host.clone(), session.to_owned());
+        lock(&self.inner.live)
+            .get(&key)
+            .map(|state| state.left_running(tool))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn knows_command(&self, session: &str, id: &str) -> bool {
+        let key = (self.inner.host.clone(), session.to_owned());
+        lock(&self.inner.live)
+            .get(&key)
+            .is_some_and(|state| state.knows_command(id))
+    }
+
     pub fn snapshot(&self, session: &str) -> Option<Snapshot> {
         let key = (self.inner.host.clone(), session.to_owned());
         lock(&self.inner.live).get(&key).map(SessionState::snapshot)

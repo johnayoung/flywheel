@@ -139,11 +139,41 @@ impl Hub {
         if event == "notify" {
             return;
         }
-        let drafts = codex::hook(event, payload, now_ms());
+        let mut drafts = codex::hook(event, payload, now_ms());
         if drafts.is_empty() {
             return;
         }
+        if drafts
+            .iter()
+            .any(|d| matches!(d.what, What::TurnFinished { .. }))
+        {
+            let mut left = self.codex_left_running(session);
+            left.append(&mut drafts);
+            drafts = left;
+        }
         self.record_hook(session, SessionKind::Codex, event, payload, drafts);
+    }
+
+    fn codex_left_running(&self, session: &str) -> Vec<Draft> {
+        let record = self.store().session(session).cloned();
+        if let Ok(record) = record {
+            self.refresh_commands(&record);
+        }
+        self.telemetry
+            .left_running(session, codex::COMMAND_TOOL)
+            .into_iter()
+            .map(|(task, summary)| {
+                Draft::new(
+                    now_ms(),
+                    What::BackgroundStarted {
+                        task,
+                        tool: codex::COMMAND_TOOL.to_owned(),
+                        summary,
+                        timeout_ms: None,
+                    },
+                )
+            })
+            .collect()
     }
 
     pub(super) fn codex_lost_end(

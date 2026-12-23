@@ -460,3 +460,72 @@ async fn a_codex_prompt_within_the_settle_time_after_a_lost_stop_still_makes_two
         drawn.hub.stop().await;
     }
 }
+
+impl Drawn {
+    async fn background_is(&self, agent: &Agent, want: u64) {
+        support::eventually_async("the background count", support::WAIT, async || {
+            let session = self.turns(agent).await["session"].clone();
+            if session["background"] == want {
+                Ok(())
+            } else {
+                Err(session)
+            }
+        })
+        .await;
+    }
+}
+
+fn ran(id: &str, status: &str) -> Value {
+    json!({"type": "item_completed", "item":
+        {"type": "CommandExecution", "id": id, "status": status}})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_codex_command_left_running_at_the_end_of_a_turn_shows_until_its_rollout_says_it_ended() {
+    let drawn = Drawn::start(&fixture("codex-idle")).await;
+    rollout(&drawn.hub, &[]);
+    let agent = drawn.agent("codex").await;
+    agent
+        .says("SessionStart", json!({"source": "startup"}))
+        .await;
+    agent.prompted("serve it").await;
+    let call = |id: &str, command: &str| json!({"tool_name": "Bash", "tool_use_id": id, "tool_input": {"command": command}});
+    agent
+        .says("PreToolUse", call("exec-1", "python3 -m http.server"))
+        .await;
+    agent.says("PreToolUse", call("exec-2", "sleep 1")).await;
+    agent
+        .says(
+            "PreToolUse",
+            merged(call("exec-3", "sleep 9"), &json!({"agent_id": "kid"})),
+        )
+        .await;
+    rollout(&drawn.hub, &[ran("exec-2", "completed")]);
+    agent
+        .says("Stop", json!({"last_assistant_message": "Serving."}))
+        .await;
+    drawn.background_is(&agent, 1).await;
+    let detail = drawn.turns(&agent).await;
+    let shells: Vec<&Value> = detail["session"]["work"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| w["source"] == "shell")
+        .collect();
+    assert_eq!(shells.len(), 1, "{detail}");
+    assert_eq!(shells[0]["title"], "python3 -m http.server");
+    assert_eq!(shells[0]["status"], "active");
+    drawn.status_is(&agent, "done").await;
+    rollout(
+        &drawn.hub,
+        &[ran("exec-9", "completed"), ran("exec-1", "failed")],
+    );
+    drawn.background_is(&agent, 0).await;
+
+    agent.prompted("try again").await;
+    agent.says("PreToolUse", call("exec-4", "rm x")).await;
+    rollout(&drawn.hub, &[ran("exec-4", "declined")]);
+    agent.says("Interrupt", json!({})).await;
+    drawn.background_is(&agent, 0).await;
+    drawn.hub.stop().await;
+}

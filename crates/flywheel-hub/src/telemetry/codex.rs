@@ -15,6 +15,7 @@ const MARKERS: &[&[u8]] = &[
     b"\"turn_context\"",
     b"\"UserMessage\"",
     b"\"user_message\"",
+    b"\"CommandExecution\"",
 ];
 
 pub fn relevant(bytes: &[u8]) -> bool {
@@ -33,6 +34,8 @@ fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 fn count(value: &Value, key: &str) -> u64 {
     value.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
+
+pub const COMMAND_TOOL: &str = "Bash";
 
 const TEAM_TOOL: &str = "collaboration";
 
@@ -266,6 +269,19 @@ fn event_msg(payload: &Value, ts: i64) -> Vec<Draft> {
             .collect(),
         Some("item_completed") => {
             let item = payload.get("item").unwrap_or(&Value::Null);
+            if str_of(item, "type") == Some("CommandExecution") {
+                return str_of(item, "id")
+                    .zip(str_of(item, "status"))
+                    .map(|(id, status)| {
+                        draft(What::BackgroundFinished {
+                            task: id.to_owned(),
+                            status: status.to_owned(),
+                            queued: false,
+                        })
+                    })
+                    .into_iter()
+                    .collect();
+            }
             if str_of(item, "type") != Some("UserMessage") {
                 return Vec::new();
             }

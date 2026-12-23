@@ -1,0 +1,42 @@
+❯ Call the tool
+  mcp__flywheel__report_progress right now
+  with three items (Read the diff and the
+  working tree: completed; Verify the
+  behaviour, the edge cases and the tests:
+  in_progress; Report the findings:
+  pending). Do nothing before it. Then
+  stop.
+
+● Calling flywheel… (ctrl+o to expand)
+
+────────────────────────────────────────────
+ Tool use
+ flywheel — Report Progress Tool: (MCP)
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ items:
+   │ [
+   │   { title: "Read the diff and the
+   │ working tree", status: "completed"
+   │  },
+   │   {
+   │     title: "Verify the behaviour,
+   │ the edge cases and the tests",
+   │     status: "in_progress"
+   │   },
+   │   { title: "Report the findings",
+   │ status: "pending" }
+   │ ]
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ About the flywheel — Report Progress Tool:
+ │ Declare your plan and progress for
+ │ the operator's fleet board. Send th…
+ (ctrl+o to expand description)
+
+ │ This tool: flywheel — Report Progress
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for this
+      tool in this project
+   3. No
+
+ tab to amend · esc to cancel

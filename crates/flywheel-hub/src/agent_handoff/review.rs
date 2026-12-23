@@ -45,8 +45,6 @@ pub struct ReviewLaunch {
     pub fallback: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaced: Option<PairRef>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_note: Option<String>,
     pub flags: Vec<String>,
     pub read_only: &'static str,
     pub base: String,
@@ -102,46 +100,6 @@ fn reviewer_model(
             .filter(|m| !m.trim().is_empty()),
         None => None,
     })
-}
-
-fn claude_alias(model: &str) -> Option<&str> {
-    let family = model.split('[').next().unwrap_or(model).trim();
-    (!family.is_empty() && !family.starts_with("claude-") && !family.contains('-'))
-        .then_some(family)
-}
-
-fn pin_plan_model(
-    kind: SessionKind,
-    launch: &mut AgentLaunch,
-    models: &[crate::usage::ModelUsage],
-) -> Option<String> {
-    match kind {
-        SessionKind::Claude if launch.permission_mode.as_deref() == Some("plan") => {}
-        SessionKind::Claude | SessionKind::Codex | SessionKind::Gemini | SessionKind::Shell => {
-            return None;
-        }
-    }
-    let alias = launch.model.clone()?;
-    let family = claude_alias(&alias)?;
-    let mut ids: Vec<&str> = models
-        .iter()
-        .map(|m| m.model.as_str())
-        .filter(|id| id.split('-').any(|part| part == family))
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    if let [id] = ids[..] {
-        launch.model = Some(id.to_owned());
-        return Some(format!(
-            "--model {alias} is pinned to {id} (the author's): plan mode runs a bare alias on a \
-             larger model"
-        ));
-    }
-    Some(format!(
-        "--model {alias} may not hold: Claude Code's plan mode runs a bare alias on a larger \
-         model (haiku ran as sonnet, ~13x the cost); name a full id (--model claude-{family}-...) \
-         to keep it"
-    ))
 }
 
 pub fn review_prompt(
@@ -324,18 +282,13 @@ impl Hub {
             REVIEW_DIFF_BYTES,
         );
         let tunables = self.tunables();
-        let mut read_only = AgentLaunch::read_only(kind);
+        let mut read_only = AgentLaunch::reviewer(kind);
         read_only.model = reviewer_model(request, &author.record, kind)?;
-        let mut launch = tunables
+        let launch = tunables
             .agent_defaults
             .fill(kind, &read_only)
             .validated(kind)
             .map_err(StateError::Invalid)?;
-        let model_note = pin_plan_model(
-            kind,
-            &mut launch,
-            author.usage.as_ref().map_or(&[][..], |u| &u.models[..]),
-        );
         let flags = launch.args(kind);
         let reusable = author
             .record
@@ -368,9 +321,8 @@ impl Hub {
             reused: reusable.is_some(),
             fallback,
             replaced,
-            model_note,
             flags,
-            read_only: agent::crossing::read_only_words(kind),
+            read_only: agent::crossing::reviewer_words(kind),
             base: diff.base.clone(),
             branch: branch.clone(),
             prompt,
@@ -653,73 +605,29 @@ mod tests {
         assert_eq!(ReviewerChoice::Agent(Claude).preferred(Claude), Claude);
     }
 
-    fn used(model: &str) -> crate::usage::ModelUsage {
-        crate::usage::ModelUsage {
-            model: model.to_owned(),
-            label: model.to_owned(),
-            tokens: crate::usage::Tokens::default(),
-            cost_usd: Some(0.01),
-        }
-    }
-
-    #[test]
-    fn a_plan_mode_reviewer_s_model_alias_is_pinned_to_the_author_s_id() {
-        let plan = |model: &str| AgentLaunch {
-            model: Some(model.to_owned()),
-            ..AgentLaunch::read_only(SessionKind::Claude)
-        };
-        let mut launch = plan("haiku");
-        let note = pin_plan_model(
-            SessionKind::Claude,
-            &mut launch,
-            &[used("claude-haiku-5-5")],
-        );
-        assert_eq!(launch.model.as_deref(), Some("claude-haiku-5-5"));
-        assert!(note.unwrap().contains("pinned to claude-haiku-5-5"));
-        assert_eq!(
-            launch.args(SessionKind::Claude),
-            ["--model", "claude-haiku-5-5", "--permission-mode", "plan"]
-        );
-
-        let mut launch = plan("haiku");
-        let note = pin_plan_model(
-            SessionKind::Claude,
-            &mut launch,
-            &[used("claude-sonnet-5-5")],
-        );
-        assert_eq!(launch.model.as_deref(), Some("haiku"));
-        assert!(note.unwrap().contains("name a full id"));
-
-        let mut launch = plan("claude-haiku-5-5");
-        assert_eq!(pin_plan_model(SessionKind::Claude, &mut launch, &[]), None);
-        let mut launch = AgentLaunch::read_only(SessionKind::Claude);
-        assert_eq!(pin_plan_model(SessionKind::Claude, &mut launch, &[]), None);
-        let mut launch = AgentLaunch {
-            model: Some("haiku".into()),
-            ..AgentLaunch::default()
-        };
-        assert_eq!(pin_plan_model(SessionKind::Claude, &mut launch, &[]), None);
-        assert_eq!(launch.model.as_deref(), Some("haiku"));
-    }
-
     #[test]
     fn reviewers_launch_read_only() {
         assert_eq!(
-            AgentLaunch::read_only(SessionKind::Claude).args(SessionKind::Claude),
-            ["--permission-mode", "plan"]
+            AgentLaunch::reviewer(SessionKind::Claude).args(SessionKind::Claude),
+            [
+                "--permission-mode",
+                "dontAsk",
+                "--disallowedTools",
+                "Edit,Write,NotebookEdit"
+            ]
         );
         assert_eq!(
-            AgentLaunch::read_only(SessionKind::Codex).args(SessionKind::Codex),
+            AgentLaunch::reviewer(SessionKind::Codex).args(SessionKind::Codex),
             ["-a", "never", "-s", "read-only"]
         );
         assert_eq!(
-            AgentLaunch::read_only(SessionKind::Gemini)
+            AgentLaunch::reviewer(SessionKind::Gemini)
                 .permission_mode
                 .as_deref(),
             Some("read-only")
         );
         for kind in SessionKind::agents() {
-            let launch = AgentLaunch::read_only(kind);
+            let launch = AgentLaunch::reviewer(kind);
             assert!(!launch.bypasses_permissions());
             launch.validated(kind).unwrap();
             assert_eq!(

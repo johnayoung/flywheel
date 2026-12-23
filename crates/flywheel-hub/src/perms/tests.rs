@@ -2484,6 +2484,57 @@ fn a_request_wrapped_on_claudes_screen_is_the_one_answered_at_every_width() {
 }
 
 #[test]
+fn an_mcp_tool_on_claudes_screen_is_the_one_answered_at_every_width() {
+    let cwd = Path::new(CAP).join("repo");
+    let call = |name: &str| asked_by_hook(name, serde_json::json!({}));
+    let mut screens: Vec<(String, &str)> = WIDTHS
+        .map(|width| {
+            (
+                format!("claude-357-wrapped-mcp-{width}"),
+                "mcp__flywheel__report_progress",
+            )
+        })
+        .to_vec();
+    screens.extend([44, 130].map(|width| {
+        (
+            format!("claude-357-wrapped-mcp-bare-{width}"),
+            "mcp__flywheel__list_sessions",
+        )
+    }));
+    for (name, asked) in &screens {
+        let rows = fixture(name);
+        assert!(synth::claude::shows(&rows, &call(asked), &cwd), "{name}");
+        assert_eq!(
+            hub_side::yes_key(SessionKind::Claude, &rows),
+            Some("1"),
+            "{name}"
+        );
+        for other in [
+            "mcp__flywheel__report",
+            "mcp__flywheel__report_progress_now",
+            "mcp__other__report_progress",
+            "mcp__other__list_sessions",
+            "mcp__flywheel__end_session",
+            "report_progress",
+        ] {
+            assert!(
+                !synth::claude::shows(&rows, &call(other), &cwd),
+                "{name} is not {other}"
+            );
+        }
+    }
+    let wrapped: Vec<String> = fixture("claude-357-wrapped-mcp-44")
+        .iter()
+        .flat_map(|row| match row.strip_suffix(" Tool: (MCP)") {
+            Some(top) => vec![top.to_owned(), " Tool: (MCP)".to_owned()],
+            None => vec![row.clone()],
+        })
+        .collect();
+    let asked = call("mcp__flywheel__report_progress");
+    assert!(synth::claude::shows(&wrapped, &asked, &cwd));
+}
+
+#[test]
 fn a_command_of_several_lines_is_answered_line_by_line() {
     let cwd = Path::new(CAP).join("repo");
     let bash = |command: &str| asked_by_hook("Bash", serde_json::json!({ "command": command }));

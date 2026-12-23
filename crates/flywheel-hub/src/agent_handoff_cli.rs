@@ -356,7 +356,7 @@ fn run_ask_review(
                 "dry_run": args.dry_run,
             })),
         )?;
-        for key in ["read_only", "fallback", "model_note"] {
+        for key in ["read_only", "fallback"] {
             if let Some(note) = launched.get(key).and_then(Value::as_str) {
                 let _ = writeln!(err, "fw hub: {note}");
             }

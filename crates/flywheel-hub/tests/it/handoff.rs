@@ -16,6 +16,13 @@ use tokio::time::{Instant, timeout};
 
 const WAIT: Duration = Duration::from_secs(60);
 
+const CLAUDE_READ_ONLY: [&str; 4] = [
+    "--permission-mode",
+    "dontAsk",
+    "--disallowedTools",
+    "Edit,Write,NotebookEdit",
+];
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .arg("-C")
@@ -668,7 +675,7 @@ async fn handoffs_reach_another_agent_exactly_under_their_provenance() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() {
-    let hub = TestHub::start(true).await;
+    let hub = TestHub::start_with(true, Some(vec!["/bin/true".into()])).await;
     let mut events = hub.hub.subscribe();
     let wid = hub.workspace().await;
     let (author, author_name) = hub
@@ -696,7 +703,7 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
         )
         .await;
     assert_eq!(dry["kind"], "claude");
-    assert_eq!(dry["flags"], json!(["--permission-mode", "plan"]));
+    assert_eq!(dry["flags"], json!(CLAUDE_READ_ONLY));
     assert!(dry.get("reviewer").is_none());
     let launched = hub
         .post(
@@ -713,7 +720,7 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
     let (argv, cwd) = hub.started("claude", &reviewer).await;
     assert_eq!(cwd, worktree, "the reviewer runs in the author's worktree");
     let mode = argv.iter().position(|a| a == "--permission-mode").unwrap();
-    assert_eq!(argv[mode + 1], "plan");
+    assert_eq!(argv[mode + 1], "dontAsk");
     assert!(
         !argv
             .iter()
@@ -736,7 +743,7 @@ async fn a_review_goes_to_the_other_kind_read_only_and_its_findings_come_back() 
     let r = hub.session(&reviewer).await;
     assert_eq!(a["reviewer"], reviewer.as_str());
     assert_eq!(r["review_of"], author.as_str());
-    assert_eq!(r["launch"]["permission_mode"], "plan");
+    assert_eq!(r["launch"]["permission_mode"], "read-only");
 
     let findings = hub
         .get(&format!("/api/sessions/{author}/review/findings"))
@@ -938,7 +945,7 @@ async fn a_gemini_review_is_refused_where_no_hook_can_hold_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_codex_a_claude_author_gets_a_claude_reviewer() {
-    let hub = TestHub::start(false).await;
+    let hub = TestHub::start_with(false, Some(vec!["/bin/true".into()])).await;
     let wid = hub.workspace().await;
     let (author, _) = hub
         .spawn(json!({
@@ -972,7 +979,7 @@ async fn without_codex_a_claude_author_gets_a_claude_reviewer() {
         .await;
     assert_eq!(
         named["flags"],
-        json!(["--model", "sonnet", "--permission-mode", "plan"]),
+        json!([&["--model", "sonnet"][..], &CLAUDE_READ_ONLY[..]].concat()),
         "a named model wins"
     );
     hub.as_running();
@@ -984,17 +991,14 @@ async fn without_codex_a_claude_author_gets_a_claude_reviewer() {
     );
     assert!(out.contains("launched claude reviewer"), "{out}");
     assert!(
-        out.contains("(--model haiku --permission-mode plan)"),
+        out.contains(&format!("(--model haiku {})", CLAUDE_READ_ONLY.join(" "))),
         "{out}"
     );
     let author_view = hub.session(&author).await;
     let reviewer = author_view["reviewer"].as_str().unwrap().to_owned();
     let (argv, cwd) = hub.started("claude", &reviewer).await;
     assert_eq!(cwd, worktree);
-    assert!(
-        argv.windows(2).any(|w| w == ["--permission-mode", "plan"]),
-        "{argv:?}"
-    );
+    assert!(argv.windows(4).any(|w| w == CLAUDE_READ_ONLY), "{argv:?}");
     assert!(
         argv.windows(2).any(|w| w == ["--model", "haiku"]),
         "the author's model: {argv:?}"
@@ -1117,7 +1121,7 @@ async fn a_handoff_crosses_machines_through_the_proxy() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn asking_twice_at_once_starts_one_reviewer_and_a_new_kind_replaces_it() {
-    let hub = TestHub::start(true).await;
+    let hub = TestHub::start_with(true, Some(vec!["/bin/true".into()])).await;
     let wid = hub.workspace().await;
     let (author, author_name) = hub
         .spawn(json!({ "workspace_id": wid, "kind": "codex", "worktree": { "task": "dup" } }))

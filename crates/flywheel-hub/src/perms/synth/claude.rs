@@ -50,6 +50,8 @@ const WRAP_SLACK: usize = 2;
 
 const GUTTER: char = '│';
 
+const MCP_TOOL: &str = " Tool: (MCP)";
+
 const HEADERS: [&str; 5] = [
     "Bash command",
     "Create file",
@@ -160,6 +162,33 @@ impl<'a> Dialog<'a> {
         ["createfile", "create", "makethiseditto", "overwrite"]
             .iter()
             .any(|verb| asked == format!("Doyouwantto{verb}{name}?"))
+    }
+
+    fn names_tool(&self, name: &str) -> bool {
+        let mut shown = String::new();
+        for row in self.body.iter().skip_while(|l| l.trim().is_empty()) {
+            if row.trim().is_empty() || is_rule_line(row, '╌') {
+                return false;
+            }
+            if !shown.is_empty() {
+                shown.push(' ');
+            }
+            shown.push_str(row.trim());
+            if shown.ends_with(MCP_TOOL) {
+                break;
+            }
+        }
+        let asked = name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"));
+        let title = shown
+            .strip_suffix(MCP_TOOL)
+            .and_then(|rest| rest.split_once(" — "));
+        let (Some((server, tool)), Some((from, title))) = (asked, title) else {
+            return false;
+        };
+        let words: Vec<String> = title.split_whitespace().map(str::to_lowercase).collect();
+        from == server && words.join("_") == tool.to_lowercase().replace('-', "_")
     }
 
     fn url(&self) -> Option<Text<'a>> {
@@ -392,6 +421,7 @@ pub fn shows(rows: &[String], request: &Request, cwd: &Path) -> bool {
         (Target::Fetch { url }, header) if header.starts_with("Fetch") => {
             dialog.url().is_some_and(|text| text.says(url))
         }
+        (Target::Tool { name }, "Tool use") => dialog.names_tool(name),
         _ => false,
     }
 }

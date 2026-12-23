@@ -704,6 +704,7 @@ fn claude_dialogs_wrapped_at_any_width_wait_on_the_operator() {
             ("claude-354-wrapped-fetch", "permission_prompt"),
             ("claude-354-wrapped-subagent-bash", "permission_prompt"),
             ("claude-354-wrapped-subagent-write", "permission_prompt"),
+            ("claude-357-wrapped-mcp", "permission_prompt"),
             ("claude-354-wrapped-question", "question"),
             ("claude-354-wrapped-questions", "question"),
             ("claude-306-wrapped-bash", "permission_prompt"),

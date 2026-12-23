@@ -1,0 +1,19 @@
+❯ Call mcp__flywheel__list_sessions now with no arguments at all. Then stop.
+
+● Calling flywheel… (ctrl+o to expand)
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Tool use
+ flywheel — List Sessions Tool: (MCP)
+
+ About the flywheel — List Sessions Tool:
+ │ The other agent sessions running on this hub: name, id, kind, folder, branch, status, and what each is doing. Use it to
+ │ find who to message.
+
+ │ This tool: flywheel — List Sessions
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for this tool in this project
+   3. No
+
+ tab to amend · esc to cancel

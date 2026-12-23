@@ -4,6 +4,7 @@ pub mod edit;
 pub mod gemini;
 pub mod journal;
 pub mod read_only;
+mod read_options;
 pub mod rule;
 pub mod shell;
 pub mod synth;

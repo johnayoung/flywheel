@@ -581,6 +581,37 @@ async fn a_lead_is_told_once_of_a_child_waiting_at_the_folder_trust_dialog() {
     assert_eq!(typed.unwrap_or_default(), "", "the hub accepts no trust");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn the_inbox_lists_a_trust_dialog_as_needs_you_does() {
+    let t = TestHub::start().await;
+    let ws = t.workspace("w").await;
+    let made = t
+        .post(
+            "/api/sessions",
+            json!({ "workspace_id": ws, "kind": "claude", "name": "c1", "prompt": "new-folder",
+                    "cols": 120, "rows": 30 }),
+        )
+        .await;
+    let id = made["id"].as_str().unwrap();
+    support::status_is(&t, id, "blocked").await;
+    let hub = format!("http://{}", t.addr);
+    let token = t.hub.token().expose().to_owned();
+    let said = tokio::task::spawn_blocking(move || {
+        let args = ["inbox", "--url", &hub, "--token", &token].map(str::to_owned);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = flywheel_hub::cli::run(&args, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap() + &String::from_utf8(err).unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(said.0, 0, "{}", said.1);
+    assert!(said.1.starts_with("1 needs you\n"), "{}", said.1);
+    assert!(said.1.contains("trust this folder"), "{}", said.1);
+}
+
 async fn hook_context(agent: &Agent, event: &str, payload: Value) -> Option<String> {
     let env = agent.env().await;
     report::send(

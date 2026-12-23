@@ -514,14 +514,15 @@ fn print_lanes(out: &mut dyn Write, view: &Value) {
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct InboxArgs {
-    /// Only sessions with an event in the last N hours (0: any age).
+    /// Only sessions with an event in the last N hours (0: any age). What
+    /// Needs you holds on this hub is listed at any age.
     #[arg(long, value_name = "N", default_value_t = 24)]
     hours: u32,
     /// Only the sessions of the hub with this id (`local`: the hub asked).
     #[arg(long, value_name = "HUB_ID")]
     host: Option<String>,
     /// Print JSON (the fleet page of blocked and asking sessions, plus
-    /// this hub's pending `handoffs`).
+    /// this hub's pending `handoffs` and its other `holds`).
     #[arg(long)]
     json: bool,
     #[command(flatten)]
@@ -551,6 +552,8 @@ pub(crate) fn inbox(args: &InboxArgs, out: &mut dyn Write, err: &mut dyn Write) 
         if args.host.as_deref().is_none_or(|h| h == "local") {
             let listed = conn.blocking_call("GET", "/api/sessions", None)?;
             page["handoffs"] = Value::Array(pending_handoffs(&listed));
+            let holds = conn.blocking_call("GET", "/api/holds", None)?;
+            merge_holds(&mut page, &holds);
         }
         if args.json {
             print_json(out, &page);
@@ -563,6 +566,84 @@ pub(crate) fn inbox(args: &InboxArgs, out: &mut dyn Write, err: &mut dyn Write) 
         Ok(()) => 0,
         Err(message) => fail(err, &message),
     }
+}
+
+const SESSION_HOLDS: [&str; 4] = ["ask:", "dialog:", "menu:", "perm:"];
+
+fn waits_in_session(hold: &Value) -> bool {
+    let id = str_field(hold, "id");
+    SESSION_HOLDS.iter().any(|p| id.starts_with(p))
+}
+
+fn merge_holds(page: &mut Value, listed: &Value) {
+    let own = str_field(page, "host").to_owned();
+    let snoozed: Vec<&str> = listed["snoozed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|h| waits_in_session(h))
+        .map(|h| str_field(h, "session"))
+        .collect();
+    let mut covered = Vec::new();
+    if let Some(sessions) = page["sessions"].as_array_mut() {
+        let here = |s: &Value| str_field(s, "host") == own;
+        sessions.retain(|s| !(here(s) && snoozed.contains(&str_field(s, "session"))));
+        covered.extend(
+            sessions
+                .iter()
+                .filter(|s| here(s))
+                .map(|s| str_field(s, "session").to_owned()),
+        );
+    }
+    let mut holds: Vec<Value> = listed["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|g| g["holds"].as_array().into_iter().flatten())
+        .filter(|h| {
+            !(waits_in_session(h) && covered.iter().any(|id| id == str_field(h, "session")))
+        })
+        .cloned()
+        .collect();
+    holds.sort_by_key(|h| h["since"].as_i64().unwrap_or(0));
+    page["holds"] = Value::Array(holds);
+}
+
+fn hold_text(hold: &Value, now: i64) -> String {
+    let id = str_field(hold, "id");
+    let word = match id.split(':').next() {
+        Some("ask") => "asking".to_owned(),
+        Some("dialog" | "menu" | "perm") => "blocked".to_owned(),
+        _ => str_field(hold, "kind").replace('_', " "),
+    };
+    let who = ["session_name", "folder"]
+        .iter()
+        .map(|key| str_field(hold, key))
+        .find(|name| !name.is_empty())
+        .unwrap_or("-");
+    let answers = hold["answers"].as_array().map_or(&[][..], Vec::as_slice);
+    let session = str_field(hold, "session");
+    let mut lines = vec![
+        String::new(),
+        format!(
+            "{word} {}  {}",
+            span(now - hold["since"].as_i64().unwrap_or(now)),
+            shown(who, 60)
+        ),
+        format!("  {}", shown(str_field(hold, "question"), 400)),
+    ];
+    lines.extend(answers.iter().enumerate().map(|(n, answer)| {
+        let answer = answer.as_str().unwrap_or_default();
+        format!("    {}. {}", n + 1, shown(answer, 200))
+    }));
+    lines.push(
+        if answers.is_empty() && !id.starts_with("ask:") && !session.is_empty() {
+            format!("  answer: fw hub attach {session}")
+        } else {
+            format!("  answer: fw hub needs answer {id} --text ANSWER")
+        },
+    );
+    lines.join("\n")
 }
 
 fn pending_handoffs(listed: &Value) -> Vec<Value> {
@@ -598,7 +679,8 @@ fn print_inbox(out: &mut dyn Write, page: &Value) {
     let own = str_field(page, "host");
     let sessions = page["sessions"].as_array().map_or(&[][..], Vec::as_slice);
     let handoffs = page["handoffs"].as_array().map_or(&[][..], Vec::as_slice);
-    let waiting = sessions.len() + handoffs.len();
+    let holds = page["holds"].as_array().map_or(&[][..], Vec::as_slice);
+    let waiting = sessions.len() + handoffs.len() + holds.len();
     if waiting == 0 {
         let _ = writeln!(out, "nothing needs you");
         return;
@@ -617,8 +699,7 @@ fn print_inbox(out: &mut dyn Write, page: &Value) {
         if let Some(name) = handoff["name"].as_str() {
             line.push_str(&format!(" -> {}", shown(name, 60)));
         }
-        let _ = writeln!(out);
-        let _ = writeln!(out, "{line}");
+        let _ = writeln!(out, "\n{line}");
         if let Some(reason) = handoff["reason"].as_str() {
             let _ = writeln!(out, "  {}", shown(reason, 400));
         }
@@ -628,6 +709,9 @@ fn print_inbox(out: &mut dyn Write, page: &Value) {
             "  start: fw hub continue {session} --handoff {}",
             str_field(handoff, "id")
         );
+    }
+    for hold in holds {
+        let _ = writeln!(out, "{}", hold_text(hold, now));
     }
     for session in sessions {
         let host = str_field(session, "host");
@@ -1025,6 +1109,46 @@ mod tests {
             ),
             "{inbox}"
         );
+    }
+
+    #[test]
+    fn the_inbox_adds_every_hold_the_fleet_page_lacks_and_drops_what_is_snoozed() {
+        let own = "aaaaaaaabbbbbbbbccccccccdddddddd";
+        let mut page = json!({"host": own, "now": 60_000, "sessions": [
+            {"host": own, "session": "s1", "label": "known", "status": "blocked",
+             "since": 0, "blocked_tool": "Bash"},
+            {"host": own, "session": "s2", "label": "later", "status": "asking", "since": 0,
+             "ask": {"kind": "decide", "text": "Which?", "source": "declared", "since": 0}},
+            {"host": "other", "session": "s2", "label": "elsewhere", "status": "blocked", "since": 0},
+        ]});
+        merge_holds(
+            &mut page,
+            &json!({"groups": [
+                {"holds": [{"id": "perm:s1:0", "kind": "permission", "session": "s1",
+                            "session_name": "known", "question": "Bash ls", "answers": ["yes"], "since": 0}]},
+                {"holds": [{"id": "start:s1:p1", "kind": "awaiting_approval", "session": "s1",
+                            "session_name": "known", "question": "known asks to start x",
+                            "answers": ["approve", "decline"], "since": 30_000},
+                           {"id": "perm:s4:0", "kind": "permission", "session": "s4",
+                            "session_name": "fresh", "question": "asks whether to trust this folder",
+                            "answers": [], "since": 0}]},
+            ], "snoozed": [{"id": "ask:s2:0", "session": "s2"}]}),
+        );
+        let inbox = text(|out| print_inbox(out, &page));
+        assert!(inbox.starts_with("4 need you\n"), "{inbox}");
+        assert!(
+            inbox.contains("blocked 1m  fresh\n  asks whether to trust this folder\n  answer: fw hub attach s4\n"),
+            "{inbox}"
+        );
+        assert!(
+            inbox.contains("awaiting approval 30s  known\n  known asks to start x\n    1. approve\n    2. decline\n  answer: fw hub needs answer start:s1:p1 --text ANSWER\n"),
+            "{inbox}"
+        );
+        assert!(
+            !inbox.contains("Bash ls") && !inbox.contains("later"),
+            "{inbox}"
+        );
+        assert!(inbox.contains("elsewhere"), "{inbox}");
     }
 
     #[test]

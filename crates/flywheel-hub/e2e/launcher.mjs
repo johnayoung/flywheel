@@ -137,9 +137,10 @@ try {
 
   const { page, net } = await openHub({ viewport: { width: 1440, height: 900 } });
   const forget = (pg = page) => pg.evaluate(() => {
-    document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+    document.querySelectorAll("dialog[open]").forEach((d) => d.close("cancel"));
     localStorage.clear();
     state.repoChoice = {};
+    document.querySelector("#dlg-session").returnValue = "cancel";
   });
   const listsIn = (pg, kind) => pg.waitForFunction((k) => k === "shell"
     || (document.querySelectorAll("#agent-resume option").length > 2 && (k === "gemini" || !document.querySelector("#ao-account").hidden)), kind);
@@ -193,6 +194,26 @@ try {
   check(await page.evaluate(() => document.querySelector("#dlg-session").open), "a click beside the dialog does not throw a typed prompt away");
   await page.keyboard.press("Escape");
   check(await page.waitForFunction(() => !document.querySelector("#dlg-session").open && !!document.activeElement.closest(".pane"), null, { timeout: 5000 }).then(() => true, () => false), "Escape closes it and the terminal has focus again");
+
+  await page.keyboard.press("Alt+n");
+  await page.waitForSelector("#dlg-session[open]");
+  const kept = () => page.evaluate(() => ({ kind: selectedKind(), prompt: document.querySelector("#agent-prompt").value }));
+  checkSame(await kept(), { kind: "claude", prompt: "and again" }, "a prompt typed before Escape is back on reopening");
+  await pickKind(page, "gemini");
+  await page.locator("#agent-prompt").fill("a longer thought");
+  await page.keyboard.press("Escape");
+  await openForm();
+  checkSame(await kept(), { kind: "gemini", prompt: "a longer thought" }, "its agent comes back with it");
+  await page.locator("#dlg-session [data-close]").click();
+  await openForm();
+  checkSame(await kept(), { kind: "claude", prompt: "" }, "Cancel throws the draft away");
+  await page.locator("#agent-prompt").fill("sent");
+  net.refuse = false;
+  await launch();
+  await page.waitForFunction(() => !document.querySelector("dialog[open]") && state.sessions.length === 2);
+  net.refuse = true;
+  await openForm();
+  checkSame(await kept(), { kind: "claude", prompt: "" }, "a launched prompt does not come back");
 
   const quota = (pg = page) => pg.evaluate(() => {
     const line = document.querySelector("#ns-quota-text");

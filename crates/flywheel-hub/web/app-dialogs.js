@@ -589,6 +589,13 @@ function updateSessionPlaceholder() {
   $("#session-name").placeholder = worktrees.taskName() || defaultSessionName(workspaceId, kind);
 }
 
+function showSessionDialog() {
+  const dialog = $("#dlg-session");
+  dialog.returnValue = "";
+  dialog.showModal();
+  launcher.focus();
+}
+
 async function openSessionDialog(workspaceId, place) {
   if (!state.workspaces.length) {
     openWorkspaceDialog();
@@ -598,6 +605,7 @@ async function openSessionDialog(workspaceId, place) {
     workspaceById(sessionById(state.attached)?.workspace_id) ||
     workspaceById(state.currentWorkspace) ||
     state.workspaces[0];
+  const draft = $("#dlg-session").returnValue === "" ? launcher.draft() : null;
   sessionForm.reset();
   worktrees.reset();
   $("#session-error").textContent = "";
@@ -609,14 +617,15 @@ async function openSessionDialog(workspaceId, place) {
     })),
   );
   launcher.reset(target.id);
-  renderKinds(kindsHere(), store.get("kind", "shell"));
+  const lastKind = draft ? draft.kind : store.get("kind", "shell");
+  renderKinds(kindsHere(), lastKind);
   launcher.setKind(selectedKind());
+  if (draft) launcher.setPrompt(draft.prompt);
   renderRepoPicker();
   $("#session-place").value = place || "pane";
   placePickChanged();
-  $("#dlg-session").showModal();
-  launcher.focus();
-  await reloadKinds(state.kinds ? null : store.get("kind", "shell"));
+  showSessionDialog();
+  await reloadKinds(state.kinds ? null : lastKind);
 }
 
 async function reloadKinds(preferred) {
@@ -692,10 +701,7 @@ sessionForm.addEventListener("submit", async (event) => {
     $("#dlg-session").close("ok");
     await createSession(body, place);
   } catch (error) {
-    if (!$("#dlg-session").open) {
-      $("#dlg-session").showModal();
-      launcher.focus();
-    }
+    if (!$("#dlg-session").open) showSessionDialog();
     $("#session-error").textContent = error.message;
   } finally {
     submit.disabled = worktrees.blocked();

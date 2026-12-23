@@ -475,6 +475,11 @@ window.FwHubLauncher = function (ctx) {
     clearTemplate();
   }
 
+  function draft() {
+    const text = promptText();
+    return text.trim() && text !== appliedPrompt ? { kind, prompt: text } : null;
+  }
+
   function setWorkspace(id) {
     const untouched = [...filled.keys()].filter((of) => same(picksOf(of), filled.get(of)));
     workspaceId = id;
@@ -733,7 +738,7 @@ window.FwHubLauncher = function (ctx) {
   }
 
   return {
-    setKind, setFolder, setWorkspace, reset, request, remember, focus, kind: () => kind, hasPrompt: () => !!promptText().trim(), renderHeader, rowChip, workspaceChip, paletteItems, templateItems, render, onUsage,
+    setKind, setFolder, setWorkspace, reset, draft, setPrompt, request, remember, focus, kind: () => kind, hasPrompt: () => !!promptText().trim(), renderHeader, rowChip, workspaceChip, paletteItems, templateItems, render, onUsage,
     loadRollups, rollupsSoon, PALETTE_PREFIX, tokens, costText, taskFrom,
   };
 };

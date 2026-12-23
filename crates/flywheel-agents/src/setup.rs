@@ -13,6 +13,7 @@ pub struct SetupGuide {
     pub update: &'static str,
     pub sign_in: &'static str,
     pub sign_in_check: &'static [&'static str],
+    pub sign_in_check_since: Option<&'static str>,
     pub reads_shared_skills: bool,
 }
 
@@ -38,8 +39,14 @@ pub async fn check_setup(adapter: &dyn AgentAdapter, env: &ProbeEnvironment) -> 
         (Some(version), Some(minimum)) => older(version, minimum),
         _ => false,
     };
-    let check = adapter.setup_guide().sign_in_check;
-    let signed_in = if check.is_empty() || outdated {
+    let guide = adapter.setup_guide();
+    let check = guide.sign_in_check;
+    let too_old_to_ask = guide.sign_in_check_since.is_some_and(|since| {
+        version
+            .as_deref()
+            .is_none_or(|version| numbers(version).is_none() || older(version, since))
+    });
+    let signed_in = if check.is_empty() || outdated || too_old_to_ask {
         None
     } else {
         signed_in(&executable, check, env).await

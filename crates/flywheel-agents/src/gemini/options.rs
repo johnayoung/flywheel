@@ -16,6 +16,10 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const NO_AUTO_UPDATE: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 const EFFORT_SUFFIXES: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
+pub const PLAN_NOT_ENFORCED: &str =
+    "agy's plan mode is an instruction to the model; it does not block edits or commands";
+pub const NO_READ_ONLY: &str = "agy has no read-only mode";
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GeminiOptions {
     pub model: Option<String>,
@@ -94,16 +98,10 @@ impl GeminiOptions {
         match cfg.permission_policy {
             PermissionPolicy::Auto | PermissionPolicy::Supervised => {}
             PermissionPolicy::Plan => {
-                return Err(refuse(
-                    "the plan permission policy",
-                    "agy's plan mode is an instruction to the model; it does not block edits or commands",
-                ));
+                return Err(refuse("the plan permission policy", PLAN_NOT_ENFORCED));
             }
             PermissionPolicy::ReadOnly => {
-                return Err(refuse(
-                    "the read-only permission policy",
-                    "agy has no read-only mode",
-                ));
+                return Err(refuse("the read-only permission policy", NO_READ_ONLY));
             }
         }
         let mut options = GeminiOptions {

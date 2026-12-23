@@ -263,7 +263,10 @@ fn report_agent_setup(
             guide.update
         )?;
     }
-    if guide.sign_in_check.is_empty() {
+    let keyed = environ
+        .get("ANTHROPIC_API_KEY")
+        .is_some_and(|v| !v.is_empty());
+    if descriptor.id == DEFAULT_AGENT_ID && (keyed || setup.signed_in.is_none()) {
         return report_agent_auth(environ, out);
     }
     match setup.signed_in {
@@ -768,6 +771,50 @@ mod tests {
         );
         assert!(out.contains("agent auth: Codex is signed in"), "{out}");
         assert!(!out.contains("warning:"), "{out}");
+    }
+
+    #[test]
+    fn init_checks_claude_code_like_the_others_and_asks_only_a_safe_version() {
+        let (tmp, mut host) = setup();
+        let bin = tmp.path().join("bin");
+        let asked = tmp.path().join("asked");
+        let claude = |version: &str, status: &str| {
+            format!(
+                "[ \"$1\" = --version ] && {{ echo '{version} (Claude Code)'; exit 0; }}\n: > '{}'\necho someone@flywheel.invalid\n[ \"$1 $2\" = 'auth status' ] && {status}",
+                asked.display()
+            )
+        };
+        script(&bin, "claude", &claude("2.1.354", "exit 0"));
+        let out = init_for(DEFAULT_AGENT_ID, &bin, &mut host);
+        assert!(
+            out.contains("agent auth: Claude Code is signed in"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("warning:") && !out.contains("someone@"),
+            "{out}"
+        );
+
+        script(&bin, "claude", &claude("2.1.354", "exit 1"));
+        let out = init_for(DEFAULT_AGENT_ID, &bin, &mut host);
+        assert!(
+            out.contains("warning: Claude Code is not signed in"),
+            "{out}"
+        );
+        host.environ.insert("ANTHROPIC_API_KEY".into(), "k".into());
+        let out = init_for(DEFAULT_AGENT_ID, &bin, &mut host);
+        assert!(out.contains("ANTHROPIC_API_KEY is set"), "{out}");
+        host.environ.remove("ANTHROPIC_API_KEY");
+
+        std::fs::remove_file(&asked).unwrap();
+        for (version, old) in [("2.1.316", false), ("2.1.100", true)] {
+            script(&bin, "claude", &claude(version, "exit 0"));
+            let out = init_for(DEFAULT_AGENT_ID, &bin, &mut host);
+            assert!(out.contains("no agent credentials detected"), "{out}");
+            let needs = "flywheel needs Claude Code 2.1.101 or later; update it: claude update";
+            assert_eq!(out.contains(needs), old, "{out}");
+        }
+        assert!(!asked.exists());
     }
 
     #[test]

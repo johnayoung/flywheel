@@ -18,6 +18,8 @@ use crate::models::{
 };
 use crate::setup::SetupGuide;
 
+const MINIMUM_VERSION: &str = "2.1.101";
+const SIGN_IN_CHECK_SINCE: &str = "2.1.317";
 pub const AGENT_ID: &str = "claude-code";
 
 fn capabilities() -> AgentCapabilities {
@@ -69,7 +71,10 @@ impl ClaudeCodeAdapter {
                 vendor: Some("Anthropic".into()),
                 executable_names: vec![probe::EXECUTABLE.into()],
                 capabilities: capabilities(),
-                compatibility: AdapterCompatibility::default(),
+                compatibility: AdapterCompatibility {
+                    minimum_version: Some(MINIMUM_VERSION.into()),
+                    ..AdapterCompatibility::default()
+                },
             },
         }
     }
@@ -119,7 +124,8 @@ impl AgentAdapter for ClaudeCodeAdapter {
             install: "npm install -g @anthropic-ai/claude-code",
             update: "claude update",
             sign_in: "claude, then /login",
-            sign_in_check: &[],
+            sign_in_check: &["auth", "status"],
+            sign_in_check_since: Some(SIGN_IN_CHECK_SINCE),
             reads_shared_skills: false,
         }
     }

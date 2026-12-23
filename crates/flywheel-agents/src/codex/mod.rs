@@ -135,6 +135,7 @@ impl AgentAdapter for CodexAdapter {
             update: "npm install -g @openai/codex@latest",
             sign_in: "codex login, or for an API key: printenv OPENAI_API_KEY | codex login --with-api-key",
             sign_in_check: &["login", "status"],
+            sign_in_check_since: None,
             reads_shared_skills: true,
         }
     }

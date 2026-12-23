@@ -608,6 +608,15 @@ impl Hub {
         self.board().alert(id).map(|a| (a.status, a.spell))
     }
 
+    pub fn at_rest_since(&self, id: &str) -> Option<u64> {
+        let (status, spell) = self.turn_state(id)?;
+        let background = self
+            .refinements(Some(id))
+            .get(id)
+            .is_some_and(|r| r.status == "background");
+        (matches!(status, AgentStatus::Done | AgentStatus::Idle) && !background).then_some(spell)
+    }
+
     pub fn with_parent_statuses(&self, events: Vec<HubEvent>) -> Vec<HubEvent> {
         if !events.iter().any(|e| matches!(e, HubEvent::Status { .. })) {
             return events;

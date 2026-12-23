@@ -389,6 +389,9 @@ fn landed_suspects(git: &Git<'_>, dir: &Path, base: &str, head: &str) -> Vec<Sus
     suspects(dir, &paths, None)
 }
 
+pub(crate) const LEFT_BEHIND: &str = "the worktree has uncommitted changes or untracked files: \
+     they are not merged (commit them first)";
+
 pub fn plan_merge(tools: &Tools, target: &Target, include_suspects: bool) -> Result<Plan, String> {
     let git = Git::new(tools, &target.dir);
     let Some(worktree) = &target.worktree else {
@@ -481,10 +484,7 @@ pub fn plan_merge(tools: &Tools, target: &Target, include_suspects: bool) -> Res
     }
     let mut warnings = Vec::new();
     if !review.clean() {
-        warnings.push(
-            "the worktree has uncommitted changes or untracked files: they are not merged (commit them first)"
-                .to_owned(),
-        );
+        warnings.push(LEFT_BEHIND.to_owned());
     }
     let suspects = if branch_sha.is_empty() || !base_is_branch {
         Vec::new()

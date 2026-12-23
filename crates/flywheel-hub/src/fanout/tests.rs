@@ -192,6 +192,7 @@ fn grade(passed: bool, lines: u64, graders: Vec<GraderRun>) -> Grade {
         tokens: 0,
         error: None,
         operator: false,
+        loose: Vec::new(),
     }
 }
 
@@ -482,6 +483,7 @@ fn verdicts_and_phases_follow_the_record() {
         pending: None,
         grade: None,
         gradings: 0,
+        leftovers: Vec::new(),
         fixes: 0,
         cleaned: None,
     };
@@ -765,6 +767,7 @@ fn a_fan_out_needs_you_until_seen_and_grades_its_candidates_until_picked() {
         pending: None,
         grade: None,
         gradings: 0,
+        leftovers: Vec::new(),
         fixes: 0,
         cleaned: None,
     };

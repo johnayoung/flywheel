@@ -1,9 +1,11 @@
 use super::{Hub, HubError};
+use crate::leftovers::{self, Leftover};
 use crate::loops::{
     CheckResult, Current, Iteration, Loop, LoopState, LoopsDoc, MAX_GOAL_BYTES, MAX_LOOPS,
     MAX_NOTE_BYTES, Oracle, OracleCheck, Outcome, Phase, Stops,
 };
 use crate::state::{SessionState, StateError};
+use crate::util::{FileMode, write_atomic};
 use chrono::Utc;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -14,6 +16,7 @@ use std::time::Duration;
 
 pub const TICK: Duration = Duration::from_secs(2);
 const LOOPS_DIR: &str = "loops";
+const LEFTOVERS_FILE: &str = "leftovers.json";
 const EXIT_WAIT: Duration = Duration::from_secs(super::KILL_GRACE.as_secs() + 2);
 const BLOCKED_GRACE: chrono::Duration = chrono::Duration::seconds(60);
 const EVENTS_PAGE: usize = 1000;
@@ -594,15 +597,18 @@ impl Hub {
         }
         let dir = lp.dir().to_path_buf();
         let git = lp.worktree.is_some();
+        let out_dir = self.options.state_dir.join(LOOPS_DIR).join(&lp.id);
+        let _ = std::fs::create_dir_all(&out_dir);
         let mut changed = Vec::new();
+        let mut known = Vec::new();
         if git {
-            commit_all(&dir, &format!("loop {}: iteration {n}", lp.name));
+            known = leftovers::unchanged(&dir, &load_leftovers(&out_dir), &untracked(&dir));
+            commit_all(&dir, &format!("loop {}: iteration {n}", lp.name), &known);
             if let Some(base) = &cur.base {
                 changed = git_lines(&dir, &["diff", "--name-only", "-z", base, "HEAD"]);
             }
         }
-        let out_dir = self.options.state_dir.join(LOOPS_DIR).join(&lp.id);
-        let _ = std::fs::create_dir_all(&out_dir);
+        let before = if git { untracked(&dir) } else { Vec::new() };
         let env: Vec<(String, String)> = std::env::vars()
             .filter(|(k, _)| !k.starts_with("FLYWHEEL_HUB_") && !k.starts_with("FW_HUB_"))
             .collect();
@@ -630,6 +636,18 @@ impl Hub {
                 }
             })
             .collect();
+        if git {
+            let ended = self
+                .live_session(&cur.session)
+                .is_none_or(|s| s.exit_info().is_some());
+            let after = untracked(&dir);
+            let left = if ended {
+                leftovers::after_run(&dir, &before, &known, &after)
+            } else {
+                leftovers::unchanged(&dir, &known, &after)
+            };
+            save_leftovers(&out_dir, &left);
+        }
         let total = u32::try_from(lp.oracle.deliverables()).unwrap_or(u32::MAX);
         let delivered = crate::loops::delivered(&lp.oracle, &results);
         let touched = crate::loops::touched_oracle(&lp.oracle, &changed);
@@ -807,12 +825,76 @@ fn head(dir: &Path) -> Option<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
 }
 
-fn commit_all(dir: &Path, message: &str) {
-    if !git_status(dir, &["add", "-A"]) {
+fn untracked(dir: &Path) -> Vec<String> {
+    git_lines(dir, &["ls-files", "--others", "--exclude-standard", "-z"])
+}
+
+fn load_leftovers(out_dir: &Path) -> Vec<Leftover> {
+    std::fs::read(out_dir.join(LEFTOVERS_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_leftovers(out_dir: &Path, left: &[Leftover]) {
+    let path = out_dir.join(LEFTOVERS_FILE);
+    let saved = serde_json::to_vec(left)
+        .map_err(|e| e.to_string())
+        .and_then(|raw| write_atomic(&path, &raw, FileMode::Private).map_err(|e| e.to_string()));
+    if let Err(e) = saved {
+        eprintln!("fw hub: {}: {e}", path.display());
+    }
+}
+
+fn commit_all(dir: &Path, message: &str, left: &[Leftover]) {
+    let aside: Vec<String> = left
+        .iter()
+        .map(|l| format!(":(top,exclude,literal){}", l.path))
+        .collect();
+    let mut add = vec!["add", "-A"];
+    if !aside.is_empty() {
+        add.extend(["--", ":(top)"]);
+        add.extend(aside.iter().map(String::as_str));
+    }
+    if !git_status(dir, &add) {
         return;
     }
     if git_status(dir, &["diff", "--cached", "--quiet"]) {
         return;
     }
     let _ = git_status(dir, &["commit", "-q", "--no-verify", "-m", message]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_checks_left_is_never_committed_as_an_iterations_work() {
+        let state = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        assert!(git_status(dir, &["init", "-q", "-b", "main"]));
+        std::fs::write(dir.join("a.md"), "one\n").unwrap();
+        commit_all(dir, "iteration 1", &[]);
+        let base = head(dir).unwrap();
+
+        std::fs::create_dir(dir.join("__pycache__")).unwrap();
+        std::fs::write(dir.join("__pycache__/grade.pyc"), "x").unwrap();
+        std::fs::write(dir.join("report [1].json"), "{}").unwrap();
+        save_leftovers(
+            state.path(),
+            &leftovers::after_run(dir, &[], &[], &untracked(dir)),
+        );
+
+        std::fs::write(dir.join("b.md"), "two\n").unwrap();
+        std::fs::write(dir.join("report [1].json"), "{\"by\": \"agent\"}").unwrap();
+        let known = leftovers::unchanged(dir, &load_leftovers(state.path()), &untracked(dir));
+        commit_all(dir, "iteration 2", &known);
+        assert_eq!(
+            git_lines(dir, &["diff", "--name-only", "-z", &base, "HEAD"]),
+            ["b.md", "report [1].json"]
+        );
+        assert!(dir.join("__pycache__/grade.pyc").is_file());
+    }
 }

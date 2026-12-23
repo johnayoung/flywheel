@@ -37,7 +37,7 @@ impl Fanouts {
             None => facts::tree_state(&self.tools, dir),
             Some(age) => self.tree(dir, age),
         };
-        match now {
+        match now.map(|now| now.setting_aside(dir, &candidate.leftovers)) {
             Err(e) => Some(format!("its worktree cannot be read: {e}")),
             Ok(now) if now.fingerprint == grade.tree => None,
             Ok(now) if now.head != grade.head => Some("new commits since it was graded".into()),

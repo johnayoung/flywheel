@@ -1,4 +1,4 @@
-.ns-dialog { height: min(44rem, calc(100dvh - 3rem)); overflow: hidden; }
+.ns-dialog { height: min(46.2rem, calc(100dvh - 3rem)); overflow: hidden; }
 .ns-dialog form { display: flex; flex-direction: column; gap: 0; height: 100%; padding: 0; }
 .ns-head { display: flex; flex: none; align-items: flex-end; justify-content: space-between; gap: 1rem; margin: 0; }
 .ns-head h2 { white-space: nowrap; }
@@ -162,6 +162,9 @@
 .ns-option > span { display: none; }
 .ns-option.named > span { display: block; flex: none; color: var(--ink-3); font-size: 10.5px; }
 .ns-fixed { flex: 1; min-width: 0; padding: 0 calc(.4rem + 1px); color: var(--ink-2); font: 12px var(--term); }
+#ns-quota-text { overflow: hidden; color: var(--ink-3); text-overflow: ellipsis; white-space: nowrap; }
+#ns-quota.full .ns-k, #ns-quota.full b { color: var(--alert); }
+#ns-quota b { font-weight: 600; }
 .ns-place { display: flex; flex: 0 1 46%; align-items: center; gap: .3rem; min-width: 0; color: var(--ink-3); font-size: 10.5px; }
 
 .ns-pop {
@@ -201,6 +204,7 @@
   .ns-k { width: 5.1rem; letter-spacing: .02em; }
   .ns-row { gap: .3rem; }
   .ns-options { gap: .1rem; }
+  #ns-quota-text { font-size: 10.5px; }
   .ns-rows .wt-fields input { padding: 0 .25rem; }
   body.kb-open .ns-head { padding-block: .3rem .5rem; }
   body.kb-open .ns-head .sheet-kicker { display: none; }

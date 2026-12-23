@@ -40,6 +40,7 @@ pub const MAX_PROTECT: usize = 32;
 pub const TAIL_BYTES: usize = 8 * 1024;
 pub const MAX_PIN_BYTES: u64 = 1024 * 1024;
 pub const MAX_GRADING: usize = 2;
+pub const MAX_LOOSE: usize = 3;
 pub const COMMIT_INSTRUCTION: &str = "When you are done, commit your source changes on the \
      current branch (not .env files, keys, credentials, .claude/settings.local.json, or build \
      output) with a short message, and stop.";
@@ -209,9 +210,31 @@ pub struct Grade {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub operator: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose: Vec<String>,
 }
 
 impl Grade {
+    pub fn uncommitted(&self) -> Option<String> {
+        if self.clean() {
+            return None;
+        }
+        let all = (self.dirty + self.untracked) as usize;
+        let mut named = self.loose.join(", ");
+        if !self.loose.is_empty() && all > self.loose.len() {
+            named.push_str(&format!(" and {} more", all - self.loose.len()));
+        }
+        let named = if named.is_empty() {
+            String::new()
+        } else {
+            format!(" ({named})")
+        };
+        Some(format!(
+            "it was graded with uncommitted changes{named}: commit them (Review, Commit all), or \
+             delete what is not part of the work, then re-grade"
+        ))
+    }
+
     pub fn clean(&self) -> bool {
         self.dirty == 0 && self.untracked == 0
     }
@@ -269,6 +292,8 @@ pub struct Candidate {
     pub grade: Option<Grade>,
     #[serde(default)]
     pub gradings: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leftovers: Vec<crate::leftovers::Leftover>,
     #[serde(default)]
     pub fixes: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]

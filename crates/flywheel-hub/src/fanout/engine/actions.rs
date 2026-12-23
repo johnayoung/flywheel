@@ -5,7 +5,7 @@ use super::{
 use crate::fanout::facts::{self};
 use crate::fanout::{Candidate, Cleaned, Fanout, FanoutView, Trigger, Winner, fix_prompt};
 use crate::hub::{Hub, HubError, HubEvent, RemoveOptions};
-use crate::review::{Action, MergeVia, Plan};
+use crate::review::{Action, LEFT_BEHIND, MergeVia, Plan};
 use crate::state::StateError;
 use chrono::Utc;
 
@@ -96,12 +96,8 @@ impl Fanouts {
         if let Some(why) = grade.failure() {
             return Some(format!("it does not pass: {why}"));
         }
-        if !grade.clean() {
-            return Some(
-                "it was graded with uncommitted changes: commit them (Review, Commit all), then \
-                 re-grade"
-                    .into(),
-            );
+        if let Some(why) = grade.uncommitted() {
+            return Some(why);
         }
         if grade.no_change() {
             return Some(format!(
@@ -184,12 +180,13 @@ impl Fanouts {
             plan.refusal = Some("its session was removed: merge it from the main checkout".into());
             return Ok(plan);
         }
-        let merge = hub.review_plan_via(
+        let mut merge = hub.review_plan_via(
             &self.tools,
             &candidate.session_id,
             &Action::Merge { include_suspects },
             MergeVia::FanoutPick,
         )?;
+        merge.warnings.retain(|w| w != LEFT_BEHIND);
         plan.needs_rebase = merge.needs_rebase;
         let graded = candidate.grade.as_ref().and_then(|g| g.head.as_deref());
         plan.refusal = merge

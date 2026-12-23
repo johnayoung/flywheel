@@ -166,6 +166,7 @@ impl Fanouts {
                 launch: view.record.launch.clone().unwrap_or_default(),
                 worktree,
                 pending: None,
+                leftovers: Vec::new(),
                 grade: None,
                 gradings: 0,
                 fixes: 0,

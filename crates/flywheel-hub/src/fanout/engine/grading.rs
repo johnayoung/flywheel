@@ -1,10 +1,11 @@
 use super::{Fanouts, IDLE_WAIT, Job, JobEnd, TREE_CACHE, session_map};
 use crate::fanout::facts::{self};
 use crate::fanout::{
-    Cancel, Candidate, Fanout, Grade, GradeRequest, GraderRun, MAX_GRADING, Pending, RunnerError,
-    TAIL_BYTES, Trigger, tampered,
+    Cancel, Candidate, Fanout, Grade, GradeRequest, GraderRun, MAX_GRADING, MAX_LOOSE, Pending,
+    RunnerError, TAIL_BYTES, Trigger, tampered,
 };
 use crate::hub::{Hub, HubError, HubEvent};
+use crate::leftovers;
 use crate::state::{SessionState, StateError};
 use crate::status::AgentStatus;
 use chrono::Utc;
@@ -267,7 +268,16 @@ impl Fanouts {
         });
         hub.emit(HubEvent::Fanout { id: id.clone() });
         let dir = candidate.worktree.path.clone();
-        let before = facts::tree_state(&self.tools, &dir);
+        let rest = resting(hub, &candidate.session_id);
+        let found = facts::tree_state(&self.tools, &dir);
+        let known = found.as_ref().map_or_else(
+            |_| Vec::new(),
+            |s| leftovers::unchanged(&dir, &candidate.leftovers, &s.untracked_paths),
+        );
+        let before = found
+            .as_ref()
+            .map(|s| s.without(&known))
+            .map_err(Clone::clone);
         let mut error = before.as_ref().err().cloned();
         let since = facts::merge_base(&self.tools, &dir, &fanout.base)
             .unwrap_or_else(|| fanout.base_sha.clone());
@@ -344,8 +354,15 @@ impl Fanouts {
             graders.push(GraderRun::skipped(spec));
         }
         let after = facts::tree_state(&self.tools, &dir);
+        let left = match (&found, &after) {
+            (Ok(b), Ok(a)) if rest.is_some() && resting(hub, &candidate.session_id) == rest => {
+                leftovers::after_run(&dir, &b.untracked_paths, &known, &a.untracked_paths)
+            }
+            (_, Ok(a)) => leftovers::unchanged(&dir, &known, &a.untracked_paths),
+            _ => known,
+        };
         let moved = match (&before, &after) {
-            (Ok(b), Ok(a)) => b.fingerprint != a.fingerprint,
+            (Ok(b), Ok(a)) => b.fingerprint != a.without(&left).fingerprint,
             _ => false,
         };
         let usage = hub
@@ -400,6 +417,7 @@ impl Fanouts {
             tokens,
             error,
             operator,
+            loose: state.as_ref().map_or_else(Vec::new, |s| s.loose(MAX_LOOSE)),
         };
         let summary = match grade.failure() {
             None => format!("pass ({} lines changed)", grade.diff.lines()),
@@ -410,6 +428,7 @@ impl Fanouts {
                 c.grade = Some(grade);
                 c.pending = None;
                 c.gradings += 1;
+                c.leftovers = left;
             }
         });
         self.inner().trees.remove(&dir);
@@ -470,5 +489,17 @@ impl Fanouts {
             }
         });
         hub.emit(HubEvent::Fanout { id: id.to_owned() });
+    }
+}
+
+fn resting(hub: &Hub, session_id: &str) -> Option<Option<u64>> {
+    let works = hub
+        .store()
+        .session(session_id)
+        .is_ok_and(|s| s.runs_agent() && s.state.is_running());
+    if works {
+        hub.at_rest_since(session_id).map(Some)
+    } else {
+        Some(None)
     }
 }

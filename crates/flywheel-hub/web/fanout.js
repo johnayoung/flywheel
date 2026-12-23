@@ -290,7 +290,7 @@ window.FwHubFanout = function (ctx) {
     const g = c.grade;
     if (!g) return "it has not been graded";
     if (g.diff.files === 0) return "it changes nothing against the base: there is nothing to merge";
-    if (g.dirty || g.untracked) return "it was graded with uncommitted changes: commit them (Commit in Review), then Re-grade";
+    if (g.dirty || g.untracked) return `it was graded with uncommitted changes${(g.loose || []).length ? ` (${g.loose.join(", ")}${g.dirty + g.untracked > g.loose.length ? ", ..." : ""})` : ""}: commit them (Commit in Review) or delete what is not part of the work, then Re-grade`;
     if (c.stale) return `${c.stale}: Re-grade it`;
     return "it cannot be picked now";
   }

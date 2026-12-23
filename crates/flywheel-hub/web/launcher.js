@@ -347,6 +347,18 @@ window.FwHubLauncher = function (ctx) {
     if (!accountBox.hidden) return accountSelect.value;
     return accountsLoading && kind !== "claude" ? window.FwHubAccounts.remembered(workspaceId, kind) : "";
   }
+  const quotaRow = $("#ns-quota");
+  const quotaLine = $("#ns-quota-text");
+  function drawQuota() {
+    const name = chosenAccount();
+    const login = !accountsOf ? null : name ? accountsOf.accounts.find((a) => a.name === name) : accountsOf;
+    const quota = login ? window.FwHubAccounts.quotaLeft(login.quota || [], accountsOf.quota_refuse_pct) : null;
+    quotaRow.classList.toggle("full", !!quota && quota.full);
+    quotaLine.title = quota ? quota.title : "";
+    if (!quota) quotaLine.textContent = accountsLoading || !accountsOf ? "" : "no reading yet";
+    else if (quota.full) quotaLine.replaceChildren(el("b", { textContent: quota.text }), quota.note);
+    else quotaLine.textContent = quota.text;
+  }
   function accountChanged() {
     const expected = chosenAccount();
     const only = !!accountsOf && !accountsOf.supported;
@@ -355,6 +367,7 @@ window.FwHubLauncher = function (ctx) {
     loginFixed.title = !accountsOf ? "" : only ? accountsOf.note : "Add another in Settings > Agents";
     accountNote.textContent = accountsOf && accountSelect.value ? accountsOf.note : "";
     accountNote.hidden = !accountNote.textContent;
+    drawQuota();
     renderConversations();
     mark();
   }
@@ -460,6 +473,11 @@ window.FwHubLauncher = function (ctx) {
     for (const o of optionFields) o.select.value = "";
     promptInput.value = "";
     clearTemplate();
+  }
+
+  function draft() {
+    const text = promptText();
+    return text.trim() && text !== appliedPrompt ? { kind, prompt: text } : null;
   }
 
   function setWorkspace(id) {
@@ -720,7 +738,7 @@ window.FwHubLauncher = function (ctx) {
   }
 
   return {
-    setKind, setFolder, setWorkspace, reset, request, remember, focus, kind: () => kind, hasPrompt: () => !!promptText().trim(), renderHeader, rowChip, workspaceChip, paletteItems, templateItems, render, onUsage,
+    setKind, setFolder, setWorkspace, reset, draft, setPrompt, request, remember, focus, kind: () => kind, hasPrompt: () => !!promptText().trim(), renderHeader, rowChip, workspaceChip, paletteItems, templateItems, render, onUsage,
     loadRollups, rollupsSoon, PALETTE_PREFIX, tokens, costText, taskFrom,
   };
 };
@@ -738,7 +756,7 @@ window.FwHubAccounts = {
   async claude(api, base = "") {
     try {
       const listed = await api("GET", `${base}/api/claude-accounts`);
-      return [{ kind: "claude", label: "Claude", supported: true, note: listed.note || "", accounts: listed.accounts || [] }];
+      return [{ kind: "claude", label: "Claude", supported: true, note: listed.note || "", quota: listed.quota || [], quota_refuse_pct: listed.quota_refuse_pct, accounts: listed.accounts || [] }];
     } catch (_) {
       return [];
     }
@@ -751,9 +769,27 @@ window.FwHubAccounts = {
       disabled: !this.ready(a),
     }));
   },
+  windowLabel: (name) => ({ five_hour: "5h", seven_day: "7d" })[name] || name.replace(/_/g, " "),
   quotaText(account) {
-    const label = { five_hour: "5h", seven_day: "7d" };
-    return (account.quota || []).map((w) => `${label[w.window] || w.window.replace(/_/g, " ")} ${Math.round(w.used_pct)}%`).join(" · ");
+    return (account.quota || []).map((w) => `${this.windowLabel(w.window)} ${Math.round(w.used_pct)}%`).join(" · ");
+  },
+  quotaLeft(windows, refusePct) {
+    if (!windows.length) return null;
+    const left = (w) => `${this.windowLabel(w.window)} ${Math.max(0, Math.round(100 - w.used_pct))}% left`;
+    const back = (w) => {
+      const minutes = w.resets_at ? Math.ceil((w.resets_at * 1000 - Date.now()) / 6e4) : 0;
+      if (minutes <= 0) return "";
+      return minutes < 90 ? `${minutes}m` : minutes < 48 * 60 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
+    };
+    const top = windows.reduce((a, b) => (b.used_pct > a.used_pct ? b : a));
+    const full = top.used_pct >= (refusePct || Infinity);
+    const all = windows.map((w) => `${left(w)}${back(w) ? `, resets in ${back(w)}` : ""}`).join("\n");
+    return {
+      full,
+      text: full ? left(top) : windows.slice(0, 2).map(left).join(" · "),
+      note: full ? `: too low to start${back(top) ? `, back in ${back(top)}` : ""}` : "",
+      title: `${all}\nLast read from this login's sessions.${full ? " An agent's start on it is refused; yours would open and stop on the limit." : ""}`,
+    };
   },
   read(key) {
     try {

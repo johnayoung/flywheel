@@ -6634,6 +6634,15 @@ async fn an_agents_start_is_refused_when_its_accounts_quota_is_all_but_used() {
         assert!(Instant::now() < deadline, "{said}");
         sleep(Duration::from_millis(50)).await;
     }
+    let listed = hub.get("/api/accounts").await;
+    let claude = &listed["agents"][0];
+    assert_eq!(claude["kind"], "claude", "{listed}");
+    for own in [claude, &hub.get("/api/claude-accounts").await] {
+        assert_eq!(own["quota"][0]["window"], "seven_day", "{own}");
+        assert_eq!(own["quota"][0]["used_pct"], 85.0, "{own}");
+        assert_eq!(own["quota_refuse_pct"], 95.0, "{own}");
+    }
+
     let said = lead.ok("start_session", start("w1")).await;
     assert!(said.starts_with("Started w1"), "{said}");
     assert!(

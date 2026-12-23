@@ -98,14 +98,17 @@ try {
     const context = await browser.newContext(options);
     const page = await context.newPage();
     const net = { posted: null, refuse: true, slow: 0 };
-    const accounts = [{ name: "work", signed_in: true }, { name: "stale", signed_in: false }];
+    const resets = Math.floor(Date.now() / 1000) + 5 * 3600 - 60;
+    const quota = (five, seven) => [{ window: "five_hour", used_pct: five, resets_at: resets, at: Date.now() }, { window: "seven_day", used_pct: seven, resets_at: resets + 3 * 86400, at: Date.now() }];
+    const accounts = [{ name: "work", signed_in: true, quota: quota(98.6, 40) }, { name: "stale", signed_in: false }];
+    const own = { quota: quota(12, 40), quota_refuse_pct: 95 };
     await context.route(/\/api\/claude-accounts$/, async (route) => {
       await new Promise((r) => setTimeout(r, net.slow));
-      await route.fulfill({ json: { accounts } }).catch(() => {});
+      await route.fulfill({ json: { accounts, ...own } }).catch(() => {});
     });
     await context.route(/\/api\/accounts$/, async (route) => {
       const listed = await (await route.fetch()).json();
-      for (const agent of listed.agents) if (agent.supported) agent.accounts = accounts;
+      for (const agent of listed.agents) if (agent.supported) Object.assign(agent, { accounts }, own);
       await new Promise((r) => setTimeout(r, net.slow));
       await route.fulfill({ json: listed }).catch(() => {});
     });
@@ -134,9 +137,10 @@ try {
 
   const { page, net } = await openHub({ viewport: { width: 1440, height: 900 } });
   const forget = (pg = page) => pg.evaluate(() => {
-    document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+    document.querySelectorAll("dialog[open]").forEach((d) => d.close("cancel"));
     localStorage.clear();
     state.repoChoice = {};
+    document.querySelector("#dlg-session").returnValue = "cancel";
   });
   const listsIn = (pg, kind) => pg.waitForFunction((k) => k === "shell"
     || (document.querySelectorAll("#agent-resume option").length > 2 && (k === "gemini" || !document.querySelector("#ao-account").hidden)), kind);
@@ -190,6 +194,40 @@ try {
   check(await page.evaluate(() => document.querySelector("#dlg-session").open), "a click beside the dialog does not throw a typed prompt away");
   await page.keyboard.press("Escape");
   check(await page.waitForFunction(() => !document.querySelector("#dlg-session").open && !!document.activeElement.closest(".pane"), null, { timeout: 5000 }).then(() => true, () => false), "Escape closes it and the terminal has focus again");
+
+  await page.keyboard.press("Alt+n");
+  await page.waitForSelector("#dlg-session[open]");
+  const kept = () => page.evaluate(() => ({ kind: selectedKind(), prompt: document.querySelector("#agent-prompt").value }));
+  checkSame(await kept(), { kind: "claude", prompt: "and again" }, "a prompt typed before Escape is back on reopening");
+  await pickKind(page, "gemini");
+  await page.locator("#agent-prompt").fill("a longer thought");
+  await page.keyboard.press("Escape");
+  await openForm();
+  checkSame(await kept(), { kind: "gemini", prompt: "a longer thought" }, "its agent comes back with it");
+  await page.locator("#dlg-session [data-close]").click();
+  await openForm();
+  checkSame(await kept(), { kind: "claude", prompt: "" }, "Cancel throws the draft away");
+  await page.locator("#agent-prompt").fill("sent");
+  net.refuse = false;
+  await launch();
+  await page.waitForFunction(() => !document.querySelector("dialog[open]") && state.sessions.length === 2);
+  net.refuse = true;
+  await openForm();
+  checkSame(await kept(), { kind: "claude", prompt: "" }, "a launched prompt does not come back");
+
+  const quota = (pg = page) => pg.evaluate(() => {
+    const line = document.querySelector("#ns-quota-text");
+    return { text: line.textContent, full: document.querySelector("#ns-quota").classList.contains("full"), cut: line.scrollWidth > line.clientWidth };
+  });
+  for (const kind of ["claude", "codex"]) {
+    await fresh(kind);
+    checkSame(await quota(), { text: "5h 88% left · 7d 60% left", full: false, cut: false }, `${kind}: what is left of the CLI login's quota`);
+    await page.locator("#agent-account").selectOption("work");
+    checkSame(await quota(), { text: "5h 1% left: too low to start, back in 5h", full: true, cut: false }, `${kind}: a login that is used up says so`);
+  }
+  await fresh("gemini");
+  await page.waitForFunction(() => document.querySelector("#ns-quota-text").textContent);
+  checkSame(await quota(), { text: "no reading yet", full: false, cut: false }, "gemini: no reading is said");
 
   await fresh("shell");
   await page.locator("#session-name").fill("my shell");
@@ -467,6 +505,11 @@ try {
       return { hidden: body.scrollHeight - body.clientHeight, small, past };
     });
     check(fit.hidden <= 0 && !fit.small.length && !fit.past.length, `phone ${kind}: no scrolling, targets of 44px, nothing cut off (${JSON.stringify(fit)})`);
+    if (kind !== "gemini") {
+      await pp.locator("#agent-account").selectOption("work");
+      const line = await quota(pp);
+      check(line.full && !line.cut, `phone ${kind}: the used-up note is whole (${JSON.stringify(line)})`);
+    }
     await pp.screenshot({ path: path.join(out, `phone-launcher-${kind}.png`) });
   }
   await pp.locator("#ns-folder").tap();

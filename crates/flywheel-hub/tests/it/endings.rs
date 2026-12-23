@@ -4240,6 +4240,47 @@ async fn resumable_gemini(hub: &TestHub, name: &str) -> Agent {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_relaunch_goes_on_with_the_conversation_while_it_exists() {
+    let mut hub = TestHub::start().await;
+    hub.claude("cl", None, json!({})).await;
+    for other in ["no-codex", "no-agy"] {
+        std::fs::copy(
+            hub.root.join("bin/claude"),
+            hub.root.join("bin").join(other),
+        )
+        .unwrap();
+    }
+    let codex = resumable_codex(&hub, "cx").await;
+    let gemini = resumable_gemini(&hub, "gm").await;
+    for (agent, flag, gone) in [
+        (&codex, "resume", "codex-home/sessions"),
+        (&gemini, "--conversation", "gemini-home/brain"),
+    ] {
+        let relaunched = async || {
+            let before = agent.env(None).await[report::SECRET_ENV].clone();
+            hub.post(&format!("/api/sessions/{}/kill", agent.id), json!({}))
+                .await;
+            support::eventually_async("the end", WAIT, async || {
+                hub.session(&agent.id).await["state"] == "exited"
+            })
+            .await;
+            hub.post(&format!("/api/sessions/{}/relaunch", agent.id), json!({}))
+                .await;
+            respawned(&hub, agent, &before).await;
+            argv(agent)
+        };
+        let known = hub.session(&agent.id).await["agent_session_id"].clone();
+        let args = relaunched().await;
+        let at = args.iter().position(|a| a == flag);
+        let at = at.unwrap_or_else(|| panic!("{} came back blank: {args:?}", agent.name));
+        assert_eq!(args[at + 1], known.as_str().unwrap(), "{args:?}");
+        std::fs::remove_dir_all(hub.root.join(gone)).unwrap();
+        let args = relaunched().await;
+        assert!(!args.iter().any(|a| a == flag), "{args:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_agent_update_holds_back_only_that_agents_sessions() {
     for (fails, label, program) in [
         ("codex", "Codex", "no-codex"),

@@ -283,24 +283,33 @@ async fn a_codex_conversation_stays_on_its_login() {
         launch.env["CODEX_HOME"],
         login_home(&hub, "work").to_str().unwrap()
     );
+    let path = format!("/api/sessions/{id}/relaunch");
+    let (status, held) = hub.call(Method::POST, &path, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{held}");
+    assert!(
+        support::text(&held, "error").contains("its conversation is open in session"),
+        "{held}"
+    );
+    let other = resumed["id"].as_str().unwrap();
+    hub.ok(Method::POST, &format!("/api/sessions/{other}/kill"), None)
+        .await;
+    hub.wait_exited(other).await;
     for old in ["args", "env"] {
         let file = hub.dir.path().join("launches").join(&id);
         std::fs::remove_file(file.with_extension(old)).unwrap();
     }
-    let path = format!("/api/sessions/{id}/relaunch");
     let again = hub.ok(Method::POST, &path, Some(json!({}))).await;
     let launch = launch_of(&hub, &again).await;
-    assert!(!launch.args.contains(&"resume".to_owned()), "a new thread");
+    assert!(launch.args.ends_with(&["resume".into(), THREAD.into()]));
     assert_eq!(
         launch.env["CODEX_HOME"],
         login_home(&hub, "work").to_str().unwrap()
     );
 
-    let resumed = resumed["id"].as_str().unwrap();
     let onward = hub
         .ok(
             Method::POST,
-            &format!("/api/sessions/{resumed}/continue"),
+            &format!("/api/sessions/{id}/continue"),
             Some(json!({"prompt": "carry on", "account": "home"})),
         )
         .await;

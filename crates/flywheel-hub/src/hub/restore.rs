@@ -29,7 +29,9 @@ impl Hub {
         cols: Option<u16>,
         rows: Option<u16>,
     ) -> Result<SessionView, HubError> {
-        self.restart_in_place(id, cols, rows, false)
+        let record = self.store().session(id)?.clone();
+        let resume = self.conversation_exists(&record);
+        self.restart_in_place(id, cols, rows, resume)
     }
 
     pub(super) fn restart_in_place(

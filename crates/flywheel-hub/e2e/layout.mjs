@@ -1127,7 +1127,7 @@ try {
   check(raised.focused && raised.mode === "", `phone: kbd raises the keyboard (${JSON.stringify(raised)})`);
   await mp.tap("#keybar .kbd-toggle");
   await mp.screenshot({ path: path.join(out, "phone-agent-bar.png") });
-  const swipe = await mp.evaluate(async () => {
+  const swipe = await mp.evaluate(async ([other, timeout]) => {
     const pane = state.solo;
     const t = pane.term;
     const screen = t.element.querySelector(".xterm-screen");
@@ -1161,16 +1161,35 @@ try {
       await write("\x1b[?1049h\x1b[?1003h\x1b[?1006h");
       fire("touchend", 0, 10);
       await new Promise((resolve) => setTimeout(resolve, 150));
-      const session = state.attached;
       fire("touchstart", 100, 0);
-      try {
-        state.attached = "other-session";
-        fire("touchmove", 100 + 2 * h, 8);
-      } finally {
-        state.attached = session;
-      }
+      await write("\x1b[?1003l");
+      fire("touchmove", 100 + 2 * h, 8);
+      await write("\x1b[?1003h");
       fire("touchmove", 100 + 4 * h, 16);
       fire("touchend", 0, 18);
+      const modeInput = sent;
+      sent = "";
+      const session = state.attached;
+      const switchSession = async (id) => {
+        if (state.attached === id) throw new Error("expected a different session");
+        showSolo(id);
+        const deadline = performance.now() + timeout;
+        while (!pane.drawn) {
+          if (performance.now() > deadline) throw new Error("session replay timed out");
+          await new Promise(requestAnimationFrame);
+        }
+        await write("\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+        if (state.attached !== id || state.solo.term !== t || t.modes.mouseTrackingMode === "none") {
+          throw new Error("expected the selected session in wheel mode on the same terminal");
+        }
+      };
+      fire("touchstart", 100, 0);
+      await switchSession(other);
+      fire("touchmove", 100 + 2 * h, 8);
+      await switchSession(session);
+      fire("touchmove", 100 + 4 * h, 16);
+      fire("touchend", 0, 18);
+      await new Promise((resolve) => setTimeout(resolve, 150));
       const redirected = sent;
       sent = "";
       const wheels = () => (sent.match(/\x1b\[<64;\d+;\d+M/g) || []).length;
@@ -1182,14 +1201,15 @@ try {
       sent = "";
       drag(2, 8, 0);
       await new Promise((resolve) => setTimeout(resolve, 150));
-      return { slow, fast, redirected, direct, coast, arrows: sent };
+      return { slow, fast, modeInput, redirected, direct, coast, arrows: sent };
     } finally {
       await write("\x1b[?1003l\x1b[?1006l\x1b[?1049l");
       pane.input = input;
     }
-  });
+  }, [sids[1], SETTLE_MS]);
   check(swipe.slow === 2 && swipe.fast >= 18, "phone: precise slow drag and accelerated history " + JSON.stringify(swipe));
-  check(swipe.redirected === "", "phone: changed scroll mode or session cancels swipe " + JSON.stringify(swipe.redirected));
+  check(swipe.modeInput === "", "phone: changed scroll mode cancels swipe " + JSON.stringify(swipe.modeInput));
+  check(swipe.redirected === "", "phone: changed session cancels swipe " + JSON.stringify(swipe.redirected));
   check(swipe.direct === 10 && swipe.coast > 0 && swipe.coast <= 24, "phone: one wheel report per row and bounded momentum " + JSON.stringify(swipe));
   check(swipe.arrows === "\x1b[A".repeat(2), "phone: alternate screen arrows stop on release " + JSON.stringify(swipe.arrows));
   await mp.evaluate((id) => { location.hash = `session=${id}`; }, sids[1]);

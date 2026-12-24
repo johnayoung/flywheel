@@ -430,9 +430,17 @@ async fn a_bounded_original_goal_survives_alongside_saved_state() {
         .find(|s| s.contains("Goal: rewrite the lexer."))
         .unwrap();
     assert!(prompt.contains("Incomplete operator context"), "{prompt}");
+    let mut lines = prompt.lines();
+    let goal = lines
+        .find(|line| line.starts_with("Original goal: Goal: rewrite the lexer."))
+        .unwrap();
     assert!(
-        prompt.contains('…') && prompt.ends_with("Keep the API"),
-        "{prompt}"
+        goal.contains('…') && goal.ends_with("Keep the API"),
+        "{goal}"
+    );
+    assert_eq!(
+        lines.collect::<Vec<_>>(),
+        ["Operator: go", "Operator: work", "Operator: go"]
     );
     assert_eq!(prompt.chars().count(), 1500);
     let argv = argv_of(&saved, "saved-2").await;

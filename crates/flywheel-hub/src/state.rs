@@ -241,6 +241,8 @@ pub struct Continuity {
     pub automatic: bool,
     pub inherited_open: bool,
     pub persistent: Option<String>,
+    pub persistent_at: Option<usize>,
+    pub last_was_directive: bool,
     pub operator_pause: Option<String>,
     pub operator_messages: Vec<String>,
     pub operator_messages_omitted: bool,

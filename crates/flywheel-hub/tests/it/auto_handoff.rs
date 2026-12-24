@@ -1238,6 +1238,58 @@ async fn operator_limits_survive_unrelated_messages_and_outstanding_assessments(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reissued_limits_follow_permissions_across_automatic_handoffs() {
+    let mut hub = pinned(None).await;
+    for (name, revoke) in [("allowed", false), ("revoked", true)] {
+        let mut agent = hub
+            .claude(name, None, json!({"prompt":"Do not deploy"}))
+            .await;
+        let mut prompts = vec![
+            "Do not deploy",
+            "/persistent Ship parser",
+            "You may deploy now",
+        ];
+        if revoke {
+            prompts.extend(["Do not deploy", "Do not deploy"]);
+        }
+        for prompt in prompts {
+            agent
+                .hook("UserPromptSubmit", json!({"prompt":prompt}))
+                .await;
+            agent.hook("Stop", json!({})).await;
+        }
+        for n in 2..=3 {
+            agent
+                .ok(
+                    "save_state",
+                    json!({"text":"Ready to deploy","disposition":"outstanding"}),
+                )
+                .await;
+            over(&agent, 90.0).await;
+            warned(&hub, &agent, HARD_90).await;
+            let next = handed_off(&hub, &agent, &format!("{name}-{n}")).await;
+            agent = hub.agent(&next);
+            let argv = std::fs::read_to_string(agent.path("argv")).unwrap();
+            let history = "Original goal: Do not deploy\nPersistent objective: /persistent Ship parser\nOperator: You may deploy now";
+            assert!(argv.contains(history), "{argv}");
+            assert_eq!(
+                argv.contains(&format!("{history}\nOperator: Do not deploy")),
+                revoke,
+                "{argv}"
+            );
+            assert_eq!(
+                argv.matches("Do not deploy").count(),
+                1 + usize::from(revoke),
+                "{argv}"
+            );
+            std::fs::write(&agent.transcript, "").unwrap();
+            agent.env(None).await;
+            agent.turn().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_preserves_full_pasted_objectives_with_and_without_hooks() {
     let mut hub = pinned(None).await;
     hub.claude("lead", None, json!({})).await;
@@ -1256,7 +1308,12 @@ async fn codex_preserves_full_pasted_objectives_with_and_without_hooks() {
         let env = agent.env(None).await;
         let prompts = [
             "Build parser",
+            "Do not deploy",
             &paste,
+            "Do not deploy",
+            "Do not deploy",
+            "You may deploy now",
+            "Build parser",
             &watch,
             "stop",
             "<pasted_content id='1'>resume</pasted_content> only after approval",
@@ -1299,6 +1356,10 @@ async fn codex_preserves_full_pasted_objectives_with_and_without_hooks() {
                 assert_eq!(
                     view["continuity"]["operator_messages"],
                     json!([
+                        "Do not deploy",
+                        "Do not deploy",
+                        "You may deploy now",
+                        "Build parser",
                         "resume only after approval",
                         "Keep all changes local please",
                         "Token [redacted]",
@@ -1306,6 +1367,7 @@ async fn codex_preserves_full_pasted_objectives_with_and_without_hooks() {
                     ])
                 );
                 assert_eq!(view["first_prompt"], "Build parser");
+                assert_eq!(view["continuity"]["persistent_at"], 1);
                 assert_eq!(view["continuity"]["persistent"], goal);
                 Ok(())
             } else {

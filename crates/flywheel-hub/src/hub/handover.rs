@@ -47,8 +47,10 @@ fn pause(prompt: &str) -> Option<String> {
 }
 
 pub(super) fn initial_goal(prompt: Option<&str>) -> Continuity {
+    let persistent = prompt.and_then(persistent);
     Continuity {
-        persistent: prompt.and_then(persistent),
+        persistent_at: persistent.as_ref().map(|_| 0),
+        persistent,
         operator_pause: prompt.and_then(pause),
         ..Default::default()
     }
@@ -74,14 +76,22 @@ fn objective_prompt(context: &Continuity, intro: &str, original: Option<&str>) -
     if context.persistent.is_some() && context.operator_pause.is_none() {
         lines.push("Reassess the broader objective even after a completed milestone or empty backlog. Respect stopping points, pending decisions and wakeups. Before resting explain why and call save_state with text and disposition.".into());
     }
-    for message in &context.operator_messages {
+    let messages = &context.operator_messages;
+    let position = context
+        .persistent_at
+        .unwrap_or(messages.len())
+        .min(messages.len());
+    if let Some(first) =
+        original.filter(|s| position != 0 || Some(*s) != context.persistent.as_deref())
+    {
+        entries.push(("Original goal: ", first));
+    }
+    let start = entries.len();
+    for message in messages {
         entries.push(("Operator: ", message.as_str()));
     }
     if let Some(goal) = &context.persistent {
-        entries.push(("Persistent objective: ", goal));
-    }
-    if let Some(first) = original.filter(|s| Some(*s) != context.persistent.as_deref()) {
-        entries.push(("Original goal: ", first));
+        entries.insert(start + position, ("Persistent objective: ", goal));
     }
     let warning = "Incomplete operator context. Verify omitted instructions with the operator before proceeding.";
     let labels: usize = entries.iter().map(|(label, _)| label.len() + 1).sum();
@@ -92,6 +102,7 @@ fn objective_prompt(context: &Continuity, intro: &str, original: Option<&str>) -
         .map(|(_, text)| text.chars().count())
         .collect();
     if context.operator_messages_omitted
+        || (context.persistent.is_some() && context.persistent_at.is_none() && !messages.is_empty())
         || lengths.iter().sum::<usize>() > remaining
         || entries.iter().any(|(_, text)| {
             text.contains('…') || text.ends_with("...") || text.contains("[redacted]")
@@ -185,11 +196,14 @@ fn watches_line(watches: &[crate::watch::Watch]) -> String {
 
 fn remember_message(context: &mut Continuity, prompt: &str) {
     let messages = &mut context.operator_messages;
-    if messages.last().is_some_and(|m| m == prompt) {
-        return;
-    }
     if messages.len() >= OPERATOR_MESSAGES {
-        messages.remove(OPERATOR_MESSAGES / 2);
+        let removed = OPERATOR_MESSAGES / 2;
+        messages.remove(removed);
+        if let Some(position) = &mut context.persistent_at
+            && *position > removed
+        {
+            *position -= 1;
+        }
         context.operator_messages_omitted = true;
     }
     messages.push(prompt.to_owned());
@@ -204,20 +218,34 @@ impl Hub {
         let resume =
             command.eq_ignore_ascii_case("resume") || command.eq_ignore_ascii_case("resume work");
         if let Err(e) = self.store().update_session(&record.id, |r| {
-            if stop.is_none() && !resume {
-                let first = r.first_prompt.get_or_insert_with(|| prompt.to_owned());
-                if goal.is_none() && first != prompt {
-                    remember_message(&mut r.continuity, prompt);
-                }
+            let context = &mut r.continuity;
+            if context.persistent.is_some() && context.persistent_at.is_none() {
+                context.persistent_at = Some(context.operator_messages.len());
+                context.operator_messages_omitted |= !context.operator_messages.is_empty();
+                context.last_was_directive = true;
             }
-            if resume || goal.is_some() || stop.is_some() {
-                r.continuity.disposition = None;
+            if stop.is_none() && !resume {
+                let messages = &context.operator_messages;
+                let adjacent = !context.last_was_directive
+                    && messages
+                        .last()
+                        .or(r.first_prompt.as_ref())
+                        .is_some_and(|last| last == prompt);
+                if goal.is_none() && r.first_prompt.is_some() && !adjacent {
+                    remember_message(context, prompt);
+                }
+                r.first_prompt.get_or_insert_with(|| prompt.to_owned());
+            }
+            context.last_was_directive = resume || goal.is_some() || stop.is_some();
+            if context.last_was_directive {
+                context.disposition = None;
             }
             if resume || stop.is_some() {
-                r.continuity.operator_pause = stop;
+                context.operator_pause = stop;
             }
             if goal.is_some() {
-                r.continuity.persistent = goal;
+                context.persistent_at = Some(context.operator_messages.len());
+                context.persistent = goal;
             }
         }) {
             eprintln!(
@@ -527,6 +555,23 @@ mod tests {
             assert!(prompt.contains("Incomplete operator context"));
             assert!(!prompt.contains("Continue authorized work"));
         }
+    }
+
+    #[test]
+    fn clipping_preserves_order_and_withholds_permission() {
+        let mut context = Continuity::default();
+        for i in 0..6 {
+            remember_message(&mut context, &format!("Update {i}"));
+        }
+        context.persistent = Some("/persistent You may deploy now".into());
+        context.persistent_at = Some(6);
+        for message in ["Do not deploy", "Check tests", "Check docs"] {
+            remember_message(&mut context, message);
+        }
+        let prompt = objective_prompt(&context, "Intro", Some("Build parser"));
+        assert!(prompt.contains("Update 5\nPersistent objective: /persistent You may deploy now\nOperator: Do not deploy"), "{prompt}");
+        assert!(prompt.contains("Incomplete operator context"));
+        assert!(!prompt.contains("Continue authorized work"));
     }
 
     #[test]

@@ -450,12 +450,44 @@ pub fn fyi_prompt(prompt: &str) -> bool {
     })
 }
 
-pub(crate) fn objective_text(prompt: &str) -> Option<&str> {
-    let text = unwrap_paste(prompt.trim_start()).trim();
-    (!text.is_empty()
-        && !prompt.contains("[watch w")
-        && !prompt.contains(crate::queue::JOINED_LINE))
-    .then_some(text)
+pub(crate) fn objective_text(prompt: &str) -> Option<String> {
+    static PASTE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"(?s)[ \t]*<pasted_content(?:\s+id=(?:"[^"]*"|'[^']*'))?\s*>(.*?)</pasted_content(?:\s+id=(?:"[^"]*"|'[^']*'))?\s*>[ \t]*"#)
+            .ok()
+    });
+    let normalized;
+    let text = if prompt.contains("<pasted_content") {
+        normalized = PASTE
+            .as_ref()?
+            .replace_all(prompt, |parts: &regex::Captures<'_>| {
+                format!(" {} ", parts[1].trim())
+            });
+        normalized.trim()
+    } else {
+        prompt.trim()
+    };
+    if text.is_empty()
+        || text.contains("[watch w")
+        || text.contains(crate::queue::JOINED_LINE)
+        || sender_of_prompt(text, |_| false) != Sender::Operator
+    {
+        return None;
+    }
+    Some(excerpt(&crate::activity::redact(text), 1500))
+}
+
+pub(crate) fn excerpt(text: &str, max: usize) -> String {
+    let len = text.chars().count();
+    if len <= max {
+        return text.to_owned();
+    }
+    let head = max.saturating_sub(1) / 2;
+    let tail = max.saturating_sub(head + 1);
+    text.chars()
+        .take(head)
+        .chain(['…'])
+        .chain(text.chars().skip(len - tail))
+        .collect()
 }
 
 fn unwrap_paste(prompt: &str) -> &str {

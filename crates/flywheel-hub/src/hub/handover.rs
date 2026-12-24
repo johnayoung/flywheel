@@ -9,10 +9,10 @@ const WATCHES_CHARS: usize = 160;
 const TRIGGER_CHARS: usize = 60;
 const PLAN_CHARS: usize = 300;
 const RULINGS_CHARS: usize = 800;
-const GOAL_CHARS: usize = 1500;
+const OPERATOR_MESSAGES: usize = 8;
 
 pub(crate) fn goal_of(prompt: &str) -> String {
-    clip(&crate::activity::redact(prompt), GOAL_CHARS)
+    clip(&crate::activity::redact(prompt), 1500)
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -25,10 +25,9 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 fn persistent(prompt: &str) -> Option<String> {
-    let prompt = crate::holds::objective_text(prompt)?;
     let rest = prompt.strip_prefix("/persistent")?;
     rest.starts_with(char::is_whitespace)
-        .then(|| goal_of(prompt))
+        .then(|| prompt.to_owned())
 }
 
 fn directive(prompt: &str) -> &str {
@@ -44,56 +43,86 @@ fn pause(prompt: &str) -> Option<String> {
     ["stop", "pause", "cancel"]
         .iter()
         .any(|cmd| word.eq_ignore_ascii_case(cmd))
-        .then(|| clip(&crate::activity::redact(prompt), 300))
+        .then(|| crate::holds::excerpt(prompt, 300))
 }
 
 pub(super) fn initial_goal(prompt: Option<&str>) -> Continuity {
     Continuity {
         persistent: prompt.and_then(persistent),
-        operator_pause: prompt
-            .and_then(crate::holds::objective_text)
-            .and_then(pause),
+        operator_pause: prompt.and_then(pause),
         ..Default::default()
     }
 }
 
 pub(super) fn auto_prompt(record: &SessionRecord, intro: &str) -> String {
-    let context = &record.continuity;
-    let mut lines = vec![intro.to_owned()];
     let original = record.first_prompt.as_deref().map(crate::activity::redact);
-    if original.is_some() || context.persistent.is_some() {
-        lines.push(
-            "Historical context only. The latest objective supersedes earlier goals. Later instructions, limits, stops and rulings take precedence."
-                .into(),
-        );
-    }
+    objective_prompt(&record.continuity, intro, original.as_deref())
+}
+
+fn objective_prompt(context: &Continuity, intro: &str, original: Option<&str>) -> String {
+    let mut lines = vec![clip(intro, 160)];
+    let mut entries = Vec::new();
     if let Some(stop) = &context.operator_pause {
-        lines.push(format!("Operator instruction: {stop}\nDo not resume work without explicit operator authorization."));
+        lines.push("Do not resume work without explicit operator authorization.".into());
+        entries.push(("Operator instruction: ", stop.as_str()));
     } else if let Some(d) = context.disposition {
         lines.push(format!("Prior objective disposition: {d:?}. Respect completion, pauses and blockers unless superseded."));
     }
-    if context.persistent.is_some() && context.operator_pause.is_none() {
-        lines.push("Reassess the broader objective even after a completed milestone, closed plan or empty saved backlog. \
-            Continue authorized work when appropriate. Respect good stopping points, unresolved decisions and scheduled wakeups. \
-            Before resting explain why and call save_state with text and disposition (complete, paused, blocked or outstanding).".into());
+    if original.is_some() || context.persistent.is_some() || !context.operator_messages.is_empty() {
+        lines.push("Goals are historical. The latest objective supersedes earlier goals. Operator limits, stops and rulings override goals and agent assessments. Never infer permission.".into());
     }
-    if let Some(first) = original.filter(|s| Some(s) != context.persistent.as_ref()) {
-        lines.push(format!(
-            "Original goal: {}",
-            clip(
-                &first,
-                if context.persistent.is_some() {
-                    250
-                } else {
-                    GOAL_CHARS
-                }
-            )
-        ));
+    if context.persistent.is_some() && context.operator_pause.is_none() {
+        lines.push("Reassess the broader objective even after a completed milestone or empty backlog. Respect stopping points, pending decisions and wakeups. Before resting explain why and call save_state with text and disposition.".into());
+    }
+    for message in &context.operator_messages {
+        entries.push(("Operator: ", message.as_str()));
     }
     if let Some(goal) = &context.persistent {
-        lines.push(format!("Persistent objective: {goal}"));
+        entries.push(("Persistent objective: ", goal));
     }
-    clip(&lines.join("\n"), crate::telemetry::mcp::HANDOFF_PROMPT_MAX)
+    if let Some(first) = original.filter(|s| Some(*s) != context.persistent.as_deref()) {
+        entries.push(("Original goal: ", first));
+    }
+    let warning = "Incomplete operator context. Verify omitted instructions with the operator before proceeding.";
+    let labels: usize = entries.iter().map(|(label, _)| label.len() + 1).sum();
+    let mut remaining = crate::telemetry::mcp::HANDOFF_PROMPT_MAX
+        .saturating_sub(section_chars(&lines) - 1 + labels);
+    let mut lengths: Vec<_> = entries
+        .iter()
+        .map(|(_, text)| text.chars().count())
+        .collect();
+    if context.operator_messages_omitted
+        || lengths.iter().sum::<usize>() > remaining
+        || entries.iter().any(|(_, text)| {
+            text.contains('…') || text.ends_with("...") || text.contains("[redacted]")
+        })
+    {
+        lines.push(warning.into());
+        remaining = remaining.saturating_sub(warning.len() + 1);
+    } else if context.persistent.is_some() && context.operator_pause.is_none() {
+        let proceed = "Continue authorized work when appropriate.";
+        if lengths.iter().sum::<usize>() + proceed.len() < remaining {
+            lines.push(proceed.into());
+            remaining -= proceed.len() + 1;
+        }
+    }
+    let cap = shared_cap(&mut lengths, remaining);
+    for (label, text) in entries {
+        lines.push(format!("{label}{}", crate::holds::excerpt(text, cap)));
+    }
+    lines.join("\n")
+}
+
+fn shared_cap(lengths: &mut [usize], mut budget: usize) -> usize {
+    lengths.sort_unstable();
+    for (i, len) in lengths.iter().enumerate() {
+        let share = budget / (lengths.len() - i);
+        if *len > share {
+            return share;
+        }
+        budget -= len;
+    }
+    usize::MAX
 }
 
 fn section_chars(lines: &[String]) -> usize {
@@ -154,22 +183,32 @@ fn watches_line(watches: &[crate::watch::Watch]) -> String {
     )
 }
 
+fn remember_message(context: &mut Continuity, prompt: &str) {
+    let messages = &mut context.operator_messages;
+    if messages.last().is_some_and(|m| m == prompt) {
+        return;
+    }
+    if messages.len() >= OPERATOR_MESSAGES {
+        messages.remove(OPERATOR_MESSAGES / 2);
+        context.operator_messages_omitted = true;
+    }
+    messages.push(prompt.to_owned());
+}
+
 impl Hub {
     pub(super) fn note_objective(&self, record: &SessionRecord, prompt: &str) {
-        let Some(prompt) = crate::holds::objective_text(prompt) else {
-            return;
-        };
         let goal = persistent(prompt);
         let stop = pause(prompt);
-        let command = prompt.trim_start_matches('/').trim_end_matches(['.', '!']);
+        let command = prompt.strip_prefix('/').unwrap_or(prompt);
+        let command = command.strip_suffix(['.', '!']).unwrap_or(command);
         let resume =
             command.eq_ignore_ascii_case("resume") || command.eq_ignore_ascii_case("resume work");
-        if record.first_prompt.is_some() && goal.is_none() && stop.is_none() && !resume {
-            return;
-        }
         if let Err(e) = self.store().update_session(&record.id, |r| {
             if stop.is_none() && !resume {
-                r.first_prompt.get_or_insert_with(|| goal_of(prompt));
+                let first = r.first_prompt.get_or_insert_with(|| prompt.to_owned());
+                if goal.is_none() && first != prompt {
+                    remember_message(&mut r.continuity, prompt);
+                }
             }
             if resume || goal.is_some() || stop.is_some() {
                 r.continuity.disposition = None;
@@ -465,5 +504,43 @@ impl Hub {
             serde_json::json!({ "from": from, "to": to, "passed": passed.len(), "dropped": over.len() }),
         );
         self.queue_changed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omitted_messages_and_long_goals_require_confirmation() {
+        let mut context = initial_goal(Some("/persistent Ship parser"));
+        remember_message(&mut context, "Do not deploy until I approve");
+        for i in 0..20 {
+            remember_message(&mut context, &format!("Follow-up {i}"));
+        }
+        assert_eq!(context.operator_messages.len(), OPERATOR_MESSAGES);
+        for goal in ["Build parser", &"é".repeat(2000)] {
+            let prompt = objective_prompt(&context, "Intro", Some(goal));
+            assert!(prompt.chars().count() <= crate::telemetry::mcp::HANDOFF_PROMPT_MAX);
+            assert!(prompt.contains("Do not deploy until I approve"));
+            assert!(prompt.contains("Follow-up 19"));
+            assert!(prompt.contains("Incomplete operator context"));
+            assert!(!prompt.contains("Continue authorized work"));
+        }
+    }
+
+    #[test]
+    fn long_paste_keeps_qualifiers_and_redacts_before_clipping() {
+        let paste = format!(
+            "<pasted_content id='1'>/persistent Ship {} ghp_1234567890abcdefghijk</pasted_content> only after approval",
+            "parser ".repeat(500)
+        );
+        let context = initial_goal(crate::holds::objective_text(&paste).as_deref());
+        let prompt = objective_prompt(&context, "Intro", None);
+        assert!(prompt.chars().count() <= crate::telemetry::mcp::HANDOFF_PROMPT_MAX);
+        assert!(prompt.contains("/persistent Ship"));
+        assert!(prompt.ends_with("[redacted] only after approval"));
+        assert!(prompt.contains("Incomplete operator context"));
+        assert!(!prompt.contains("Continue authorized work"));
     }
 }

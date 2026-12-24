@@ -193,7 +193,11 @@ impl Hub {
             .then(|| payload.get("prompt").and_then(serde_json::Value::as_str))
             .flatten();
         if let Some(prompt) = prompt {
-            if !self.note_prompt(session, prompt, Some(prompt)) {
+            if !self.note_prompt(
+                session,
+                prompt,
+                crate::holds::objective_text(prompt).as_deref(),
+            ) {
                 mark_relayed(&mut drafts);
             }
             self.mark_sender(&mut drafts, prompt);

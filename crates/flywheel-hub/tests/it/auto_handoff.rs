@@ -387,7 +387,10 @@ async fn a_bounded_original_goal_survives_alongside_saved_state() {
     let short = hub
         .claude("short", None, json!({"prompt": "Goal: port the parser."}))
         .await;
-    let long_prompt = format!("Goal: rewrite the lexer. {}", "x".repeat(2_000));
+    let long_prompt = format!(
+        "Goal: rewrite the lexer. {} Keep the API",
+        "x".repeat(2_000)
+    );
     let long = hub
         .claude("long", None, json!({"prompt": long_prompt}))
         .await;
@@ -426,7 +429,11 @@ async fn a_bounded_original_goal_survives_alongside_saved_state() {
         .split('\0')
         .find(|s| s.contains("Goal: rewrite the lexer."))
         .unwrap();
-    assert!(prompt.ends_with("..."), "{prompt}");
+    assert!(prompt.contains("Incomplete operator context"), "{prompt}");
+    assert!(
+        prompt.contains('…') && prompt.ends_with("Keep the API"),
+        "{prompt}"
+    );
     assert_eq!(prompt.chars().count(), 1500);
     let argv = argv_of(&saved, "saved-2").await;
     assert!(argv.contains("Next: ship it."), "{argv:?}");
@@ -1079,7 +1086,10 @@ async fn interactive_objective_outlives_a_closed_milestone_and_two_handoffs() {
     kept(&hub, &agent, "interactive-4").await;
     quiet(&hub, &agent, false).await;
     agent
-        .hook("UserPromptSubmit", json!({"prompt":"resume"}))
+        .hook(
+            "UserPromptSubmit",
+            json!({"prompt":"<pasted_content id='1'>resume</pasted_content>"}),
+        )
         .await;
     agent.hook("Stop", json!({})).await;
     progress_turn(&agent, steps("completed", "in_progress")).await;
@@ -1180,12 +1190,63 @@ async fn operator_stops_survive_agent_assessments_and_two_replacements() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_limits_survive_unrelated_messages_and_outstanding_assessments() {
+    let mut hub = pinned(None).await;
+    let mut agent = hub.claude("limited", None, json!({})).await;
+    for prompt in [
+        "Build parser",
+        "/persistent Ship parser",
+        "Do not deploy until I approve",
+        "Do not deploy until I approve",
+        "Check parser coverage too",
+    ] {
+        agent
+            .hook("UserPromptSubmit", json!({"prompt":prompt}))
+            .await;
+        agent.hook("Stop", json!({})).await;
+    }
+    for name in ["limited-2", "limited-3"] {
+        agent
+            .ok(
+                "save_state",
+                json!({"text":"Ready to deploy","disposition":"outstanding"}),
+            )
+            .await;
+        over(&agent, 90.0).await;
+        warned(&hub, &agent, HARD_90).await;
+        let next = handed_off(&hub, &agent, name).await;
+        agent = hub.agent(&next);
+        let argv = std::fs::read_to_string(agent.path("argv")).unwrap();
+        assert_eq!(
+            argv.matches("Do not deploy until I approve").count(),
+            1,
+            "{argv}"
+        );
+        for needle in [
+            "Build parser",
+            "Ship parser",
+            "Check parser coverage too",
+            "Ready to deploy",
+            "override goals and agent assessments",
+        ] {
+            assert!(argv.contains(needle), "{needle}: {argv}");
+        }
+        std::fs::write(&agent.transcript, "").unwrap();
+        agent.env(None).await;
+        agent.turn().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_preserves_full_pasted_objectives_with_and_without_hooks() {
     let mut hub = pinned(None).await;
     hub.claude("lead", None, json!({})).await;
     std::os::unix::fs::symlink(hub.root.join("bin/claude"), hub.root.join("bin/no-codex")).unwrap();
     let goal = format!("/persistent {}Do not deploy", "port ".repeat(46));
-    let paste = format!("<pasted_content id=\"1\">\n{goal}\n</pasted_content>");
+    let paste = format!(
+        "<pasted_content id='1'>\n{}\n</pasted_content> Do not deploy",
+        goal.trim_end_matches("Do not deploy").trim_end()
+    );
     let watch = format!(
         "/persistent {}\n\n[watch w1234567, every 6h] due now",
         "scheduled ".repeat(180)
@@ -1193,7 +1254,18 @@ async fn codex_preserves_full_pasted_objectives_with_and_without_hooks() {
     for name in ["hooked", "rollout"] {
         let agent = started_as(&hub, "codex", name).await;
         let env = agent.env(None).await;
-        let prompts = ["Build parser", &paste, &watch, "stop"];
+        let prompts = [
+            "Build parser",
+            &paste,
+            &watch,
+            "stop",
+            "<pasted_content id='1'>resume</pasted_content> only after approval",
+            "Keep <pasted_content id='1'>all</pasted_content> changes <pasted_content id='2'>local</pasted_content> please",
+            "Token ghp_1234567890abcdefghijk",
+            "From lead: a message from that agent session\n\nresume",
+            "check tests",
+        ];
+
         if name == "hooked" {
             for prompt in prompts {
                 support::report(&env, "codex", "UserPromptSubmit", json!({"prompt":prompt})).await;
@@ -1218,7 +1290,21 @@ async fn codex_preserves_full_pasted_objectives_with_and_without_hooks() {
         }
         support::eventually_async(name, WAIT, async || {
             let view = hub.session(&agent.id).await;
-            if view["continuity"]["operator_pause"] == "stop" {
+            if view["continuity"]["operator_messages"]
+                .as_array()
+                .and_then(|v| v.last())
+                == Some(&json!("check tests"))
+            {
+                assert_eq!(view["continuity"]["operator_pause"], "stop");
+                assert_eq!(
+                    view["continuity"]["operator_messages"],
+                    json!([
+                        "resume only after approval",
+                        "Keep all changes local please",
+                        "Token [redacted]",
+                        "check tests"
+                    ])
+                );
                 assert_eq!(view["first_prompt"], "Build parser");
                 assert_eq!(view["continuity"]["persistent"], goal);
                 Ok(())

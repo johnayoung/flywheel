@@ -292,6 +292,10 @@ impl Hub {
             ),
             (None, None) => self.default_session_name(&workspace.id, &command),
         };
+        let operator_goal = prompt
+            .as_deref()
+            .filter(|_| opened_by.is_none())
+            .and_then(crate::holds::objective_text);
         let record = SessionRecord {
             id: id.to_owned(),
             workspace_id: workspace.id.clone(),
@@ -315,10 +319,8 @@ impl Hub {
             handoffs: Vec::new(),
             rulings: Vec::new(),
             work_state: None,
-            continuity: super::handover::initial_goal(
-                prompt.as_deref().filter(|_| opened_by.is_none()),
-            ),
-            first_prompt: prompt.as_deref().map(super::handover::goal_of),
+            continuity: super::handover::initial_goal(operator_goal.as_deref()),
+            first_prompt: operator_goal.or_else(|| prompt.as_deref().map(super::handover::goal_of)),
             answer: None,
             start_sessions: None,
             start_requests: Vec::new(),

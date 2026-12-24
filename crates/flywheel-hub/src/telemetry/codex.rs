@@ -253,8 +253,7 @@ fn rollout_prompt(text: &str, ts: i64) -> Draft {
         },
     );
     if !relayed {
-        draft.operator_prompt =
-            crate::holds::objective_text(text).and_then(|prompt| summary::block(prompt, 1500));
+        draft.operator_prompt = crate::holds::objective_text(text);
     }
     draft
 }

@@ -821,11 +821,16 @@ window.FwHubMobile = function (ctx) {
     return t.buffer.active.type === "alternate" ? "arrows" : "history";
   }
 
-  function scrollPixels(t, mode, geo, pixels, limit) {
-    touch.carry += pixels;
-    const rows = Math.trunc(touch.carry / geo.height);
+  function isCurrentScroll(scroll) {
+    return scroll && state.attached === scroll.session && term() === scroll.t && scrollMode(scroll.t) === scroll.mode;
+  }
+
+  function scrollPixels(scroll, geo, pixels, limit) {
+    const { t, mode } = scroll;
+    scroll.carry += pixels;
+    const rows = Math.trunc(scroll.carry / geo.height);
     if (!rows) return 0;
-    touch.carry -= rows * geo.height;
+    scroll.carry -= rows * geo.height;
     const lines = -Math.sign(rows) * Math.min(Math.abs(rows), limit);
     if (mode === "history") {
       t.scrollLines(lines);
@@ -855,8 +860,7 @@ window.FwHubMobile = function (ctx) {
     lastX: 0,
     lastY: 0,
     lastT: 0,
-    carry: 0,
-    velocity: 0,
+    scroll: null,
     hold: 0,
     anchor: null,
     pinchFrom: 0,
@@ -898,23 +902,21 @@ window.FwHubMobile = function (ctx) {
     touch.momentum = 0;
   }
 
-  function flingFrom(velocity) {
-    const t = term();
+  function flingFrom(scroll) {
+    if (!isCurrentScroll(scroll)) return;
+    const { mode, velocity } = scroll;
     const geo = cells();
-    if (!geo || Math.abs(velocity) < 0.25) return;
-    const mode = scrollMode(t);
-    if (mode === "arrows") return;
-    const session = state.attached;
+    if (!geo || mode === "arrows" || Math.abs(velocity) < 0.25) return;
     let remaining = mode === "wheel" ? 24 : Infinity;
     let v = Math.sign(velocity) * Math.min(Math.abs(velocity), 3);
     let last = performance.now();
     const step = (now) => {
       touch.momentum = 0;
-      if (state.attached !== session || term() !== t || scrollMode(t) !== mode || now - last > 100) return;
+      if (!isCurrentScroll(scroll) || now - last > 100) return;
       const dt = Math.max(0, now - last);
       last = now;
       const limit = mode === "wheel" ? Math.min(remaining, 4) : Infinity;
-      remaining -= scrollPixels(t, mode, geo, v * dt, limit);
+      remaining -= scrollPixels(scroll, geo, v * dt, limit);
       v *= Math.pow(0.996, dt);
       if (remaining && Math.abs(v) > 0.05) touch.momentum = requestAnimationFrame(step);
     };
@@ -928,6 +930,7 @@ window.FwHubMobile = function (ctx) {
 
     area.addEventListener("touchstart", (event) => {
       stopMomentum();
+      touch.scroll = null;
       hideSelectionPop();
       if (event.touches.length === 2) {
         clearTimeout(touch.hold);
@@ -943,8 +946,8 @@ window.FwHubMobile = function (ctx) {
       touch.startX = touch.lastX = point.clientX;
       touch.startY = touch.lastY = point.clientY;
       touch.lastT = event.timeStamp;
-      touch.carry = 0;
-      touch.velocity = 0;
+      const t = term();
+      if (t) touch.scroll = { session: state.attached, t, mode: scrollMode(t), carry: 0, velocity: 0 };
       clearTimeout(touch.hold);
       touch.hold = setTimeout(() => {
         if (touch.mode !== "pending" || !term()) return;
@@ -968,6 +971,7 @@ window.FwHubMobile = function (ctx) {
         return;
       }
       const point = event.touches[0];
+      if (!isCurrentScroll(touch.scroll)) touch.scroll = null;
       if (touch.mode === "pending") {
         const dx = point.clientX - touch.startX;
         const dy = point.clientY - touch.startY;
@@ -989,19 +993,20 @@ window.FwHubMobile = function (ctx) {
         touch.lastX = point.clientX;
         return;
       }
+      const scroll = touch.scroll;
+      if (!scroll) return;
       const dy = point.clientY - touch.lastY;
       const dt = Math.max(8, event.timeStamp - touch.lastT);
       touch.lastY = point.clientY;
       touch.lastT = event.timeStamp;
       const geo = cells();
       if (!geo) return;
-      const t = term();
-      const mode = scrollMode(t);
+      const mode = scroll.mode;
       const speed = Math.abs(dy / dt);
       const gain = mode === "history" ? 1 + Math.min(1.5, Math.max(0, speed - 0.3)) : 1;
       const pixels = dy * gain;
-      touch.velocity = 0.65 * (pixels / dt) + 0.35 * touch.velocity;
-      scrollPixels(t, mode, geo, pixels, mode === "history" ? Infinity : 8);
+      scroll.velocity = 0.65 * (pixels / dt) + 0.35 * scroll.velocity;
+      scrollPixels(scroll, geo, pixels, mode === "history" ? Infinity : 8);
     }, { passive: false, capture: true });
 
     const end = (event) => {
@@ -1011,7 +1016,7 @@ window.FwHubMobile = function (ctx) {
         if (event.touches.length) return;
         ctx.prefs.set("appearance.font_size", term().options.fontSize, { device: true });
       } else if (mode === "scroll") {
-        if (event.timeStamp - touch.lastT < 80) flingFrom(touch.velocity);
+        if (event.timeStamp - touch.lastT < 80) flingFrom(touch.scroll);
         event.preventDefault();
       } else if (mode === "pan") {
         event.preventDefault();
@@ -1019,11 +1024,13 @@ window.FwHubMobile = function (ctx) {
         event.preventDefault();
         showSelectionPop(touch.lastX, touch.startY);
       }
+      touch.scroll = null;
       touch.mode = null;
     };
     area.addEventListener("touchend", end, { passive: false, capture: true });
     area.addEventListener("touchcancel", () => {
       clearTimeout(touch.hold);
+      touch.scroll = null;
       touch.mode = null;
     }, { capture: true });
     area.addEventListener("touchmove", (event) => {

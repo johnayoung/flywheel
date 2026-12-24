@@ -1136,13 +1136,13 @@ try {
     const input = pane.input;
     let sent = "";
     pane.input = (data) => { sent += data; };
+    const fire = (type, y, time) => {
+      const touches = type === "touchend" ? [] : [new Touch({ identifier: 1, target: screen, clientX: 120, clientY: y })];
+      const event = new TouchEvent(type, { bubbles: true, cancelable: true, touches });
+      Object.defineProperty(event, "timeStamp", { value: time });
+      screen.dispatchEvent(event);
+    };
     const drag = (rows, interval, pause = 100) => {
-      const fire = (type, y, time) => {
-        const touches = type === "touchend" ? [] : [new Touch({ identifier: 1, target: screen, clientX: 120, clientY: y })];
-        const event = new TouchEvent(type, { bubbles: true, cancelable: true, touches });
-        Object.defineProperty(event, "timeStamp", { value: time });
-        screen.dispatchEvent(event);
-      };
       fire("touchstart", 100, 0);
       for (let i = 1; i <= rows; i++) fire("touchmove", 100 + i * h, i * interval);
       fire("touchend", 0, rows * interval + pause);
@@ -1156,7 +1156,23 @@ try {
       drag(10, 8);
       const fast = bottom - t.buffer.active.viewportY - slow;
       t.scrollToBottom();
+      fire("touchstart", 100, 0);
+      fire("touchmove", 100 + 2 * h, 8);
       await write("\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+      fire("touchend", 0, 10);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const session = state.attached;
+      fire("touchstart", 100, 0);
+      try {
+        state.attached = "other-session";
+        fire("touchmove", 100 + 2 * h, 8);
+      } finally {
+        state.attached = session;
+      }
+      fire("touchmove", 100 + 4 * h, 16);
+      fire("touchend", 0, 18);
+      const redirected = sent;
+      sent = "";
       const wheels = () => (sent.match(/\x1b\[<64;\d+;\d+M/g) || []).length;
       drag(10, 8, 0);
       const direct = wheels();
@@ -1166,13 +1182,14 @@ try {
       sent = "";
       drag(2, 8, 0);
       await new Promise((resolve) => setTimeout(resolve, 150));
-      return { slow, fast, direct, coast, arrows: sent };
+      return { slow, fast, redirected, direct, coast, arrows: sent };
     } finally {
       await write("\x1b[?1003l\x1b[?1006l\x1b[?1049l");
       pane.input = input;
     }
   });
   check(swipe.slow === 2 && swipe.fast >= 18, "phone: precise slow drag and accelerated history " + JSON.stringify(swipe));
+  check(swipe.redirected === "", "phone: changed scroll mode or session cancels swipe " + JSON.stringify(swipe.redirected));
   check(swipe.direct === 10 && swipe.coast > 0 && swipe.coast <= 24, "phone: one wheel report per row and bounded momentum " + JSON.stringify(swipe));
   check(swipe.arrows === "\x1b[A".repeat(2), "phone: alternate screen arrows stop on release " + JSON.stringify(swipe.arrows));
   await mp.evaluate((id) => { location.hash = `session=${id}`; }, sids[1]);

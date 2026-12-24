@@ -229,8 +229,34 @@ pub struct SessionRecord {
     pub work_state: Option<crate::workstate::WorkState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Continuity::is_empty")]
+    pub continuity: Continuity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<LastAnswer>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Continuity {
+    pub automatic: bool,
+    pub inherited_open: bool,
+    pub persistent: Option<String>,
+    pub disposition: Option<Disposition>,
+}
+
+impl Continuity {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Disposition {
+    Outstanding,
+    Complete,
+    Paused,
+    Blocked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

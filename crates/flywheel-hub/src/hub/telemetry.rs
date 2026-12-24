@@ -123,13 +123,19 @@ impl Hub {
             .iter()
             .any(|d| failed && matches!(d.what, What::RateLimited { .. }));
         name_session(&mut drafts, record.kind, record);
-        if let Some(title) = drafts.iter().find_map(|d| match &d.what {
-            What::TurnStarted { title, .. } => Some(title.clone()),
-            _ => None,
-        }) {
-            self.note_answer_prompt(&record.id, &title);
-            if !self.note_prompt(&record.id, &title) {
-                mark_relayed(&mut drafts);
+        for draft in &mut drafts {
+            if draft.agent.is_none()
+                && let What::TurnStarted {
+                    title,
+                    relayed,
+                    from: None,
+                    fyi: false,
+                } = &mut draft.what
+                && !*relayed
+                && !title.is_empty()
+            {
+                self.note_answer_prompt(&record.id, title);
+                *relayed = !self.note_prompt(&record.id, title);
             }
         }
         self.note_answer_turn_end(&record.id, &drafts);

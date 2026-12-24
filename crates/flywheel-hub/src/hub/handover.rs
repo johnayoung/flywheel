@@ -1,5 +1,5 @@
 use super::Hub;
-use crate::state::SessionState;
+use crate::state::{Continuity, Disposition, SessionRecord, SessionState};
 use crate::telemetry::ask::DIALOG;
 
 const BRIEF_TITLE_CHARS: usize = 120;
@@ -12,11 +12,7 @@ const RULINGS_CHARS: usize = 800;
 const GOAL_CHARS: usize = 1500;
 
 pub(crate) fn goal_of(prompt: &str) -> String {
-    if prompt.chars().count() <= GOAL_CHARS {
-        return prompt.to_owned();
-    }
-    let cut: String = prompt.chars().take(GOAL_CHARS).collect();
-    format!("{} (shortened)", cut.trim_end())
+    clip(&crate::activity::redact(prompt), GOAL_CHARS)
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -26,6 +22,58 @@ fn clip(text: &str, max: usize) -> String {
     let mut cut: String = text.chars().take(max.saturating_sub(3)).collect();
     cut.push_str("...");
     cut
+}
+
+fn persistent(prompt: &str) -> Option<String> {
+    let rest = prompt.trim().strip_prefix("/persistent")?;
+    (rest.starts_with(char::is_whitespace)
+        && !prompt.contains("[watch w")
+        && !prompt.contains(crate::queue::JOINED_LINE))
+    .then(|| goal_of(prompt.trim()))
+}
+
+pub(super) fn initial_goal(prompt: Option<&str>) -> Continuity {
+    Continuity {
+        persistent: prompt.and_then(persistent),
+        ..Default::default()
+    }
+}
+
+pub(super) fn auto_prompt(record: &SessionRecord, intro: &str) -> String {
+    let context = &record.continuity;
+    let mut lines = vec![intro.to_owned()];
+    let original = record.first_prompt.as_deref().map(crate::activity::redact);
+    if original.is_some() || context.persistent.is_some() {
+        lines.push(
+            "Historical context only. The latest objective supersedes earlier goals. Later instructions, limits, stops and rulings take precedence."
+                .into(),
+        );
+    }
+    if let Some(d) = context.disposition {
+        lines.push(format!("Prior objective disposition: {d:?}. Respect completion, pauses and blockers unless superseded."));
+    }
+    if context.persistent.is_some() {
+        lines.push("Reassess the broader objective even after a completed milestone, closed plan or empty saved backlog. \
+            Continue authorized work when appropriate. Respect good stopping points, unresolved decisions and scheduled wakeups. \
+            Before resting explain why and call save_state with text and disposition (complete, paused, blocked or outstanding).".into());
+    }
+    if let Some(first) = original.filter(|s| Some(s) != context.persistent.as_ref()) {
+        lines.push(format!(
+            "Original goal: {}",
+            clip(
+                &first,
+                if context.persistent.is_some() {
+                    250
+                } else {
+                    GOAL_CHARS
+                }
+            )
+        ));
+    }
+    if let Some(goal) = &context.persistent {
+        lines.push(format!("Persistent objective: {goal}"));
+    }
+    clip(&lines.join("\n"), crate::telemetry::mcp::HANDOFF_PROMPT_MAX)
 }
 
 fn section_chars(lines: &[String]) -> usize {
@@ -87,6 +135,40 @@ fn watches_line(watches: &[crate::watch::Watch]) -> String {
 }
 
 impl Hub {
+    pub(super) fn note_objective(&self, record: &SessionRecord, prompt: &str) {
+        let goal = persistent(prompt);
+        let stop = prompt.trim().len() <= 12
+            && matches!(
+                prompt
+                    .trim()
+                    .trim_end_matches(['.', '!'])
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "stop" | "pause" | "cancel" | "/stop" | "/pause" | "/cancel"
+            );
+        if goal.is_none()
+            && (!stop
+                || (record.continuity.persistent.is_none()
+                    && !record.continuity.automatic
+                    && record.first_prompt.is_none()))
+        {
+            return;
+        }
+        if let Err(e) = self.store().update_session(&record.id, |r| {
+            if let Some(goal) = goal {
+                r.continuity.persistent = Some(goal);
+                r.continuity.disposition = None;
+            } else {
+                r.continuity.disposition = Some(Disposition::Paused);
+            }
+        }) {
+            eprintln!(
+                "fw hub: could not update handoff objective for {}: {e}",
+                record.id
+            );
+        }
+    }
+
     fn controlled_by(&self, from: &str) -> Vec<crate::state::SessionRecord> {
         let store = self.store();
         let sessions = store.sessions();
@@ -111,12 +193,11 @@ impl Hub {
         from: &str,
         prompt: &str,
         filters_move: bool,
-        with_goal: bool,
     ) -> Option<String> {
-        let (name, state, first_prompt) = self
+        let (name, state) = self
             .store()
             .session(from)
-            .map(|r| (r.name.clone(), r.work_state.clone(), r.first_prompt.clone()))
+            .map(|r| (r.name.clone(), r.work_state.clone()))
             .ok()?;
         let children = self.controlled_by(from).len();
         let ask = self
@@ -131,12 +212,6 @@ impl Hub {
             .collect();
         let plan = self.open_steps(from).join("; ");
         let passed: Vec<_> = self.rulings(from).into_iter().filter(|r| !r.once).collect();
-        let goal = first_prompt.filter(|_| {
-            with_goal
-                && plan.is_empty()
-                && state.is_none()
-                && passed.iter().all(crate::rulings::Ruling::mechanical)
-        });
         let mut lines = vec![format!("--- Handed over by the hub from {name} ---")];
         if let Some(ask) = ask {
             lines.push(format!(
@@ -158,12 +233,6 @@ impl Hub {
                 &format!("Open steps (report_progress them): {plan}"),
                 PLAN_CHARS,
             ));
-        }
-        if let Some(goal) = goal {
-            lines.push(
-                "No state, plan or rulings to pass on; the first prompt, for the goal:".to_owned(),
-            );
-            lines.push(goal);
         }
         let mut citing = format!("{prompt}\n{plan}");
         if let Some(state) = state {
@@ -191,7 +260,7 @@ impl Hub {
     }
 
     pub(crate) fn handoff_prompt(&self, from: &str, prompt: &str) -> String {
-        match self.handover_brief(from, prompt, true, false) {
+        match self.handover_brief(from, prompt, true) {
             Some(brief) => format!("{}\n\n{brief}", prompt.trim_end()),
             None => prompt.to_owned(),
         }

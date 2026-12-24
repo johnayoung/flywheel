@@ -14,6 +14,7 @@ const NAME_CHARS: usize = 90;
 
 #[derive(Debug, Default)]
 pub(crate) struct AutoHandoffs {
+    quiet: HashSet<String>,
     warned: HashSet<String>,
     tried: HashSet<String>,
     marks: HashMap<String, Mark>,
@@ -180,7 +181,76 @@ impl Hub {
         };
     }
 
+    pub(super) fn quiet_successor(&self, id: &str) -> bool {
+        self.auto_handoffs().quiet.contains(id)
+    }
+
+    fn check_successors(&self) {
+        let successors: Vec<_> = self
+            .store()
+            .sessions()
+            .iter()
+            .filter(|s| {
+                s.continuity.automatic
+                    && running_agent(s)
+                    && s.ending.is_none()
+                    && s.stale.is_none()
+            })
+            .cloned()
+            .collect();
+        let quiet = successors
+            .into_iter()
+            .filter(|s| self.outstanding_at_rest(s))
+            .map(|s| s.id)
+            .collect();
+        let mut state = self.auto_handoffs();
+        if state.quiet != quiet {
+            state.quiet = quiet;
+            drop(state);
+            self.emit(super::HubEvent::Sessions);
+        }
+    }
+
+    fn outstanding_at_rest(&self, record: &SessionRecord) -> bool {
+        use crate::state::Disposition;
+        let id = &record.id;
+        let context = &record.continuity;
+        if matches!(
+            context.disposition,
+            Some(Disposition::Complete | Disposition::Paused | Disposition::Blocked)
+        ) || !record.handoffs.is_empty()
+            || !record.start_requests.is_empty()
+            || !record.end_requests.is_empty()
+            || record.remote_children.iter().any(|c| !c.ended)
+            || self.successor_of(id).is_some()
+        {
+            return false;
+        }
+        let Some(snapshot) = self.telemetry().snapshot(id) else {
+            return false;
+        };
+        if snapshot.status != "done"
+            || !(context.disposition == Some(Disposition::Outstanding)
+                || context.persistent.is_some()
+                || snapshot
+                    .plan
+                    .map_or(context.inherited_open, |p| p.current.is_some()))
+            || self
+                .watches(Some(id))
+                .iter()
+                .any(|w| w.time.is_some() || w.filter.children.is_none())
+            || self
+                .store()
+                .queue(id)
+                .is_some_and(|q| q.paused || q.stalled.is_some())
+        {
+            return false;
+        }
+        self.unqueued_at_rest(record)
+    }
+
     pub(crate) fn auto_handoff_tick(self: &Arc<Self>) {
+        self.check_successors();
         let config = self.tunables().handoff;
         if !config.auto {
             self.auto_handoffs().since = None;
@@ -326,15 +396,17 @@ impl Hub {
         );
     }
 
-    fn at_boundary(&self, record: &SessionRecord, threshold: Threshold, detail: &Detail) -> bool {
-        if self.at_rest(record, true).is_err() || detail.snapshot.ask.is_some() {
-            return false;
-        }
-        if self.store().queue(&record.id).is_some_and(|q| {
+    fn unqueued_at_rest(&self, record: &SessionRecord) -> bool {
+        let pending = self.store().queue(&record.id).is_some_and(|q| {
             q.items
                 .iter()
                 .any(|i| matches!(i.state, ItemState::Pending | ItemState::Sending { .. }))
-        }) {
+        });
+        !pending && self.at_rest(record, true).is_ok()
+    }
+
+    fn at_boundary(&self, record: &SessionRecord, threshold: Threshold, detail: &Detail) -> bool {
+        if detail.snapshot.ask.is_some() || !self.unqueued_at_rest(record) {
             return false;
         }
         match threshold {

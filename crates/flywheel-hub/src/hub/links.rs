@@ -260,6 +260,7 @@ impl Hub {
             handoffs: Vec::new(),
             rulings: Vec::new(),
             work_state: None,
+            continuity: Default::default(),
             first_prompt: Some(super::handover::goal_of(&prompt)),
             answer: None,
             start_sessions: None,

@@ -229,3 +229,18 @@ fn beside_hooks_a_fresh_compaction_of_the_rollout_is_counted_and_an_old_one_is_n
     );
     assert_eq!(kept.len(), 2, "{kept:?}");
 }
+
+#[test]
+fn a_watch_is_identified_before_its_marker_falls_out_of_the_rollout_summary() {
+    let goal = format!("/persistent {}", "x".repeat(300));
+    let delivered = format!("{goal}\n\n[watch w1234567, every 6h] due now");
+    for (text, expected) in [(&goal, false), (&delivered, true)] {
+        let drafts = event_msg(
+            &serde_json::json!({"type":"user_message","message":text}),
+            1,
+        );
+        assert!(
+            matches!(&drafts[0].what, What::TurnStarted {title, relayed, ..} if *relayed == expected && title.starts_with("/persistent") && !title.contains("[watch"))
+        );
+    }
+}

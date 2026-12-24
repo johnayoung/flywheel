@@ -142,7 +142,12 @@ pub trait Host {
         None
     }
     fn record_ruling(&self, action: crate::rulings::RulingAction) -> Result<String, String>;
-    fn save_state(&self, text: Option<&str>, history: Option<usize>) -> Result<String, String>;
+    fn save_state(
+        &self,
+        text: Option<&str>,
+        history: Option<usize>,
+        disposition: Option<crate::state::Disposition>,
+    ) -> Result<String, String>;
     fn watch(&self, new: crate::watch::NewWatch) -> Result<String, String>;
     fn edit_watch(&self, id: &str, prompt: &str) -> Result<String, String>;
     fn unwatch(&self, id: &str) -> Result<String, String>;
@@ -858,6 +863,7 @@ fn state_tool() -> Value {
             "type": "object",
             "properties": {
                 "text": { "type": "string", "description": format!("The whole current state, at most {} characters.", crate::workstate::MAX_CHARS) },
+                "disposition": { "type": "string", "enum": ["outstanding", "complete", "paused", "blocked"], "description": "With text, account for the whole objective. Use paused for an intentional rest or stop." },
                 "history": { "type": "integer", "description": "Optional, without text: read back your last N saves (at most 20), each in full, newest first; a successor's include its predecessor's." }
             }
         }
@@ -1477,9 +1483,18 @@ pub fn answer(message: &Value, host: &dyn Host) -> Option<Value> {
                     .get("history")
                     .and_then(Value::as_u64)
                     .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-                Ok(match host.save_state(text, history) {
-                    Ok(said) => text_result(said, false),
-                    Err(why) => text_result(format!("Not saved: {why}"), true),
+                let disposition = args
+                    .get("disposition")
+                    .filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose();
+                Ok(match disposition {
+                    Err(_) => text_result("unknown disposition", true),
+                    Ok(Some(_)) if text.is_none() => text_result("disposition requires text", true),
+                    Ok(d) => match host.save_state(text, history, d) {
+                        Ok(said) => text_result(said, false),
+                        Err(why) => text_result(format!("Not saved: {why}"), true),
+                    },
                 })
             } else if name == Some(WATCH_TOOL) {
                 let secs = |key: &str| {
@@ -1794,7 +1809,13 @@ mod tests {
         fn record_ruling(&self, action: crate::rulings::RulingAction) -> Result<String, String> {
             Ok(format!("{action:?}"))
         }
-        fn save_state(&self, text: Option<&str>, history: Option<usize>) -> Result<String, String> {
+        fn save_state(
+            &self,
+            text: Option<&str>,
+            history: Option<usize>,
+            disposition: Option<crate::state::Disposition>,
+        ) -> Result<String, String> {
+            let _ = disposition;
             Ok(format!("{text:?} {history:?}"))
         }
         fn watch(&self, new: crate::watch::NewWatch) -> Result<String, String> {

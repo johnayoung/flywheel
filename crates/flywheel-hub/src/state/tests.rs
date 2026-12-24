@@ -140,6 +140,7 @@ fn running_session(workspace_id: &str, cwd: &Path) -> SessionRecord {
         rulings: Vec::new(),
         work_state: None,
         first_prompt: None,
+        continuity: Default::default(),
         answer: None,
         start_sessions: None,
         start_requests: Vec::new(),

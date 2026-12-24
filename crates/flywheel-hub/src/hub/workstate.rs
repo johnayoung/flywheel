@@ -8,6 +8,7 @@ impl Hub {
         caller: &str,
         text: Option<&str>,
         history: Option<usize>,
+        disposition: Option<crate::state::Disposition>,
     ) -> Result<String, HubError> {
         let now = chrono::Utc::now();
         if let Some(count) = history.filter(|_| text.is_none()) {
@@ -44,6 +45,9 @@ impl Hub {
         let chars = text.chars().count();
         let (saved_text, saved_by) = (text.clone(), name.clone());
         let previous = self.store().update_session(caller, |record| {
+            if disposition.is_some() {
+                record.continuity.disposition = disposition;
+            }
             record
                 .work_state
                 .replace(WorkState {

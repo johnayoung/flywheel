@@ -411,6 +411,7 @@ impl Hub {
             rulings: Vec::new(),
             work_state: None,
             first_prompt: None,
+            continuity: Default::default(),
             answer: None,
             start_sessions: None,
             start_requests: Vec::new(),

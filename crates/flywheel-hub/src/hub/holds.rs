@@ -758,6 +758,9 @@ impl Hub {
             };
             (record, by)
         };
+        if by == "operator" {
+            self.note_objective(&record, prompt);
+        }
         let ask = self.telemetry().snapshot(session).and_then(|snap| snap.ask);
         let Some(ask) = ask.filter(|ask| ask.source != DIALOG) else {
             return true;

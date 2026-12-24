@@ -85,6 +85,7 @@ impl Hub {
             })
             .collect();
         SessionView {
+            quiet_successor: record.continuity.automatic && self.quiet_successor(&record.id),
             record,
             parent,
             live,
@@ -314,6 +315,9 @@ impl Hub {
             handoffs: Vec::new(),
             rulings: Vec::new(),
             work_state: None,
+            continuity: super::handover::initial_goal(
+                prompt.as_deref().filter(|_| opened_by.is_none()),
+            ),
             first_prompt: prompt.as_deref().map(super::handover::goal_of),
             answer: None,
             start_sessions: None,
@@ -658,6 +662,7 @@ impl Hub {
             rulings: Vec::new(),
             work_state: None,
             first_prompt: None,
+            continuity: Default::default(),
             answer: None,
             start_sessions: None,
             start_requests: Vec::new(),

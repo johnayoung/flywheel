@@ -1942,9 +1942,19 @@ impl Hub {
         let operator_owned = record.owner.as_deref() == Some(OPERATOR_OWNER);
         request.top_level = operator_owned;
         let auto = successor.auto.clone();
+        let continuity = auto.as_ref().map(|_| {
+            let mut context = record.continuity.clone();
+            context.automatic = true;
+            if let Some(plan) = self.telemetry().snapshot(&record.id).and_then(|s| s.plan) {
+                context.inherited_open = plan.current.is_some();
+            }
+            if let Some(prompt) = &mut request.prompt {
+                *prompt = super::handover::auto_prompt(record, prompt);
+            }
+            context
+        });
         if let Some(prompt) = &request.prompt
-            && let Some(brief) =
-                self.handover_brief(&record.id, prompt, auto.is_some(), auto.is_some())
+            && let Some(brief) = self.handover_brief(&record.id, prompt, auto.is_some())
         {
             request.prompt = Some(format!("{}\n\n{brief}", prompt.trim_end()));
         }
@@ -1966,12 +1976,13 @@ impl Hub {
             starter
         };
         let continues = record.id.clone();
-        let goal = auto.as_ref().map(|_| record.first_prompt.clone());
+
         self.store().update_session(&new_id, |r| {
             r.owner = owner;
             r.continues = Some(continues);
-            if let Some(goal) = goal {
-                r.first_prompt = goal;
+            if let Some(context) = continuity {
+                r.first_prompt.clone_from(&record.first_prompt);
+                r.continuity = context;
             }
         })?;
         self.build_handed_on(&record.id, &new_id);
@@ -2677,6 +2688,7 @@ mod tests {
             rulings: Vec::new(),
             work_state: None,
             first_prompt: None,
+            continuity: Default::default(),
             answer: None,
             start_sessions: None,
             start_requests: Vec::new(),

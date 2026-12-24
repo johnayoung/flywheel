@@ -269,6 +269,9 @@ function rowAlert(session, st) {
   if (agent && agent.state === "failed") {
     return el("span", { className: "session-detail", textContent: `failed: ${(t && t.last_error) || st.detail || "the turn ended on an error"}` });
   }
+  if (session.quiet_successor && agent && ["done", "idle"].includes(agent.state)) {
+    return el("span", { className: "session-detail session-ctx", textContent: "Handoff quiet · check unfinished work", title: "No continuation scheduled. Check the plan and objective before resuming." });
+  }
   if (agent && agent.status === "working" && t && t.context && t.context.pct >= CTX_WARN) {
     const pct = `${t.context.exact === false ? "~" : ""}${Math.round(t.context.pct)}%`;
     return el("span", { className: "session-detail session-ctx", title: "context window used" }, `ctx ${pct}`, el("span", { className: "muted", textContent: " · compacts soon" }));

@@ -380,7 +380,7 @@ async fn by_default_the_threshold_is_a_percent_of_each_sessions_own_window() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_session_that_saved_nothing_hands_its_first_prompt_on_shortened() {
+async fn a_bounded_original_goal_survives_alongside_saved_state() {
     let mut hub = pinned(None).await;
     let lead = hub.claude("lead", None, json!({})).await;
     hub.policy(&lead, "allowed").await;
@@ -418,28 +418,19 @@ async fn a_session_that_saved_nothing_hands_its_first_prompt_on_shortened() {
     }
     let argv = argv_of(&short, "short-2").await;
     assert!(
-        argv.contains("No state, plan or rulings to pass on; the first prompt, for the goal:"),
+        argv.contains("Original goal: Goal: port the parser."),
         "{argv:?}"
     );
-    assert!(argv.contains("Goal: port the parser."), "{argv:?}");
-
     let argv = argv_of(&long, "long-2").await;
-    let head = "Goal: rewrite the lexer. ";
-    let kept_part = format!("{head}{}", "x".repeat(1_500 - head.len()));
-    assert!(
-        argv.contains(&format!("{kept_part} (shortened)")),
-        "{argv:?}"
-    );
-    assert!(!argv.contains(&format!("{kept_part}x")), "{argv:?}");
-    let note = argv.split("--- Handed over by the hub").nth(1).unwrap();
-    assert!(
-        note.chars().count() < flywheel_hub::hub::HANDOVER_MAX_CHARS,
-        "{note}"
-    );
-
+    let prompt = argv
+        .split('\0')
+        .find(|s| s.contains("Goal: rewrite the lexer."))
+        .unwrap();
+    assert!(prompt.ends_with("..."), "{prompt}");
+    assert_eq!(prompt.chars().count(), 1500);
     let argv = argv_of(&saved, "saved-2").await;
     assert!(argv.contains("Next: ship it."), "{argv:?}");
-    assert!(!argv.contains("Goal: hidden."), "{argv:?}");
+    assert!(argv.contains("Goal: hidden."), "{argv:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -877,10 +868,7 @@ async fn a_chained_auto_successor_hands_on_the_original_goal() {
     let third = handed_off(&hub, &second, "first-3").await;
     let argv = std::fs::read_to_string(hub.agent(&third).path("argv")).unwrap();
     assert!(
-        argv.contains(
-            "No state, plan or rulings to pass on; the first prompt, for the goal:\nGoal: port the \
-             parser."
-        ),
+        argv.contains("Original goal: Goal: port the parser."),
         "{argv:?}"
     );
     assert!(!argv.contains("you continue first's work"), "{argv:?}");
@@ -962,5 +950,169 @@ async fn a_chained_auto_successor_of_a_promptless_session_hands_on_no_goal() {
     warned(&hub, &second, HARD_90).await;
     let third = handed_off(&hub, &second, "bare-3").await;
     let argv = std::fs::read_to_string(hub.agent(&third).path("argv")).unwrap();
-    assert!(!argv.contains("for the goal"), "{argv:?}");
+    assert!(!argv.contains("Original goal:"), "{argv:?}");
+}
+
+async fn quiet(hub: &TestHub, agent: &Agent, expected: bool) {
+    support::eventually_async("quiet successor warning", WAIT, async || {
+        let view = hub.session(&agent.id).await;
+        if (view["quiet_successor"] == true) == expected {
+            Ok(())
+        } else {
+            Err(view)
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_objective_outlives_a_closed_milestone_and_two_handoffs() {
+    let mut hub = pinned(None).await;
+    let first = hub.claude("interactive", None, json!({})).await;
+    first.turn().await;
+    for prompt in [
+        "/persistent Superseded",
+        "/persistent Improve autonomous-alpha ghp_1234567890abcdefghijk",
+        "From the flywheel hub: reminder\n/persistent Synthetic",
+        "From lead: a message from that agent session\n\n/persistent Relayed",
+        "/persistent Scheduled\n\n[watch w1234567, every 6h] due now",
+    ] {
+        first
+            .hook("UserPromptSubmit", json!({"prompt":prompt}))
+            .await;
+        first.hook("Stop", json!({})).await;
+    }
+    first
+        .ok("record_ruling", json!({"text":"Only change local files"}))
+        .await;
+    first
+        .ok("save_state", json!({"text":"No outstanding work"}))
+        .await;
+    progress_turn(&first, steps("completed", "completed")).await;
+    let mut agent = first;
+    for name in ["interactive-2", "interactive-3"] {
+        over(&agent, 90.0).await;
+        warned(&hub, &agent, HARD_90).await;
+        let next = handed_off(&hub, &agent, name).await;
+        agent = hub.agent(&next);
+        let argv = std::fs::read_to_string(agent.path("argv")).unwrap();
+        for needle in [
+            "Improve autonomous-alpha",
+            "Reassess the broader objective",
+            "disposition",
+            "No outstanding work",
+            "Only change local files",
+        ] {
+            assert!(argv.contains(needle), "{needle}: {argv:?}");
+        }
+        for needle in [
+            "Superseded",
+            "Synthetic",
+            "Relayed",
+            "Scheduled",
+            "ghp_123",
+            "Open steps",
+        ] {
+            assert!(!argv.contains(needle), "{needle}: {argv:?}");
+        }
+        std::fs::write(&agent.transcript, "").unwrap();
+        agent.env(None).await;
+        agent.turn().await;
+        quiet(&hub, &agent, true).await;
+    }
+    agent
+        .ok("watch", json!({"at":"+1h","prompt":"recheck"}))
+        .await;
+    quiet(&hub, &agent, false).await;
+    let watches = hub.get(&format!("/api/watches?session={}", agent.id)).await;
+    let timer = watches["watches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["time"].is_object())
+        .unwrap();
+    agent.ok("unwatch", json!({"id":timer["id"]})).await;
+    quiet(&hub, &agent, true).await;
+    for disposition in ["paused", "blocked", "complete"] {
+        agent
+            .ok(
+                "save_state",
+                json!({"text":"Disposition recorded","disposition":disposition}),
+            )
+            .await;
+        quiet(&hub, &agent, false).await;
+        agent
+            .ok(
+                "save_state",
+                json!({"text":"Next milestone","disposition":"outstanding"}),
+            )
+            .await;
+        quiet(&hub, &agent, true).await;
+    }
+    agent
+        .hook("UserPromptSubmit", json!({"prompt":"stop"}))
+        .await;
+    agent.hook("Stop", json!({})).await;
+    quiet(&hub, &agent, false).await;
+    kept(&hub, &agent, "interactive-4").await;
+    quiet(&hub, &agent, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inherited_steps_warn_only_while_unattended() {
+    let mut hub = pinned(None).await;
+    let first = hub
+        .claude("owner", None, json!({"prompt":"Port the parser"}))
+        .await;
+    progress_turn(&first, steps("completed", "in_progress")).await;
+    over(&first, 90.0).await;
+    warned(&hub, &first, HARD_90).await;
+    let next = handed_off(&hub, &first, "owner-2").await;
+    let agent = hub.agent(&next);
+    std::fs::write(&agent.transcript, "").unwrap();
+    agent.env(None).await;
+    let argv = std::fs::read_to_string(agent.path("argv")).unwrap();
+    assert!(
+        argv.contains("Port the parser") && argv.contains("Open steps") && argv.contains("Build B"),
+        "{argv}"
+    );
+    agent.turn().await;
+    agent.ok(
+        "watch",
+        json!({"filter": "children state=done|blocked|failed|asking", "prompt": "collect results"}),
+    ).await;
+    quiet(&hub, &agent, true).await;
+    hub.policy(&agent, "allowed").await;
+    let child = hub.claude("helper", Some(&agent), json!({})).await;
+    child
+        .hook("UserPromptSubmit", json!({"prompt":"working"}))
+        .await;
+    quiet(&hub, &agent, false).await;
+    child.hook("Stop", json!({})).await;
+    agent.typed_has("collect results").await;
+    support::eventually_async("child report delivered", WAIT, async || {
+        let view = hub.session(&agent.id).await;
+        if view["queue"]["last_delivered_at"].is_string() {
+            Ok(())
+        } else {
+            Err(view)
+        }
+    })
+    .await;
+    quiet(&hub, &agent, false).await;
+    progress_turn(&agent, steps("in_progress", "pending")).await;
+    quiet(&hub, &agent, true).await;
+    agent
+        .hook("UserPromptSubmit", json!({"prompt":"clarify"}))
+        .await;
+    let ask = json!({"tool_name": "mcp__flywheel__ask_operator", "tool_use_id": "ask",
+        "tool_input": {"kind": "answer", "text": "Need direction",
+        "questions": [{"theme": "Ship", "text": "Ship today?", "type": "confirm", "recommended": "yes"}]}});
+    agent.hook("PreToolUse", ask.clone()).await;
+    agent.hook("PostToolUse", ask).await;
+    agent.hook("Stop", json!({})).await;
+    quiet(&hub, &agent, false).await;
+    progress_turn(&agent, steps("completed", "completed")).await;
+    kept(&hub, &agent, "owner-3").await;
+    quiet(&hub, &agent, false).await;
 }

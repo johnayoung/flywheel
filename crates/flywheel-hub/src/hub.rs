@@ -346,6 +346,8 @@ pub struct WorktreePlanView {
 pub struct SessionView {
     #[serde(flatten)]
     pub record: SessionRecord,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub quiet_successor: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     pub live: Option<LiveView>,

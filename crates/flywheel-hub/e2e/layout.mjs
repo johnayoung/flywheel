@@ -1127,6 +1127,54 @@ try {
   check(raised.focused && raised.mode === "", `phone: kbd raises the keyboard (${JSON.stringify(raised)})`);
   await mp.tap("#keybar .kbd-toggle");
   await mp.screenshot({ path: path.join(out, "phone-agent-bar.png") });
+  const swipe = await mp.evaluate(async () => {
+    const pane = state.solo;
+    const t = pane.term;
+    const screen = t.element.querySelector(".xterm-screen");
+    const h = screen.getBoundingClientRect().height / t.rows;
+    const write = (text) => new Promise((resolve) => t.write(text, resolve));
+    const input = pane.input;
+    let sent = "";
+    pane.input = (data) => { sent += data; };
+    const drag = (rows, interval, pause = 100) => {
+      const fire = (type, y, time) => {
+        const touches = type === "touchend" ? [] : [new Touch({ identifier: 1, target: screen, clientX: 120, clientY: y })];
+        const event = new TouchEvent(type, { bubbles: true, cancelable: true, touches });
+        Object.defineProperty(event, "timeStamp", { value: time });
+        screen.dispatchEvent(event);
+      };
+      fire("touchstart", 100, 0);
+      for (let i = 1; i <= rows; i++) fire("touchmove", 100 + i * h, i * interval);
+      fire("touchend", 0, rows * interval + pause);
+    };
+    try {
+      await write("history\r\n".repeat(150));
+      t.scrollToBottom();
+      const bottom = t.buffer.active.viewportY;
+      drag(2, 100);
+      const slow = bottom - t.buffer.active.viewportY;
+      drag(10, 8);
+      const fast = bottom - t.buffer.active.viewportY - slow;
+      t.scrollToBottom();
+      await write("\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+      const wheels = () => (sent.match(/\x1b\[<64;\d+;\d+M/g) || []).length;
+      drag(10, 8, 0);
+      const direct = wheels();
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      const coast = wheels() - direct;
+      await write("\x1b[?1003l\x1b[?1006l");
+      sent = "";
+      drag(2, 8, 0);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return { slow, fast, direct, coast, arrows: sent };
+    } finally {
+      await write("\x1b[?1003l\x1b[?1006l\x1b[?1049l");
+      pane.input = input;
+    }
+  });
+  check(swipe.slow === 2 && swipe.fast >= 18, "phone: precise slow drag and accelerated history " + JSON.stringify(swipe));
+  check(swipe.direct === 10 && swipe.coast > 0 && swipe.coast <= 24, "phone: one wheel report per row and bounded momentum " + JSON.stringify(swipe));
+  check(swipe.arrows === "\x1b[A".repeat(2), "phone: alternate screen arrows stop on release " + JSON.stringify(swipe.arrows));
   await mp.evaluate((id) => { location.hash = `session=${id}`; }, sids[1]);
   await mp.waitForFunction((id) => state.attached === id, sids[1], { timeout: SETTLE_MS });
   await mp.waitForTimeout(600);

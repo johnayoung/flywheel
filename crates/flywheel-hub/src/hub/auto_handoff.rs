@@ -15,6 +15,7 @@ const NAME_CHARS: usize = 90;
 #[derive(Debug, Default)]
 pub(crate) struct AutoHandoffs {
     quiet: HashSet<String>,
+    checked: Option<std::time::Instant>,
     warned: HashSet<String>,
     tried: HashSet<String>,
     marks: HashMap<String, Mark>,
@@ -28,6 +29,17 @@ enum Mark {
 }
 
 impl AutoHandoffs {
+    fn check_due(&mut self, now: std::time::Instant) -> bool {
+        if self
+            .checked
+            .is_some_and(|last| now.duration_since(last).as_secs() < 4)
+        {
+            return false;
+        }
+        self.checked = Some(now);
+        true
+    }
+
     fn retain(&mut self, live: &HashSet<String>) {
         self.warned.retain(|id| live.contains(id));
         self.tried.retain(|id| live.contains(id));
@@ -186,6 +198,9 @@ impl Hub {
     }
 
     fn check_successors(&self) {
+        if !self.auto_handoffs().check_due(std::time::Instant::now()) {
+            return;
+        }
         let successors: Vec<_> = self
             .store()
             .sessions()
@@ -198,9 +213,10 @@ impl Hub {
             })
             .cloned()
             .collect();
+        let mut refinements = None;
         let quiet = successors
             .into_iter()
-            .filter(|s| self.outstanding_at_rest(s))
+            .filter(|s| self.outstanding_at_rest(s, &mut refinements))
             .map(|s| s.id)
             .collect();
         let mut state = self.auto_handoffs();
@@ -211,14 +227,20 @@ impl Hub {
         }
     }
 
-    fn outstanding_at_rest(&self, record: &SessionRecord) -> bool {
+    fn outstanding_at_rest(
+        &self,
+        record: &SessionRecord,
+        refinements: &mut Option<crate::status::Refinements>,
+    ) -> bool {
         use crate::state::Disposition;
         let id = &record.id;
         let context = &record.continuity;
-        if matches!(
-            context.disposition,
-            Some(Disposition::Complete | Disposition::Paused | Disposition::Blocked)
-        ) || !record.handoffs.is_empty()
+        if context.operator_pause.is_some()
+            || matches!(
+                context.disposition,
+                Some(Disposition::Complete | Disposition::Paused | Disposition::Blocked)
+            )
+            || !record.handoffs.is_empty()
             || !record.start_requests.is_empty()
             || !record.end_requests.is_empty()
             || record.remote_children.iter().any(|c| !c.ended)
@@ -246,7 +268,11 @@ impl Hub {
         {
             return false;
         }
-        self.unqueued_at_rest(record)
+        let refinements = refinements.get_or_insert_with(|| self.refinements(None));
+        let status =
+            self.board()
+                .status(id, crate::status::Audience::Anyone, refinements.remove(id));
+        !self.has_pending_message(record) && self.at_rest_with_status(record, true, status).is_ok()
     }
 
     pub(crate) fn auto_handoff_tick(self: &Arc<Self>) {
@@ -396,17 +422,19 @@ impl Hub {
         );
     }
 
-    fn unqueued_at_rest(&self, record: &SessionRecord) -> bool {
-        let pending = self.store().queue(&record.id).is_some_and(|q| {
+    fn has_pending_message(&self, record: &SessionRecord) -> bool {
+        self.store().queue(&record.id).is_some_and(|q| {
             q.items
                 .iter()
                 .any(|i| matches!(i.state, ItemState::Pending | ItemState::Sending { .. }))
-        });
-        !pending && self.at_rest(record, true).is_ok()
+        })
     }
 
     fn at_boundary(&self, record: &SessionRecord, threshold: Threshold, detail: &Detail) -> bool {
-        if detail.snapshot.ask.is_some() || !self.unqueued_at_rest(record) {
+        if detail.snapshot.ask.is_some()
+            || self.has_pending_message(record)
+            || self.at_rest(record, true).is_err()
+        {
             return false;
         }
         match threshold {
@@ -527,6 +555,16 @@ pub(crate) fn new_state() -> Mutex<AutoHandoffs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resting_fleet_is_checked_once_per_four_seconds() {
+        let mut state = AutoHandoffs::default();
+        let start = std::time::Instant::now();
+        let checks = (0..64)
+            .filter(|tick| state.check_due(start + std::time::Duration::from_millis(tick * 250)))
+            .count();
+        assert_eq!(checks, 4);
+    }
 
     #[test]
     fn a_successor_name_counts_up_its_dash_number() {

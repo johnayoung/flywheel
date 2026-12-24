@@ -238,16 +238,25 @@ pub fn line(value: &Value, now: i64) -> Vec<Draft> {
     }
 }
 
-fn rollout_prompt(text: &str) -> What {
-    What::TurnStarted {
-        title: summary::text(text),
-        relayed: !matches!(
-            crate::holds::sender_of_prompt(text, |_| false),
-            crate::holds::Sender::Operator
-        ),
-        from: None,
-        fyi: false,
+fn rollout_prompt(text: &str, ts: i64) -> Draft {
+    let relayed = !matches!(
+        crate::holds::sender_of_prompt(text, |_| false),
+        crate::holds::Sender::Operator
+    );
+    let mut draft = Draft::new(
+        ts,
+        What::TurnStarted {
+            title: summary::text(text),
+            relayed,
+            from: None,
+            fyi: false,
+        },
+    );
+    if !relayed {
+        draft.operator_prompt =
+            crate::holds::objective_text(text).and_then(|prompt| summary::block(prompt, 1500));
     }
+    draft
 }
 
 fn event_msg(payload: &Value, ts: i64) -> Vec<Draft> {
@@ -271,7 +280,7 @@ fn event_msg(payload: &Value, ts: i64) -> Vec<Draft> {
             quiet_for: None,
         })],
         Some("user_message") => str_of(payload, "message")
-            .map(|text| draft(rollout_prompt(text)))
+            .map(|text| rollout_prompt(text, ts))
             .into_iter()
             .collect(),
         Some("item_completed") => {
@@ -300,7 +309,7 @@ fn event_msg(payload: &Value, ts: i64) -> Vec<Draft> {
                 .filter_map(|part| str_of(part, "text"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            vec![draft(rollout_prompt(&text))]
+            vec![rollout_prompt(&text, ts)]
         }
         Some("token_count") => token_count(payload, ts),
         _ => Vec::new(),

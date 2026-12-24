@@ -21,6 +21,7 @@ pub struct Event {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Draft {
     pub ts: i64,
+    pub(crate) operator_prompt: Option<String>,
     pub agent: Option<String>,
     pub what: What,
 }
@@ -29,6 +30,7 @@ impl Draft {
     pub fn new(ts: i64, what: What) -> Self {
         Self {
             ts,
+            operator_prompt: None,
             agent: None,
             what,
         }

@@ -1,5 +1,5 @@
 use super::Hub;
-use crate::state::{Continuity, Disposition, SessionRecord, SessionState};
+use crate::state::{Continuity, SessionRecord, SessionState};
 use crate::telemetry::ask::DIALOG;
 
 const BRIEF_TITLE_CHARS: usize = 120;
@@ -25,16 +25,34 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 fn persistent(prompt: &str) -> Option<String> {
-    let rest = prompt.trim().strip_prefix("/persistent")?;
-    (rest.starts_with(char::is_whitespace)
-        && !prompt.contains("[watch w")
-        && !prompt.contains(crate::queue::JOINED_LINE))
-    .then(|| goal_of(prompt.trim()))
+    let prompt = crate::holds::objective_text(prompt)?;
+    let rest = prompt.strip_prefix("/persistent")?;
+    rest.starts_with(char::is_whitespace)
+        .then(|| goal_of(prompt))
+}
+
+fn directive(prompt: &str) -> &str {
+    prompt
+        .trim_start_matches('/')
+        .split(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | ',' | ':'))
+        .next()
+        .unwrap_or_default()
+}
+
+fn pause(prompt: &str) -> Option<String> {
+    let word = directive(prompt);
+    ["stop", "pause", "cancel"]
+        .iter()
+        .any(|cmd| word.eq_ignore_ascii_case(cmd))
+        .then(|| clip(&crate::activity::redact(prompt), 300))
 }
 
 pub(super) fn initial_goal(prompt: Option<&str>) -> Continuity {
     Continuity {
         persistent: prompt.and_then(persistent),
+        operator_pause: prompt
+            .and_then(crate::holds::objective_text)
+            .and_then(pause),
         ..Default::default()
     }
 }
@@ -49,10 +67,12 @@ pub(super) fn auto_prompt(record: &SessionRecord, intro: &str) -> String {
                 .into(),
         );
     }
-    if let Some(d) = context.disposition {
+    if let Some(stop) = &context.operator_pause {
+        lines.push(format!("Operator instruction: {stop}\nDo not resume work without explicit operator authorization."));
+    } else if let Some(d) = context.disposition {
         lines.push(format!("Prior objective disposition: {d:?}. Respect completion, pauses and blockers unless superseded."));
     }
-    if context.persistent.is_some() {
+    if context.persistent.is_some() && context.operator_pause.is_none() {
         lines.push("Reassess the broader objective even after a completed milestone, closed plan or empty saved backlog. \
             Continue authorized work when appropriate. Respect good stopping points, unresolved decisions and scheduled wakeups. \
             Before resting explain why and call save_state with text and disposition (complete, paused, blocked or outstanding).".into());
@@ -136,30 +156,29 @@ fn watches_line(watches: &[crate::watch::Watch]) -> String {
 
 impl Hub {
     pub(super) fn note_objective(&self, record: &SessionRecord, prompt: &str) {
+        let Some(prompt) = crate::holds::objective_text(prompt) else {
+            return;
+        };
         let goal = persistent(prompt);
-        let stop = prompt.trim().len() <= 12
-            && matches!(
-                prompt
-                    .trim()
-                    .trim_end_matches(['.', '!'])
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "stop" | "pause" | "cancel" | "/stop" | "/pause" | "/cancel"
-            );
-        if goal.is_none()
-            && (!stop
-                || (record.continuity.persistent.is_none()
-                    && !record.continuity.automatic
-                    && record.first_prompt.is_none()))
-        {
+        let stop = pause(prompt);
+        let command = prompt.trim_start_matches('/').trim_end_matches(['.', '!']);
+        let resume =
+            command.eq_ignore_ascii_case("resume") || command.eq_ignore_ascii_case("resume work");
+        if record.first_prompt.is_some() && goal.is_none() && stop.is_none() && !resume {
             return;
         }
         if let Err(e) = self.store().update_session(&record.id, |r| {
-            if let Some(goal) = goal {
-                r.continuity.persistent = Some(goal);
+            if stop.is_none() && !resume {
+                r.first_prompt.get_or_insert_with(|| goal_of(prompt));
+            }
+            if resume || goal.is_some() || stop.is_some() {
                 r.continuity.disposition = None;
-            } else {
-                r.continuity.disposition = Some(Disposition::Paused);
+            }
+            if resume || stop.is_some() {
+                r.continuity.operator_pause = stop;
+            }
+            if goal.is_some() {
+                r.continuity.persistent = goal;
             }
         }) {
             eprintln!(

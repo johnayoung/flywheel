@@ -733,7 +733,7 @@ impl Hub {
         done
     }
 
-    pub(crate) fn note_prompt(&self, session: &str, prompt: &str) -> bool {
+    pub(super) fn note_prompt(&self, session: &str, prompt: &str, objective: Option<&str>) -> bool {
         let (record, by) = {
             let store = self.store();
             let sessions = store.sessions();
@@ -758,7 +758,9 @@ impl Hub {
             };
             (record, by)
         };
-        if by == "operator" {
+        if by == "operator"
+            && let Some(prompt) = objective
+        {
             self.note_objective(&record, prompt);
         }
         let ask = self.telemetry().snapshot(session).and_then(|snap| snap.ask);

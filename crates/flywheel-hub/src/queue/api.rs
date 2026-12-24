@@ -228,16 +228,24 @@ impl Hub {
     }
 
     pub(crate) fn rest_facts(&self, record: &SessionRecord, queue: &SessionQueue) -> Facts {
+        let status = record
+            .runs_agent()
+            .then(|| self.agent_status(&record.id))
+            .flatten();
+        self.rest_facts_with_status(record, queue, status)
+    }
+
+    pub(crate) fn rest_facts_with_status(
+        &self,
+        record: &SessionRecord,
+        queue: &SessionQueue,
+        status: Option<crate::status::StatusView>,
+    ) -> Facts {
         let runtime = self.queue_runtime();
         let owner = runtime.holder(&record.id).or_else(|| {
             self.grading_owns(&record.id)
                 .then(|| "a fan-out grading".to_owned())
         });
-        let status = if record.runs_agent() {
-            self.agent_status(&record.id)
-        } else {
-            None
-        };
         let working = status
             .as_ref()
             .is_some_and(|s| s.status == AgentStatus::Working);

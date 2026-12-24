@@ -135,7 +135,7 @@ impl Hub {
                 && !title.is_empty()
             {
                 self.note_answer_prompt(&record.id, title);
-                *relayed = !self.note_prompt(&record.id, title);
+                *relayed = !self.note_prompt(&record.id, title, draft.operator_prompt.as_deref());
             }
         }
         self.note_answer_turn_end(&record.id, &drafts);

@@ -1840,7 +1840,16 @@ impl Hub {
     }
 
     pub(super) fn at_rest(&self, record: &SessionRecord, shown: bool) -> Result<(), String> {
-        let facts = self.rest_facts(record, &SessionQueue::default());
+        self.at_rest_with_status(record, shown, self.agent_status(&record.id))
+    }
+
+    pub(super) fn at_rest_with_status(
+        &self,
+        record: &SessionRecord,
+        shown: bool,
+        status: Option<crate::status::StatusView>,
+    ) -> Result<(), String> {
+        let facts = self.rest_facts_with_status(record, &SessionQueue::default(), status);
         match facts.presence {
             crate::queue::Presence::Ready => {}
             crate::queue::Presence::Starting(why) => return Err(why.to_owned()),

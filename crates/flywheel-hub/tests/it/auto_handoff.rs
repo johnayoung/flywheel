@@ -938,19 +938,39 @@ async fn a_done_worker_of_an_ended_lead_is_handed_off() {
 async fn a_chained_auto_successor_of_a_promptless_session_hands_on_no_goal() {
     let mut hub = pinned(None).await;
     let bare = hub.claude("bare", None, json!({})).await;
-    bare.turn().await;
-    over(&bare, 90.0).await;
-    warned(&hub, &bare, HARD_90).await;
+    let cross = async |agent: &Agent| {
+        let message = json!({"prompt":"From the flywheel hub: context warning"});
+        agent.hook("UserPromptSubmit", message.clone()).await;
+        context(agent, 90.0).await;
+        let warning = format!("Context at {HARD_90}): {WARNED}");
+        hub.told(agent, &warning).await;
+        agent.hook("Stop", json!({})).await;
+        agent.typed_has(&warning).await;
+        agent.hook("UserPromptSubmit", message).await;
+        delivered(&hub, agent).await;
+        agent.hook("Stop", json!({})).await;
+    };
+    cross(&bare).await;
     let next = handed_off(&hub, &bare, "bare-2").await;
     let second = hub.agent(&next);
     std::fs::write(&second.transcript, "").unwrap();
     second.env(None).await;
-    second.turn().await;
-    over(&second, 90.0).await;
-    warned(&hub, &second, HARD_90).await;
+    cross(&second).await;
     let third = handed_off(&hub, &second, "bare-3").await;
     let argv = std::fs::read_to_string(hub.agent(&third).path("argv")).unwrap();
     assert!(!argv.contains("Original goal:"), "{argv:?}");
+}
+
+async fn delivered(hub: &TestHub, agent: &Agent) {
+    support::eventually_async("queued prompt delivered", WAIT, async || {
+        let view = hub.session(&agent.id).await;
+        if view["queue"]["last_delivered_at"].is_string() {
+            Ok(())
+        } else {
+            Err(view)
+        }
+    })
+    .await;
 }
 
 async fn quiet(hub: &TestHub, agent: &Agent, expected: bool) {
@@ -969,10 +989,13 @@ async fn quiet(hub: &TestHub, agent: &Agent, expected: bool) {
 async fn interactive_objective_outlives_a_closed_milestone_and_two_handoffs() {
     let mut hub = pinned(None).await;
     let first = hub.claude("interactive", None, json!({})).await;
-    first.turn().await;
     for prompt in [
+        "From the flywheel hub: setup",
+        "From lead: a message from that agent session\n\nSynthetic",
+        "Scheduled\n\n[watch w1234567, every 6h] due now",
+        "Build parser",
         "/persistent Superseded",
-        "/persistent Improve autonomous-alpha ghp_1234567890abcdefghijk",
+        "<pasted_content id=\"1\">\n/persistent Improve autonomous-alpha ghp_1234567890abcdefghijk\n</pasted_content>",
         "From the flywheel hub: reminder\n/persistent Synthetic",
         "From lead: a message from that agent session\n\n/persistent Relayed",
         "/persistent Scheduled\n\n[watch w1234567, every 6h] due now",
@@ -997,6 +1020,7 @@ async fn interactive_objective_outlives_a_closed_milestone_and_two_handoffs() {
         agent = hub.agent(&next);
         let argv = std::fs::read_to_string(agent.path("argv")).unwrap();
         for needle in [
+            "Original goal: Build parser",
             "Improve autonomous-alpha",
             "Reassess the broader objective",
             "disposition",
@@ -1042,11 +1066,9 @@ async fn interactive_objective_outlives_a_closed_milestone_and_two_handoffs() {
             .await;
         quiet(&hub, &agent, false).await;
         agent
-            .ok(
-                "save_state",
-                json!({"text":"Next milestone","disposition":"outstanding"}),
-            )
+            .hook("UserPromptSubmit", json!({"prompt":"resume"}))
             .await;
+        agent.hook("Stop", json!({})).await;
         quiet(&hub, &agent, true).await;
     }
     agent
@@ -1056,6 +1078,12 @@ async fn interactive_objective_outlives_a_closed_milestone_and_two_handoffs() {
     quiet(&hub, &agent, false).await;
     kept(&hub, &agent, "interactive-4").await;
     quiet(&hub, &agent, false).await;
+    agent
+        .hook("UserPromptSubmit", json!({"prompt":"resume"}))
+        .await;
+    agent.hook("Stop", json!({})).await;
+    progress_turn(&agent, steps("completed", "in_progress")).await;
+    quiet(&hub, &agent, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1090,15 +1118,7 @@ async fn inherited_steps_warn_only_while_unattended() {
     quiet(&hub, &agent, false).await;
     child.hook("Stop", json!({})).await;
     agent.typed_has("collect results").await;
-    support::eventually_async("child report delivered", WAIT, async || {
-        let view = hub.session(&agent.id).await;
-        if view["queue"]["last_delivered_at"].is_string() {
-            Ok(())
-        } else {
-            Err(view)
-        }
-    })
-    .await;
+    delivered(&hub, &agent).await;
     quiet(&hub, &agent, false).await;
     progress_turn(&agent, steps("in_progress", "pending")).await;
     quiet(&hub, &agent, true).await;
@@ -1115,4 +1135,97 @@ async fn inherited_steps_warn_only_while_unattended() {
     progress_turn(&agent, steps("completed", "completed")).await;
     kept(&hub, &agent, "owner-3").await;
     quiet(&hub, &agent, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_stops_survive_agent_assessments_and_two_replacements() {
+    let mut hub = pinned(None).await;
+    for (name, stop) in [("paused", "Pause until I approve"), ("stopped", "stop")] {
+        let mut agent = hub.claude(name, None, json!({})).await;
+        for prompt in [
+            "/persistent Port parser",
+            stop,
+            "Resume only after approval",
+            "From the flywheel hub: resume",
+            "resume\n\n[watch w1234567, every 6h] due now",
+        ] {
+            agent
+                .hook("UserPromptSubmit", json!({"prompt":prompt}))
+                .await;
+            agent.hook("Stop", json!({})).await;
+        }
+        for n in 2..=3 {
+            agent
+                .ok(
+                    "save_state",
+                    json!({"text":"Next milestone","disposition":"outstanding"}),
+                )
+                .await;
+            over(&agent, 90.0).await;
+            warned(&hub, &agent, HARD_90).await;
+            let next = handed_off(&hub, &agent, &format!("{name}-{n}")).await;
+            agent = hub.agent(&next);
+            let argv = std::fs::read_to_string(agent.path("argv")).unwrap();
+            assert!(
+                argv.contains(&format!("Operator instruction: {stop}")),
+                "{argv}"
+            );
+            assert!(argv.contains("Port parser"), "{argv}");
+            assert!(!argv.contains("Continue authorized work"), "{argv}");
+            std::fs::write(&agent.transcript, "").unwrap();
+            agent.env(None).await;
+            agent.turn().await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_preserves_full_pasted_objectives_with_and_without_hooks() {
+    let mut hub = pinned(None).await;
+    hub.claude("lead", None, json!({})).await;
+    std::os::unix::fs::symlink(hub.root.join("bin/claude"), hub.root.join("bin/no-codex")).unwrap();
+    let goal = format!("/persistent {}Do not deploy", "port ".repeat(46));
+    let paste = format!("<pasted_content id=\"1\">\n{goal}\n</pasted_content>");
+    let watch = format!(
+        "/persistent {}\n\n[watch w1234567, every 6h] due now",
+        "scheduled ".repeat(180)
+    );
+    for name in ["hooked", "rollout"] {
+        let agent = started_as(&hub, "codex", name).await;
+        let env = agent.env(None).await;
+        let prompts = ["Build parser", &paste, &watch, "stop"];
+        if name == "hooked" {
+            for prompt in prompts {
+                support::report(&env, "codex", "UserPromptSubmit", json!({"prompt":prompt})).await;
+            }
+        } else {
+            let now = chrono::Utc::now().to_rfc3339();
+            let mut lines = format!(
+                "{}\n",
+                json!({"timestamp":now,"type":"session_meta","payload":{"id":"thr_cx"}})
+            );
+            for prompt in prompts {
+                let message = json!({"timestamp":now,"type":"event_msg","payload":{"type":"user_message","message":prompt}});
+                lines.push_str(&format!("{message}\n"));
+            }
+            support::write(
+                &hub.root.join(
+                    "codex-home/sessions/2026/11/29/rollout-2026-11-29T10-00-00-thr_cx.jsonl",
+                ),
+                &lines,
+            );
+            support::report(&env, "codex", "notify", json!({"type":"agent-turn-complete","thread-id":"thr_cx","turn-id":"1","last-assistant-message":"done"})).await;
+        }
+        support::eventually_async(name, WAIT, async || {
+            let view = hub.session(&agent.id).await;
+            if view["continuity"]["operator_pause"] == "stop" {
+                assert_eq!(view["first_prompt"], "Build parser");
+                assert_eq!(view["continuity"]["persistent"], goal);
+                Ok(())
+            } else {
+                Err(view)
+            }
+        })
+        .await;
+    }
 }

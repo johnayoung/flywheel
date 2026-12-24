@@ -450,6 +450,14 @@ pub fn fyi_prompt(prompt: &str) -> bool {
     })
 }
 
+pub(crate) fn objective_text(prompt: &str) -> Option<&str> {
+    let text = unwrap_paste(prompt.trim_start()).trim();
+    (!text.is_empty()
+        && !prompt.contains("[watch w")
+        && !prompt.contains(crate::queue::JOINED_LINE))
+    .then_some(text)
+}
+
 fn unwrap_paste(prompt: &str) -> &str {
     let Some(rest) = prompt.strip_prefix("<pasted_content") else {
         return prompt;

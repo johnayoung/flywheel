@@ -729,6 +729,38 @@ try {
     return { pending, loads };
   });
   check(burst.pending === 1 && burst.loads === 2, "desktop: a burst during a slow refresh schedules one follow-up");
+  await rp.waitForFunction(() => state.events?.readyState === WebSocket.OPEN);
+  await rp.evaluate(() => {
+    const original = window.fetch;
+    const held = new Set(["/api/sessions", "/api/workspaces", "/api/machines"]);
+    const stalled = window.stalled = { socket: state.events, held, aborted: [], retried: [] };
+    window.fetch = (path, init) => {
+      if (init?.signal && held.delete(path)) {
+        stalled.seq = state.refreshSeq;
+        return new Promise((_, reject) => {
+          init.signal.addEventListener("abort", () => {
+            stalled.aborted.push(path);
+            reject(init.signal.reason);
+          }, { once: true });
+        });
+      }
+      if (stalled.aborted.includes(path)) stalled.retried.push(path);
+      return original(path, init);
+    };
+    stalled.restore = () => { window.fetch = original; };
+    refreshBackground();
+    syncMachines();
+  });
+  await rp.waitForFunction(() => stalled.held.size === 0);
+  await rp.evaluate(() => {
+    syncMachines();
+    state.events.close();
+  });
+  await rp.waitForFunction(() => state.events !== stalled.socket && state.events?.readyState === WebSocket.OPEN
+    && stalled.aborted.length === 3 && new Set(stalled.retried).size === 3 && state.refreshApplied > stalled.seq,
+    null, { timeout: SETTLE_MS });
+  await rp.evaluate(() => { stalled.restore(); delete window.stalled; });
+  check(true, "desktop: a reconnect recovers the lists while the original background requests are stalled");
   let releaseList;
   const listHeld = new Promise((r) => { releaseList = r; });
   let listAsked;

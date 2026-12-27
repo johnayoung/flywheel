@@ -842,6 +842,7 @@ async function loadTelemetry() {
   }
 }
 
+const BACKGROUND_TIMEOUT_MS = 10000;
 function coalesceBackground(run) {
   let running = false;
   let dirty = false;
@@ -854,7 +855,14 @@ function coalesceBackground(run) {
     try {
       do {
         dirty = false;
-        await run();
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), BACKGROUND_TIMEOUT_MS);
+        try {
+          await run(controller.signal);
+        } finally {
+          clearTimeout(timer);
+          controller.abort();
+        }
       } while (dirty);
     } finally {
       running = false;
@@ -862,19 +870,19 @@ function coalesceBackground(run) {
   };
 }
 
-const refreshBackground = coalesceBackground(() => refresh(false).catch(() => {}));
-const syncMachines = coalesceBackground(async () => {
-  if (await machines.sync()) renderSoon();
+const refreshBackground = coalesceBackground((signal) => refresh(false, signal).catch(() => {}));
+const syncMachines = coalesceBackground(async (signal) => {
+  if (await machines.sync(signal)) renderSoon();
 });
 
-async function refresh(force = true) {
+async function refresh(force = true, signal) {
   const seq = ++state.refreshSeq;
   let ws;
   let ss;
   try {
     [ws, ss] = await Promise.all([
-      api("GET", "/api/workspaces"),
-      api("GET", "/api/sessions"),
+      rawApi("GET", "/api/workspaces", undefined, signal),
+      rawApi("GET", "/api/sessions", undefined, signal),
       force ? machines.reloadAll() : null,
     ]);
   } catch (error) {

@@ -69,10 +69,10 @@ window.FwHubMachines = function (ctx) {
     ui.version += 1;
   }
 
-  async function sync() {
+  async function sync(signal) {
     let data;
     try {
-      data = await ctx.rawApi("GET", "/api/machines");
+      data = await ctx.rawApi("GET", "/api/machines", undefined, signal);
     } catch (_) {
       return false;
     }

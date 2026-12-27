@@ -198,7 +198,7 @@ function renderStatusNow() {
 }
 
 function startPolling() {
-  if (!state.poller) state.poller = setInterval(() => refresh(false).catch(() => {}), 4000);
+  if (!state.poller) state.poller = setInterval(refreshBackground, 4000);
 }
 
 function stopPolling() {
@@ -218,7 +218,7 @@ function connectEvents() {
     state.eventsRetry = 0;
     stopPolling();
     sendView(true);
-    refresh(false).catch(() => {});
+    refreshBackground();
     net.defer("flywheel", () => flywheel.reload());
     fanout.reload();
     attention.reconnected();
@@ -251,8 +251,10 @@ function connectEvents() {
     } else if (message.type === "status") {
       applyStatus(message);
     } else if (message.type === "sessions") {
-      net.relist(() => refresh(false).catch(() => {}));
-      machines.sync().then(() => renderSoon());
+      net.relist(() => {
+        refreshBackground();
+        syncMachines();
+      });
     } else {
       onPush(message, null);
     }

@@ -86,6 +86,8 @@ pub struct Refinement {
     pub status: &'static str,
 }
 
+pub(crate) type StatusUpdates = HashMap<String, (StatusView, String, Option<AgentStatus>)>;
+
 pub type Refinements = HashMap<String, Refinement>;
 
 pub fn shown_state(status: AgentStatus, screen: bool, telemetry: Option<Refinement>) -> State {

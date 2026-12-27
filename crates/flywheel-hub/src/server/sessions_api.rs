@@ -26,9 +26,17 @@ pub(super) async fn list_sessions(
         crate::labels::parse_terms(&[filter.label.unwrap_or_default()]).map_err(HubError::from)?;
     let hub = Arc::clone(&app.hub);
     let workspace = filter.workspace_id;
-    let sessions =
-        blocking(move || Ok(hub.sessions_labelled(workspace.as_deref(), &terms))).await?;
-    Ok(Json(json!({ "sessions": sessions })).into_response())
+    #[derive(serde::Serialize)]
+    struct List {
+        sessions: Vec<crate::hub::SessionView>,
+    }
+    blocking(move || {
+        Ok(Json(List {
+            sessions: hub.sessions_labelled(workspace.as_deref(), &terms),
+        })
+        .into_response())
+    })
+    .await
 }
 
 #[derive(Deserialize)]

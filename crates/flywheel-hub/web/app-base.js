@@ -842,6 +842,31 @@ async function loadTelemetry() {
   }
 }
 
+function coalesceBackground(run) {
+  let running = false;
+  let dirty = false;
+  return async () => {
+    if (running) {
+      dirty = true;
+      return;
+    }
+    running = true;
+    try {
+      do {
+        dirty = false;
+        await run();
+      } while (dirty);
+    } finally {
+      running = false;
+    }
+  };
+}
+
+const refreshBackground = coalesceBackground(() => refresh(false).catch(() => {}));
+const syncMachines = coalesceBackground(async () => {
+  if (await machines.sync()) renderSoon();
+});
+
 async function refresh(force = true) {
   const seq = ++state.refreshSeq;
   let ws;
@@ -859,7 +884,7 @@ async function refresh(force = true) {
     if (state.events && !state.refreshRetry) {
       state.refreshRetry = setTimeout(() => {
         state.refreshRetry = null;
-        refresh(false).catch(() => {});
+        refreshBackground();
       }, 1000);
     }
     throw error;
@@ -976,7 +1001,7 @@ function noteRelaunches() {
 let renderTimer = 0;
 function renderSoon() {
   clearTimeout(renderTimer);
-  renderTimer = setTimeout(() => refresh(false).catch(() => {}), 30);
+  renderTimer = setTimeout(refreshBackground, 30);
 }
 
 const STALE_LINK = "The session this link points to no longer exists (it was closed, or its workspace deleted).";

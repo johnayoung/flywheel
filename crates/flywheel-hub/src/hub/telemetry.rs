@@ -275,13 +275,14 @@ impl Hub {
                 })
                 .collect()
         };
+        let mut refinements = None;
         let sessions: Vec<_> = page
             .sessions
             .into_iter()
             .zip(known)
             .map(|(mut snap, mut known)| {
                 if snap.host == own
-                    && let Some(view) = self.agent_status(&snap.session)
+                    && let Some(view) = self.batch_agent_status(&snap.session, &mut refinements)
                 {
                     known.seen = Some(view.status == crate::status::AgentStatus::Idle);
                     use crate::status::State;

@@ -18,14 +18,7 @@ use std::time::Duration;
 
 impl Hub {
     pub fn sessions(&self, workspace_id: Option<&str>) -> Vec<SessionView> {
-        let records: Vec<SessionRecord> = self
-            .store()
-            .sessions()
-            .iter()
-            .filter(|s| workspace_id.is_none_or(|w| s.workspace_id == w))
-            .cloned()
-            .collect();
-        records.into_iter().map(|r| self.view(r)).collect()
+        self.sessions_labelled(workspace_id, &[])
     }
 
     pub fn session(&self, id: &str) -> Result<SessionView, HubError> {
@@ -34,6 +27,18 @@ impl Hub {
     }
 
     pub(super) fn view(&self, record: SessionRecord) -> SessionView {
+        let agent = record
+            .runs_agent()
+            .then(|| self.agent_status(&record.id))
+            .flatten();
+        self.view_with_status(record, agent)
+    }
+
+    pub(super) fn view_with_status(
+        &self,
+        record: SessionRecord,
+        agent: Option<crate::status::StatusView>,
+    ) -> SessionView {
         let monitors = usize::from(self.monitored().contains_key(&record.id))
             + usize::from(self.recordings().is_recording(&record.id));
         let link_viewers = self.shares().session_viewers(&record.id);
@@ -52,10 +57,6 @@ impl Hub {
                 epoch: format!("{:x}", s.epoch()),
             }
         });
-        let agent = record
-            .runs_agent()
-            .then(|| self.agent_status(&record.id))
-            .flatten();
         let git = self.git.get(&badge_key(&record));
         let usage = self
             .commands
@@ -102,6 +103,12 @@ impl Hub {
             lapsed,
             artifacts,
         }
+    }
+
+    pub(crate) fn session_usage(&self, id: &str) -> Option<crate::usage::UsageView> {
+        let record = self.store().session(id).ok()?.clone();
+        self.commands
+            .usage(&record, chrono::Local::now().date_naive())
     }
 
     pub fn live_session(&self, id: &str) -> Option<Arc<PtySession>> {

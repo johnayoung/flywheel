@@ -713,6 +713,22 @@ try {
   const raceFold = rp.locator(".list-group.fold:not(.open)");
   if (await raceFold.count()) await raceFold.first().click();
   await rp.waitForSelector(`.session[data-id="${sids[0]}"]`, { timeout: SETTLE_MS });
+  const burst = await rp.evaluate(async () => {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    let loads = 0;
+    const relist = coalesceBackground(async () => {
+      loads++;
+      await held;
+    });
+    const first = relist();
+    for (let i = 0; i < 100; i++) relist();
+    const pending = loads;
+    release();
+    await first;
+    return { pending, loads };
+  });
+  check(burst.pending === 1 && burst.loads === 2, "desktop: a burst during a slow refresh schedules one follow-up");
   let releaseList;
   const listHeld = new Promise((r) => { releaseList = r; });
   let listAsked;

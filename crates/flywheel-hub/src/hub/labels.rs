@@ -120,10 +120,17 @@ impl Hub {
         } else {
             std::collections::HashMap::new()
         };
+        let mut refinements = None;
         records
             .into_iter()
             .filter(|r| labels::matches(terms, &r.labels, states.get(&r.id).map(String::as_str)))
-            .map(|r| self.view(r))
+            .map(|r| {
+                let agent = r
+                    .runs_agent()
+                    .then(|| self.batch_agent_status(&r.id, &mut refinements))
+                    .flatten();
+                self.view_with_status(r, agent)
+            })
             .collect()
     }
 

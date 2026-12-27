@@ -153,8 +153,9 @@ fn resume_messages(hub: &Hub, client: &str, after: i64) -> Option<(Vec<Message>,
         .ok()
         .flatten()?;
     let mut messages = Vec::with_capacity(sessions.len() * 2 + 2);
+    let statuses = hub.statuses_for(client, sessions.iter().map(String::as_str));
     for id in &sessions {
-        messages.push(status_message(hub, client, id));
+        messages.push(status_message(&statuses, id));
         if let Some(snapshot) = hub.telemetry().snapshot(id)
             && let Ok(snapshot) = serde_json::to_value(snapshot)
         {
@@ -171,8 +172,8 @@ fn resume_messages(hub: &Hub, client: &str, after: i64) -> Option<(Vec<Message>,
     Some((messages, at, cursor))
 }
 
-fn status_message(hub: &Hub, client: &str, session_id: &str) -> Message {
-    match hub.status_for(client, session_id) {
+fn status_message(statuses: &crate::status::StatusUpdates, session_id: &str) -> Message {
+    match statuses.get(session_id) {
         Some((view, workspace_id, rollup)) => text(json!({
             "type": "status",
             "session_id": session_id,
@@ -255,15 +256,19 @@ impl Batch {
     }
 }
 
-fn event_message(hub: &Hub, client: &str, event: HubEvent) -> Option<Message> {
+fn event_message(
+    hub: &Hub,
+    statuses: &crate::status::StatusUpdates,
+    event: HubEvent,
+) -> Option<Message> {
     Some(match event {
-        HubEvent::Status { session_id } => status_message(hub, client, &session_id),
+        HubEvent::Status { session_id } => status_message(statuses, &session_id),
         HubEvent::Commands { session_id, added } => commands_api::event_message(&session_id, added),
         HubEvent::Replies { session_id, added } => {
             commands_api::replies_message(&session_id, added)
         }
         HubEvent::Usage { session_id } => {
-            let usage = hub.session(&session_id).ok().and_then(|v| v.usage);
+            let usage = hub.session_usage(&session_id);
             text(json!({ "type": "usage", "session_id": session_id, "usage": usage }))
         }
         HubEvent::Fanout { id } => text(json!({ "type": "fanout", "id": id })),
@@ -364,7 +369,10 @@ async fn events_pump(
                 let Ok(batch) = Batch::drain(first, &mut events) else {
                     break;
                 };
-                let head = log_head(&hub);
+                let fanout = !batch.lagged
+                    && batch.events.iter().any(|e| matches!(e, HubEvent::Fanout { .. }));
+                let head = (batch.lagged || fanout || cursor_sent.elapsed() >= CURSOR_EVERY)
+                    .then(|| log_head(&hub)).flatten();
                 let mut sent = true;
                 if batch.lagged {
                     match seen_at.and_then(|at| resume_messages(&hub, &client, at)) {
@@ -385,13 +393,16 @@ async fn events_pump(
                     sessions_sent = Some(Instant::now());
                     sessions_due = false;
                 }
-                let fanout = !batch.lagged
-                    && batch.events.iter().any(|e| matches!(e, HubEvent::Fanout { .. }));
-                for event in hub.with_parent_statuses(batch.events) {
+                let events = hub.with_parent_statuses(batch.events);
+                let statuses = hub.statuses_for(&client, events.iter().filter_map(|event| match event {
+                    HubEvent::Status { session_id } => Some(session_id.as_str()),
+                    _ => None,
+                }));
+                for event in events {
                     if !sent {
                         break;
                     }
-                    if let Some(message) = event_message(&hub, &client, event) {
+                    if let Some(message) = event_message(&hub, &statuses, event) {
                         sent = write_within(limit, socket.send(message)).await;
                     }
                 }

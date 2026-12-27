@@ -656,19 +656,51 @@ impl Hub {
         self.board().status(id, Audience::Anyone, refine)
     }
 
-    pub(crate) fn refinements(&self, only: Option<&str>) -> Refinements {
+    pub(super) fn batch_agent_status(
+        &self,
+        id: &str,
+        batch: &mut Option<Refinements>,
+    ) -> Option<StatusView> {
+        let refine = batch.get_or_insert_with(|| self.refinements(None));
+        self.board()
+            .status(id, Audience::Anyone, refine.get(id).copied())
+    }
+
+    fn telemetry_statuses(&self, ids: &[&str]) -> Refinements {
         let now = crate::telemetry::now_ms();
-        let ids = self.board().tracked();
-        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let mut refine: Refinements = self
-            .telemetry
-            .refinements(&ids)
+        self.telemetry
+            .refinements(ids)
             .into_iter()
             .filter(|(_, (status, since))| {
                 *status != "compacting" || now - since < COMPACT_STALE_MS
             })
             .map(|(id, (status, _))| (id, Refinement { status }))
-            .collect();
+            .collect()
+    }
+
+    pub(crate) fn refinements(&self, only: Option<&str>) -> Refinements {
+        if let Some(id) = only {
+            if self.board().generation(id).is_none() {
+                return Refinements::new();
+            }
+            let own = self.telemetry_statuses(&[id]);
+            if own.get(id).is_none_or(|r| r.status != "done") {
+                return own;
+            }
+        }
+        let ids = self.board().tracked();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut refine = self.telemetry_statuses(&ids);
+        if refine.values().any(|r| r.status == "done") {
+            self.hold_for_children(&mut refine);
+        }
+        if let Some(id) = only {
+            refine.retain(|key, _| key == id);
+        }
+        refine
+    }
+
+    fn hold_for_children(&self, refine: &mut Refinements) {
         let parents: Vec<(String, String)> = {
             let store = self.store();
             let sessions = store.sessions();
@@ -682,14 +714,10 @@ impl Hub {
         };
         if !parents.is_empty() {
             let board = self.board();
-            crate::status::hold_for_children(&mut refine, &parents, |id| {
+            crate::status::hold_for_children(refine, &parents, |id| {
                 board.alert(id).map(|a| a.status)
             });
         }
-        if let Some(id) = only {
-            refine.retain(|key, _| key == id);
-        }
-        refine
     }
 
     fn graded(&self) -> Graded {
@@ -714,6 +742,37 @@ impl Hub {
         let refine = self.refinements(None);
         self.board()
             .snapshot(Audience::Client(client), &graded, &refine)
+    }
+
+    pub(crate) fn statuses_for<'a>(
+        &self,
+        client: &str,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> crate::status::StatusUpdates {
+        let mut ids = ids.peekable();
+        let Some(first) = ids.next() else {
+            return Default::default();
+        };
+        if ids.peek().is_none() {
+            return self
+                .status_for(client, first)
+                .map(|s| (first.to_owned(), s))
+                .into_iter()
+                .collect();
+        }
+        let graded = self.graded();
+        let refine = self.refinements(None);
+        let board = self.board();
+        let snapshot = board.snapshot(Audience::Client(client), &graded, &refine);
+        std::iter::once(first)
+            .chain(ids)
+            .filter_map(|id| {
+                let workspace = board.workspace_of(id)?;
+                let view = snapshot.sessions.get(id)?;
+                let rollup = snapshot.workspaces.get(workspace).copied();
+                Some((id.to_owned(), (view.clone(), workspace.to_owned(), rollup)))
+            })
+            .collect()
     }
 
     pub fn status_for(
@@ -773,6 +832,43 @@ fn status_changes(
 #[cfg(test)]
 mod tests {
     use super::{AgentStatus::*, StatusChange, status_changes};
+
+    #[test]
+    fn batched_statuses_match_individual_views_for_seen_and_missing_sessions() {
+        use crate::status::Signal;
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = crate::HubOptions::new(dir.path().join("state"));
+        options.claude_config_dir = Some(dir.path().join("claude-config"));
+        options.codex_home = Some(dir.path().join("codex-home"));
+        options.gemini_home = Some(dir.path().join("gemini-home"));
+        options.import_root = Some(dir.path().join("home/code"));
+        let hub = crate::Hub::open(options).unwrap();
+        {
+            let mut board = hub.board();
+            for (id, workspace, signal) in [
+                ("done", "w", Signal::Done),
+                ("idle", "w", Signal::Ready),
+                ("blocked", "other", Signal::Blocked),
+            ] {
+                let key = board.track(id, workspace).unwrap();
+                board.apply(id, key.generation, signal, None);
+            }
+            let viewer = board.connect("seen");
+            board.view_many(viewer, &["done"]);
+        }
+        for client in ["seen", "new"] {
+            let ids = ["done", "idle", "blocked", "missing", "done"];
+            let updates = hub.statuses_for(client, ids.into_iter());
+            for id in ids {
+                assert_eq!(updates.get(id), hub.status_for(client, id).as_ref());
+            }
+        }
+        hub.note_typing("blocked", b"x");
+        hub.note_typing("idle", b"x");
+        assert_eq!(hub.queue_runtime().draft_chars("blocked"), 0);
+        assert_eq!(hub.queue_runtime().draft_chars("idle"), 1);
+        hub.shutdown(std::time::Duration::from_secs(5));
+    }
 
     fn change(
         status: crate::status::AgentStatus,

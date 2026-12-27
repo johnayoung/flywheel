@@ -20,8 +20,8 @@ impl Hub {
             return;
         }
         let blocked = self
-            .agent_status(id)
-            .is_some_and(|s| s.status == AgentStatus::Blocked);
+            .turn_state(id)
+            .is_some_and(|(status, _)| status == AgentStatus::Blocked);
         let ctrl_j_newline = self
             .store()
             .session(id)

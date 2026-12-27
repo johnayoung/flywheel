@@ -127,7 +127,7 @@ const panes = window.FwHubPanes({
   },
   onAttached: (pane) => {
     if (pane === focusedPane() && mayTakeFocus()) focusTerminal();
-    refresh(false).catch(() => {});
+    refreshBackground();
   },
   onExit: (pane) => {
     if (sessionById(pane.sessionId)) refresh().catch(showError);

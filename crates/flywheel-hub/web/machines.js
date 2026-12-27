@@ -76,6 +76,8 @@ window.FwHubMachines = function (ctx) {
     } catch (_) {
       return false;
     }
+    const before = ui.version;
+    if (ui.host !== (data.host || "")) bump();
     ui.host = data.host || "";
     const seen = new Set();
     const fresh = [];
@@ -99,10 +101,10 @@ window.FwHubMachines = function (ctx) {
     for (const m of [...ui.machines.values()]) {
       if (!seen.has(m.name)) drop(m);
     }
-    bump();
+    if (fresh.length) bump();
     await Promise.all(fresh.map((m) => withTimeout(load(m), FIRST_LOAD_MS)));
     for (const m of fresh) connect(m);
-    return true;
+    return ui.version !== before;
   }
 
   const withTimeout = (promise, ms) =>

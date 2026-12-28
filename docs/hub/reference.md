@@ -39,7 +39,8 @@ The hub's own values win (jobserver pair together). Unheld: refilled.
 ended sessions' Cargo targets, `node_modules`, venvs, Go modules, `.scratch-wiped-*`; eval `target/*`, `validate/*/*` unless `validate.lock` held; in all/folders' `target/incremental/`: units' older sessions, idle ones whole.
 Kept: what a live session/process uses (cwd, files, maps, mounts; `incremental/`: cargo/rustc), a root `.fw-keep-build` (line 1: RFC 3339 expiry), idle under `merged_idle` (`stale_idle`: unmerged worktrees, units), anything unsure. Rechecked per delete, oldest first, every 10m.
 
-**Worktree reap:** every 10m: a linked worktree no live session/process uses, unlocked, no `.fw-keep-build`, clean, no ignored file but build output, its branch an ancestor of its newest recorded base (else default branch; base must resolve; squash merges kept; never detached), idle past `worktree_idle`, goes via the lossless close. Gone changes are forgotten.
+**Worktree reap** runs every 10m. Lossless close removes a clean, unlocked linked worktree idle past `worktree_idle` if no live session or process uses it, no `.fw-keep-build` or ignored files except build output remain, and its branch is an ancestor of its base. Detached heads and squash merges stay. Gone changes are forgotten.
+The hub remembers the newest recorded base for that worktree and branch across session and change removal and restarts. A missing base protects the worktree. Only worktrees without a matching record use the default branch.
 
 ## notify.toml
 

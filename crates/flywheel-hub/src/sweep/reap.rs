@@ -6,7 +6,7 @@ use crate::git::WorktreeRef;
 use crate::util::Canonical;
 use chrono::{DateTime, Utc};
 use hold::Hold;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -20,6 +20,8 @@ pub struct Reapable {
     pub worktree: WorktreeRef,
     pub merged: Merged,
     pub head: String,
+    #[serde(skip)]
+    link: Link,
     pub newest: DateTime<Utc>,
 }
 
@@ -63,6 +65,30 @@ fn git_dir(worktree: &Path) -> Option<PathBuf> {
     } else {
         dir
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Link {
+    pub(crate) created: DateTime<Utc>,
+    #[cfg(unix)]
+    inode: u64,
+    gitdir: PathBuf,
+}
+
+impl Link {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let file = path.join(".git");
+        let meta = std::fs::symlink_metadata(&file).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(Self {
+            created: meta.created().or_else(|_| meta.modified()).ok()?.into(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&meta),
+            gitdir: git_dir(path)?,
+        })
+    }
 }
 
 fn ignored(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -211,7 +237,7 @@ fn last_change(
 
 pub struct Survey<'a> {
     pub repos: &'a [PathBuf],
-    pub bases: &'a dyn Fn(&Path) -> Option<String>,
+    pub bases: &'a dyn Fn(&Path, &str, &Link) -> Option<String>,
     pub sessions: &'a dyn Fn(&Path) -> Option<String>,
     pub idle: Duration,
     pub now: DateTime<Utc>,
@@ -243,7 +269,9 @@ fn judge(
             "detached HEAD: no branch to tell merged".into(),
         ));
     };
-    let base = match (look.bases)(&tree.path) {
+    let link = Link::read(&tree.path)
+        .ok_or_else(|| (Reason::Uncertain, "cannot identify worktree".into()))?;
+    let base = match (look.bases)(&tree.path, &branch, &link) {
         Some(base) => base,
         None => match &tree.default {
             Ok(Some(default)) => short(default).to_owned(),
@@ -328,6 +356,7 @@ fn judge(
         ));
     }
     Ok(Reapable {
+        link,
         worktree,
         merged,
         head: tree.head.clone(),
@@ -464,6 +493,14 @@ pub fn execute(
                 continue;
             }
         };
+        if Link::read(&c.worktree.path).as_ref() != Some(&c.link) {
+            reap.skipped.push(Kept {
+                path: c.worktree.path.clone(),
+                reason: Reason::Uncertain,
+                detail: "worktree changed since the survey".into(),
+            });
+            continue;
+        }
         let held = RefCell::new(None);
         let look = || match last_look(&c.worktree, &c.head, sessions, &hold) {
             Some(kept) => {

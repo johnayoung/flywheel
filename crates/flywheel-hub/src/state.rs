@@ -1,3 +1,4 @@
+mod bases;
 mod store;
 pub use store::HubStore;
 
@@ -681,6 +682,8 @@ struct StateDoc {
     watches: Vec<crate::watch::Watch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     changes: Vec<crate::changes::Change>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    worktree_bases: BTreeMap<PathBuf, bases::Base>,
 }
 
 #[derive(Debug, thiserror::Error)]

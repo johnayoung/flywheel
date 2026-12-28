@@ -162,7 +162,9 @@ fn look(f: &Fleet) -> Reap {
             .starts_with(dir)
             .then(|| "session worker-1 (s1)".to_owned())
     };
-    let bases = move |path: &Path| (path == integration).then(|| "integration".to_owned());
+    let bases = move |path: &Path, _: &str, _: &Link| {
+        (path == integration).then(|| "integration".to_owned())
+    };
     survey(&Survey {
         repos: std::slice::from_ref(&f.repo),
         bases: &bases,
@@ -301,7 +303,7 @@ fn around(repo: &Path, bases: &dyn Fn(&Path) -> Option<String>) -> Reap {
     let none = |_: &Path| None;
     survey(&Survey {
         repos: std::slice::from_ref(&repo.to_path_buf()),
-        bases,
+        bases: &|path, _, _| bases(path),
         sessions: &none,
         idle: Duration::from_secs(DAY),
         now: Utc::now(),
@@ -341,6 +343,7 @@ fn a_base_that_does_not_resolve_keeps_the_worktree_and_its_branch() {
 
     let state = dir.path().join("state");
     reap.candidates.push(Reapable {
+        link: Link::read(&stacked).unwrap(),
         worktree: WorktreeRef {
             repo: repo.clone(),
             path: stacked.clone(),

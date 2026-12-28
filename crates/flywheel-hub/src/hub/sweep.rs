@@ -153,22 +153,6 @@ impl Hub {
             .map(|s| format!("session {} ({}) is live", s.name, s.id))
     }
 
-    fn recorded_base(&self, path: &Path) -> Option<String> {
-        let store = self.store();
-        let sessions = store.sessions();
-        let changes = store.changes();
-        reap::newest_base(
-            path,
-            sessions
-                .iter()
-                .filter_map(|s| {
-                    let live = !matches!(s.state, SessionState::Exited { .. });
-                    s.worktree.as_ref().map(|w| (live, s.created_at, w))
-                })
-                .chain(changes.iter().map(|c| (false, c.at, &c.worktree))),
-        )
-    }
-
     fn forget_gone_changes(&self, reap: &mut Reap, dry_run: bool) {
         let gone: Vec<crate::changes::Change> = self
             .store()
@@ -202,10 +186,10 @@ impl Hub {
     fn reap_worktrees(&self, dry_run: bool, by: &str) -> Reap {
         let (_, repos) = self.sweep_roots();
         let sessions = |dir: &Path| self.session_in(dir);
-        let bases = |path: &Path| self.recorded_base(path);
+
         let mut found = reap::survey(&reap::Survey {
             repos: &repos,
-            bases: &bases,
+            bases: &|path, branch, link| self.store().recorded_base(path, branch, link),
             sessions: &sessions,
             idle: self.options.build_sweep.worktree_idle,
             now: chrono::Utc::now(),
@@ -224,6 +208,9 @@ impl Hub {
                 self.log_hub_event(REAPED_EVENT, None, data);
                 self.write_activity(reaped_row(gone));
             });
+            if let Err(e) = self.store().forget_gone_bases() {
+                found.errors.push(format!("worktree bases: {e}"));
+            }
         }
         self.forget_gone_changes(&mut found, dry_run);
         found

@@ -118,6 +118,7 @@ impl HubStore {
                 demoted = true;
             }
         }
+        pruned |= doc.restore_bases();
         let store = Self {
             path,
             doc,
@@ -315,9 +316,15 @@ impl HubStore {
                 Some(start + 1 + after)
             })
             .unwrap_or(self.doc.sessions.len());
+        let undo = record.worktree.as_ref().and_then(|w| {
+            super::bases::remember(&mut self.doc.worktree_bases, w, record.created_at)
+        });
         self.doc.sessions.insert(at, record);
         self.save_or_rollback(|doc| {
             doc.sessions.remove(at);
+            if let Some(undo) = undo {
+                undo(doc);
+            }
         })
     }
 
@@ -1027,6 +1034,29 @@ impl HubStore {
         Ok(())
     }
 
+    pub(crate) fn recorded_base(
+        &self,
+        path: &Path,
+        branch: &str,
+        link: &crate::sweep::reap::Link,
+    ) -> Option<String> {
+        self.doc.recorded_base(path, branch, link)
+    }
+
+    pub(crate) fn forget_gone_bases(&mut self) -> Result<(), StateError> {
+        let gone: Vec<_> = self
+            .doc
+            .worktree_bases
+            .extract_if(.., |path, base| {
+                matches!(path.try_exists(), Ok(false)) && base.worktree.repo.is_dir()
+            })
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        self.save_or_rollback(|doc| doc.worktree_bases.extend(gone))
+    }
+
     pub fn changes(&self) -> &[crate::changes::Change] {
         &self.doc.changes
     }
@@ -1041,9 +1071,14 @@ impl HubStore {
                 "the hub tracks {max} adopted worktrees already: close some first"
             )));
         }
+        let undo =
+            super::bases::remember(&mut self.doc.worktree_bases, &change.worktree, change.at);
         self.doc.changes.push(change);
         self.save_or_rollback(|doc| {
             doc.changes.pop();
+            if let Some(undo) = undo {
+                undo(doc);
+            }
         })
     }
 

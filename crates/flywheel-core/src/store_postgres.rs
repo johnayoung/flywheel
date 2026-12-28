@@ -1671,7 +1671,7 @@ fn list_grader_result_rows<C: GenericClient>(
             "SELECT id, run_id, attempt_number, ordinal, grader_type, grader_name,
                     grader_spec_json, passed, duration_ms, payload_json, ts
              FROM grader_results WHERE project_id = $1 AND run_id = $2 AND attempt_number = $3
-             ORDER BY ordinal",
+             ORDER BY ordinal, id",
             &[&p, &run_id, &attempt_number],
         )
         .map_err(db)?;

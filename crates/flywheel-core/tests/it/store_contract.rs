@@ -658,6 +658,40 @@ fn grader_results_append_with_monotonic_ids_and_list_in_ordinal_order(store: &dy
     assert!(store.list_grader_results("nope", 999).unwrap().is_empty());
 }
 
+fn repeated_grader_results_keep_append_order(store: &dyn HarnessStore) {
+    ensure_attempt(store, "r1", 1);
+    for (ordinal, passed) in [(0, true), (1, false), (0, false), (1, true)] {
+        store
+            .append_grader_result(&receipt("r1", 1, ordinal, GraderType::Command, passed))
+            .unwrap_or_else(|err| panic!("append receipt: {err}"));
+    }
+
+    let listed = store
+        .list_grader_results("r1", 1)
+        .unwrap_or_else(|err| panic!("list receipts: {err}"));
+    assert_eq!(
+        listed
+            .iter()
+            .map(|r| (r.ordinal, r.passed))
+            .collect::<Vec<_>>(),
+        [(0, true), (0, false), (1, false), (1, true)]
+    );
+}
+
+#[test]
+fn sqlite_keeps_append_order_with_descending_id_index() -> Result<(), Box<dyn std::error::Error>> {
+    let store = SqliteStore::in_memory()?;
+    store.with_connection(|conn| {
+        conn.execute_batch(
+            "DROP INDEX idx_grader_results_run_attempt;
+             CREATE INDEX descending_receipts ON grader_results
+             (project_id, run_id, attempt_number, ordinal, id DESC);",
+        )
+    })?;
+    repeated_grader_results_keep_append_order(&store);
+    Ok(())
+}
+
 fn grader_spec_and_payload_round_trip_exactly(store: &dyn HarnessStore) {
     ensure_attempt(store, "r1", 1);
     let spec = obj(json!({"type": "rubric", "assertions": ["a one", "b two"], "name": "x"}));
@@ -1884,6 +1918,10 @@ const CASES: &[(&str, Case)] = &[
     (
         "grader_results_append_with_monotonic_ids_and_list_in_ordinal_order",
         grader_results_append_with_monotonic_ids_and_list_in_ordinal_order,
+    ),
+    (
+        "repeated_grader_results_keep_append_order",
+        repeated_grader_results_keep_append_order,
     ),
     (
         "grader_spec_and_payload_round_trip_exactly",

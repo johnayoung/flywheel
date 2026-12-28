@@ -1,6 +1,9 @@
+use crate::history::receipt_for;
 use crate::sources::WorkItem;
 use flywheel_core::lifecycle::{Lifecycle, Status};
-use flywheel_core::store::{GraderResultStore, LifecycleFilter, LifecycleStore, StoreError};
+use flywheel_core::store::{
+    GraderResultStore, LifecycleFilter, LifecycleStore, StoreError, TaskStore,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -327,47 +330,72 @@ fn phase_of(row: &TaskStatusRow) -> String {
     "external".to_owned()
 }
 
-fn verification_evidence<S: LifecycleStore + GraderResultStore + ?Sized>(
+fn verification_evidence<S: LifecycleStore + GraderResultStore + TaskStore + ?Sized>(
     store: &S,
     task_id: &str,
-) -> Result<(usize, usize), StoreError> {
+) -> Result<(RollupStatus, usize, usize, String), StoreError> {
     let filter = LifecycleFilter::default()
         .with_statuses([Status::Done])
         .with_task_id(task_id);
     let done = store.list_lifecycles(&filter)?;
     let Some(lc) = done.first() else {
-        return Ok((0, 0));
+        return Ok((
+            RollupStatus::Accepted,
+            0,
+            0,
+            "done run unavailable -- unverified".to_owned(),
+        ));
     };
     let mut attempts: Vec<u32> = lc.attempts.iter().map(|a| a.number).collect();
     attempts.sort_unstable_by(|a, b| b.cmp(a));
+    let mut receipts = Vec::new();
     for number in attempts {
-        let results = store.list_grader_results(&lc.run_id, number)?;
-        if !results.is_empty() {
-            let passed = results.iter().filter(|r| r.passed).count();
-            return Ok((passed, results.len()));
+        receipts = store.list_grader_results(&lc.run_id, number)?;
+        if !receipts.is_empty() {
+            break;
         }
     }
-    Ok((0, 0))
+    let (passed, failed, total) = if lc.task_content_hash.is_empty() {
+        let passed = receipts.iter().filter(|r| r.passed).count();
+        (passed, receipts.len() - passed, receipts.len())
+    } else {
+        let Some(task) = store.load_task_for_run(&lc.run_id)? else {
+            return Ok((
+                RollupStatus::Accepted,
+                0,
+                0,
+                "pinned task unavailable -- unverified".to_owned(),
+            ));
+        };
+        let mut passed = 0;
+        let mut failed = 0;
+        for (index, grader) in task.graders.iter().enumerate() {
+            match receipt_for(&receipts, index, grader) {
+                Some(r) if r.passed => passed += 1,
+                Some(_) => failed += 1,
+                None => {}
+            }
+        }
+        (passed, failed, task.graders.len())
+    };
+    if total > 0 && passed == total {
+        return Ok((RollupStatus::Verified, passed, total, String::new()));
+    }
+    let detail = if total == 0 {
+        "done with no graders -- agent claim, unverified".to_owned()
+    } else {
+        let missing = total - passed - failed;
+        format!("graders {passed}/{total} passed, {failed} failed, {missing} missing -- unverified")
+    };
+    Ok((RollupStatus::Accepted, passed, total, detail))
 }
 
-fn classify<S: LifecycleStore + GraderResultStore + ?Sized>(
+fn classify<S: LifecycleStore + GraderResultStore + TaskStore + ?Sized>(
     row: &TaskStatusRow,
     store: &S,
 ) -> Result<(RollupStatus, usize, usize, String), StoreError> {
     Ok(match row.state {
-        TaskState::Done => {
-            let (passed, total) = verification_evidence(store, &row.task_id)?;
-            if total > 0 && passed == total {
-                (RollupStatus::Verified, passed, total, String::new())
-            } else {
-                (
-                    RollupStatus::Accepted,
-                    passed,
-                    total,
-                    "done with no graders -- agent claim, unverified".to_owned(),
-                )
-            }
-        }
+        TaskState::Done => return verification_evidence(store, &row.task_id),
         TaskState::InProgress => {
             let detail = row
                 .latest_status
@@ -393,7 +421,7 @@ fn classify<S: LifecycleStore + GraderResultStore + ?Sized>(
     })
 }
 
-pub fn build_rollup<S: LifecycleStore + GraderResultStore + ?Sized>(
+pub fn build_rollup<S: LifecycleStore + GraderResultStore + TaskStore + ?Sized>(
     rows: &[TaskStatusRow],
     store: &S,
     reachability_holds: &BTreeMap<String, PrerequisiteReachabilityHold>,
@@ -401,7 +429,7 @@ pub fn build_rollup<S: LifecycleStore + GraderResultStore + ?Sized>(
     build_rollup_landed(rows, store, reachability_holds, &BTreeMap::new())
 }
 
-pub fn build_rollup_landed<S: LifecycleStore + GraderResultStore + ?Sized>(
+pub fn build_rollup_landed<S: LifecycleStore + GraderResultStore + TaskStore + ?Sized>(
     rows: &[TaskStatusRow],
     store: &S,
     reachability_holds: &BTreeMap<String, PrerequisiteReachabilityHold>,
@@ -490,7 +518,7 @@ pub fn build_rollup_landed<S: LifecycleStore + GraderResultStore + ?Sized>(
     Ok(Rollup { phases, totals })
 }
 
-pub fn compute_rollup<S: LifecycleStore + GraderResultStore + ?Sized>(
+pub fn compute_rollup<S: LifecycleStore + GraderResultStore + TaskStore + ?Sized>(
     items: &[WorkItem],
     store: &S,
 ) -> Result<Rollup, StoreError> {
@@ -631,8 +659,12 @@ mod tests {
     }
 
     fn seed_done(store: &InMemoryStore, task_id: &str) -> String {
+        seed_done_with_hash(store, task_id, String::new())
+    }
+
+    fn seed_done_with_hash(store: &InMemoryStore, task_id: &str, hash: String) -> String {
         let run_id = format!("run-{task_id}-ok");
-        let lc = lifecycle_through(
+        let mut lc = lifecycle_through(
             task_id,
             &run_id,
             &[
@@ -642,6 +674,7 @@ mod tests {
                 (Status::Done, ""),
             ],
         );
+        lc.task_content_hash = hash;
         store.create_lifecycle(&lc).unwrap();
         run_id
     }
@@ -747,6 +780,92 @@ mod tests {
         let task = &rollup.phases[0].tasks[0];
         assert_eq!(task.status, RollupStatus::Accepted);
         assert_eq!((task.passed_graders, task.total_graders), (0, 1));
+    }
+
+    #[test]
+    fn pinned_rollup_requires_every_grader_on_one_attempt() {
+        let store = InMemoryStore::new();
+        let mut pinned = task("graded");
+        pinned
+            .graders
+            .push(Grader::Command(CommandGrader::new("check").unwrap()));
+        let hash = store.save_task(&pinned, now()).unwrap();
+        let run = seed_done_with_hash(&store, "graded", hash);
+        let items = [item("graded", "p", &[])];
+        let check = |passed: usize, failed: usize, missing: usize| {
+            let rollup = compute_rollup(&items, &store).unwrap();
+            let payload = rollup_to_json(&rollup);
+            let row = &payload["phases"][0]["tasks"][0];
+            assert_eq!(row["graders"], json!({"passed": passed, "total": 2}));
+            assert_eq!(row["status"], "accepted");
+            let detail = format!(
+                "graders {passed}/2 passed, {failed} failed, {missing} missing -- unverified"
+            );
+            assert_eq!(row["detail"], detail);
+            assert!(render_rollup_text(&rollup).contains(&detail));
+        };
+        for number in 1..=3 {
+            store
+                .save_attempt(&run, &attempt(&run, number, Outcome::Succeeded), None)
+                .unwrap();
+        }
+        check(0, 0, 2);
+        let append = |number, ordinal, passed| {
+            store
+                .append_grader_result(&grader(&run, number, ordinal, passed))
+                .unwrap();
+        };
+        append(1, 1, true);
+        append(2, 0, true);
+        check(1, 0, 1);
+        append(2, 0, true);
+        append(2, 2, true);
+        let mut wrong = grader(&run, 2, 1, true);
+        wrong.grader_type = GraderType::Rubric;
+        store.append_grader_result(&wrong).unwrap();
+        check(1, 0, 1);
+        append(2, 1, false);
+        check(1, 1, 0);
+        append(2, 1, true);
+        let rollup = compute_rollup(&items, &store).unwrap();
+        let row = find(&rollup, "graded");
+        assert_eq!(row.status, RollupStatus::Verified);
+        assert_eq!((row.passed_graders, row.total_graders), (2, 2));
+    }
+
+    #[test]
+    fn only_legacy_runs_fall_back_to_receipts() {
+        let store = InMemoryStore::new();
+        for id in ["legacy", "empty", "missing"] {
+            let mut definition = task(id);
+            definition.graders.clear();
+            let digest = store.save_task(&definition, now()).unwrap();
+            let hash = match id {
+                "legacy" => String::new(),
+                "empty" => digest,
+                _ => "unknown".to_owned(),
+            };
+            let run = seed_done_with_hash(&store, id, hash);
+            store
+                .save_attempt(&run, &attempt(&run, 1, Outcome::Succeeded), None)
+                .unwrap();
+            store
+                .append_grader_result(&grader(&run, 1, 0, true))
+                .unwrap();
+            let rollup = compute_rollup(&[item(id, "p", &[])], &store).unwrap();
+            let row = find(&rollup, id);
+            if id == "legacy" {
+                assert_eq!(row.status, RollupStatus::Verified);
+            } else {
+                assert_eq!(row.status, RollupStatus::Accepted);
+                assert_eq!(row.total_graders, 0);
+                assert!(row.detail.contains(if id == "empty" {
+                    "no graders"
+                } else {
+                    "pinned task unavailable"
+                }));
+            }
+        }
     }
 
     #[test]
@@ -1298,7 +1417,7 @@ rollup -- status is derived from grader evidence, not self-reported
     verified           a               graders 2/2 passed
     accepted           b               done with no graders -- agent claim, unverified
     in_progress        c               running
-    accepted           i               done with no graders -- agent claim, unverified
+    accepted           i               graders 1/2 passed, 1 failed, 0 missing -- unverified
 
   p2  (0/5 verified)
     failed             d               boom
@@ -1375,7 +1494,7 @@ rollup -- status is derived from grader evidence, not self-reported
           },
           "prerequisites": [],
           "unsatisfied_prerequisites": [],
-          "detail": "done with no graders -- agent claim, unverified"
+          "detail": "graders 1/2 passed, 1 failed, 0 missing -- unverified"
         }
       ]
     },

@@ -154,19 +154,23 @@ There is also a relational work-item catalog (`work_items` / `work_item_dependen
 
 ## status --rollup
 
-`flywheel status --rollup` is the evidence-derived read projection — the north-star "read side" of [vision.md](vision.md). Every node's status is **computed** from lifecycle state plus grader receipts, never operator-set (`compute_rollup`, `crates/flywheel-orchestrator/src/rollup.rs`). The honest distinction a plain status table cannot draw: a task `done` with passing graders is `verified`; a task `done` with **no** graders is `accepted` — the agent's own unverifiable claim.
+`flywheel status --rollup` is the evidence-derived read projection — the north-star "read side" of [vision.md](vision.md). Every node's status is **computed** from lifecycle state plus grader receipts, never operator-set (`compute_rollup`, `crates/flywheel-orchestrator/src/rollup.rs`).
 
 | Status | Meaning |
 | --- | --- |
-| `verified` | Done, with passing grader receipts |
-| `accepted` | Done, but no graders ran (unverifiable self-claim) |
+| `verified` | Done, with at least one grader and complete passing evidence |
+| `accepted` | Done with no graders, missing evidence or failed graders |
 | `in_progress` | Currently running |
 | `blocked` | Blocked awaiting input |
 | `failed` | Terminal failure |
 | `blocked_by_prereq` | Not started, and a prerequisite is not yet done |
 | `not_started` | Not started, prerequisites satisfied |
 
-The rollup is phase-grouped (file-backed rows group under their phase directory; external items under `source_ref`). Verification evidence reads the latest receipt-bearing attempt of the most recent `done` run, so an earlier failed attempt's red graders are not counted against a now-passing task. It reads through the store traits, so it runs identically on SQLite and Postgres. `--rollup --json` emits the same projection as structured JSON.
+The rollup is phase-grouped (file-backed rows group under their phase directory; external items under `source_ref`).
+
+Verification uses only the latest attempt with grader receipts in the most recent `done` run. Earlier attempts cannot fill gaps. Each grader in the pinned task counts once, using the last receipt matching its position and type, as in `fw show`. With no receipts, all declared graders are missing. A missing pinned definition leaves the run unverified. Legacy runs without a pin use the available receipts as the grader list. Separate landing gates do not count as task graders.
+
+Text and `--rollup --json` report passed and total counts. For incomplete or failed checks, `detail` distinguishes failed graders from missing receipts.
 
 ## Distributed mode
 

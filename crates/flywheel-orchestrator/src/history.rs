@@ -572,7 +572,7 @@ fn judge_faulted_ordinal(
         .map(|(index, _)| *index)
 }
 
-fn receipt_for<'a>(
+pub(crate) fn receipt_for<'a>(
     receipts: &'a [GraderResultRecord],
     index: usize,
     grader: &Grader,

@@ -111,7 +111,7 @@ Also: `F2`/double-click renames, `Delete` closes a focused sidebar row.
 
 All files 0600, the dir 0700.
 
-- `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 6); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>` (`scratch/` wiped at its process's exit, not hub stop/relaunch; the rest kept to `artifacts rm`).
+- `token`; `logins.json` (login-cookie digests); `state.json` (workspaces, sessions, layouts, templates, fan-outs, queues; schema 7); `settings.json`; `hub.toml`, `notify.toml`; `coord.db` (leases), `reviews.db`, `specs.db`, `reports/`, `artifacts/<id>` (`scratch/` wiped at its process's exit, not hub stop/relaunch; the rest kept to `artifacts rm`).
 - `server.json`, `serve.lock`, `report.sock`, `handoff.sock` (address, lock, sockets); `hub.log[.1..3]`.
 - `machines.json` (plaintext credentials), `peers.json`, `shares.json` (digests); `commands/<id>.json` (blocks, replies, usage), `usage-archive.json` (removed sessions').
 - `recordings/`, `plugins/`, `plugins.json`, `plugin-logs/`, `agent-detection/` (detection overrides), `tls/` (local CA); `activity*.jsonl`, `activity-clients.json`; `digest.json`, `digest.lock`; `loops.json`, `loops/`; `open-<id>.html`; `claude-accounts/<name>.token`; `codex-accounts/<name>/` (a login's `CODEX_HOME`), `codex-accounts/conversations.json` (which login held which).

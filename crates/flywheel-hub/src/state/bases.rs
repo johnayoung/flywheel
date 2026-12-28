@@ -2,49 +2,75 @@ use super::*;
 use crate::sweep::reap::Link;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct Entry {
+    at: DateTime<Utc>,
+    worktree: WorktreeRef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Base {
     link: Link,
-    at: DateTime<Utc>,
-    pub(super) worktree: WorktreeRef,
+    #[serde(flatten)]
+    first: Entry,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    others: Vec<Entry>,
+}
+
+impl Base {
+    pub(super) fn repo(&self) -> &Path {
+        &self.first.worktree.repo
+    }
+
+    fn branch(&self, branch: &str) -> Option<&Entry> {
+        std::iter::once(&self.first)
+            .chain(&self.others)
+            .find(|e| e.worktree.branch == branch)
+    }
 }
 
 impl StateDoc {
-    fn records(&self) -> impl Iterator<Item = (bool, DateTime<Utc>, &WorktreeRef)> {
-        self.sessions
+    pub(super) fn recorded_base(&self, path: &Path, branch: &str, link: &Link) -> Option<String> {
+        let retained = self
+            .worktree_bases
+            .get(path)
+            .filter(|b| b.link == *link)
+            .and_then(|b| b.branch(branch));
+        let records = self
+            .sessions
             .iter()
             .filter_map(|s| {
                 let live = !matches!(s.state, SessionState::Exited { .. });
                 s.worktree.as_ref().map(|w| (live, s.created_at, w))
             })
             .chain(self.changes.iter().map(|c| (false, c.at, &c.worktree)))
-    }
-
-    pub(super) fn recorded_base(&self, path: &Path, branch: &str, link: &Link) -> Option<String> {
-        let retained = self.worktree_bases.get(path);
-        if retained.is_some_and(|b| b.link != *link) {
-            return None;
-        }
+            .filter(|(_, _, w)| w.branch == branch && w.link.as_ref() == Some(link));
         crate::sweep::reap::newest_base(
             path,
-            self.records()
-                .chain(retained.map(|b| (false, b.at, &b.worktree)))
-                .filter(|(_, at, w)| w.branch == branch && *at >= link.created),
+            records
+                .chain(retained.map(|e| (false, e.at, &e.worktree)))
+                .filter(|(_, at, _)| *at >= link.created),
         )
     }
 
-    pub(super) fn restore_bases(&mut self) -> bool {
-        let mut missing = BTreeMap::new();
-        for (_, at, worktree) in self.records() {
-            if worktree
-                .path
-                .canonical()
-                .is_ok_and(|path| !self.worktree_bases.contains_key(&path))
-            {
-                drop(remember(&mut missing, worktree, at));
+    pub(super) fn restore_bases(&mut self, legacy: bool) -> bool {
+        let mut changed = false;
+        let records = self
+            .sessions
+            .iter_mut()
+            .filter_map(|s| s.worktree.as_mut().map(|w| (s.created_at, w)))
+            .chain(self.changes.iter_mut().map(|c| (c.at, &mut c.worktree)));
+        for (at, worktree) in records {
+            if legacy && worktree.link.is_none() {
+                worktree.link = worktree.path.canonical().ok().and_then(|path| {
+                    self.worktree_bases
+                        .get(&path)
+                        .map(|b| b.link.clone())
+                        .or_else(|| Link::read(&path))
+                        .filter(|link| at >= link.created)
+                });
             }
+            changed |= remember(&mut self.worktree_bases, worktree, at).is_some();
         }
-        let changed = !missing.is_empty();
-        self.worktree_bases.append(&mut missing);
         changed
     }
 }
@@ -54,21 +80,37 @@ pub(super) fn remember(
     worktree: &WorktreeRef,
     at: DateTime<Utc>,
 ) -> Option<impl FnOnce(&mut StateDoc) + use<>> {
+    let link = worktree.link.as_ref()?;
     let path = worktree.path.canonical().ok()?;
-    let link = Link::read(&path)?;
-    if at < link.created
-        || bases
-            .get(&path)
-            .is_some_and(|b| b.link == link && b.at >= at)
+    if at < link.created || Link::read(&path).as_ref() != Some(link) {
+        return None;
+    }
+    let current = bases.get(&path).filter(|b| b.link == *link);
+    if current
+        .and_then(|b| b.branch(&worktree.branch))
+        .is_some_and(|e| e.at >= at)
     {
         return None;
+    }
+    let entry = Entry {
+        at,
+        worktree: worktree.clone(),
+    };
+    let mut others = Vec::new();
+    if let Some(base) = current {
+        others.extend(
+            std::iter::once(&base.first)
+                .chain(&base.others)
+                .filter(|e| e.worktree.branch != worktree.branch)
+                .cloned(),
+        );
     }
     let previous = bases.insert(
         path.clone(),
         Base {
-            link,
-            at,
-            worktree: worktree.clone(),
+            link: link.clone(),
+            first: entry,
+            others,
         },
     );
     Some(move |doc: &mut StateDoc| {

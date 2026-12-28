@@ -469,6 +469,7 @@ fn summaries_carry_no_grader_output() {
 #[test]
 fn verdicts_and_phases_follow_the_record() {
     let wt = WorktreeRef {
+        link: None,
         repo: PathBuf::from("/r"),
         path: PathBuf::from("/r.worktrees/t"),
         branch: "t".into(),
@@ -753,6 +754,7 @@ fn a_taken_fan_out_name_gets_a_number() {
 #[test]
 fn a_fan_out_needs_you_until_seen_and_grades_its_candidates_until_picked() {
     let wt = WorktreeRef {
+        link: None,
         repo: PathBuf::from("/r"),
         path: PathBuf::from("/r.worktrees/t"),
         branch: "t".into(),

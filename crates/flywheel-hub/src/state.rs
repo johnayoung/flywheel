@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const STATE_FILE: &str = "state.json";
-pub const STATE_VERSION: u32 = 6;
+pub const STATE_VERSION: u32 = 7;
 pub const STATE_VERSION_MIN: u32 = 1;
 pub const MAX_NAME_CHARS: usize = 100;
 pub const MAX_PENDING_HANDOFFS: usize = 20;

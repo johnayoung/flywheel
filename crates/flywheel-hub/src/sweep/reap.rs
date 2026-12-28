@@ -291,6 +291,7 @@ fn judge(
         ));
     }
     let worktree = WorktreeRef {
+        link: Some(link.clone()),
         repo: tree.repo.clone(),
         path: tree.path.clone(),
         branch,

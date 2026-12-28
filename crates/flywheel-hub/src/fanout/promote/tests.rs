@@ -22,6 +22,7 @@ fn candidate(label: &str, passed: bool, head: &str) -> Candidate {
             ..AgentLaunch::default()
         },
         worktree: WorktreeRef {
+            link: None,
             repo: "/r".into(),
             path: format!("/r.worktrees/{label}").into(),
             branch: format!("fanout-{label}"),

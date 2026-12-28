@@ -345,6 +345,7 @@ fn a_base_that_does_not_resolve_keeps_the_worktree_and_its_branch() {
     reap.candidates.push(Reapable {
         link: Link::read(&stacked).unwrap(),
         worktree: WorktreeRef {
+            link: None,
             repo: repo.clone(),
             path: stacked.clone(),
             branch: "stacked".into(),
@@ -370,6 +371,7 @@ fn the_close_removal_never_deletes_a_branch_that_is_not_an_ancestor_of_its_base(
     git(&repo, &["branch", "-q", "backup", "stacked"]);
     std::fs::remove_dir_all(stacked.join("target")).unwrap();
     let w = WorktreeRef {
+        link: None,
         repo: repo.clone(),
         path: stacked.clone(),
         branch: "stacked".into(),
@@ -506,6 +508,7 @@ fn a_locked_worktree_is_kept_as_locked() {
 fn the_recorded_base_is_the_live_session_s_else_the_newest_record_s() {
     let path = PathBuf::from("/w/feat");
     let at = |base: &str| WorktreeRef {
+        link: None,
         repo: PathBuf::from("/w/repo"),
         path: path.clone(),
         branch: "feat".into(),

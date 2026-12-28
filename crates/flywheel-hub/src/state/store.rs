@@ -53,6 +53,7 @@ impl HubStore {
                 doc.version
             )));
         }
+        let legacy_worktrees = doc.version < 7;
         let migrated = doc.version != STATE_VERSION;
         doc.version = STATE_VERSION;
         let mut pruned = false;
@@ -118,7 +119,7 @@ impl HubStore {
                 demoted = true;
             }
         }
-        pruned |= doc.restore_bases();
+        pruned |= doc.restore_bases(legacy_worktrees);
         let store = Self {
             path,
             doc,
@@ -1048,7 +1049,7 @@ impl HubStore {
             .doc
             .worktree_bases
             .extract_if(.., |path, base| {
-                matches!(path.try_exists(), Ok(false)) && base.worktree.repo.is_dir()
+                matches!(path.try_exists(), Ok(false)) && base.repo().is_dir()
             })
             .collect();
         if gone.is_empty() {

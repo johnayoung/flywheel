@@ -2948,6 +2948,7 @@ mod tests {
         let mut reviewer = record("rev", Some("lead"), true);
         reviewer.reviewing = Some("abc".into());
         reviewer.worktree = Some(crate::git::WorktreeRef {
+            link: None,
             repo: PathBuf::from("/r"),
             path: tmp.path().to_path_buf(),
             branch: "review-abc".into(),

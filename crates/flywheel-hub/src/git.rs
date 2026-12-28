@@ -14,6 +14,8 @@ const MAX_BRANCHES: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorktreeRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<crate::sweep::reap::Link>,
     pub repo: PathBuf,
     pub path: PathBuf,
     pub branch: String,
@@ -543,6 +545,7 @@ pub fn create(repo: &Path, plan: &WorktreePlan) -> Result<WorktreeRef, String> {
     .map_err(|e| format!("git worktree add failed: {e}"))?;
     let path = plan.path.canonical().unwrap_or_else(|_| plan.path.clone());
     Ok(WorktreeRef {
+        link: crate::sweep::reap::Link::read(&path),
         repo: repo.to_path_buf(),
         path,
         branch: plan.branch.clone(),

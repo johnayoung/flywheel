@@ -4,7 +4,7 @@
 
 - **Workspace**: unique name + 1..32 **folders** (git or plain dirs), optionally labelled; a **missing** one refuses new sessions.
 - **Session**: one PTY in one folder: `shell` (`$SHELL` or an argv), `claude`, `codex` or `gemini` (its `agy`; on `PATH`, else 400). `running`, `exited` (code or signal; scrollback stays), or `stopped` (hub stopped; `last_cwd`, `restore_error`).
-- `state.json`: atomic, schema 6; older migrate, newer refused. Kill hangs up the leader's group and background jobs (Linux: `/proc`).
+- `state.json`: atomic, schema 7; older migrate, newer refused. Kill hangs up the leader's group and background jobs (Linux: `/proc`).
 - One terminal size (max 500x300): a pane resizes the PTY only while focused or sole viewer; others clip. Input past 4 MiB queued for a stalled terminal is dropped.
 - Env: [hub-reference](reference.md#environment), minus enclosing-agent markers (`CLAUDECODE`, `CLAUDE_CODE_*`, `AI_AGENT`, `CODEX_SANDBOX`, ...).
 

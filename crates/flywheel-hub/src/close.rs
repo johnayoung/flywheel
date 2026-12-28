@@ -449,6 +449,7 @@ mod tests {
         git(&wt, &["add", "a"]);
         git(&wt, &["commit", "-q", "-m", "a"]);
         crate::git::WorktreeRef {
+            link: None,
             repo: repo.canonical().unwrap(),
             path: wt.canonical().unwrap(),
             branch: "feat".into(),

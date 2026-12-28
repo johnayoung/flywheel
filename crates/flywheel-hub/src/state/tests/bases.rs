@@ -109,10 +109,18 @@ fn reap_base_survives_session_and_change_removal_but_not_worktree_reuse() {
     });
     assert!(picked.skipped[0].detail.contains("changed since"));
     let mut store = HubStore::open(&state).unwrap();
+    let mut shared = running_session(&ws.id, &child.path);
+    shared.worktree = Some(store.changes()[0].worktree.clone());
+    store.insert_session(shared.clone()).unwrap();
+    assert_eq!(survey(&store, &repo).kept[0].reason, Reason::Unmerged);
+    let mut store = HubStore::open(&state).unwrap();
     let legacy = survey(&store, &repo);
     assert_eq!(legacy.kept[0].reason, Reason::Unmerged);
     assert!(legacy.kept[0].detail.contains("not merged into main"));
     store.remove_change("c1").unwrap();
+    store.remove_session(&shared.id).unwrap();
+    let mut store = HubStore::open(&state).unwrap();
+    assert_eq!(survey(&store, &repo).kept[0].reason, Reason::Unmerged);
     git(&repo, &["worktree", "remove", path]);
     store.forget_gone_bases().unwrap();
     let saved = fs::read(state.join(STATE_FILE)).unwrap();
@@ -131,12 +139,13 @@ fn legacy_state_backfills_a_surviving_record_only_for_its_original_link() {
     fs::write(path.join(".git"), "gitdir: /repo/.git/worktrees/child").unwrap();
     let mut session = running_session("ws", &path);
     session.worktree = Some(WorktreeRef {
+        link: None,
         repo: "/repo".into(),
         path: path.clone(),
         branch: "child".into(),
         base: "parent".into(),
     });
-    let legacy = serde_json::json!({"version": STATE_VERSION, "sessions": [session]});
+    let legacy = serde_json::json!({"version": 6, "sessions": [session]});
     fs::write(path.join(STATE_FILE), legacy.to_string()).unwrap();
     let store = HubStore::open(&path).unwrap();
     let base =
@@ -144,4 +153,105 @@ fn legacy_state_backfills_a_surviving_record_only_for_its_original_link() {
     assert_eq!(base(&store).as_deref(), Some("parent"));
     fs::write(path.join(".git"), "gitdir: /other/.git/worktrees/child").unwrap();
     assert_eq!(base(&HubStore::open(&path).unwrap()), None);
+}
+
+#[test]
+fn switching_back_retains_a_missing_base_after_both_changes_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonical().unwrap();
+    let repo = root.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "tip",
+        ],
+    );
+    git(&repo, &["branch", "parent"]);
+    let child = crate::git::create(
+        &repo,
+        &crate::git::plan(&repo, "child", "", Some("parent")).unwrap(),
+    )
+    .unwrap();
+    let mut store = HubStore::open(&root).unwrap();
+    let change = |worktree| Change {
+        id: "c".into(),
+        worktree,
+        base_from: BaseFrom::Given,
+        session: None,
+        by: "operator".into(),
+        at: Utc::now(),
+    };
+    store.add_change(change(child.clone()), 1).unwrap();
+    store.remove_change("c").unwrap();
+    git(&repo, &["branch", "-D", "parent"]);
+    git(&child.path, &["switch", "-qc", "second"]);
+    store
+        .add_change(
+            change(WorktreeRef {
+                branch: "second".into(),
+                base: "main".into(),
+                ..child.clone()
+            }),
+            1,
+        )
+        .unwrap();
+    store.remove_change("c").unwrap();
+    let store = HubStore::open(&root).unwrap();
+    assert_eq!(
+        survey(&store, &repo).candidates[0].worktree.branch,
+        "second"
+    );
+    git(&child.path, &["switch", "-q", &child.branch]);
+    let held = survey(&store, &repo);
+    assert_eq!(held.kept[0].reason, Reason::Uncertain);
+    assert!(held.kept[0].detail.contains("parent does not resolve"));
+}
+
+#[test]
+fn migration_keeps_the_old_entry_and_backfills_another_branch_on_the_same_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonical().unwrap();
+    fs::write(path.join(".git"), "gitdir: /repo/.git/worktrees/child").unwrap();
+    let link = reap::Link::read(&path).unwrap();
+    let mut session = running_session("ws", &path);
+    let child = WorktreeRef {
+        link: None,
+        repo: "/repo".into(),
+        path: path.clone(),
+        branch: "child".into(),
+        base: "parent".into(),
+    };
+    session.worktree = Some(WorktreeRef {
+        branch: "second".into(),
+        base: "main".into(),
+        ..child.clone()
+    });
+    let legacy = serde_json::json!({
+        "version": 6,
+        "sessions": [session],
+        "worktree_bases": {(path.to_str().unwrap()): {"link": link, "at": Utc::now(), "worktree": child}}
+    });
+    fs::write(path.join(STATE_FILE), legacy.to_string()).unwrap();
+    let mut store = HubStore::open(&path).unwrap();
+    store.remove_session(&session.id).unwrap();
+    let store = HubStore::open(&path).unwrap();
+    assert_eq!(
+        store.recorded_base(&path, "child", &link).as_deref(),
+        Some("parent")
+    );
+    assert_eq!(
+        store.recorded_base(&path, "second", &link).as_deref(),
+        Some("main")
+    );
 }

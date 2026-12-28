@@ -98,6 +98,7 @@ impl Hub {
         let path = given
             .canonical()
             .map_err(|e| StateError::Invalid(format!("{}: {e}", given.display())))?;
+        let link = crate::sweep::reap::Link::read(&path);
         let (repo, branch) = git::linked_worktree_of(&path).map_err(StateError::Invalid)?;
         let repo = repo.canonical().unwrap_or(repo);
         if !self.adoptable_repos(record.as_ref()).contains(&repo) {
@@ -185,6 +186,7 @@ impl Hub {
             None => None,
         };
         let worktree = WorktreeRef {
+            link,
             repo,
             path: path.clone(),
             branch,

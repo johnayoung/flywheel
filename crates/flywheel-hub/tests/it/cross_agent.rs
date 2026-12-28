@@ -600,6 +600,7 @@ async fn a_gemini_reviewer_in_a_worktree_the_hub_only_adopted_asks_for_trust() {
             flywheel_hub::agent::SessionKind::Gemini,
         ),
         shared_worktree: Some(flywheel_hub::git::WorktreeRef {
+            link: None,
             repo: at.repo.clone(),
             path: path.clone(),
             branch: "theirs".into(),

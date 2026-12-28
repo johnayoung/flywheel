@@ -53,7 +53,6 @@ impl HubStore {
                 doc.version
             )));
         }
-        let legacy_worktrees = doc.version < 7;
         let migrated = doc.version != STATE_VERSION;
         doc.version = STATE_VERSION;
         let mut pruned = false;
@@ -119,7 +118,7 @@ impl HubStore {
                 demoted = true;
             }
         }
-        pruned |= doc.restore_bases(legacy_worktrees);
+        pruned |= doc.restore_bases();
         let store = Self {
             path,
             doc,

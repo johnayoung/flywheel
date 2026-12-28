@@ -52,23 +52,14 @@ impl StateDoc {
         )
     }
 
-    pub(super) fn restore_bases(&mut self, legacy: bool) -> bool {
+    pub(super) fn restore_bases(&mut self) -> bool {
         let mut changed = false;
         let records = self
             .sessions
-            .iter_mut()
-            .filter_map(|s| s.worktree.as_mut().map(|w| (s.created_at, w)))
-            .chain(self.changes.iter_mut().map(|c| (c.at, &mut c.worktree)));
+            .iter()
+            .filter_map(|s| s.worktree.as_ref().map(|w| (s.created_at, w)))
+            .chain(self.changes.iter().map(|c| (c.at, &c.worktree)));
         for (at, worktree) in records {
-            if legacy && worktree.link.is_none() {
-                worktree.link = worktree.path.canonical().ok().and_then(|path| {
-                    self.worktree_bases
-                        .get(&path)
-                        .map(|b| b.link.clone())
-                        .or_else(|| Link::read(&path))
-                        .filter(|link| at >= link.created)
-                });
-            }
             changed |= remember(&mut self.worktree_bases, worktree, at).is_some();
         }
         changed

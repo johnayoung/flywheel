@@ -379,7 +379,7 @@ window.FwHubAttention = function (ctx) {
   const branchOf = (session) =>
     session.worktree ? (session.git && session.git.branch) || session.worktree.branch : null;
 
-  async function reply(session, text, form, ask) {
+  async function reply(session, text, form, ask, discussion = false) {
     const typed = text && typeof text === "object";
     const prompt = typed ? "" : String(text || "").replace(/^(\s*\n)+/, "").replace(/\s+$/, "");
     if (!typed && !prompt.trim()) return;
@@ -395,7 +395,9 @@ window.FwHubAttention = function (ctx) {
       }
       for (const key of drafts.keys()) if (key.startsWith(`${session.id}:`)) drafts.delete(key);
       if (form && form.contains(document.activeElement)) document.activeElement.blur();
-      settle(session, ask, form, result.result);
+      if (discussion) {
+        if (form.closest("#decide")) closeDock(true);
+      } else settle(session, ask, form, result.result);
       ctx.toast(result.result === "queued" ? `Queued for ${session.name}` : `Sent to ${session.name}`);
     } catch (error) {
       ctx.toast(`Not sent to ${session.name}: ${error.message}`, { tone: "bad" });
@@ -990,17 +992,17 @@ window.FwHubAttention = function (ctx) {
   }
 
   function contextBox(id, text) {
-    const long = text.length > 700 || text.split("\n").length > 10;
+    const long = text.length > 320 || text.split("\n").length > 4 || /^[…]|^\.\.\./.test(text.trimStart());
     const open = !long || contextOpen.has(id);
     return el(
       "div",
       { className: "attn-context-wrap" },
-      el("div", { className: `attn-context md${open ? "" : " clipped"}`, tabIndex: 0 }, markdown(text)),
+      el("div", { className: "attn-context md", hidden: !open, tabIndex: 0 }, markdown(text)),
       long
         ? el("button", {
             type: "button",
             className: "text-btn attn-more",
-            textContent: open ? "Less" : "More",
+            textContent: open ? "Hide context" : "Show context",
             "aria-expanded": String(open),
             onclick: () => {
               if (contextOpen.has(id)) contextOpen.delete(id);
@@ -1025,13 +1027,13 @@ window.FwHubAttention = function (ctx) {
       about: ask.about
         ? el("p", { className: "attn-about" }, "about ", about ? el("button", { type: "button", className: "attn-about-link", textContent: about.name, title: `Open ${about.name}`, onclick: () => openSession(about.id) }) : el("b", { textContent: ask.about }))
         : null,
-      context: ask.context ? contextBox(id, ask.context) : null,
+      context: ask.context && ask.context.trim() !== ask.text.trim() ? contextBox(id, ask.context) : null,
       rec: recommended ? el("p", { className: "attn-rec" }, "Recommended: ", el("b", { textContent: recommended })) : null,
       previous: previousLine(previous, () => reply(session, previous.answer, null, ask)),
       handoff: ask.kind === "handoff" && ask.prompt ? handoffBox(session, ask) : null,
       form: (placeholder) => {
         const field = replyArea({
-          placeholder: placeholder || (ask.kind === "run" ? "Paste the output, or reply" : "Reply"),
+          placeholder: placeholder || (ask.kind === "run" ? "Paste the output, or reply" : "Write your own answer"),
           "aria-label": `Reply to ${session.name}`,
           className: ask.kind === "run" ? "mono" : "",
           value: drafts.get(key) || "",

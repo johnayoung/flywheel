@@ -55,6 +55,7 @@ const asks = {
     recommendation: "Approve: the disk is at 91%.",
     context: "The prune deletes build caches older than 30 days; the disk is at 91% and fills by Thursday without it.",
   },
+  CHAT: { kind: "answer", text: "How should we roll this out?", context: "…excerpt from old notes" },
   STEP: {
     kind: "answer",
     text: HEADLINE,
@@ -245,6 +246,20 @@ try {
   });
   check(head && head.text === HEADLINE && !head.clipped && (head.clamp === "none" || !head.clamp) && head.overflow !== "ellipsis", `the headline is whole, never clamped (${JSON.stringify(head)})`);
 
+  for (const width of [1500, 900, 390]) {
+    await page.setViewportSize({ width, height: 950 });
+    const layout = await page.evaluate(() => {
+      const rect = (id) => document.querySelector(id).getBoundingClientRect();
+      const term = rect("#terminal");
+      const panel = rect("#decide");
+      return { side: term.right <= panel.left + 1, below: term.bottom <= panel.top + 1, height: term.height, width: panel.width };
+    });
+    check(layout.height > 200 && layout.width > 250 && (width === 1500 ? layout.side : layout.below), `question panel leaves the terminal visible at ${width}px (${JSON.stringify(layout)})`);
+  }
+  await page.setViewportSize({ width: 1500, height: 950 });
+  check(await page.locator("#decide .attn-context").isHidden(), "long background stays folded until requested");
+  await page.locator("#decide .attn-more").click();
+  check(await page.locator("#decide .attn-context").isVisible(), "the full background can be read on demand");
   const context = await page.evaluate(() => {
     const c = document.querySelector("#decide .attn-context");
     if (!c) return null;
@@ -259,20 +274,13 @@ try {
       link: c.querySelector("a")?.getAttribute("href"),
       injected: c.querySelectorAll("b").length,
       first: c.textContent.trim().slice(0, 30),
-      clipped: c.classList.contains("clipped"),
-      tailShown: c.getBoundingClientRect().bottom > [...c.querySelectorAll("p")].at(-1).getBoundingClientRect().top,
-      more: document.querySelector("#decide .attn-more")?.textContent,
     };
   });
   check(
     context && context.bullets === 2 && context.nested === 1 && context.numbered === 2 && context.bold.includes("one deprecated flag") && context.italic.includes("migration") && context.code.includes("2.4.0") && context.pre === "fw release plan --dry-run\n  bump: ?" && context.link === "https://semver.org" && context.injected === 0,
     `context renders as markdown with DOM nodes, no raw HTML (${JSON.stringify(context)})`,
   );
-  check(context && context.first.startsWith("The release removes") && context.clipped && !context.tailShown && context.more === "More", `long context starts at its start and folds at the end behind More (${JSON.stringify(context)})`);
-  await page.screenshot({ path: path.join(out, "desk-stepper-q1.png") });
   await page.locator("#decide .attn-more").click();
-  const opened = await page.evaluate(() => ({ clipped: document.querySelector("#decide .attn-context").classList.contains("clipped"), last: document.querySelector("#decide .attn-context").textContent.includes("THE-LAST-LINE") }));
-  check(!opened.clipped && opened.last, `More opens the whole context (${JSON.stringify(opened)})`);
 
   const stepState = () =>
     page.evaluate(() => {
@@ -373,6 +381,17 @@ try {
   const liteFlow = await litePage.evaluate(() => ({ lite: net.lite(), loaded: !!document.querySelector('script[src*="/assets/needs-flow.js"]'), flow: !!document.querySelector("#decide .attn-flow .attn-field") }));
   check(liteFlow.lite && liteFlow.loaded && liteFlow.flow, `in lite mode the module still loads and the stepper renders (${JSON.stringify(liteFlow)})`);
   await liteCtx.close();
+
+  await visit(sessions.CHAT.id);
+  const chat = page.locator("#decide .attn-chat textarea");
+  await page.locator("#decide .attn-discuss button", { hasText: "Ask for options" }).click();
+  check((await chat.inputValue()).includes("3-5") && !received("CHAT"), "requesting options prepares an editable question without sending");
+  await page.locator("#decide .attn-discuss button", { hasText: "Cancel chat" }).click();
+  await page.locator("#decide .attn-discuss button", { hasText: "Chat about this" }).click();
+  await chat.fill("What could break?");
+  await chat.press("Enter");
+  const discussion = await until("discussion arrives", () => received("CHAT").includes("What could break?") && received("CHAT"), 5000).catch(() => "");
+  check(discussion.includes(asks.CHAT.text) && discussion.includes("not decided or approved"), "discussion includes the original question and withholds approval");
 
   await visit(sessions.ONE.id);
   await page.waitForSelector("#decide:not([hidden]) .attn-flow", { timeout: 15000 }).catch(() => {});

@@ -205,7 +205,9 @@ before you start, and again each time a step starts, finishes, or the plan chang
 whole list, with exactly one step in_progress while you work. Keep step titles short. When you \
 cannot go on without the operator (an answer, a decision between options, or a command only they \
 can run, such as one needing sudo or another machine), call mcp__flywheel__ask_operator once \
-with that ask (several questions go in its typed questions, never numbered in prose), then end \
+with typed questions even for one decision. Prefer 3-5 meaningful choices, recommend one \
+and explain tradeoffs briefly. Keep real yes/no approvals binary. Never number questions in \
+prose or paste a transcript as context. Then end \
 your turn; an update that needs nothing from them is no ask: end your turn \
 with it. When the work should go on in a fresh session, call \
 mcp__flywheel__handoff with that session's whole prompt instead of printing one; to go on in \
@@ -277,7 +279,11 @@ fn ask_tool() -> Value {
         "title": "Ask the operator",
         "description": "Put what you need from the operator on their Needs-you list, then end \
                         your turn: their reply arrives as your next prompt. Use it only when you \
-                        cannot go on without them. kind: answer (a reply in words), decide (pick \
+                        cannot go on without them. Prefer questions even for a single decision. \
+                        Offer 3-5 distinct, feasible options when available, with a short detail \
+                        per option, a recommended index and why. Avoid filler. The UI provides \
+                        custom replies and discussion. Keep approvals binary and use text for \
+                        facts only the operator knows. kind: answer (a reply in words), decide (pick \
                         one of options), run (a command only they can run; they send its output \
                         back). Optional: hold (needs_input, the default, or awaiting_approval: a \
                         yes or no on something you want to do), cause (a short key shared by asks \
@@ -328,7 +334,7 @@ fn ask_tool() -> Value {
                 },
                 "context": {
                     "type": "string",
-                    "description": "What the operator needs to answer without reading the conversation: the situation, what each option means and what follows from it, why you recommend yours. 2-8 sentences."
+                    "description": "In 1-3 short sentences, explain what changed, what is at stake and why you favor your pick. Leave transcripts, logs and task lists out. Put tradeoffs in option details."
                 },
                 "about": {
                     "type": "string",
@@ -336,7 +342,7 @@ fn ask_tool() -> Value {
                 },
                 "questions": {
                     "type": "array",
-                    "description": "Optional, 1-8: separate things to ask, answered together. Each replaces a numbered question in text or context.",
+                    "description": "Use for 1-8 questions, including a single choice. Prefer 3-5 viable options with details and a recommendation. Each replaces a numbered question in text or context.",
                     "items": {
                         "type": "object",
                         "properties": {

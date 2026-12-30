@@ -835,6 +835,52 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     );
   }
 
+  function discussion(session, ask, plain) {
+    if (ask.source === "dialog" || ask.kind === "handoff" || ask.live) return null;
+    const step = ask.questions?.length ? flowOf(session, ask).step : 0;
+    const key = `${session.id}:${ask.since}:chat:${step}`;
+    const active = drafts.has(key);
+    const topic = ask.questions?.[step]?.text || ask.text;
+    const toggle = (event, seed) => {
+      const card = event.currentTarget.closest(".attn-ask");
+      if (active) drafts.delete(key);
+      else drafts.set(key, seed);
+      redraw();
+      card.querySelector(active ? ".attn-discuss button" : ".attn-chat textarea")?.focus();
+    };
+    const options = "Suggest 3-5 viable options with tradeoffs. Which would you recommend and why?";
+    return el("div", { className: "attn-discussion", dataset: { id: key } },
+      el("div", { className: "attn-discuss" },
+        el("button", {
+          type: "button", className: "text-btn", "aria-expanded": String(active),
+          textContent: active ? "Cancel chat" : "Chat about this", onclick: (event) => toggle(event, ""),
+        }),
+        plain && !active ? el("button", {
+          type: "button", className: "text-btn", textContent: "Ask for options", onclick: (event) => toggle(event, options),
+        }) : null,
+      ),
+      active ? el("div", { className: "attn-chat" },
+        el("p", { textContent: ask.questions?.[step] ? `Discuss “${topic}” before deciding.` : "Ask the session for clarification before deciding." }),
+        el("form", {
+          className: "attn-reply",
+          onsubmit: (event) => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const question = form.querySelector("textarea").value.trim();
+            if (!question || form.classList.contains("busy")) return;
+            const prompt = `Discussion only. I have not decided or approved anything. Regarding “${topic}”:\n${question}\nAnswer this first, then ask me again using structured questions. Wait for my decision before acting.`;
+            reply(session, prompt, form, ask, true);
+          },
+        },
+        replyArea({
+          rows: 2, value: drafts.get(key), placeholder: "What would you like to know?",
+          "aria-label": `Question about ${topic}`, oninput: (event) => drafts.set(key, event.target.value),
+        }),
+        el("button", { type: "submit", className: "slab", textContent: "Ask" })),
+      ) : null,
+    );
+  }
+
   function askBox(session, ask, parts) {
     const asked = !!(ask.questions && ask.questions.length);
     const approval = !asked && ask.kind !== "handoff" && (ask.hold === "awaiting_approval" || (ask.kind === "decide" && (ask.options || []).length === 2));
@@ -852,8 +898,10 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       ask.command ? commandBlock(ask.command) : null,
       parts.handoff,
       approval ? approvalBox(session, ask) : null,
+      !approval && ask.options?.length ? el("div", { className: "attn-choices" }, parts.chips()) : null,
       asked ? flowBox(session, ask) : parts.form(approval ? "Or say something else" : ""),
-      el("div", { className: "attn-options" }, approval ? null : parts.chips(), parts.later, asked ? openChip(session) : null),
+      discussion(session, ask, !asked && !ask.options?.length && ask.kind === "answer"),
+      el("div", { className: "attn-options" }, parts.later, asked ? openChip(session) : null),
     );
   }
 

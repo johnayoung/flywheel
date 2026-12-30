@@ -835,11 +835,14 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     );
   }
 
+  const pendingDiscussions = new Set();
+
   function discussion(session, ask, plain) {
     if (ask.source === "dialog" || ask.kind === "handoff" || ask.live) return null;
     const step = ask.questions?.length ? flowOf(session, ask).step : 0;
     const key = `${session.id}:${ask.since}:chat:${step}`;
     const active = drafts.has(key);
+    const sending = pendingDiscussions.has(key);
     const topic = ask.questions?.[step]?.text || ask.text;
     const toggle = (event, seed) => {
       const card = event.currentTarget.closest(".attn-ask");
@@ -853,7 +856,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       el("div", { className: "attn-discuss" },
         el("button", {
           type: "button", className: "text-btn", "aria-expanded": String(active),
-          textContent: active ? "Cancel chat" : "Chat about this", onclick: (event) => toggle(event, ""),
+          disabled: sending, textContent: active ? "Cancel chat" : "Chat about this", onclick: (event) => toggle(event, ""),
         }),
         plain && !active ? el("button", {
           type: "button", className: "text-btn", textContent: "Ask for options", onclick: (event) => toggle(event, options),
@@ -862,21 +865,28 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
       active ? el("div", { className: "attn-chat" },
         el("p", { textContent: ask.questions?.[step] ? `Discuss “${topic}” before deciding.` : "Ask the session for clarification before deciding." }),
         el("form", {
-          className: "attn-reply",
-          onsubmit: (event) => {
+          className: sending ? "attn-reply busy" : "attn-reply",
+          onsubmit: async (event) => {
             event.preventDefault();
             const form = event.currentTarget;
             const question = form.querySelector("textarea").value.trim();
-            if (!question || form.classList.contains("busy")) return;
+            if (!question || pendingDiscussions.has(key)) return;
             const prompt = `Discussion only. I have not decided or approved anything. Regarding “${topic}”:\n${question}\nAnswer this first, then ask me again using structured questions. Wait for my decision before acting.`;
-            reply(session, prompt, form, ask, true);
+            pendingDiscussions.add(key);
+            try {
+              redraw();
+              await reply(session, prompt, form, ask, key);
+            } finally {
+              pendingDiscussions.delete(key);
+              redraw();
+            }
           },
         },
         replyArea({
-          rows: 2, value: drafts.get(key), placeholder: "What would you like to know?",
+          rows: 2, readOnly: sending, value: drafts.get(key), placeholder: "What would you like to know?",
           "aria-label": `Question about ${topic}`, oninput: (event) => drafts.set(key, event.target.value),
         }),
-        el("button", { type: "submit", className: "slab", textContent: "Ask" })),
+        el("button", { type: "submit", className: "slab", disabled: sending, textContent: sending ? "Sending…" : "Ask" })),
       ) : null,
     );
   }

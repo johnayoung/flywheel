@@ -388,6 +388,44 @@ try {
   check((await chat.inputValue()).includes("3-5") && !received("CHAT"), "requesting options prepares an editable question without sending");
   await page.locator("#decide .attn-discuss button", { hasText: "Cancel chat" }).click();
   await page.locator("#decide .attn-discuss button", { hasText: "Chat about this" }).click();
+  for (const [width, height] of [[667, 320], [844, 390]]) {
+    await page.setViewportSize({ width, height });
+    const visible = await chat.evaluate((input) => {
+      const drawer = document.querySelector("#decide");
+      const body = document.querySelector("#decide-body");
+      return [input, input.form.querySelector("button"), drawer.querySelector("#decide-next button")].every((node) => {
+        node.scrollIntoView({ block: "center" });
+        const box = node.getBoundingClientRect();
+        const bounds = (node.closest("#decide-body") && getComputedStyle(body).overflowY === "auto" ? body : drawer).getBoundingClientRect();
+        return box.height > 0 && box.top >= bounds.top && box.bottom <= bounds.bottom;
+      });
+    });
+    check(visible, `landscape controls scroll fully into view at ${width}x${height}`);
+  }
+  await page.setViewportSize({ width: 1500, height: 950 });
+  const own = page.locator("#decide .attn-ask > form textarea");
+  await own.fill("Keep my answer");
+  let requests = 0;
+  let release;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  const queue = async (route) => {
+    requests++;
+    await waiting;
+    await route.fulfill({ json: { results: [{ result: "queued" }] } });
+  };
+  await page.route("**/api/broadcast", queue);
+  await chat.fill("What is the risk?");
+  await chat.press("Enter");
+  await until("pending discussion", () => requests, 5000);
+  await page.locator("#decide .attn-more").click();
+  await chat.evaluate((input) => input.form.requestSubmit());
+  check(await page.locator("#decide .attn-chat button").isDisabled(), "redraw keeps the pending discussion locked");
+  release();
+  await page.locator("#decide").waitFor({ state: "hidden" });
+  await page.unroute("**/api/broadcast", queue);
+  await page.locator("#decide-toggle").click();
+  check(requests === 1 && (await own.inputValue()) === "Keep my answer" && !(await chat.count()), "queued discussion submits once and clears only its own draft");
+  await page.locator("#decide .attn-discuss button", { hasText: "Chat about this" }).click();
   await chat.fill("What could break?");
   await chat.press("Enter");
   const discussion = await until("discussion arrives", () => received("CHAT").includes("What could break?") && received("CHAT"), 5000).catch(() => "");

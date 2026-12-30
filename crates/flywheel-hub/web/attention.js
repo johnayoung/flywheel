@@ -379,7 +379,7 @@ window.FwHubAttention = function (ctx) {
   const branchOf = (session) =>
     session.worktree ? (session.git && session.git.branch) || session.worktree.branch : null;
 
-  async function reply(session, text, form, ask, discussion = false) {
+  async function reply(session, text, form, ask, discussionKey = null) {
     const typed = text && typeof text === "object";
     const prompt = typed ? "" : String(text || "").replace(/^(\s*\n)+/, "").replace(/\s+$/, "");
     if (!typed && !prompt.trim()) return;
@@ -393,9 +393,12 @@ window.FwHubAttention = function (ctx) {
         ctx.toast(`Not sent to ${session.name}: ${result.why || "refused"}`, { tone: "bad" });
         return;
       }
-      for (const key of drafts.keys()) if (key.startsWith(`${session.id}:`)) drafts.delete(key);
+      if (discussionKey) drafts.delete(discussionKey);
+      else {
+        for (const key of drafts.keys()) if (key.startsWith(`${session.id}:`)) drafts.delete(key);
+      }
       if (form && form.contains(document.activeElement)) document.activeElement.blur();
-      if (discussion) {
+      if (discussionKey) {
         if (form.closest("#decide")) closeDock(true);
       } else settle(session, ask, form, result.result);
       ctx.toast(result.result === "queued" ? `Queued for ${session.name}` : `Sent to ${session.name}`);

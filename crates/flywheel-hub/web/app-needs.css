@@ -34,6 +34,7 @@
 .decide-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 0 .6rem; }
 @media (max-height: 540px) {
   #stage > .decide-drawer { overflow-y: auto; }
+  #decide .attn-flow-nav { position: static; }
   #stage > .decide-drawer > * { flex: none; }
   #stage > .decide-drawer > .decide-body { overflow: visible; }
 }

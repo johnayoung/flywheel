@@ -299,6 +299,14 @@ try {
   let s = await stepState();
   check(s.count === "Question 1 of 3" && s.segs === 4 && s.theme === "Bump" && s.picked.join() === "3.0.0" && s.rec.join() === "3.0.0" && !s.back && s.next === "Next" && s.take, `stepper opens on question 1, recommended pre-picked (${JSON.stringify(s)})`);
   check(await page.locator("#decide .attn-flow .sp-own .sp-owntext").count() === 1, "a choice question offers Something else");
+  await page.setViewportSize({ width: 667, height: 320 });
+  await page.locator("#decide .attn-choice", { hasText: "2.4.0" }).click();
+  check((await stepState()).picked.join() === "2.4.0", "landscape allows selecting a nonrecommended choice");
+  await page.locator("#decide .attn-step-next").click();
+  check((await stepState()).theme === "Storage", "landscape Next advances past the selected choice");
+  await page.locator("#decide .attn-back").click();
+  await page.locator("#decide .attn-choice", { hasText: "3.0.0" }).click();
+  await page.setViewportSize({ width: 1500, height: 950 });
   await page.locator("#decide .attn-flow").focus();
   await page.keyboard.press("1");
   s = await stepState();

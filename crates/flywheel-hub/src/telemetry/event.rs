@@ -582,6 +582,19 @@ impl What {
         matches!(self, Self::LabelsChanged { .. } | Self::Hub { .. })
     }
 
+    pub fn is_hub_action(&self) -> bool {
+        self.is_hub_record()
+            || matches!(
+                self,
+                Self::EndRequested { .. }
+                    | Self::EndCancelled { .. }
+                    | Self::Ended { .. }
+                    | Self::OwnerChanged { .. }
+                    | Self::Relaunched { .. }
+                    | Self::QueueCancelled { .. }
+            )
+    }
+
     pub fn stored_kind(&self) -> &str {
         match self {
             Self::Hub { event, .. } => event,

@@ -471,8 +471,13 @@ impl SessionState {
     pub fn apply(&mut self, event: &mut Event) {
         let ts = event.ts;
         if !event.what.is_hub_record() {
+            let read_to = self.log_read_to();
             self.observed = true;
-            self.observed_ts = self.observed_ts.max(Some(ts));
+            self.observed_ts = Some(if event.what.is_hub_action() {
+                read_to
+            } else {
+                read_to.max(ts)
+            });
         }
         self.seq = self.seq.max(event.seq);
         self.last_ts = self.last_ts.max(ts);

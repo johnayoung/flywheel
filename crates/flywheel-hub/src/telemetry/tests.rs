@@ -529,13 +529,23 @@ fn a_codex_rollout_reads_as_the_same_events() {
 fn a_log_read_after_a_hub_event_counts_but_older_history_does_not() {
     let dir = tempfile::tempdir().unwrap();
     let telemetry = Telemetry::open(dir.path(), HOST).unwrap();
+    let hub_does = |ts: i64, what: What| telemetry.record("cx", vec![Draft::new(ts, what)]);
     let hub_event = |ts: i64| {
         let what = What::Hub {
             event: "status".to_owned(),
             data: json!({}),
         };
-        telemetry.record("cx", vec![Draft::new(ts, what)]);
+        hub_does(ts, what);
     };
+    let start = now_ms() - 60_000;
+    hub_event(start);
+    hub_does(
+        start + 5,
+        What::QueueCancelled {
+            by: "operator".to_owned(),
+            items: 1,
+        },
+    );
     let reading = |ts: i64, used: u64| {
         let what = What::ContextUsage {
             used,
@@ -546,14 +556,57 @@ fn a_log_read_after_a_hub_event_counts_but_older_history_does_not() {
         let context = telemetry.snapshot("cx").unwrap().context;
         context.map(|c| c.used)
     };
-    let start = now_ms() - 60_000;
-    hub_event(start);
     assert_eq!(reading(start - 1, 9), None, "a resumed thread's history");
+    assert_eq!(reading(start + 1, 10), Some(10), "the hub acted first");
     hub_event(start + 50);
     assert_eq!(reading(start + 10, 100), Some(100));
     hub_event(start + 90);
     assert_eq!(reading(start + 9, 50), Some(100), "read before");
     assert_eq!(reading(start + 60, 200), Some(200));
+
+    let by = "operator".to_owned();
+    let actions = [
+        What::OwnerChanged {
+            from: None,
+            to: by.clone(),
+            by: by.clone(),
+        },
+        What::EndRequested {
+            by,
+            mode: "at_rest".to_owned(),
+            dropped: 0,
+            target: None,
+        },
+        What::Relaunched {
+            why: "update".to_owned(),
+            error: None,
+        },
+    ];
+    for (n, what) in (1i64..).zip(actions) {
+        let at = start + 1_000 * n;
+        hub_does(at + 50, what);
+        let turn = |ts: i64, what: What| telemetry.record_log("cx", vec![Draft::new(ts, what)]);
+        turn(
+            at,
+            What::TurnStarted {
+                title: "work".to_owned(),
+                relayed: false,
+                from: None,
+                fyi: false,
+            },
+        );
+        let used = 1_000 * n.unsigned_abs();
+        assert_eq!(reading(at + 10, used), Some(used));
+        turn(
+            at + 20,
+            What::TurnFinished {
+                ending: None,
+                quiet_for: None,
+            },
+        );
+        let snap = telemetry.snapshot("cx").unwrap();
+        assert_eq!((snap.status.as_str(), i64::from(snap.turns)), ("done", n));
+    }
 }
 
 #[test]

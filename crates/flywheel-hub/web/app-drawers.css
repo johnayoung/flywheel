@@ -126,6 +126,7 @@
   color: var(--ink);
   font: 11px var(--term);
 }
+.fw-model-other { align-self: stretch; flex: 1 1 11rem; max-width: 14rem; min-width: 0; }
 .fw-account:focus, .fw-pause-clear input:focus { outline: none; border-color: var(--signal); }
 .fw-pause { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .6rem; padding: .3rem .1rem; color: var(--ink-2); }
 .fw-pause b { color: var(--ink); font-weight: 500; }

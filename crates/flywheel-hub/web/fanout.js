@@ -727,7 +727,7 @@ window.FwHubFanout = function (ctx) {
       Agents.list.map(({ kind: k }) => el("option", { value: k, textContent: k, selected: k === kind, disabled: !kindAvailable(k) })),
     );
     const modelSelect = el("select", { "aria-label": "Model" });
-    const other = el("input", { type: "text", maxLength: 100, placeholder: "full model id", spellcheck: false, autocomplete: "off", "aria-label": "Model id" });
+    const other = Models.otherInput(el);
     const picker = Models.picker(el, modelSelect, { other, onPick: offerEfforts });
     picker.setDefault("model (CLI default)");
     picker.set(model);

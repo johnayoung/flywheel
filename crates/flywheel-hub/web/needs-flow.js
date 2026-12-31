@@ -1072,7 +1072,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     if (start) return;
     const agents = window.FwHubAgents;
     const agent = ctx.$("#sc-agent");
-    if (!successorModels) successorModels = window.FwHubModels.picker(el, ctx.$("#sc-model"));
+    if (!successorModels) successorModels = window.FwHubModels.picker(el, ctx.$("#sc-model"), { other: ctx.$("#sc-model-other") });
     const models = successorModels;
     const offered = pending.kind || session.kind;
     agent.replaceChildren(...agents.list.map(({ kind, label }) => el("option", { value: kind, textContent: label })));
@@ -1130,7 +1130,12 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     text.oninput = size;
     successorRuns(session, pending, start);
     go.onclick = async () => {
-      const edits = { prompt: text.value, name: name.value.trim(), agent: ctx.$("#sc-agent").value, model: ctx.$("#sc-model").value, account: ctx.$("#sc-account").value };
+      if (!start && successorModels.typing() && !successorModels.value()) {
+        ctx.toast("Type the model id, or pick a listed model", { tone: "bad" });
+        ctx.$("#sc-model-other").focus();
+        return;
+      }
+      const edits = { prompt: text.value, name: name.value.trim(), agent: ctx.$("#sc-agent").value, model: start ? "" : successorModels.value(), account: ctx.$("#sc-account").value };
       if (!start && !edits.prompt.trim()) {
         ctx.toast("The prompt is empty", { tone: "bad" });
         return;

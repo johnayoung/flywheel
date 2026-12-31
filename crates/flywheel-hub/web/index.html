@@ -665,9 +665,12 @@
         <span class="field-label">Agent</span>
         <select id="sc-agent"></select>
       </label>
-      <label class="field">
+      <label class="field ho-model">
         <span class="field-label">Model</span>
-        <select id="sc-model"></select>
+        <span class="ho-model-pick">
+          <select id="sc-model"></select>
+          <input type="text" id="sc-model-other" maxlength="100" autocomplete="off" spellcheck="false" placeholder="full model id" aria-label="Model id" hidden>
+        </span>
       </label>
       <label class="field" id="sc-account-field">
         <span class="field-label">Account</span>

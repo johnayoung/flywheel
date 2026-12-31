@@ -29,9 +29,11 @@ const bin = path.join(tmp, "bin");
 const home = path.join(tmp, "home");
 fs.mkdirSync(bin);
 fs.mkdirSync(home);
+const started = path.join(tmp, "started");
+fs.mkdirSync(started);
 const listed = path.join(root, "crates/flywheel-hub/tests/fixtures/models");
 for (const [agent, asked, fixture] of [["claude", "-p", "claude.jsonl"], ["codex", "debug", "codex.json"], ["agy", "models", "agy.txt"]]) {
-  fs.writeFileSync(path.join(bin, agent), `#!/bin/sh\n[ "$1" = ${asked} ] && exec cat '${path.join(listed, fixture)}'\necho "fake ${agent}"\nexec cat\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, agent), `#!/bin/sh\n[ "$1" = ${asked} ] && exec cat '${path.join(listed, fixture)}'\n[ -n "$FLYWHEEL_HUB_SESSION" ] && { printf '%s %s' "$FLYWHEEL_HUB_SESSION" "$FLYWHEEL_HUB_REPORT_SECRET" > "${started}/$FLYWHEEL_HUB_SESSION.id"; printf '%s\\n' "$@" > "${started}/$FLYWHEEL_HUB_SESSION.args"; }\necho "fake ${agent}"\nexec cat\n`, { mode: 0o755 });
 }
 const identity = { GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com" };
 const dirs = {};
@@ -510,6 +512,74 @@ try {
     await page.screenshot({ path: path.join(out, `desktop-launcher-${theme}.png`) });
   }
 
+  const emptyPanel = { folder: dirs.atlas, source: ".flywheel.toml", store: "", worker: {}, autopilot: {}, phases: [], runs: [], live: [], claims: [], alerts: [], pauses: [] };
+  const fits = (pg, sel) => pg.evaluate((q) => {
+    const r = document.querySelector(q).getBoundingClientRect();
+    return r.left >= 0 && r.right <= innerWidth && r.width >= 110;
+  }, sel);
+  const typedInDrawer = async (pg, where) => {
+    let sent = null;
+    await pg.route(/\/api\/flywheel\/panel\?/, (route) => route.fulfill({ json: { ...emptyPanel, generated_at: "2026-01-01T00:00:00Z" } }));
+    await pg.route(/\/api\/flywheel\/worker$/, (route) => {
+      sent = route.request().postDataJSON();
+      return route.fulfill({ status: 400, json: { error: "refused by the test" } });
+    });
+    await pg.evaluate(({ id, folder }) => {
+      flywheel.close();
+      localStorage.setItem(`fw-hub.worker-account.${id}`, "claude/work");
+      flywheel.open(folder, id);
+    }, { id: ws.id, folder: dirs.atlas });
+    const select = pg.locator("[data-fw-worker-model]");
+    const other = pg.locator("[data-fw-worker-model-other]");
+    await until(`${where}: the drawer lists models`, () => pg.evaluate(() => (document.querySelector("[data-fw-worker-model]")?.options.length || 0) > 3), 8000);
+    check(await other.isHidden(), `${where} drawer: no id box until Other... is picked`);
+    await select.selectOption({ label: "Other..." });
+    await other.pressSequentially("claude-ne");
+    const redrawn = await pg.evaluate(async () => {
+      const before = document.querySelector("[data-fw-worker-model-other]");
+      for (let i = 0; i < 200 && before.isConnected; i++) await new Promise((r) => setTimeout(r, 50));
+      return !before.isConnected && document.activeElement.matches("[data-fw-worker-model-other]");
+    });
+    await pg.keyboard.type("xt-9");
+    check(redrawn && await other.inputValue() === "claude-next-9", `${where} drawer: a refresh while typing keeps the id, focus and caret (${redrawn}, ${await other.inputValue()})`);
+    check(await fits(pg, "[data-fw-worker-model-other]"), `${where} drawer: the id box fits`);
+    await pg.screenshot({ path: path.join(out, `${where}-drawer-other.png`) });
+    await pg.locator(".fw-start").first().click();
+    await until(`${where}: the worker is posted`, () => sent, 5000);
+    checkSame([sent.agent, sent.account, sent.model], ["claude", "work", "claude-next-9"], `${where} drawer: the worker starts on the typed id`);
+    await pg.evaluate(() => flywheel.close());
+  };
+  const typedInHandoff = async (pg, where) => {
+    const old = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: `old-${where}`, repo: dirs.atlas, cols: 100, rows: 30 });
+    const idFile = path.join(started, `${old.id}.id`);
+    await until("the old session runs", () => fs.existsSync(idFile) && fs.readFileSync(idFile, "utf8").includes(" "), 15000);
+    const [sid, secret] = fs.readFileSync(idFile, "utf8").split(" ");
+    const answer = await fetch(`${base}/api/telemetry/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-flywheel-session": sid, "x-flywheel-secret": secret },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "handoff", arguments: { prompt: "carry on", model: "opus" } } }),
+    });
+    const offered = await answer.json();
+    check(!!offered.result && !offered.result.isError, `${where} handoff: proposed (${JSON.stringify(offered).slice(0, 200)})`);
+    await pg.evaluate(() => attention.openQueue());
+    await pg.locator("#dlg-needs li", { hasText: old.name }).locator(".attn-review").first().click();
+    await pg.waitForSelector("#dlg-successor[open]");
+    await until(`${where}: the sheet lists models`, () => pg.evaluate(() => document.querySelector("#sc-model").options.length > 3), 8000);
+    check(await pg.locator("#sc-model").inputValue() === "opus" && await pg.locator("#sc-model-other").isHidden(), `${where} handoff: starts on the proposed model`);
+    await pg.locator("#sc-model").selectOption({ label: "Other..." });
+    await pg.locator("#sc-start").click();
+    check(await pg.evaluate(() => document.querySelector("#dlg-successor").open && document.activeElement.id === "sc-model-other"), `${where} handoff: Other... without an id starts nothing and asks for it`);
+    await pg.locator("#sc-model-other").fill(" claude-next-9 ");
+    check(await fits(pg, "#sc-model-other"), `${where} handoff: the id box fits`);
+    await pg.screenshot({ path: path.join(out, `${where}-handoff-other.png`) });
+    const before = new Set(fs.readdirSync(started));
+    await pg.locator("#sc-start").click();
+    const argsFile = await until(`${where}: the successor runs`, () => fs.readdirSync(started).find((f) => f.endsWith(".args") && !before.has(f)), 15000);
+    await until("its arguments are written", () => fs.readFileSync(path.join(started, argsFile), "utf8").endsWith("\n"), 5000);
+    const args = fs.readFileSync(path.join(started, argsFile), "utf8").split("\n");
+    check(args[args.indexOf("--model") + 1] === "claude-next-9", `${where} handoff: the agent is started with the typed id (${args[args.indexOf("--model") + 1]})`);
+  };
+
   const lists = await openHub({ viewport: { width: 1440, height: 900 } });
   const lp = lists.page;
   let release;
@@ -519,9 +589,7 @@ try {
     await gate;
     await route.fallback();
   });
-  await lists.context.route(/\/api\/flywheel\/panel\?/, (route) => route.fulfill({
-    json: { folder: dirs.atlas, source: ".flywheel.toml", store: "", worker: {}, autopilot: {}, phases: [], runs: [], live: [], claims: [], alerts: [], pauses: [] },
-  }));
+  await lists.context.route(/\/api\/flywheel\/panel\?/, (route) => route.fulfill({ json: emptyPanel }));
   const optionsOf = (sel) => lp.evaluate((q) => [...(document.querySelector(q)?.options || [])].map((o) => o.value), sel);
   const drawer = async (remembered) => {
     await lp.evaluate(({ id, folder, value }) => {
@@ -540,7 +608,7 @@ try {
   await until("the other agents' logins arrive", async () => (await optionsOf("[data-fw-worker-account]")).includes("codex/work"), 5000);
   check(await runNow() === "claude/work", "worker drawer: a login picked while Codex was checked stays picked");
   await until("the drawer lists Claude's models", async () => (await optionsOf("[data-fw-worker-model]")).includes("haiku"), 5000).catch(() => {});
-  checkSame(await optionsOf("[data-fw-worker-model]"), ["", "opus", "fable", "sonnet", "haiku"], "worker drawer: the models are the ones the CLI lists");
+  checkSame(await optionsOf("[data-fw-worker-model]"), ["", "opus", "fable", "sonnet", "haiku", "..."], "worker drawer: the models are the ones the CLI lists");
   gate = held();
   await drawer("codex/stale");
   check(await runNow() === "codex/stale", "worker drawer: a remembered login shows while it is checked");
@@ -580,6 +648,10 @@ try {
   await until("the fan-out is posted", () => candidates, 5000);
   checkSame(candidates.map((c) => [c.kind, c.model]), [["claude", "opus"], ["claude", "sonnet"], ["codex", "gpt-next"]], "fan-out: each candidate is sent with its model");
   await lists.context.close();
+  const wide = await openHub({ viewport: { width: 1440, height: 900 } });
+  await typedInDrawer(wide.page, "desktop");
+  await typedInHandoff(wide.page, "desktop");
+  await wide.context.close();
 
   const phone = await openHub({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
   const pp = phone.page;
@@ -631,6 +703,10 @@ try {
   await pp.locator("#agent-prompt").fill("from the phone");
   await pp.locator("#session-submit").tap();
   checkSame(await until("the phone launches", () => phone.net.posted, 5000), plain("gemini", { repo: dirs.fjord, prompt: "from the phone" }), "phone: agent, folder, prompt, Launch");
+  await phone.context.close();
+  const small = await openHub({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  await typedInDrawer(small.page, "phone");
+  await typedInHandoff(small.page, "phone");
 } catch (error) {
   check(false, `suite error: ${error.stack}`);
 } finally {

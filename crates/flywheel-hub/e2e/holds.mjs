@@ -165,7 +165,7 @@ try {
     const settled = async (ready) => {
       for (let i = 0; i < 100 && !ready(); i++) await new Promise((r) => setTimeout(r, 50));
     };
-    const models = () => [...ctx.$("#sc-model").options].map((o) => o.value).filter(Boolean);
+    const models = () => [...ctx.$("#sc-model").options].map((o) => o.value).filter((id) => id && id !== "...");
     const flow = window.FwHubNeedsFlow({ el, ctx });
     flow.review({ id: "s", name: "old", kind: "claude", account: "work" }, { id: "h", prompt: "go on" }, false);
     const login = ctx.$("#sc-account");

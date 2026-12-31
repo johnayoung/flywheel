@@ -78,6 +78,8 @@ window.FwHubModels = (() => {
     if (!chosen.selected) chosen.selected = true;
   }
 
+  const otherInput = (el) => el("input", { type: "text", maxLength: 100, placeholder: "full model id", spellcheck: false, autocomplete: "off", "aria-label": "Model id" });
+
   function picker(el, select, { other = null, onPick = () => {} } = {}) {
     const fallback = el("option", { value: "", textContent: "CLI default" });
     const failed = el("option", { value: "", textContent: "list could not be loaded", disabled: true });
@@ -123,9 +125,11 @@ window.FwHubModels = (() => {
 
     return {
       value: () => (typing() ? other.value.trim() : select.value),
-      set(model) {
-        if (other) other.value = "";
-        draw((model || "").trim());
+      typing,
+      set(model, typed = false) {
+        const id = (model || "").trim();
+        if (other) other.value = typed ? id : "";
+        draw(other && typed ? null : id);
       },
       setDefault(label) {
         defaultOffered = label !== null;
@@ -152,5 +156,5 @@ window.FwHubModels = (() => {
     });
   }
 
-  return { NOT_FOR_PASSWORD_MANAGERS, key, peek, load, picker, effortsOf, offerEfforts };
+  return { NOT_FOR_PASSWORD_MANAGERS, key, peek, load, otherInput, picker, effortsOf, offerEfforts };
 })();

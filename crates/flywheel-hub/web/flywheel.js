@@ -943,13 +943,21 @@ window.FwHubFlywheel = function (ctx) {
       children.push(section("Claims", panel.claims.length, el("ul", { className: "fw-list fw-claims" }, panel.claims.map(claimRow))));
     }
     const scroll = body.scrollTop;
-    const typing = document.activeElement && document.activeElement.closest("[data-fw-pause]");
-    const typingId = typing && document.activeElement.matches("input") ? typing.dataset.fwPauseId : null;
+    const active = document.activeElement;
+    const typing = active && active.closest("[data-fw-pause]");
+    const typingId = typing && active.matches("input") ? typing.dataset.fwPauseId : null;
+    const typingModel = ["worker", "autopilot"].map((daemon) => `[data-fw-${daemon}-model-other]`).find((at) => active && active.matches(at));
+    const caret = typingModel ? [active.selectionStart, active.selectionEnd] : null;
     body.replaceChildren(...children);
     body.scrollTop = scroll;
     if (typingId) {
       const input = body.querySelector(`[data-fw-pause-id="${CSS.escape(typingId)}"] input`);
       if (input) input.focus({ preventScroll: true });
+    }
+    const modelInput = typingModel && body.querySelector(typingModel);
+    if (modelInput && !modelInput.hidden) {
+      modelInput.focus({ preventScroll: true });
+      modelInput.setSelectionRange(...caret);
     }
   }
 
@@ -968,14 +976,14 @@ window.FwHubFlywheel = function (ctx) {
     const remembered = workspaceId ? shared.read(workerAccountKey(workspaceId)) ?? `claude/${shared.remembered(workspaceId)}` : "";
     const [kind, name] = remembered.split("/");
     const unchecked = name && kind !== "claude" ? [{ kind, supported: true, note: "", accounts: [{ name }] }] : [];
-    const runs = { folder: key, workspaceId, agents: [], worker: { run: "", model: "", effort: "" }, autopilot: { run: "", model: "", effort: "" }, picked: false };
+    const runs = { folder: key, workspaceId, agents: [], worker: { run: "", model: "", typed: false, effort: "" }, autopilot: { run: "", model: "", typed: false, effort: "" }, picked: false };
     const listed = (agents) => {
       if (asked !== accountsAsked || ui.folder !== key) return;
       ui.runs = runs;
       runs.agents = agents.filter((a) => a.supported);
       const known = runOf(remembered);
       const run = known && (!known.account || shared.ready(known.account)) ? remembered : "";
-      if (!runs.picked && run !== runs.worker.run) Object.assign(runs.worker, { run, model: "" });
+      if (!runs.picked && run !== runs.worker.run) Object.assign(runs.worker, { run, model: "", typed: false });
       const open = document.activeElement;
       if (open && open.matches("select.fw-account")) open.addEventListener("blur", () => setTimeout(renderDrawer), { once: true });
       else renderDrawer();
@@ -1009,7 +1017,7 @@ window.FwHubFlywheel = function (ctx) {
   function runPickers(key, daemon, disabled) {
     const shared = window.FwHubAccounts;
     const runs = ui.runs && ui.runs.folder === key ? ui.runs : null;
-    const pick = runs ? runs[daemon] : { run: "", model: "", effort: "" };
+    const pick = runs ? runs[daemon] : { run: "", model: "", typed: false, effort: "" };
     const accounts = (kind) => (runs && runs.agents.find((a) => a.kind === kind) || { accounts: [] }).accounts;
     const base = `The agent and login the ${daemon} runs its tasks on (fw ${daemon} --agent, --account)`;
     const run = el(
@@ -1031,7 +1039,18 @@ window.FwHubFlywheel = function (ctx) {
     run.value = pick.run;
     const model = el("select", { className: "fw-account", "aria-label": `${daemon} model`, title: `The model of that agent (fw ${daemon} --model)` });
     model.setAttribute(`data-fw-${daemon}-model`, "");
-    const models = window.FwHubModels.picker(el, model);
+    const other = window.FwHubModels.otherInput(el);
+    other.classList.add("fw-account", "fw-model-other");
+    other.setAttribute("aria-label", `${daemon} model id`);
+    other.setAttribute(`data-fw-${daemon}-model-other`, "");
+    other.disabled = disabled;
+    const models = window.FwHubModels.picker(el, model, {
+      other,
+      onPick: () => {
+        pick.model = models.value();
+        pick.typed = models.typing();
+      },
+    });
     let listed = null;
     const sync = () => {
       const picked = runOf(run.value);
@@ -1041,7 +1060,7 @@ window.FwHubFlywheel = function (ctx) {
       model.disabled = disabled || !agent;
       models.setDefault(modelText(picked && picked.kind));
       models.show(null);
-      models.set(pick.model);
+      models.set(pick.model, pick.typed);
       const from = agent ? { base: via(key), kind: picked.kind, account: picked.account ? picked.account.name : "" } : null;
       listed = from && window.FwHubModels.key(from);
       if (!from) return;
@@ -1054,12 +1073,10 @@ window.FwHubFlywheel = function (ctx) {
     run.addEventListener("change", () => {
       pick.run = run.value;
       pick.model = "";
+      pick.typed = false;
       if (runs && daemon === "worker") runs.picked = true;
       if (daemon === "worker" && runs && runs.workspaceId) shared.write(workerAccountKey(runs.workspaceId), run.value);
       sync();
-    });
-    model.addEventListener("change", () => {
-      pick.model = model.value;
     });
     const effort = el(
       "select",
@@ -1073,7 +1090,7 @@ window.FwHubFlywheel = function (ctx) {
       pick.effort = effort.value;
     });
     sync();
-    return [run, model, effort];
+    return [run, model, other, effort];
   }
 
   function pausesSection(folder, pauses) {

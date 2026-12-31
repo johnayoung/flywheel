@@ -4,6 +4,9 @@
 .ho-runs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .3rem .7rem; }
 .ho-runs[hidden] { display: none; }
 .ho-runs select { width: 100%; }
+.ho-model-pick { display: flex; gap: .4rem; min-width: 0; }
+.ho-model-pick input { flex: 1; min-width: 0; }
+.ho-runs:has(.with-other) { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr); }
 .ho-runs .field-hint { grid-column: 1 / -1; margin: 0; min-height: 2.6em; }
 .ho-from { margin: 0; font: 600 12px var(--mono); color: var(--ink-2); }
 .ho-prompt textarea {
@@ -110,6 +113,9 @@
 .tx-send { font-size: 10.5px; }
 
 @media (max-width: 760px) {
+  .ho-runs:has(.with-other) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ho-runs:has(.with-other) .ho-model { grid-column: 1 / -1; order: 1; }
+  .ho-runs:has(.with-other) .field-hint { order: 2; }
   .ho-prompt textarea { min-height: 40vh; font-size: 13px; }
   .ho-review-actions { margin-left: 0; width: 100%; }
   .ho-review-actions .slab { flex: 1; }

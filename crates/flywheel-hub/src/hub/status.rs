@@ -656,6 +656,11 @@ impl Hub {
         self.board().status(id, Audience::Anyone, refine)
     }
 
+    pub(super) fn own_status(&self, id: &str) -> Option<StatusView> {
+        let refine = self.telemetry_statuses(&[id]).remove(id);
+        self.board().status(id, Audience::Anyone, refine)
+    }
+
     pub(super) fn batch_agent_status(
         &self,
         id: &str,

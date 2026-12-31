@@ -433,7 +433,9 @@ impl Hub {
     fn at_boundary(&self, record: &SessionRecord, threshold: Threshold, detail: &Detail) -> bool {
         if detail.snapshot.ask.is_some()
             || self.has_pending_message(record)
-            || self.at_rest(record, true).is_err()
+            || self
+                .at_rest_with_status(record, true, self.own_status(&record.id))
+                .is_err()
         {
             return false;
         }

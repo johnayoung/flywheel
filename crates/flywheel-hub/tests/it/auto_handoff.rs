@@ -1465,3 +1465,28 @@ async fn codex_past_hard_is_handed_off_before_it_compacts_itself() {
     .await;
     handed_off(&hub, &agent, "worker-2").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lead_past_hard_is_handed_off_while_its_worker_works() {
+    let mut hub = pinned(None).await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    lead.turn().await;
+    lead.ok("start_session", json!({"name": "w1", "prompt": "dig in"}))
+        .await;
+    let worker = hub.agent(&hub.named("w1").await.expect("w1 started"));
+    worker.env(None).await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "dig in"}))
+        .await;
+
+    over(&lead, 90.0).await;
+    warned(&hub, &lead, HARD_90).await;
+    let next = handed_off(&hub, &lead, "lead-2").await;
+    assert_eq!(hub.session(&worker.id).await["state"], "running");
+    let status = hub
+        .agent(&next)
+        .ok("session_status", json!({"to": "w1"}))
+        .await;
+    assert!(status.contains("lead-2"), "{status}");
+}

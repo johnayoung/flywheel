@@ -120,8 +120,9 @@ impl Hub {
         commit_access::access(&worktree.path, &worktree.branch).map(Some)
     }
 
-    pub(in crate::hub) fn codex_compact_limit(&self) -> u64 {
-        cli::user_compact_limit(self.options.codex_home.as_deref()).unwrap_or(cli::COMPACT_LIMIT)
+    pub(in crate::hub) fn codex_compacts_at(&self, window: u64) -> u64 {
+        let limit = cli::user_compact_limit(self.options.codex_home.as_deref());
+        cli::compacts_at(window, limit.unwrap_or(cli::COMPACT_LIMIT))
     }
 
     fn codex_hooks(

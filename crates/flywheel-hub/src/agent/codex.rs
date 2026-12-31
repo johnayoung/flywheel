@@ -144,6 +144,10 @@ pub fn user_compact_limit(codex_home: Option<&Path>) -> Option<u64> {
         .and_then(|limit| u64::try_from(limit).ok())
 }
 
+pub fn compacts_at(window: u64, limit: u64) -> u64 {
+    limit.min(window.saturating_mul(18) / 19)
+}
+
 pub fn compact_args(codex_home: Option<&Path>) -> Vec<String> {
     if user_compact_limit(codex_home).is_some() {
         return Vec::new();
@@ -427,6 +431,15 @@ mod tests {
         assert_eq!(user_compact_limit(Some(home.path())), Some(200_000));
         config("profile = \"x\"\n[profiles.x]\nmodel_auto_compact_token_limit = 9\n");
         assert_eq!(user_compact_limit(Some(home.path())), Some(9));
+    }
+
+    #[test]
+    fn codex_compacts_at_ninety_percent_of_the_raw_window_or_a_lower_limit() {
+        let reported = |raw: u64| raw * 95 / 100;
+        assert_eq!(compacts_at(reported(272_000), COMPACT_LIMIT), 244_800);
+        assert_eq!(compacts_at(reported(272_000), 200_000), 200_000);
+        assert_eq!(compacts_at(reported(500_000), COMPACT_LIMIT), 400_000);
+        assert_eq!(compacts_at(reported(500_000), 1_000_000), 450_000);
     }
 
     #[test]

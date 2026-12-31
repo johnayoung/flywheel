@@ -1385,3 +1385,83 @@ async fn codex_preserves_full_pasted_objectives_with_and_without_hooks() {
         .await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_past_hard_is_handed_off_before_it_compacts_itself() {
+    let mut hub = TestHub::start().await;
+    hub.claude("lead", None, json!({})).await;
+    let codex = fake_agent(&hub.root.join("bin"), "no-codex", &hub.root.join("log"));
+    let script = std::fs::read_to_string(&codex).unwrap();
+    let drawn = script.replacen('\n', "\nprintf '\\342\\200\\272 '\n", 1);
+    std::fs::write(&codex, drawn).unwrap();
+    let agent = started_as(&hub, "codex", "worker").await;
+    let env = agent.env(None).await;
+    let rollout = hub
+        .root
+        .join("codex-home/sessions/2026/12/31/rollout-2026-12-31T10-00-00-thr_full.jsonl");
+    let line = |kind: &str, payload: Value| json!({"timestamp": chrono::Utc::now().to_rfc3339(), "type": kind, "payload": payload});
+    let mut lines = vec![line("session_meta", json!({"id": "thr_full"}))];
+    lines.push(line(
+        "event_msg",
+        json!({"type": "task_started", "turn_id": "1"}),
+    ));
+    lines.push(line(
+        "response_item",
+        json!({"type": "function_call", "name": "update_plan", "call_id": "p1",
+               "arguments": json!({"plan": [{"step": "Build A", "status": "in_progress"}]}).to_string()}),
+    ));
+    lines.push(line(
+        "response_item",
+        json!({"type": "function_call_output", "call_id": "p1", "output": "ok"}),
+    ));
+    lines.push(line(
+        "event_msg",
+        json!({"type": "token_count", "info": {
+            "last_token_usage": {"input_tokens": 233_000, "total_tokens": 233_000},
+            "model_context_window": 258_400}}),
+    ));
+    lines.push(line(
+        "event_msg",
+        json!({"type": "task_complete", "turn_id": "1"}),
+    ));
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    support::write(&rollout, &text);
+    support::report(
+        &env,
+        "codex",
+        "notify",
+        json!({"type": "agent-turn-complete", "thread-id": "thr_full", "turn-id": "1",
+               "last-assistant-message": "done"}),
+    )
+    .await;
+    let warning =
+        format!("Context at 233k tokens (90%, past the hard threshold of 233k): {WARNED}");
+    hub.told(&agent, &warning).await;
+    agent.typed_has(&warning).await;
+    support::report(
+        &env,
+        "codex",
+        "UserPromptSubmit",
+        json!({"prompt": warning}),
+    )
+    .await;
+    delivered(&hub, &agent).await;
+    let turn = [
+        line("event_msg", json!({"type": "task_started", "turn_id": "2"})),
+        line(
+            "event_msg",
+            json!({"type": "task_complete", "turn_id": "2"}),
+        ),
+    ];
+    let more: String = turn.iter().map(|l| format!("{l}\n")).collect();
+    support::write(&rollout, &format!("{text}{more}"));
+    support::report(
+        &env,
+        "codex",
+        "notify",
+        json!({"type": "agent-turn-complete", "thread-id": "thr_full", "turn-id": "2",
+               "last-assistant-message": "saved"}),
+    )
+    .await;
+    handed_off(&hub, &agent, "worker-2").await;
+}

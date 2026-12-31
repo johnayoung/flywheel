@@ -327,7 +327,7 @@ impl Hub {
                 continue;
             };
             let window = match record.kind {
-                SessionKind::Codex => context.window.min(self.codex_compact_limit()),
+                SessionKind::Codex => self.codex_compacts_at(context.window),
                 SessionKind::Claude | SessionKind::Gemini | SessionKind::Shell => context.window,
             };
             let soft = effective_limit(config.soft_tokens, config.soft_pct, window);

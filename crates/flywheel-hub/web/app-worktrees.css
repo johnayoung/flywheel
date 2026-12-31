@@ -76,7 +76,7 @@
 @media (pointer: coarse), (max-width: 760px) {
   .session { min-height: 44px; }
   .session-actions .icon { min-width: 44px; min-height: 44px; }
-  .attn-finished, .fold-line { min-height: 44px; }
+  .attn-finished, .fold-line, .fold-close { min-height: 44px; }
   .session-actions .rename-action { display: none; }
 }
 

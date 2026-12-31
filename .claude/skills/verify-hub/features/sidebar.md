@@ -7,7 +7,7 @@ The left sidebar: a rail of tiles (Everything, one per workspace, New workspace,
 - `sb-everything`: `Everything` tile lists Needs you cards, `Moving`, and a folded `Resting` group (names inline when folded).
 - `sb-workspace`: a workspace tile scopes the list to it; the list title becomes its name with `N sessions`; clicking the picked tile again hides or shows the list (desktop only).
 - `sb-row`: a session row (`NAME, KIND, STATE`) attaches it; the active row has `aria-current`.
-- `sb-ended`: ended sessions fold into one `N ended` line with their names: under their lead while it is on the hub, else one line at the end of the list (in `Resting` in Everything). Click opens it; the attached one shows while it is folded; one the operator started stays a row.
+- `sb-ended`: ended sessions fold into one `N ended` line with their names: under their lead while it is on the hub, else one line at the end of the list (in `Resting` in Everything). Click opens it; the attached one shows while it is folded; one the operator started stays a row. `close all` at its right end (`Close all N ended sessions`) confirms once, then takes them off the hub; worktrees and branches stay, and one that asks or has a running companion is left.
 - `sb-filter`: `Filter sessions` box takes name words, `ws:WORKSPACE`, `is:STATE`; `Enter` attaches the first match, `Escape` clears.
 - `sb-tools`: rail tools `Search every session`, `Fleet board`, `Loops`, `Activity`, `Settings`, `More` (palette, fan-out, theme, alerts, relaunch all, machines, sharing, sign out).
 - `sb-empty`: no sessions shows `No sessions yet. start one`; nothing active shows `Nothing needs you. Nothing is moving.`

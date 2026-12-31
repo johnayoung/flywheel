@@ -541,7 +541,11 @@ body.list-hidden .side-list { display: none; }
 .sessions.kids { margin: 0 0 .15rem 1.45rem; border-left: 1px solid var(--rule-2); }
 .sessions.kids .session { padding-left: .6rem; }
 .sessions.kids .session.active::before { left: -1px; }
+.session-fold { display: flex; align-items: stretch; }
+.session-fold > .fold-close { flex: none; padding: 0 .7rem; font-size: 10.5px; color: var(--ink-3); }
+.session-fold > .fold-close:hover, .session-fold > .fold-close:focus-visible { color: var(--signal); }
 .fold-line {
+  flex: 1;
   display: flex;
   align-items: center;
   gap: .5rem;

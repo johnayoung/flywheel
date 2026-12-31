@@ -135,6 +135,57 @@ async function closeSession(id) {
   }
 }
 
+function closableEnded(sessions) {
+  const asking = attention.shownIds();
+  return sessions.filter((s) => endedSession(s) && !asking.has(s.id) && !state.closing.has(s.id)
+    && !state.sessions.some((c) => (c.companion_of === s.id || c.review_of === s.id) && !endedSession(c)));
+}
+
+async function closeEnded(ids) {
+  const { plural } = window.FwHubFmt;
+  const current = () => closableEnded(ids.map(sessionById).filter(Boolean));
+  const listed = current();
+  if (!listed.length) return;
+  const unlanded = listed.filter((s) => s.ended && s.ended.dirty).length;
+  const ok = await confirmDialog({
+    kicker: "close ended sessions",
+    title: `Close ${plural(listed.length, "ended session")}?`,
+    body: [
+      `${listed.length === 1 ? "It leaves" : "They leave"} the hub: scrollback and scratch files are deleted.`,
+      "Worktrees, branches and artifacts stay on disk.",
+      unlanded ? `\n\n${unlanded} left work that had not landed. It stays in its folder and branch.` : "",
+    ].filter(Boolean).join(" "),
+    ok: listed.length === 1 ? "Close" : `Close ${listed.length}`,
+  });
+  if (!ok) return;
+  const closing = current().map((s) => s.id);
+  closing.forEach((id) => state.closing.add(id));
+  render();
+  let closed = 0;
+  const failed = [];
+  try {
+    for (const id of closing) {
+      const session = sessionById(id);
+      if (session && !endedSession(session)) continue;
+      try {
+        await api("DELETE", `/api/sessions/${id}`);
+        closed += 1;
+      } catch (error) {
+        if (error.status === 404) closed += 1;
+        else failed.push(`${session ? session.name : id}: ${error.message}`);
+      }
+    }
+    await refresh().catch(() => {});
+  } finally {
+    closing.forEach((id) => state.closing.delete(id));
+    render();
+  }
+  commands.toast(
+    [`Closed ${plural(closed, "ended session")}`, failed.length ? `${failed.length} not closed (${failed[0]})` : ""].filter(Boolean).join("; "),
+    failed.length ? { timeout: 9000, tone: "bad" } : {},
+  );
+}
+
 async function renameSession(id, name, refocus) {
   state.renaming = null;
   const session = sessionById(id);
@@ -685,12 +736,27 @@ function families(sessions) {
 
 const endedSession = (s) => s.state !== "running";
 
-const foldLine = (id, dot, label, names, title, onclick) =>
+const foldLine = (id, dot, label, names, title, onclick, action = null) =>
   el("li", { className: "session-fold", dataset: { id } },
     el("button", { type: "button", className: "fold-line", title, onclick },
       el("span", { className: `dot ${dot}`, "aria-hidden": "true" }),
       el("b", { textContent: label }),
-      el("span", { className: "fold-names", textContent: names })));
+      el("span", { className: "fold-names", textContent: names })),
+    action);
+
+function closeEndedButton(ended) {
+  const closable = closableEnded(ended);
+  if (!closable.length) return null;
+  const all = closable.length > 1;
+  return el("button", {
+    type: "button",
+    className: "text-btn fold-close",
+    textContent: all ? "close all" : "close",
+    title: "Take these ended sessions off the hub; their worktrees and branches stay",
+    "aria-label": all ? `Close all ${closable.length} ended sessions` : `Close ended session ${closable[0].name}`,
+    onclick: () => closeEnded(closable.map((s) => s.id)),
+  });
+}
 
 const kidList = (id, rows) =>
   el("li", { className: "session-kids", dataset: { id: `kids:${id}` } }, el("ul", { className: "sessions kids" }, rows));
@@ -720,7 +786,7 @@ function leadGoneRows(gone, scope) {
   const shown = open ? gone : gone.filter((s) => s.id === state.attached);
   const names = open ? "" : gone.filter((s) => s.id !== state.attached).map((s) => s.name).join(", ");
   const rows = [foldLine(`ended:${key}`, "stopped", `${gone.length} ended`, names,
-    open ? "Fold the ended sessions whose lead left the hub" : "Show the ended sessions whose lead left the hub", () => toggleEnded(key))];
+    open ? "Fold the ended sessions whose lead left the hub" : "Show the ended sessions whose lead left the hub", () => toggleEnded(key), closeEndedButton(gone))];
   if (shown.length) rows.push(kidList(key, shown.map((s) => renderSession(s, { child: true }))));
   return rows;
 }
@@ -739,7 +805,7 @@ function familyRows({ root, kids }, needs = new Set()) {
   }
   if (ended.length) {
     inner.push(foldLine(`ended:${root.id}`, "stopped", `${ended.length} ended`, open ? "" : ended.map((k) => k.name).join(", "),
-      open ? "Fold the ended sessions" : "Show the ended sessions", () => toggleEnded(root.id)));
+      open ? "Fold the ended sessions" : "Show the ended sessions", () => toggleEnded(root.id), closeEndedButton(ended)));
     if (open) inner.push(...ended.map((k) => renderSession(k, { child: true })));
   }
   if (inner.length) {

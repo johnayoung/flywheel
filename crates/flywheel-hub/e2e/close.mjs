@@ -236,6 +236,44 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   const fits = await fold.evaluate((l) => ({ height: l.getBoundingClientRect().height, over: l.scrollWidth > l.clientWidth }));
   check(fits.height >= 44 && fits.height < 60 && !fits.over, `phone: the line is one row a finger can hit (${JSON.stringify(fits)})`);
+  const closeAll = page.getByRole("button", { name: "Close all 2 ended sessions" });
+  const target = await closeAll.evaluate((b) => ({ height: b.getBoundingClientRect().height, right: b.getBoundingClientRect().right, side: document.querySelector("#sidebar").getBoundingClientRect().right }));
+  check(target.height >= 44 && target.right <= target.side, `phone: Close all fits beside it (${JSON.stringify(target)})`);
+  await page.setViewportSize({ width: 1440, height: 900 });
+
+  const boss = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "boss", cols: 100, rows: 30 });
+  await api("PUT", `/api/sessions/${boss.id}/start-policy`, { policy: "allowed" });
+  const under = {};
+  for (const name of ["kid-a", "kid-b", "kid-live"]) {
+    under[name] = await api("POST", "/api/sessions", {
+      workspace_id: ws.id, kind: "claude", name, opened_by: boss.id, cols: 100, rows: 30,
+      ...(name === "kid-a" ? { worktree: { task: "kid-a" } } : {}),
+    });
+  }
+  const kept = under["kid-a"].worktree.path;
+  fs.writeFileSync(path.join(kept, "draft.md"), "unsaved");
+  for (const name of ["kid-a", "kid-b"]) {
+    await api("POST", `/api/sessions/${under[name].id}/kill`);
+    await until(`${name} exits`, async () => (await api("GET", `/api/sessions/${under[name].id}`)).state === "exited");
+  }
+  await page.evaluate((id) => pickScope(id), ws.id);
+  const closeKids = page.locator(`#workspaces .session-fold[data-id="ended:${boss.id}"] .fold-close`);
+  await page.waitForFunction((id) => /^2 ended/.test(document.querySelector(`#workspaces .session-fold[data-id="ended:${id}"]`)?.textContent || ""), boss.id, { timeout: SETTLE_MS });
+  await page.screenshot({ path: path.join(out, "close-all-line.png") });
+  await closeKids.click();
+  await page.waitForSelector("#dlg-confirm[open]", { timeout: SETTLE_MS });
+  await page.screenshot({ path: path.join(out, "close-all-confirm.png") });
+  await page.click("#dlg-confirm button[value=cancel]");
+  check((await api("GET", `/api/sessions/${under["kid-a"].id}`)).state === "exited", "Close all cancelled: nothing is closed");
+  await closeKids.click();
+  await page.click("#confirm-ok");
+  await page.waitForFunction((ids) => ids.every((id) => !sessionById(id)), [under["kid-a"].id, under["kid-b"].id], { timeout: SETTLE_MS });
+  await page.locator(".toast", { hasText: "Closed 2 ended sessions" }).waitFor({ timeout: SETTLE_MS });
+  await page.screenshot({ path: path.join(out, "close-all-done.png") });
+  const left = (await api("GET", "/api/sessions")).sessions.map((s) => s.id);
+  check(!left.includes(under["kid-a"].id) && !left.includes(under["kid-b"].id), "Close all takes the lead's ended workers off the hub");
+  check([boss.id, under["kid-live"].id, mine.id, ...gone].every((id) => left.includes(id)), "and nothing else: the lead, its running worker and other ended sessions stay");
+  check(fs.existsSync(path.join(kept, "draft.md")), "a closed worker's worktree and unsaved work stay on disk");
 } catch (error) {
   console.error(error);
   failures.push(String(error));

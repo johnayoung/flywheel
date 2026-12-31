@@ -1518,6 +1518,15 @@ async fn past_hard_the_handoff_goes_before_queued_messages_and_passes_them_on() 
     worker
         .hook("UserPromptSubmit", json!({"prompt": "saving"}))
         .await;
+    support::eventually_async("the warning delivered", WAIT, async || {
+        let queue = hub.queue(&worker.id).await;
+        if queue["pending"] == 0 {
+            Ok(())
+        } else {
+            Err(queue)
+        }
+    })
+    .await;
     for text in ["Also check the docs.", "Then the changelog."] {
         send(text).await;
     }
@@ -1547,6 +1556,7 @@ async fn warned_lead_and_busy_worker(hub: &mut TestHub) -> (Agent, Agent) {
     hub.told(&lead, WARNED).await;
     lead.hook("Stop", json!({})).await;
     lead.typed_has(WARNED).await;
+    delivered(hub, &lead).await;
     lead.hook("UserPromptSubmit", json!({"prompt": "saving"}))
         .await;
     (lead, worker)
@@ -1591,4 +1601,41 @@ async fn a_leads_closing_question_keeps_it_then_its_successor_gets_the_workers_r
         .hook("Stop", json!({"last_assistant_message": report}))
         .await;
     next.typed_has(report).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_queue_keeps_its_session_past_hard_until_it_is_resumed() {
+    let mut hub = pinned(None).await;
+    let (lead, _worker) = warned_lead_and_busy_worker(&mut hub).await;
+    let queue = format!("/api/sessions/{}/queue", lead.id);
+    hub.post(&format!("{queue}/pause"), json!({})).await;
+    hub.post(&queue, json!({"text": "Held by the operator."}))
+        .await;
+    lead.hook("Stop", json!({})).await;
+    kept(&hub, &lead, "lead-2").await;
+    assert!(!lead.typed().contains("Held by the operator."));
+
+    hub.post(&format!("{queue}/resume"), json!({})).await;
+    let next = hub.agent(&handed_off(&hub, &lead, "lead-2").await);
+    next.env(None).await;
+    next.turn().await;
+    next.typed_has("Held by the operator.").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_auto_handoff_turned_off_past_hard_queued_messages_arrive() {
+    let mut hub = pinned(None).await;
+    let (lead, worker) = warned_lead_and_busy_worker(&mut hub).await;
+    worker
+        .ok(
+            "message_session",
+            json!({"to": "lead", "text": "The API changed."}),
+        )
+        .await;
+    let mut tunables = hub.hub.tunables();
+    tunables.handoff.auto = false;
+    hub.hub.set_tunables(tunables);
+    lead.hook("Stop", json!({})).await;
+    lead.typed_has("The API changed.").await;
+    kept(&hub, &lead, "lead-2").await;
 }

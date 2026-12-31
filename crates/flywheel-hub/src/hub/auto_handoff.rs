@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const NAME_CHARS: usize = 90;
+const DUE_FRESH: std::time::Duration = std::time::Duration::from_secs(5);
 const WARNING_HEAD: &str = "From the flywheel hub: Context at ";
 
 #[derive(Debug, Default)]
@@ -20,6 +21,7 @@ pub(crate) struct AutoHandoffs {
     warned: HashSet<String>,
     tried: HashSet<String>,
     due: HashSet<String>,
+    due_at: Option<std::time::Instant>,
     marks: HashMap<String, Mark>,
     since: Option<i64>,
 }
@@ -46,6 +48,12 @@ impl AutoHandoffs {
         self.warned.retain(|id| live.contains(id));
         self.tried.retain(|id| live.contains(id));
         self.marks.retain(|id, _| live.contains(id));
+    }
+
+    fn is_due(&self, id: &str, now: std::time::Instant) -> bool {
+        self.due_at
+            .is_some_and(|at| now.duration_since(at) < DUE_FRESH)
+            && self.due.contains(id)
     }
 
     fn under(&mut self, id: &str) {
@@ -385,11 +393,14 @@ impl Hub {
                 }
             }
         }
-        self.auto_handoffs().due = due;
+        let mut state = self.auto_handoffs();
+        state.due = due;
+        state.due_at = Some(std::time::Instant::now());
     }
 
     pub(crate) fn handoff_goes_first(&self, record: &SessionRecord) -> bool {
-        self.auto_handoffs().due.contains(&record.id)
+        self.auto_handoffs()
+            .is_due(&record.id, std::time::Instant::now())
             && self
                 .telemetry()
                 .detail(None, &record.id)
@@ -451,13 +462,20 @@ impl Hub {
     fn waits_for_queue(&self, record: &SessionRecord, threshold: Threshold) -> bool {
         match threshold {
             Threshold::Soft => self.has_pending_message(record),
-            Threshold::Hard => self.store().queue(&record.id).is_some_and(|q| {
-                q.items.iter().any(|i| match i.state {
-                    ItemState::Sending { .. } => true,
-                    ItemState::Pending => i.from.is_none() && i.text.starts_with(WARNING_HEAD),
-                    _ => false,
+            Threshold::Hard => {
+                let queue = self.store().queue(&record.id).cloned();
+                queue.is_some_and(|q| {
+                    q.items.iter().any(|i| match i.state {
+                        ItemState::Sending { .. } => true,
+                        ItemState::Pending => {
+                            q.paused
+                                || (i.from.is_none() && i.text.starts_with(WARNING_HEAD))
+                                || self.queue_runtime().is_editing(&i.id)
+                        }
+                        _ => false,
+                    })
                 })
-            }),
+            }
         }
     }
 
@@ -597,6 +615,19 @@ mod tests {
             .filter(|tick| state.check_due(start + std::time::Duration::from_millis(tick * 250)))
             .count();
         assert_eq!(checks, 4);
+    }
+
+    #[test]
+    fn a_due_handoff_holds_the_queue_only_while_the_check_keeps_running() {
+        let start = std::time::Instant::now();
+        let state = AutoHandoffs {
+            due: HashSet::from(["s".to_owned()]),
+            due_at: Some(start),
+            ..AutoHandoffs::default()
+        };
+        assert!(state.is_due("s", start + DUE_FRESH / 2));
+        assert!(!state.is_due("other", start));
+        assert!(!state.is_due("s", start + DUE_FRESH));
     }
 
     #[test]

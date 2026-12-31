@@ -31,7 +31,7 @@ Routes, WebSockets, plugins; [every mounted route](#route-index) and the event l
 | Method | Path | |
 |---|---|---|
 | GET/POST | `/api/sessions[?workspace_id=&label=]` | list / create `{"workspace_id","folder"?,"kind"?,"command"?:[argv],"worktree"?:{"task","base"?},"prompt"?,"labels"?,"build_budget"?:false,...}`; an agent's start under `ask`: 202 `{"waiting","opened_by"}` |
-| GET / PATCH / DELETE | `/api/sessions/{id}` | PATCH `{"name"}`; DELETE kills, forgets (204; `?remove_worktree=true[&force=true]`) |
+| GET / PATCH / DELETE | `/api/sessions/{id}` | PATCH `{"name"}`; DELETE kills, forgets (204; `?remove_worktree=true[&force=true]`; `?if_ended=true`: 409 unless over) |
 | POST | `/api/sessions/{id}/kill` | 202: SIGHUP (3 s: SIGKILL), kept |
 | GET | `/api/sessions/{id}/checklist` | close checklist |
 | POST | `/api/sessions/{id}/close` | `{"worktree"?,"build"?,"report"?,"dry_run"?}`; 409 not at rest; `dropped`: left the hub |

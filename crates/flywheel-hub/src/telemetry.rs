@@ -173,7 +173,7 @@ impl Telemetry {
         let last = {
             let key = (self.inner.host.clone(), session.to_owned());
             let mut live = lock(&self.inner.live);
-            self.inner.state_in(&mut live, &key).last_ts
+            self.inner.state_in(&mut live, &key).log_read_to()
         };
         self.record(
             session,

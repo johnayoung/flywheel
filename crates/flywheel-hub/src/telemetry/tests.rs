@@ -526,6 +526,37 @@ fn a_codex_rollout_reads_as_the_same_events() {
 }
 
 #[test]
+fn a_log_read_after_a_hub_event_counts_but_older_history_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let telemetry = Telemetry::open(dir.path(), HOST).unwrap();
+    let hub_event = |ts: i64| {
+        let what = What::Hub {
+            event: "status".to_owned(),
+            data: json!({}),
+        };
+        telemetry.record("cx", vec![Draft::new(ts, what)]);
+    };
+    let reading = |ts: i64, used: u64| {
+        let what = What::ContextUsage {
+            used,
+            window: 258_400,
+            exact: true,
+        };
+        telemetry.record_log("cx", vec![Draft::new(ts, what)]);
+        let context = telemetry.snapshot("cx").unwrap().context;
+        context.map(|c| c.used)
+    };
+    let start = now_ms() - 60_000;
+    hub_event(start);
+    assert_eq!(reading(start - 1, 9), None, "a resumed thread's history");
+    hub_event(start + 50);
+    assert_eq!(reading(start + 10, 100), Some(100));
+    hub_event(start + 90);
+    assert_eq!(reading(start + 9, 50), Some(100), "read before");
+    assert_eq!(reading(start + 60, 200), Some(200));
+}
+
+#[test]
 fn state_survives_a_restart_and_the_log_continues_its_numbering() {
     let dir = tempfile::tempdir().unwrap();
     let start = now_ms() - 60_000;

@@ -278,6 +278,8 @@ pub struct SessionState {
     labels: crate::labels::Labels,
     #[serde(default = "observed")]
     observed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_ts: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hooked: bool,
 }
@@ -402,6 +404,14 @@ impl SessionState {
         }
     }
 
+    pub fn log_read_to(&self) -> i64 {
+        match self.observed_ts {
+            Some(at) => at.max(self.started.unwrap_or(at)),
+            None if self.observed => self.last_ts,
+            None => self.started.unwrap_or(self.last_ts),
+        }
+    }
+
     pub fn unchanged(&self, what: &What, ts: i64) -> bool {
         match what {
             What::ContextUsage { used, window, .. } => self
@@ -462,6 +472,7 @@ impl SessionState {
         let ts = event.ts;
         if !event.what.is_hub_record() {
             self.observed = true;
+            self.observed_ts = self.observed_ts.max(Some(ts));
         }
         self.seq = self.seq.max(event.seq);
         self.last_ts = self.last_ts.max(ts);

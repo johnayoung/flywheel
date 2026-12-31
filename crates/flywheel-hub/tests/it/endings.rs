@@ -4635,6 +4635,56 @@ async fn typed_answers_are_formatted_by_the_hub_and_reach_the_asker() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_sent_again_while_it_waits_is_queued_once() {
+    let mut hub = TestHub::start().await;
+    let asker = hub.claude("repeats", None, json!({})).await;
+    asker
+        .hook("UserPromptSubmit", json!({"prompt": "set up"}))
+        .await;
+    let ask = json!({"tool_name": "mcp__flywheel__ask_operator", "tool_use_id": "tu1",
+        "tool_input": {"kind": "answer", "text": "Open the tunnel?",
+            "questions": [{"theme": "Access", "text": "Open it?", "type": "confirm",
+                           "recommended": "yes"}]}});
+    asker.hook("PreToolUse", ask.clone()).await;
+    asker.hook("PostToolUse", ask).await;
+    asker
+        .hook("Stop", json!({"last_assistant_message": "Asked."}))
+        .await;
+    support::eventually_async("the ask", WAIT, async || {
+        hub.session(&asker.id).await["agent"]["state"] == "asking"
+    })
+    .await;
+    let queue = format!("/api/sessions/{}/queue", asker.id);
+    hub.post(&format!("{queue}/pause"), json!({})).await;
+    let path = format!("/api/sessions/{}/answer", asker.id);
+    let first = hub.post(&path, json!({"answers": [{"yes": true}]})).await;
+    assert_eq!(first["results"][0]["result"], "queued", "{first}");
+    let again = hub.post(&path, json!({"answers": [{"yes": true}]})).await;
+    assert_eq!(
+        again["results"][0]["item"], first["results"][0]["item"],
+        "{again}"
+    );
+    let held = hub
+        .post(
+            "/api/holds/answer",
+            json!({"holds": [first["hold"]], "answer": first["text"]}),
+        )
+        .await;
+    assert_eq!(held["results"][0]["said"], "queued", "{held}");
+    let pending = async || {
+        let (_, view) = hub.call(reqwest::Method::GET, &queue, None).await;
+        view["pending"].clone()
+    };
+    assert_eq!(pending().await, 1);
+    let changed = hub.post(&path, json!({"answers": [{"yes": false}]})).await;
+    assert_ne!(
+        changed["results"][0]["item"], first["results"][0]["item"],
+        "{changed}"
+    );
+    assert_eq!(pending().await, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_asking_the_operator_is_relaunched_only_once_answered() {
     let mut hub = TestHub::start().await;
     let asker = hub.claude("asker", None, json!({})).await;

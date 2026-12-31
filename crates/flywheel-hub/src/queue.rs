@@ -333,6 +333,15 @@ impl SessionQueue {
         self.items.iter().filter(|i| !i.is_delivered())
     }
 
+    pub(crate) fn waiting_answer(&self, text: &str, since: i64) -> Option<&QueueItem> {
+        self.waiting().find(|i| {
+            i.from.is_none()
+                && i.watch.is_none()
+                && i.added_at.timestamp_millis() >= since
+                && i.text == text
+        })
+    }
+
     pub fn pending_count(&self) -> usize {
         self.waiting().count()
     }

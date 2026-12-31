@@ -553,6 +553,7 @@ impl Hub {
             targets: vec![record.id.clone()],
             text: text.clone(),
             into_turn: ask.live,
+            ask_since: Some(ask.since),
             ..crate::broadcast::BroadcastRequest::default()
         })?;
         let mut body = serde_json::to_value(&sent).unwrap_or_default();
@@ -712,7 +713,7 @@ impl Hub {
                         .snapshot(session)
                         .and_then(|snap| snap.ask)
                         .is_some_and(|ask| ask.live);
-                    self.send_or_queue_from(session, answer, None, live)
+                    self.send_or_queue_answer(session, answer, current.since, live)
                         .map(|delivery| match delivery {
                             crate::queue::Delivery::Pasted { .. } => "sent".to_owned(),
                             crate::queue::Delivery::Queued { .. } => "queued".to_owned(),

@@ -511,7 +511,9 @@ fn is_watch_line(line: &str) -> bool {
     let id: String = rest.chars().take(7).collect();
     id.len() == 7
         && id.chars().all(|c| c.is_ascii_hexdigit())
-        && (rest[7..].starts_with(" on `") || rest[7..].starts_with(", "))
+        && [" on `", ", ", ": the hub ran `"]
+            .iter()
+            .any(|form| rest[7..].starts_with(form))
 }
 
 #[cfg(test)]
@@ -685,6 +687,7 @@ mod tests {
         for relayed in [
             "<pasted_content id=\"a405\">\nA worker you lead changed state: read its report.\n\n[watch wbda3dfb on `children=abc state=done`] 1 event (cursor 1 .. 2):\n- 18:49 w turn.finished -> done\n</pasted_content id=\"a405\">",
             "check the deploy\n\n[watch wabcdef0, every 6h] due a, b",
+            "check the suite\n\n[watch wabcdef0: the hub ran `make test` in /repo every 1m (on pass)]\nexit 0",
             "From the flywheel hub: the operator approved your end request e1.",
             "<task-notification>\n<task-id>b6zgr6quo</task-id>\n<status>completed</status>",
             "<agent-message from=\"afb7c367d4611e1a2\">\n[Subagent hand-back] report",

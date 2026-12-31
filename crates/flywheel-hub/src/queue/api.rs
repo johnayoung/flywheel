@@ -749,6 +749,32 @@ impl Hub {
         self.send_or_queue_held(&record, text, from, priority, None, turn)
     }
 
+    pub(crate) fn send_or_queue_answer(
+        &self,
+        id: &str,
+        text: &str,
+        since: i64,
+        priority: bool,
+    ) -> Result<Delivery, HubError> {
+        let record = self.queue_record(id)?;
+        Self::refuse_if_ending(&record)?;
+        let answer = validate_text(text)?;
+        let runtime = self.queue_runtime();
+        let turn = runtime.paste_turn();
+        let repeat = self.store().queue(id).and_then(|queue| {
+            let item = queue.waiting_answer(&answer, since)?;
+            Some((item.id.clone(), queue.pending_count()))
+        });
+        if let Some((item, pending)) = repeat {
+            let why = format!(
+                "the same answer already waits in its queue ({}); not added again",
+                &item[..item.len().min(8)]
+            );
+            return Ok(Delivery::Queued { item, why, pending });
+        }
+        self.send_or_queue_held(&record, &answer, None, priority, None, turn)
+    }
+
     fn send_or_queue_held(
         &self,
         record: &SessionRecord,

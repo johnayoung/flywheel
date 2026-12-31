@@ -456,7 +456,7 @@ async fn no_handoff_while_a_queued_message_is_being_delivered() {
     let worker = hub.claude("worker", None, json!({})).await;
     lead.turn().await;
     progress_turn(&worker, steps("in_progress", "pending")).await;
-    over(&worker, 90.0).await;
+    over(&worker, 55.0).await;
     hub.told(&worker, WARNED).await;
     worker.hook("Stop", json!({})).await;
     worker.typed_has(WARNED).await;
@@ -474,7 +474,7 @@ async fn no_handoff_while_a_queued_message_is_being_delivered() {
     worker.typed_has("Also check the docs.").await;
     kept(&hub, &worker, "worker-2").await;
 
-    worker.turn().await;
+    progress_turn(&worker, steps("completed", "in_progress")).await;
     handed_off(&hub, &worker, "worker-2").await;
 }
 
@@ -1489,4 +1489,106 @@ async fn a_lead_past_hard_is_handed_off_while_its_worker_works() {
         .ok("session_status", json!({"to": "w1"}))
         .await;
     assert!(status.contains("lead-2"), "{status}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn past_hard_the_handoff_goes_before_queued_messages_and_passes_them_on() {
+    let mut hub = pinned(None).await;
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", None, json!({})).await;
+    lead.turn().await;
+    let send = async |text: &str| {
+        lead.ok("message_session", json!({"to": "worker", "text": text}))
+            .await;
+    };
+    progress_turn(&worker, steps("in_progress", "pending")).await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    send("Queued before the warning.").await;
+    context(&worker, 90.0).await;
+    hub.told(&worker, WARNED).await;
+    worker.hook("Stop", json!({})).await;
+    worker.typed_has("Queued before the warning.").await;
+    assert!(!worker.typed().contains(WARNED), "{}", worker.typed());
+    worker.turn().await;
+    worker.typed_has(WARNED).await;
+
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "saving"}))
+        .await;
+    for text in ["Also check the docs.", "Then the changelog."] {
+        send(text).await;
+    }
+    worker.hook("Stop", json!({})).await;
+    let next = hub.agent(&handed_off(&hub, &worker, "worker-2").await);
+    assert!(
+        !worker.typed().contains("Also check the docs."),
+        "{}",
+        worker.typed()
+    );
+    next.env(None).await;
+    next.turn().await;
+    next.typed_has("Also check the docs.").await;
+    next.turn().await;
+    next.typed_has("Then the changelog.").await;
+}
+
+async fn warned_lead_and_busy_worker(hub: &mut TestHub) -> (Agent, Agent) {
+    let lead = hub.claude("lead", None, json!({})).await;
+    hub.policy(&lead, "allowed").await;
+    let worker = hub.claude("worker", Some(&lead), json!({})).await;
+    lead.turn().await;
+    worker
+        .hook("UserPromptSubmit", json!({"prompt": "work"}))
+        .await;
+    over(&lead, 90.0).await;
+    hub.told(&lead, WARNED).await;
+    lead.hook("Stop", json!({})).await;
+    lead.typed_has(WARNED).await;
+    lead.hook("UserPromptSubmit", json!({"prompt": "saving"}))
+        .await;
+    (lead, worker)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leads_own_background_command_keeps_it_and_its_messages_still_arrive() {
+    let mut hub = pinned(None).await;
+    let (lead, worker) = warned_lead_and_busy_worker(&mut hub).await;
+    let input = json!({"command": "cargo test", "run_in_background": true});
+    let mut call = json!({"tool_name": "Bash", "tool_use_id": "t1", "tool_input": input});
+    lead.hook("PreToolUse", call.clone()).await;
+    call["tool_response"] = json!({"stdout": "", "stderr": "", "interrupted": false,
+                                   "backgroundTaskId": "bash1"});
+    lead.hook("PostToolUse", call).await;
+    worker
+        .ok(
+            "message_session",
+            json!({"to": "lead", "text": "The API changed."}),
+        )
+        .await;
+    lead.hook("Stop", json!({})).await;
+    lead.typed_has("The API changed.").await;
+    kept(&hub, &lead, "lead-2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leads_closing_question_keeps_it_then_its_successor_gets_the_workers_report() {
+    let mut hub = pinned(None).await;
+    let (lead, worker) = warned_lead_and_busy_worker(&mut hub).await;
+    let question = "Two options remain. Which one do you want?";
+    lead.hook("Stop", json!({"last_assistant_message": question}))
+        .await;
+    kept(&hub, &lead, "lead-2").await;
+    lead.turn().await;
+    let next = hub.agent(&handed_off(&hub, &lead, "lead-2").await);
+    assert_eq!(hub.session(&worker.id).await["owner"], next.id.as_str());
+    next.env(None).await;
+    next.turn().await;
+    let report = "Outcome: done, branch worker at abc.";
+    worker
+        .hook("Stop", json!({"last_assistant_message": report}))
+        .await;
+    next.typed_has(report).await;
 }

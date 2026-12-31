@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const NAME_CHARS: usize = 90;
+const WARNING_HEAD: &str = "From the flywheel hub: Context at ";
 
 #[derive(Debug, Default)]
 pub(crate) struct AutoHandoffs {
@@ -18,6 +19,7 @@ pub(crate) struct AutoHandoffs {
     checked: Option<std::time::Instant>,
     warned: HashSet<String>,
     tried: HashSet<String>,
+    due: HashSet<String>,
     marks: HashMap<String, Mark>,
     since: Option<i64>,
 }
@@ -279,13 +281,16 @@ impl Hub {
         self.check_successors();
         let config = self.tunables().handoff;
         if !config.auto {
-            self.auto_handoffs().since = None;
+            let mut state = self.auto_handoffs();
+            state.since = None;
+            state.due.clear();
             return;
         }
         let since = *self.auto_handoffs().since.get_or_insert_with(now_ms);
         let spared = match self.specs.open_spec_sessions() {
             Ok(spared) => spared,
             Err(e) => {
+                self.auto_handoffs().due.clear();
                 eprintln!("fw hub: auto handoff: skipped, open specs unreadable: {e}");
                 return;
             }
@@ -317,6 +322,7 @@ impl Hub {
             (live, candidates)
         };
         self.auto_handoffs().retain(&live);
+        let mut due = HashSet::new();
         for record in candidates {
             let Some(context) = self
                 .telemetry()
@@ -365,6 +371,9 @@ impl Hub {
                 continue;
             }
             if !self.at_boundary(&record, threshold, &detail) {
+                if threshold == Threshold::Hard {
+                    due.insert(record.id);
+                }
                 continue;
             }
             self.auto_handoffs().tried.insert(record.id.clone());
@@ -376,6 +385,15 @@ impl Hub {
                 }
             }
         }
+        self.auto_handoffs().due = due;
+    }
+
+    pub(crate) fn handoff_goes_first(&self, record: &SessionRecord) -> bool {
+        self.auto_handoffs().due.contains(&record.id)
+            && self
+                .telemetry()
+                .detail(None, &record.id)
+                .is_some_and(|detail| self.at_boundary(record, Threshold::Hard, &detail))
     }
 
     fn lead_alive(&self, record: &SessionRecord) -> bool {
@@ -411,7 +429,7 @@ impl Hub {
         self.tell(
             &record.id,
             &format!(
-                "From the flywheel hub: Context at {} tokens ({}%, past the {} threshold of {}): \
+                "{WARNING_HEAD}{} tokens ({}%, past the {} threshold of {}): \
                  save_state now if your state changed; the hub hands you off at your next \
                  boundary.",
                 kilo(auto.used),
@@ -430,9 +448,22 @@ impl Hub {
         })
     }
 
+    fn waits_for_queue(&self, record: &SessionRecord, threshold: Threshold) -> bool {
+        match threshold {
+            Threshold::Soft => self.has_pending_message(record),
+            Threshold::Hard => self.store().queue(&record.id).is_some_and(|q| {
+                q.items.iter().any(|i| match i.state {
+                    ItemState::Sending { .. } => true,
+                    ItemState::Pending => i.from.is_none() && i.text.starts_with(WARNING_HEAD),
+                    _ => false,
+                })
+            }),
+        }
+    }
+
     fn at_boundary(&self, record: &SessionRecord, threshold: Threshold, detail: &Detail) -> bool {
         if detail.snapshot.ask.is_some()
-            || self.has_pending_message(record)
+            || self.waits_for_queue(record, threshold)
             || self
                 .at_rest_with_status(record, true, self.own_status(&record.id))
                 .is_err()

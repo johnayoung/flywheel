@@ -243,6 +243,7 @@ impl Hub {
                     let item = queue.head().map(|i| i.id.clone());
                     self.stall_queue(&record.id, &reason, item.as_deref());
                 }
+                Decision::Deliver(_) if self.handoff_goes_first(&record) => {}
                 Decision::Deliver(item) => self.deliver(&record.id, &item),
             }
         }

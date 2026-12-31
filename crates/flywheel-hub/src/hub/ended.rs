@@ -542,6 +542,50 @@ mod tests {
     }
 
     #[test]
+    fn closing_an_ended_session_refuses_what_runs_or_waits_on_the_operator() {
+        let rig = Rig::new();
+        let worktree = rig.worktree("feat");
+        let over = rig.worker(Some(&worktree), |_| {});
+        let handoff = rig.worker(None, |r| {
+            r.handoffs = vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "h1",
+                    "prompt": "go on",
+                    "created_at": chrono::Utc::now(),
+                }))
+                .unwrap(),
+            ];
+        });
+        let relaunched = rig.worker(None, |_| {});
+        rig.hub
+            .store()
+            .update_session(&relaunched, |r| r.state = SessionState::Running)
+            .unwrap();
+        let author = rig.worker(None, |_| {});
+        let companion = rig.worker(None, |r| {
+            r.companion_of = Some(author.clone());
+            r.state = SessionState::Running;
+        });
+        for (id, why) in [
+            (&handoff, "handoff"),
+            (&relaunched, "runs"),
+            (&author, "runs"),
+        ] {
+            let refused = rig.hub.remove_ended_session(id).unwrap_err().to_string();
+            assert!(refused.contains(why), "{refused}");
+            assert!(rig.on_hub(id));
+        }
+        assert!(rig.on_hub(&companion));
+        assert_eq!(
+            rig.hub.remove_ended_session(&over).unwrap().removed,
+            [over.as_str()]
+        );
+        assert!(!rig.on_hub(&over));
+        assert!(worktree.path.join("feat").exists(), "only the record goes");
+        rig.done();
+    }
+
+    #[test]
     fn a_session_relaunched_after_it_was_judged_is_not_dropped() {
         let rig = Rig::new();
         let id = rig.worker(None, |_| {});

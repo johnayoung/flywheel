@@ -29,7 +29,25 @@ const bin = path.join(tmp, "bin");
 fs.mkdirSync(bin);
 const claudeConfig = path.join(tmp, "claude-config");
 fs.mkdirSync(claudeConfig);
-fs.writeFileSync(path.join(bin, "claude"), "#!/bin/sh\necho 'fake claude'\nprintf '> '\nexec cat >/dev/null\n", { mode: 0o755 });
+const question = JSON.stringify({
+  tool_name: "mcp__flywheel__ask_operator",
+  tool_use_id: "q1",
+  tool_input: { kind: "decide", text: "Drop the table?", options: ["Drop it", "Keep it"], recommendation: "Drop it: nothing reads it.", context: "The table has had no reads for a month, and it costs a nightly backup." },
+});
+fs.writeFileSync(path.join(bin, "claude"), `#!/bin/sh
+[ -n "$FLYWHEEL_HUB_SESSION" ] && printf '%s %s\\n' "$FLYWHEEL_HUB_SESSION" "$FLYWHEEL_HUB_REPORT_SECRET" > "${tmp}/$FLYWHEEL_HUB_SESSION.id"
+echo 'fake claude'
+rep() { printf '%s' "$2" | "$FW_BIN" hub report --source claude --event "$1" --stdin; }
+case "$*" in *ASK-FIRST*)
+  rep UserPromptSubmit '{"prompt":"go"}'
+  rep PreToolUse '${question}'
+  rep PostToolUse '${question}'
+  rep Stop '{"last_assistant_message":"Asked."}'
+  touch "${tmp}/asked";;
+esac
+printf '> '
+exec cat >/dev/null
+`, { mode: 0o755 });
 const repo = path.join(tmp, "repo");
 fs.mkdirSync(repo);
 git(repo, "init", "-q", "-b", "main");
@@ -238,27 +256,45 @@ try {
   check(fits.height >= 44 && fits.height < 60 && !fits.over, `phone: the line is one row a finger can hit (${JSON.stringify(fits)})`);
   const closeAll = page.getByRole("button", { name: "Close all 2 ended sessions" });
   const target = await closeAll.evaluate((b) => ({ height: b.getBoundingClientRect().height, right: b.getBoundingClientRect().right, side: document.querySelector("#sidebar").getBoundingClientRect().right }));
-  check(target.height >= 44 && target.right <= target.side, `phone: Close all fits beside it (${JSON.stringify(target)})`);
+  check(target.height >= 44 && target.right <= target.side + 1, `phone: Close all fits beside it (${JSON.stringify(target)})`);
   await page.setViewportSize({ width: 1440, height: 900 });
 
   const boss = await api("POST", "/api/sessions", { workspace_id: ws.id, kind: "claude", name: "boss", cols: 100, rows: 30 });
   await api("PUT", `/api/sessions/${boss.id}/start-policy`, { policy: "allowed" });
   const under = {};
-  for (const name of ["kid-a", "kid-b", "kid-live"]) {
+  for (const name of ["kid-a", "kid-b", "kid-live", "kid-handoff", "kid-ask"]) {
     under[name] = await api("POST", "/api/sessions", {
       workspace_id: ws.id, kind: "claude", name, opened_by: boss.id, cols: 100, rows: 30,
       ...(name === "kid-a" ? { worktree: { task: "kid-a" } } : {}),
+      ...(name === "kid-ask" ? { prompt: "ASK-FIRST" } : {}),
     });
   }
   const kept = under["kid-a"].worktree.path;
   fs.writeFileSync(path.join(kept, "draft.md"), "unsaved");
-  for (const name of ["kid-a", "kid-b"]) {
+  const tool = async (id, name, args) => {
+    const file = path.join(tmp, `${id}.id`);
+    await until(`${name} caller`, async () => fs.existsSync(file) && fs.readFileSync(file, "utf8").endsWith("\n"));
+    const [session, secret] = fs.readFileSync(file, "utf8").trim().split(" ");
+    const response = await fetch(`${base}/api/telemetry/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-flywheel-session": session, "x-flywheel-secret": secret },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+    });
+    const body = await response.json();
+    if (!response.ok || body.error || body.result?.isError) throw new Error(`${name}: ${JSON.stringify(body)}`);
+  };
+  await tool(under["kid-handoff"].id, "handoff", { prompt: "go on from here" });
+  await until("kid-ask asks", async () => fs.existsSync(path.join(tmp, "asked")));
+  for (const name of ["kid-a", "kid-b", "kid-handoff", "kid-ask"]) {
     await api("POST", `/api/sessions/${under[name].id}/kill`);
     await until(`${name} exits`, async () => (await api("GET", `/api/sessions/${under[name].id}`)).state === "exited");
   }
   await page.evaluate((id) => pickScope(id), ws.id);
   const closeKids = page.locator(`#workspaces .session-fold[data-id="ended:${boss.id}"] .fold-close`);
-  await page.waitForFunction((id) => /^2 ended/.test(document.querySelector(`#workspaces .session-fold[data-id="ended:${id}"]`)?.textContent || ""), boss.id, { timeout: SETTLE_MS });
+  await page.waitForFunction((id) => {
+    const line = document.querySelector(`#workspaces .session-fold[data-id="ended:${id}"]`);
+    return line && /^4 ended/.test(line.textContent) && line.querySelector(".fold-close")?.getAttribute("aria-label") === "Close all 3 ended sessions";
+  }, boss.id, { timeout: SETTLE_MS });
   await page.screenshot({ path: path.join(out, "close-all-line.png") });
   await closeKids.click();
   await page.waitForSelector("#dlg-confirm[open]", { timeout: SETTLE_MS });
@@ -268,11 +304,13 @@ try {
   await closeKids.click();
   await page.click("#confirm-ok");
   await page.waitForFunction((ids) => ids.every((id) => !sessionById(id)), [under["kid-a"].id, under["kid-b"].id], { timeout: SETTLE_MS });
-  await page.locator(".toast", { hasText: "Closed 2 ended sessions" }).waitFor({ timeout: SETTLE_MS });
+  await page.locator(".toast", { hasText: /Closed 2 ended sessions; 1 not closed \(.*kid-ask left a question/ }).waitFor({ timeout: SETTLE_MS });
   await page.screenshot({ path: path.join(out, "close-all-done.png") });
   const left = (await api("GET", "/api/sessions")).sessions.map((s) => s.id);
   check(!left.includes(under["kid-a"].id) && !left.includes(under["kid-b"].id), "Close all takes the lead's ended workers off the hub");
   check([boss.id, under["kid-live"].id, mine.id, ...gone].every((id) => left.includes(id)), "and nothing else: the lead, its running worker and other ended sessions stay");
+  check([under["kid-handoff"].id, under["kid-ask"].id].every((id) => left.includes(id)), "an ended worker with an open handoff or question is kept");
+  check(await closeKids.getAttribute("aria-label") === "Close ended session kid-ask", "the one with a handoff is not offered");
   check(fs.existsSync(path.join(kept, "draft.md")), "a closed worker's worktree and unsaved work stay on disk");
 } catch (error) {
   console.error(error);

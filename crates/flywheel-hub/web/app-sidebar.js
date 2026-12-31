@@ -138,6 +138,7 @@ async function closeSession(id) {
 function closableEnded(sessions) {
   const asking = attention.shownIds();
   return sessions.filter((s) => endedSession(s) && !asking.has(s.id) && !state.closing.has(s.id)
+    && ![s.handoffs, s.start_requests, s.end_requests].some((waiting) => waiting && waiting.length)
     && !state.sessions.some((c) => (c.companion_of === s.id || c.review_of === s.id) && !endedSession(c)));
 }
 
@@ -152,7 +153,7 @@ async function closeEnded(ids) {
     title: `Close ${plural(listed.length, "ended session")}?`,
     body: [
       `${listed.length === 1 ? "It leaves" : "They leave"} the hub: scrollback and scratch files are deleted.`,
-      "Worktrees, branches and artifacts stay on disk.",
+      "Worktrees, branches and artifacts stay on disk. One that still waits on you is kept.",
       unlanded ? `\n\n${unlanded} left work that had not landed. It stays in its folder and branch.` : "",
     ].filter(Boolean).join(" "),
     ok: listed.length === 1 ? "Close" : `Close ${listed.length}`,
@@ -166,13 +167,12 @@ async function closeEnded(ids) {
   try {
     for (const id of closing) {
       const session = sessionById(id);
-      if (session && !endedSession(session)) continue;
       try {
-        await api("DELETE", `/api/sessions/${id}`);
+        await api("DELETE", `/api/sessions/${id}?if_ended=true`);
         closed += 1;
       } catch (error) {
         if (error.status === 404) closed += 1;
-        else failed.push(`${session ? session.name : id}: ${error.message}`);
+        else failed.push(error.message);
       }
     }
     await refresh().catch(() => {});

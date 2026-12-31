@@ -4,11 +4,55 @@ use super::{
 use crate::agent::codex::commit_access;
 use crate::agent::{AgentLaunch, SessionKind};
 use crate::git;
-use crate::state::{SessionRecord, StateError};
+use crate::state::{SessionRecord, SessionState, StateError};
 use std::path::Path;
 use std::time::Duration;
 
+fn why_not_over(record: &SessionRecord) -> Option<&'static str> {
+    if matches!(record.state, SessionState::Running) {
+        Some("runs")
+    } else if record.ending.is_some() {
+        Some("is still ending")
+    } else if !record.handoffs.is_empty() {
+        Some("left a handoff that waits on you")
+    } else if !record.start_requests.is_empty() || !record.end_requests.is_empty() {
+        Some("left a request that waits on you")
+    } else {
+        None
+    }
+}
+
+fn not_over(record: &SessionRecord, why: &str) -> HubError {
+    StateError::Conflict(format!("kept: {} {why}", record.name)).into()
+}
+
 impl Hub {
+    pub fn remove_ended_session(&self, id: &str) -> Result<RemoveOutcome, HubError> {
+        let (record, mut going, _) = self.worktree_neighbours(id)?;
+        going.push(record);
+        for one in &going {
+            if let Some(why) = why_not_over(one) {
+                return Err(not_over(one, why));
+            }
+            if self.ask_left_open(one) {
+                return Err(not_over(one, "left a question that waits on you"));
+            }
+        }
+        let mut removed = Vec::new();
+        for one in going {
+            match self.remove_session_if(&one.id, |now| why_not_over(now).is_none()) {
+                Ok(true) => removed.push(one.id),
+                Ok(false) => return Err(not_over(&one, "changed just now")),
+                Err(HubError::State(StateError::NotFound(_))) if one.id != id => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(RemoveOutcome {
+            removed,
+            worktree: None,
+        })
+    }
+
     pub fn worktree_info(&self, id: &str) -> Result<WorktreeInfo, HubError> {
         let (record, companions, blocking) = self.worktree_neighbours(id)?;
         let worktree = record.worktree.clone().ok_or_else(|| {

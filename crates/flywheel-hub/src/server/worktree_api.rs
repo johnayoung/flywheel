@@ -16,6 +16,7 @@ use std::sync::Arc;
 pub(super) struct RemoveQuery {
     remove_worktree: Option<String>,
     force: Option<String>,
+    if_ended: Option<String>,
 }
 
 pub(super) async fn remove_session(
@@ -36,6 +37,20 @@ pub(super) async fn remove_session(
         }
     };
     let hub = Arc::clone(&app.hub);
+    match query_flag("if_ended", query.if_ended.as_deref()) {
+        Ok(false) => {}
+        Ok(true) if options.remove_worktree || options.force => {
+            return Ok(error_response(
+                StatusCode::BAD_REQUEST,
+                "if_ended keeps the worktree: give it alone",
+            ));
+        }
+        Ok(true) => {
+            blocking(move || hub.remove_ended_session(&id)).await?;
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        Err(message) => return Ok(error_response(StatusCode::BAD_REQUEST, &message)),
+    }
     let outcome = blocking(move || {
         let label = hub
             .session(&id)

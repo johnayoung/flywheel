@@ -4682,6 +4682,17 @@ async fn an_answer_sent_again_while_it_waits_is_queued_once() {
         "{changed}"
     );
     assert_eq!(pending().await, 2);
+    hub.post(&path, json!({"answers": [{"yes": true}]})).await;
+    assert_eq!(
+        pending().await,
+        3,
+        "an answer changed back is the last word"
+    );
+    hub.post(&format!("{queue}/clear"), json!({})).await;
+    assert_eq!(pending().await, 0);
+    let resent = hub.post(&path, json!({"answers": [{"yes": true}]})).await;
+    assert_eq!(resent["results"][0]["result"], "queued", "{resent}");
+    assert_eq!(pending().await, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

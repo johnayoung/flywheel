@@ -815,7 +815,7 @@ try {
     await pp.setViewportSize({ width, height });
     await pp.goto(`${base}/#session=${sessions.MOBILE.id}`);
     await pp.waitForSelector("#decide .attn-flow", { timeout: 20000 });
-    const pane = await pp.evaluate(() => {
+    const look = () => pp.evaluate(() => {
       const box = (s) => document.querySelector(s).getBoundingClientRect();
       const d = box("#decide");
       const at = (s) => {
@@ -825,7 +825,12 @@ try {
       };
       return { fills: d.top <= 1 && d.bottom >= innerHeight - 1 && d.width >= innerWidth - 1, question: at("#decide .attn-question"), send: at("#decide .attn-step-next, #decide .attn-send"), font: parseFloat(getComputedStyle(document.querySelector("#decide .attn-question p")).fontSize), wide: document.querySelector("#decide").scrollWidth <= innerWidth };
     });
-    check(pane.fills && pane.question && pane.send && pane.wide && pane.font >= 16, `phone ${width}x${height}: a session's ask fills the screen, its question and Next in view (${JSON.stringify(pane)})`);
+    const good = (p) => p.fills && p.question && p.send && p.wide && p.font >= 16;
+    const pane = await until("the pane settles", async () => {
+      const p = await look();
+      return good(p) ? p : null;
+    }, 5000).catch(look);
+    check(good(pane), `phone ${width}x${height}: a session's ask fills the screen, its question and Next in view (${JSON.stringify(pane)})`);
     await pp.screenshot({ path: path.join(out, `phone-pane-${width}x${height}.png`) });
     await pp.locator("#decide .decide-close").tap();
     const closed = await pp.evaluate(() => ({ hidden: document.querySelector("#decide").hidden, pill: !document.querySelector("#decide-toggle").hidden, term: document.querySelector("#terminal").getBoundingClientRect().height }));

@@ -246,7 +246,7 @@ try {
   });
   check(head && head.text === HEADLINE && !head.clipped && (head.clamp === "none" || !head.clamp) && head.overflow !== "ellipsis", `the headline is whole, never clamped (${JSON.stringify(head)})`);
 
-  for (const width of [1500, 900, 390]) {
+  for (const width of [1500, 900]) {
     await page.setViewportSize({ width, height: 950 });
     const layout = await page.evaluate(() => {
       const rect = (id) => document.querySelector(id).getBoundingClientRect();
@@ -803,6 +803,34 @@ try {
     await card.locator(".attn-step-next").tap();
   }
   check(fits.length === 6 && fits.every((w) => w.bottom <= 844 && w.top >= 0 && w.right <= 390), `phone: every step keeps Next/Send on screen (${JSON.stringify(fits)})`);
+  await pp.goto(`${base}/#session=${sessions.CHAT.id}`);
+  const openedFor = (name) => until(`the pane shows ${name}`, () => pp.evaluate((n) => !document.querySelector("#decide").hidden && document.querySelector("#decide-title").textContent === n, name), 10000).then(() => true, () => false);
+  const first = await openedFor(sessions.CHAT.name);
+  await pp.locator("#decide .attn-ask > form textarea").tap();
+  await pp.evaluate((id) => { location.hash = `#session=${id}`; }, sessions.MOBILE.id);
+  check(first && (await openedFor(sessions.MOBILE.name)), "phone: changing session with a reply field focused shows the new session's ask, not the old one");
+  for (const [width, height] of [[390, 844], [360, 560]]) {
+    await pp.setViewportSize({ width, height });
+    await pp.goto(`${base}/#session=${sessions.MOBILE.id}`);
+    await pp.waitForSelector("#decide .attn-flow", { timeout: 20000 });
+    const pane = await pp.evaluate(() => {
+      const box = (s) => document.querySelector(s).getBoundingClientRect();
+      const d = box("#decide");
+      const at = (s) => {
+        const b = box(s);
+        const hit = document.elementFromPoint(b.left + b.width / 2, b.top + Math.min(b.height / 2, 12));
+        return b.top >= 0 && b.top < innerHeight && !!hit && !!hit.closest(s);
+      };
+      return { fills: d.top <= 1 && d.bottom >= innerHeight - 1 && d.width >= innerWidth - 1, question: at("#decide .attn-question"), send: at("#decide .attn-step-next, #decide .attn-send"), font: parseFloat(getComputedStyle(document.querySelector("#decide .attn-question p")).fontSize), wide: document.querySelector("#decide").scrollWidth <= innerWidth };
+    });
+    check(pane.fills && pane.question && pane.send && pane.wide && pane.font >= 16, `phone ${width}x${height}: a session's ask fills the screen, its question and Next in view (${JSON.stringify(pane)})`);
+    await pp.screenshot({ path: path.join(out, `phone-pane-${width}x${height}.png`) });
+    await pp.locator("#decide .decide-close").tap();
+    const closed = await pp.evaluate(() => ({ hidden: document.querySelector("#decide").hidden, pill: !document.querySelector("#decide-toggle").hidden, term: document.querySelector("#terminal").getBoundingClientRect().height }));
+    check(closed.hidden && closed.pill && closed.term > 150, `phone ${width}x${height}: Terminal closes the ask and the needs-you pill stays (${JSON.stringify(closed)})`);
+    await pp.locator("#decide-toggle").tap();
+    check(await pp.locator("#decide .attn-flow").isVisible(), `phone ${width}x${height}: the pill brings the ask back`);
+  }
   check(fields.length === 3 && fields.some((f) => f.covered.field > f.covered.bar) && fields.every((f) => f.shown.field <= f.shown.bar), `phone: a focused field scrolls above the sticky Next bar (${JSON.stringify(fields)})`);
 } finally {
   if (browser) await browser.close();

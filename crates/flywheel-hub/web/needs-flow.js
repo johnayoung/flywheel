@@ -248,7 +248,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     if (!root || !root.isConnected) return;
     const target = (selector && (typeof selector === "string" ? root.querySelector(selector) : selector)) || root;
     target.focus({ preventScroll: true });
-    root.scrollIntoView({ block: "nearest" });
+    root.scrollIntoView({ block: window.matchMedia("(max-width: 760px)").matches ? "start" : "nearest" });
     reveal(root);
   }
 
@@ -898,7 +898,7 @@ window.FwHubNeedsFlow = function ({ el, ctx, reply, drafts, redraw, replyArea, s
     const shown = approval && (ask.options || []).some((o) => o.trim() === recommended);
     return el(
       "div",
-      { className: "attn-ask", dataset: { ask: `${session.id}:${ask.since}` } },
+      { className: `attn-ask${asked && flowOf(session, ask).step > 0 ? " later-step" : ""}`, dataset: { ask: `${session.id}:${ask.since}` } },
       parts.head,
       unarrived(askKey(session.id, ask.since)) ? el("p", { className: "attn-prev attn-unarrived", textContent: `Your reply did not seem to arrive: ${session.name} is still asking. Send it again.` }) : null,
       parts.about,

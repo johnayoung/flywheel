@@ -13,7 +13,7 @@ What agents ask of the operator, as cards: decisions with options, approvals (bi
 - `ny-reply`: `Reply to NAME` box: `Enter` sends, `Shift+Enter` new line.
 - `ny-later`: `Later` snoozes for an hour on every device; `Wake` brings it back.
 - `ny-cli`: `fw hub needs`, `fw hub needs answer N --recommended`, `fw hub holds`.
-- `ny-phone`: at `/` the cards fill the empty stage; `Next` / `Send` stay on screen at every step.
+- `ny-phone`: at `/` the cards fill the empty stage; `Next` / `Send` stay on screen at every step. In a session its ask fills the screen; `Terminal` closes it, the `needs you` pill brings it back; it does not open over an open keyboard or Compose. Long context shows its first lines with `Show all context`.
 
 ## How to get to it (user POV)
 
@@ -50,6 +50,7 @@ Desktop:
 Phone (`fw hub drive viewport phone`, `fw hub drive open /`):
 
 - **Stepper.** `fw hub drive wait --text "Question 1 of 2"`; screenshot `needs-you-phone-step1.png`; `fw hub drive click --name Next --role button`; screenshot `needs-you-phone-step2.png`; `fw hub drive click --name Next --role button`; screenshot `needs-you-phone-review.png`; `fw hub drive click --name "Send answers" --role button`. Proof: `shell.raw` holds `1. Shell: fish (recommended)` and `2. Region: eu-west (recommended)`; `fw hub needs` says `All caught up`; the stage toasts `Sent to shell` (`needs-you-phone-answered.png`).
+- **Pane.** `fw hub drive open "#session=$(cat "$FW_SEED_DIR/gate.sid")"`; the question and its buttons show without scrolling; screenshot `needs-you-phone-pane.png`; `fw hub drive click --css "#decide .decide-close"`; the terminal shows; `fw hub drive click --css "#decide-toggle"`. Repeat at `viewport 360x560` (browser bars showing).
 
 ## Gotchas
 
@@ -57,6 +58,7 @@ Phone (`fw hub drive viewport phone`, `fw hub drive open /`):
 - With no session attached the cards show twice: sidebar and empty stage, both regions named `Agents that need you`. Target `#attention` (sidebar) or `#empty-attention` (stage).
 - Seed JSON may span lines (the fake strips newlines) but must be valid and pass the hub's ask rules (decide/approval `context` at least 40 characters, a `recommendation`, 2+ options); a rejected body shows no card, `fw hub needs` omits it, and the session just turns `done`. `fw hub tail --session SID` shows `ask` when it took.
 - An ask clears on the agent's next turn, not on the answer: the fake reports a turn (`reply` / `Got it.`) each time a line ending in Enter arrives. An agent that never takes the turn keeps its card and blocks `fw hub close` ("a prompt sent to it has not started yet").
+- Asks with the same wording in several sessions show as one group card in the lists; each session's own pane still shows its ask.
 - `fw hub close NAME` with a reused name picks one; use the id.
 - The stepper loads lazily (`needs-flow.js`); if that fetch fails the card falls back to plain questions and one reply box. A plain box on a healthy hub is a defect.
 - Keys pressed on a focused card must never reach the terminal: after a keyboard answer, the `.raw` file holds only the reply.

@@ -262,6 +262,8 @@ window.FwHubAttention = function (ctx) {
     );
   }
 
+  const plainWords = (text) => String(text || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
   function memberText(g, h) {
     const sessions = new Set(g.holds.map((m) => m.session || m.folder || ""));
     const name = sessions.size > 1 ? h.session_name || (h.folder || "").split("/").pop() : null;
@@ -328,7 +330,7 @@ window.FwHubAttention = function (ctx) {
               },
             }),
             memberText(g, h).name ? el("b", { textContent: memberText(g, h).name }) : null,
-            el("span", { className: "muted", textContent: memberText(g, h).text }),
+            memberText(g, h).name && plainWords(memberText(g, h).text) === plainWords(g.cause) ? null : el("span", { className: "muted", textContent: memberText(g, h).text }),
           ),
           memberChoice(g, h),
         ),
@@ -994,18 +996,23 @@ window.FwHubAttention = function (ctx) {
     });
   }
 
+  const phone = window.matchMedia("(max-width: 760px)");
+  phone.addEventListener("change", () => redraw());
+  const writing = () => phone.matches && (document.body.classList.contains("kb-open") || document.body.classList.contains("composing"));
+
   function contextBox(id, text) {
-    const long = text.length > 320 || text.split("\n").length > 4 || /^[…]|^\.\.\./.test(text.trimStart());
+    const narrow = phone.matches;
+    const long = text.length > (narrow ? 150 : 320) || text.split("\n").length > 4 || /^[…]|^\.\.\./.test(text.trimStart());
     const open = !long || contextOpen.has(id);
     return el(
       "div",
       { className: "attn-context-wrap" },
-      el("div", { className: "attn-context md", hidden: !open, tabIndex: 0 }, markdown(text)),
+      el("div", { className: `attn-context md${!open && narrow ? " clamped" : ""}`, hidden: !open && !narrow, tabIndex: 0 }, markdown(text)),
       long
         ? el("button", {
             type: "button",
             className: "text-btn attn-more",
-            textContent: open ? "Hide context" : "Show context",
+            textContent: narrow ? (open ? "Show less" : "Show all context") : open ? "Hide context" : "Show context",
             "aria-expanded": String(open),
             onclick: () => {
               if (contextOpen.has(id)) contextOpen.delete(id);
@@ -1036,7 +1043,7 @@ window.FwHubAttention = function (ctx) {
       handoff: ask.kind === "handoff" && ask.prompt ? handoffBox(session, ask) : null,
       form: (placeholder) => {
         const field = replyArea({
-          placeholder: placeholder || (ask.kind === "run" ? "Paste the output, or reply" : "Write your own answer"),
+          placeholder: placeholder || (ask.kind === "run" ? "Paste output or reply" : "Write your own answer"),
           "aria-label": `Reply to ${session.name}`,
           className: ask.kind === "run" ? "mono" : "",
           value: drafts.get(key) || "",
@@ -1251,7 +1258,9 @@ window.FwHubAttention = function (ctx) {
     }, 0);
   });
 
+  let dockFor = null;
   function render() {
+    if (dockFor && dockFor !== state.attached && typing() && document.activeElement.closest("#decide")) document.activeElement.blur();
     if (typing()) {
       held = true;
       return;
@@ -1304,10 +1313,11 @@ window.FwHubAttention = function (ctx) {
       );
     }
     if (flow && queueSheet.open) flow.claim(queueBody);
-    const asked = new Set(list.filter((e) => e.ask).map((e) => `${e.session.id}:${e.ask.since}`));
+    const docked = all.filter((e) => e.level === 1 && !asleep.has(`ask:${e.session.id}:${e.ask.since}`));
+    const asked = new Set(docked.map((e) => `${e.session.id}:${e.ask.since}`));
     if (flow) flow.prune(asked);
     mode = "dock";
-    renderDock(list, passed, starts, ends);
+    renderDock(docked, list, passed, starts, ends);
     mode = "side";
   }
 
@@ -1348,10 +1358,10 @@ window.FwHubAttention = function (ctx) {
     return snap && snap.blocked_tool ? `permission: ${snap.blocked_tool}` : e.agent.detail || "waits on you";
   };
 
-  function renderDock(list, passed, starts, ends) {
+  function renderDock(docked, list, passed, starts, ends) {
     const drawer = $("#decide");
     if (!drawer) return;
-    const items = dockItems(list, passed, starts, ends);
+    const items = dockItems(docked, passed, starts, ends);
     const pill = $("#decide-toggle");
     pill.hidden = !items.length;
     $("#decide-count").textContent = items.length > 1 ? String(items.length) : "";
@@ -1362,10 +1372,11 @@ window.FwHubAttention = function (ctx) {
       return;
     }
     const otherOpen = [...document.querySelectorAll("aside.commands")].some((d) => d !== drawer && !d.hidden);
-    const open = drawer.hidden && !otherOpen && !document.querySelector("dialog[open]") && items.some((i) => !dockShut.has(i.key));
+    const open = drawer.hidden && !otherOpen && !writing() && !document.querySelector("dialog[open]") && items.some((i) => !dockShut.has(i.key));
     if (open) drawer.hidden = false;
     pill.setAttribute("aria-pressed", String(!drawer.hidden));
     if (drawer.hidden) return;
+    dockFor = state.attached;
     const session = state.sessions.find((x) => x.id === state.attached);
     $("#decide-title").textContent = session ? session.name : "";
     morph($("#decide-body"), [el("ul", { className: "attn-list" }, items.map((i) => i.node()))]);
@@ -1406,6 +1417,7 @@ window.FwHubAttention = function (ctx) {
     if (!drawer || drawer.hidden) return;
     if (byYou) for (const key of dockKeys) dockShut.add(key);
     drawer.hidden = true;
+    dockFor = null;
     if (flow) flow.forget(drawer);
     $("#decide-toggle").setAttribute("aria-pressed", "false");
     if (drawer.contains(document.activeElement)) ctx.focusTerminal();

@@ -65,18 +65,44 @@ textarea.attn-field { resize: vertical; min-height: 5.5rem; }
 .needs-queue .attn-open-session { display: inline-flex; }
 
 @media (max-width: 760px) {
-  .slab.attn-big { min-height: 44px; }
-  .pm-choice.attn-choice { min-height: 48px; }
+  .slab.attn-big { min-height: 52px; font-size: 15px; letter-spacing: .02em; text-transform: none; }
+  .slab.attn-big .sp-rec { font-size: 11px; }
   .attn-key { display: none; }
-  .attn-flow { padding: .7rem .7rem .6rem; }
-  .attn-flow:not(.single) .attn-flow-nav { margin: 0 -.7rem -.6rem; padding: .45rem .7rem calc(.55rem + env(safe-area-inset-bottom)); }
+  .attn-flow { gap: .8rem; padding: 0; border: 0; background: none; scroll-margin-top: 4rem; }
+  .attn-flow .sp-pcount { font-size: 12px; }
+  .attn-flow .sp-segs { align-items: center; }
+  .attn-flow .attn-q { gap: .6rem; }
+  .attn-flow .attn-q-head b { font-size: 1.15rem; }
+  .attn-flow .attn-q .attn-q-text { font-size: 16px; }
+  .attn-q .attn-q-why { color: var(--ink-2); font-size: 14px; }
+  .attn-q-hint { font-size: 12px; letter-spacing: .04em; text-transform: none; }
+  .attn-choices { gap: .5rem; }
+  .pm-choice.attn-choice { min-height: 52px; align-items: start; padding: .75rem .8rem; }
+  .attn-choice .sp-opt b { font-size: 15px; line-height: 1.35; }
+  .attn-choice .sp-opt small { font-size: 13px; line-height: 1.45; color: var(--ink-2); }
+  .attn-choice .sp-rec { display: block; margin: .15rem 0 0; font-size: 11px; }
+  .pm-choice.attn-choice.sp-own { align-items: center; }
+  .attn-choice.sp-own .sp-owntext, .attn-field { font-size: 16px; }
+  .attn-step-err { font-size: 14px; }
+  .attn-approve, .attn-flow-nav, .attn-flow:not(.single) .attn-flow-nav {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    margin: 0 -.8rem;
+    padding: .5rem .8rem calc(.5rem + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--rule-2);
+    background: var(--bg-3);
+  }
   .attn-flow-nav { gap: .2rem .5rem; }
-  .attn-flow-nav .attn-take { order: -1; flex-basis: 100%; justify-content: center; min-height: 36px; }
+  .attn-flow-nav:not(:has(button)) { display: none; }
+  .attn-flow-nav .attn-take { order: -1; flex-basis: 100%; justify-content: center; min-height: 40px; font-size: 13px; letter-spacing: .02em; text-transform: none; }
+  .attn-flow-nav:has(.attn-back) .attn-take, .attn-flow.single .attn-take { display: none; }
   .attn-flow-nav .sp-spacer { display: none; }
-  .attn-flow-nav .attn-skip { min-height: 44px; padding: 0 .6rem; }
-  .attn-flow-nav .slab { flex: 1; min-width: 0; }
-  .attn-flow-nav .slab { min-height: 44px; }
-  .attn-field { font-size: 16px; }
-  .attn-review-row { grid-template-columns: 1.2rem minmax(0, 1fr); }
+  .attn-flow-nav .attn-skip { min-height: 48px; padding: 0 .8rem; font-size: 13px; }
+  .attn-flow-nav .slab { flex: 1; min-width: 0; min-height: 48px; font-size: 14px; }
+  .attn-review { gap: .5rem; }
+  .attn-review-row { grid-template-columns: 1.2rem minmax(0, 1fr); gap: .2rem .6rem; padding: .75rem .8rem; font-size: 15px; }
+  .attn-review-label { font-size: .95rem; }
   .attn-review-said { grid-column: 2; }
+  .attn-review-said .sp-rec { font-size: 11px; }
 }

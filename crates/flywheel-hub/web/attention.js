@@ -998,7 +998,15 @@ window.FwHubAttention = function (ctx) {
 
   const phone = window.matchMedia("(max-width: 760px)");
   phone.addEventListener("change", () => redraw());
-  const writing = () => phone.matches && (document.body.classList.contains("kb-open") || document.body.classList.contains("composing"));
+  const covers = window.matchMedia("(max-width: 760px), (max-width: 960px) and (max-height: 540px)");
+  const writing = () => covers.matches && (document.body.classList.contains("kb-open") || document.body.classList.contains("composing"));
+
+  let wrote = false;
+  new MutationObserver(() => {
+    const now = writing();
+    if (wrote && !now) redraw();
+    wrote = now;
+  }).observe(document.body, { attributes: true, attributeFilter: ["class"] });
 
   function contextBox(id, text) {
     const narrow = phone.matches;
@@ -1289,7 +1297,11 @@ window.FwHubAttention = function (ctx) {
     );
     const starts = allStarts.filter((e) => !away(`start:${e.session.id}:${e.start.id}`));
     const ends = allEnds.filter((e) => !away(`end:${e.session.id}:${e.end.id}`));
-    const groups = holdGroups;
+    const told = (h) => {
+      const at = /^ask:(.+):(\d+)$/.exec(h.id);
+      return !!(flow && at && flow.answered({ id: at[1] }, { since: Number(at[2]) }));
+    };
+    const groups = holdGroups.map((g) => ({ ...g, holds: g.holds.filter((h) => !told(h)) })).filter((g) => g.holds.length);
     shown = new Set(list.map((e) => e.session.id));
     for (const g of groups) for (const h of g.holds) if (h.session && !/^(start|end):/.test(h.id)) shown.add(h.session);
     pendingCount = leaseHolds.length + passed.length + starts.length + ends.length + groups.reduce((n, g) => n + g.holds.filter((h) => /^(start|end):/.test(h.id)).length, 0);

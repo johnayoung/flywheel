@@ -55,6 +55,8 @@ const asks = {
     recommendation: "Approve: the disk is at 91%.",
     context: "The prune deletes build caches older than 30 days; the disk is at 91% and fills by Thursday without it.",
   },
+  TWINA: { kind: "answer", text: "Rotate the staging key tonight?", context: "It expires tomorrow." },
+  TWINB: { kind: "answer", text: "Rotate the staging key tonight?", context: "It expires tomorrow." },
   CHAT: { kind: "answer", text: "How should we roll this out?", context: "…excerpt from old notes" },
   STEP: {
     kind: "answer",
@@ -213,7 +215,7 @@ try {
     return s;
   };
   const sessions = {};
-  for (const word of Object.keys(asks)) sessions[word] = await start(word);
+  for (const word of Object.keys(asks).filter((w) => !w.startsWith("TWIN"))) sessions[word] = await start(word);
   for (const word of ["ENDER", "VICTIM"]) sessions[word] = await start(word);
   const tool = async (word, name, args) => {
     const [sid, secret] = fs.readFileSync(path.join(raws, `${word}.id`), "utf8").split(" ");
@@ -831,6 +833,35 @@ try {
     await pp.locator("#decide-toggle").tap();
     check(await pp.locator("#decide .attn-flow").isVisible(), `phone ${width}x${height}: the pill brings the ask back`);
   }
+  for (const word of ["TWINA", "TWINB"]) sessions[word] = await start(word);
+  for (const [width, height, word] of [[390, 844, "TWINA"], [844, 390, "TWINB"]]) {
+    await pp.setViewportSize({ width, height });
+    await pp.goto(`${base}/`);
+    await pp.evaluate((id) => { document.body.classList.add("composing"); location.hash = `#session=${id}`; }, sessions[word].id);
+    const waits = await until("the pill shows", () => pp.evaluate((id) => state.attached === id && !document.querySelector("#decide-toggle").hidden, sessions[word].id), 10000).catch(() => false);
+    const covered = await pp.evaluate(() => !document.querySelector("#decide").hidden);
+    await pp.evaluate(() => document.body.classList.remove("composing"));
+    const opens = await until("the pane opens", () => pp.evaluate(() => !document.querySelector("#decide").hidden), 3000).then(() => true, () => false);
+    check(waits && !covered && opens, `phone ${width}x${height}: an ask waits behind its pill while you write, then opens (${JSON.stringify({ waits, covered, opens })})`);
+  }
+  await pp.setViewportSize({ width: 390, height: 844 });
+  await pp.goto(`${base}/`);
+  const grouped = await until("the twins group", () => pp.evaluate(() => document.querySelectorAll("#empty-attention .attn-group .attn-members li").length === 2), 20000).catch(() => false);
+  check(grouped, "two sessions asking the same thing make one group card");
+  await pp.goto(`${base}/#session=${sessions.TWINA.id}`);
+  check(await openedFor(sessions.TWINA.name), "a grouped ask still shows in its own session's pane");
+  await pp.locator("#decide .attn-ask > form textarea").fill("Rotate it");
+  await pp.locator("#decide .attn-ask > form .attn-send").tap();
+  await until("TWINA reply", () => received("TWINA").includes("Rotate it"), 10000).catch(() => {});
+  await pp.evaluate(() => { location.hash = ""; });
+  await pp.goto(`${base}/#session=${sessions.VICTIM.id}`);
+  await pp.evaluate(() => attention.openQueue());
+  const left = await until("only the unanswered twin is left", () => pp.evaluate(() => {
+    const group = document.querySelector("#dlg-needs .attn-group");
+    return group && group.querySelectorAll(".attn-members li").length === 1 ? group.querySelector(".attn-detail").textContent : null;
+  }), 10000).catch(() => null);
+  check(left === "twinb", `a twin answered in its pane leaves the group card (${JSON.stringify(left)})`);
+  await pp.evaluate(() => document.querySelector("#dlg-needs").close());
   check(fields.length === 3 && fields.some((f) => f.covered.field > f.covered.bar) && fields.every((f) => f.shown.field <= f.shown.bar), `phone: a focused field scrolls above the sticky Next bar (${JSON.stringify(fields)})`);
 } finally {
   if (browser) await browser.close();
